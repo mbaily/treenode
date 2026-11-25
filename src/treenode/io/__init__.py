@@ -34,6 +34,7 @@ def import_text(store: Store, fmt: str, data: str, parent_id: int | None = None)
     """Import as children of parent_id (None = top level), as one undo group.
     Returns the new top-level node ids."""
     mod = _module(fmt)
+    data = data.removeprefix("\ufeff")  # byte-order mark (e.g. Excel CSV)
     with store.action(f"Import {fmt}") as tx:
         return mod.import_(tx, data, parent_id)
 
@@ -45,5 +46,5 @@ def export_file(store: Store, fmt: str | None, path: str | Path,
 
 def import_file(store: Store, fmt: str | None, path: str | Path,
                 parent_id: int | None = None) -> list[int]:
-    data = Path(path).read_text(encoding="utf-8")
+    data = Path(path).read_text(encoding="utf-8-sig")
     return import_text(store, fmt or guess_format(path), data, parent_id)

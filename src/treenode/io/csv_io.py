@@ -68,6 +68,8 @@ def export(store: Store, roots: list[int] | None = None) -> str:
 def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
     reader = csv.DictReader(io.StringIO(text))
     cols = reader.fieldnames or []
+    if not cols:
+        return []  # empty file
     if "name" not in cols and "path" not in cols:
         raise ValidationError("CSV needs a 'name' or 'path' column")
     field_cols = [c for c in cols if c not in BASE]
