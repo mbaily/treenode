@@ -86,8 +86,9 @@ The list node itself has no checkbox (it is a "Todo list", not a "Todo").
 6. What does NOT happen (current limits)
 ----------------------------------------
   * Moving or pasting EXISTING nodes (cut/paste, "Move selected under…")
-    under a list does not change their type. Change it with T (terminal,
-    works on a selection) or the type dropdown (web).
+    under a list does not change their type. Change many at once:
+    terminal — select them, press T; web — tick them, then
+    "Change type of selected to…" + Set type in the selection bar.
   * Changing the list node's type later does not retype items already
     under it.
   * Sub-items of a todo item are plain "Node" unless "Todo" itself is given

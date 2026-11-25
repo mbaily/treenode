@@ -436,3 +436,25 @@ def test_child_type_from_types_panel(web):
     assert tree.count('aria-label="completed"') == 2
     ok(post(c, f"/types/{lst}/child-type", {"child_type_id": ""}))
     assert T.get_type(store, lst).child_type_id is None
+
+
+def test_bulk_change_type_of_selection(web):
+    app, store = web
+    c = client(app)
+    todo = ops.create_type(store, "Todo")
+    ops.add_field_def(store, "type", todo, "completed", "checkbox")
+    a, b, keep = (ops.create_node(store, n) for n in ("a", "b", "keep"))
+    assert "type for selected" not in c.get("/tree").text
+    ok(post(c, f"/select/{a}"))
+    ok(post(c, f"/select/{b}"))
+    assert 'aria-label="type for selected"' in c.get("/tree").text
+    ok(post(c, "/nodes/type", {"type_id": str(todo)}), "2 node(s) are now Todo")
+    tid = lambda n: store.get("node", n)["type_id"]  # noqa: E731
+    assert (tid(a), tid(b), tid(keep)) == (todo, todo, 1)
+    assert c.get("/tree").text.count('aria-label="completed"') == 2
+    assert "2 selected" in c.get("/tree").text            # selection kept
+    ok(post(c, "/undo"), "Change type of 2 nodes")
+    assert (tid(a), tid(b)) == (1, 1)
+    err(post(c, "/nodes/type", {"type_id": ""}), "choose a type")
+    ok(post(c, "/select-clear"))
+    err(post(c, "/nodes/type", {"type_id": str(todo)}), "nothing selected")

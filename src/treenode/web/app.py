@@ -345,7 +345,8 @@ def build_routes(state: WebState) -> list[Route]:
         """The main view: the tree."""
         rows, total = tree_rows(ctx)
         return panel(ctx, "home", "home.html", rows=rows, total=total, shown=len(rows),
-                     selected=len(ctx.ws.selection), only=only_selected(ctx), indent=1.25)
+                     selected=len(ctx.ws.selection), only=only_selected(ctx), indent=1.25,
+                     types=type_options(ctx.store) if ctx.ws.selection else [])
 
     welcome = home  # old URL
 
@@ -354,7 +355,8 @@ def build_routes(state: WebState) -> list[Route]:
             return HTMLResponse('<p class="opacity-60 p-2 text-sm">No database open.</p>')
         rows, total = tree_rows(ctx)
         return HTMLResponse(render("tree.html", rows=rows, total=total, shown=len(rows),
-                                   selected=len(ctx.ws.selection), only=only_selected(ctx), indent=1.25))
+                                   selected=len(ctx.ws.selection), only=only_selected(ctx), indent=1.25,
+                     types=type_options(ctx.store) if ctx.ws.selection else []))
 
     tree.no_db_ok = True  # type: ignore[attr-defined]
 
@@ -633,6 +635,18 @@ def build_routes(state: WebState) -> list[Route]:
         ctx.ws.expanded.add(only["id"])
         return toast(ctx, f"added {ctx.store.index.get(nid).name!r} under {only['name']!r}")
 
+    async def nodes_type(ctx: Ctx) -> Response:
+        """Change the type of every selected node (one undo step)."""
+        f = await ctx.form()
+        ids = sorted(ctx.ws.selection)
+        if not ids:
+            raise ValidationError("nothing selected")
+        if not f.get("type_id"):
+            raise ValidationError("choose a type")
+        tid = int(f["type_id"])
+        ops.change_node_type(ctx.store, ids, tid)
+        return toast(ctx, f"{len(ids)} node(s) are now {T.get_type(ctx.store, tid).name}")
+
     async def nodes_delete(ctx: Ctx) -> Response:
         ids = sorted(ctx.ws.selection)
         if not ids:
@@ -804,7 +818,7 @@ def build_routes(state: WebState) -> list[Route]:
         post("/node/{id}/field/{did}/promote", field_promote),
         post("/node/{id}/field-add", field_add), post("/node/{id}/move/{how}", node_move),
         post("/node/{id}/clone", node_clone), post("/node/{id}/delete", node_delete),
-        post("/nodes/delete", nodes_delete), post("/selection/add-child", selection_add_child), post("/nodes/move", nodes_move),
+        post("/nodes/delete", nodes_delete), post("/nodes/type", nodes_type), post("/selection/add-child", selection_add_child), post("/nodes/move", nodes_move),
         get("/pick", pick), get("/search", search),
         get("/trash", trash), post("/trash/{id}/restore", trash_restore),
         post("/trash/{id}/purge", trash_purge), post("/trash/empty", trash_empty),

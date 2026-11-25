@@ -5,6 +5,13 @@
     <button class="btn btn-xs btn-error" hx-post="nodes/delete" hx-target="#toast" hx-confirm="Move {{ selected }} node(s) to trash?">Delete</button>
     <button class="btn btn-xs btn-ghost" hx-post="select-clear" hx-target="#toast">Clear</button>
   </div>
+  <form class="flex gap-1 items-center" hx-post="nodes/type" hx-target="#toast">
+    <select name="type_id" class="select select-xs select-bordered bg-black flex-1" aria-label="type for selected">
+      <option value="">Change type of selected to…</option>
+      {% for t in types %}<option value="{{ t.id }}">{{ t.label }}</option>{% endfor %}
+    </select>
+    <button class="btn btn-xs">Set type</button>
+  </form>
   {% if only %}
   <form class="flex gap-1" hx-post="selection/add-child" hx-target="#toast" hx-on::after-request="if (event.detail.successful) this.reset()">
     <input name="name" required class="input input-xs input-bordered bg-black flex-1" placeholder="Add child under ‘{{ only.name }}’" aria-label="add child under selected">
