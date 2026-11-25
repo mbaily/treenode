@@ -1,0 +1,166 @@
+"""Assorted UI edge cases."""
+
+from treenode.core import ops
+from uihelp import run_ui
+
+
+def test_nothing_to_undo_redo(store):
+    async def s(ui):
+        await ui.press("u")
+        assert ui.status == "nothing to undo"
+        await ui.press("ctrl+r")
+        assert ui.status == "nothing to redo"
+    run_ui(store, s)
+
+
+def test_paste_after_cut_nodes_deleted(store):
+    a = ops.create_node(store, "A")
+    ops.create_node(store, "B")
+
+    async def s(ui):
+        await ui.press("x")                  # cut A
+        ops.trash_nodes(ui.store, [a])
+        ui.app.tree_screen.refresh_tree()
+        await ui.press("p")
+        assert "no longer exist" in ui.status
+        assert ui.app.register is None
+        await ui.press("p")
+        assert "nothing cut or yanked" in ui.status
+    run_ui(store, s)
+
+
+def test_visual_mode_upwards_and_escape(store):
+    for n in "abcde":
+        ops.create_node(store, n)
+
+    async def s(ui):
+        await ui.press("G", "V", "k", "k")
+        assert {ui.store.index.get(i).name for i in ui.app.selection} == {"c", "d", "e"}
+        assert "VISUAL" in ui.screen.status.info
+        await ui.press("j")
+        assert {ui.store.index.get(i).name for i in ui.app.selection} == {"d", "e"}
+        await ui.press("escape")             # leaves visual, keeps selection
+        assert len(ui.app.selection) == 2
+        assert "VISUAL" not in ui.screen.status.info
+        await ui.press("escape")             # clears selection
+        assert ui.app.selection == set()
+    run_ui(store, s)
+
+
+def test_visual_mode_extends_existing_selection(store):
+    for n in "abcde":
+        ops.create_node(store, n)
+
+    async def s(ui):
+        await ui.press("space")              # a selected; cursor b
+        await ui.press("j", "j", "V", "j")   # d, e
+        assert {ui.store.index.get(i).name for i in ui.app.selection} == {"a", "d", "e"}
+    run_ui(store, s)
+
+
+def test_row_fields_and_hidden_tags_config(store):
+    n = ops.create_node(store, "Item")
+    d = ops.add_field_def(store, "node", n, "price", "currency")
+    ops.set_field_value(store, n, d, "12.5 USD")
+    ops.add_manual_tags(store, [n], ["m"])
+
+    async def s(ui):
+        row = str(ui.app.tree_screen.tree.get_row(0))
+        assert "price=12.5 USD" in row
+        assert "#m" not in row
+    run_ui(store, s, config={"tree": {"show_tags": False, "row_fields": ["Price"], "indent": 4}})
+
+
+def test_indent_config(store):
+    a = ops.create_node(store, "A")
+    ops.create_node(store, "B", a)
+    ops.set_expanded(store, a, True)
+
+    async def s(ui):
+        assert str(ui.app.tree_screen.tree.get_row(1)).startswith("    ")
+    run_ui(store, s, config={"tree": {"show_tags": True, "row_fields": [], "indent": 4}})
+
+
+def test_help_on_details_lists_its_keys(store):
+    ops.create_node(store, "A")
+
+    async def s(ui):
+        await ui.press("e", "f1")
+        assert ui.screen_name == "HelpScreen"
+        assert "promote" in ui.screen.items and "add_field" in ui.screen.items
+        await ui.press("q")
+        assert ui.screen_name == "DetailsScreen"
+    run_ui(store, s)
+
+
+def test_datetime_field_round_trip(store):
+    n = ops.create_node(store, "N")
+    ops.add_field_def(store, "node", n, "at", "datetime")
+
+    async def s(ui):
+        await ui.press("e")
+        i = next(k for k, r in enumerate(ui.screen.rows) if r.field is not None)
+        ui.screen.lst.move_cursor(i)
+        await ui.press("enter")
+        await ui.enter_text("2026-03-04 05:06")
+        assert "2026-03-04 05:06" in str(ui.screen.rows[i].text)
+        await ui.press("enter")              # edit again: default shows local time
+        assert ui.screen.query_one("#prompt-input").value == "2026-03-04 05:06"
+        await ui.press("escape")
+    run_ui(store, s)
+
+
+def test_tag_browser_empty_and_rename_noop(store):
+    async def s(ui):
+        await ui.cmd("tags")
+        assert ui.screen.items == []
+        await ui.press("r", "enter")
+        assert ui.screen_name == "TagBrowserScreen"
+    run_ui(store, s)
+
+
+def test_status_shows_selection_count_and_register(store):
+    for n in "ab":
+        ops.create_node(store, n)
+
+    async def s(ui):
+        await ui.press("space", "space")
+        assert "2 selected" in ui.screen.status.info
+        await ui.press("x")
+        assert "cut: 2" in ui.screen.status.info
+    run_ui(store, s)
+
+
+def test_yank_then_delete_source_then_paste_errors(store):
+    a = ops.create_node(store, "A")
+    ops.create_node(store, "B")
+
+    async def s(ui):
+        await ui.press("y", "d", "d")
+        assert ui.visible() == ["B"]
+        await ui.press("p")
+        assert "no longer exist" in ui.status
+    run_ui(store, s)
+    del a
+
+
+def test_jump_list_back_forward_skips_deleted(store):
+    for n in "abc":
+        ops.create_node(store, n)
+
+    async def s(ui):
+        await ui.press("slash")
+        await ui.enter_text("b")
+        await ui.press("slash")
+        await ui.enter_text("c")
+        await ui.press("ctrl+o")
+        assert ui.cursor_name == "b"
+        await ui.press("ctrl+o")
+        assert ui.cursor_name == "a"
+        await ui.press("tab")
+        assert ui.cursor_name == "b"
+        ops.trash_nodes(ui.store, [ui.node("b")])
+        ui.app.tree_screen.refresh_tree()
+        await ui.press("g", "g", "tab")
+        assert ui.cursor_name == "c"
+    run_ui(store, s)
