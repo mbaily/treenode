@@ -94,3 +94,16 @@ def test_mentions_web_mounts(tmp_path):
     r = run(old, "b.db", env=os.environ | {"XDG_CONFIG_HOME": str(tmp_path / "cfg")})
     assert r.returncode == 0, r.stderr
     assert f"treenode-ctl remove lists && treenode-ctl add {tmp_path / 'b.db'} lists" in r.stdout
+
+
+def test_new_name_without_extension_keeps_the_old_one(tmp_path):
+    make(tmp_path / "treenode.db", "x")
+    r = run(tmp_path / "treenode.db", "my_lists")
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "my_lists.db").exists() and not (tmp_path / "my_lists").exists()
+    r = run(tmp_path / "my_lists.db", "other.sqlite")      # an explicit extension is used as given
+    assert r.returncode == 0 and (tmp_path / "other.sqlite").exists()
+    (tmp_path / "noext").write_bytes((tmp_path / "other.sqlite").read_bytes())
+    (tmp_path / "other.sqlite").unlink()
+    r = run(tmp_path / "noext", "named.db")                 # fixing a file that lost its extension
+    assert r.returncode == 0 and (tmp_path / "named.db").exists()

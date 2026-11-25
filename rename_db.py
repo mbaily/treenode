@@ -2,6 +2,7 @@
 """Rename a treenode database together with its -wal and -shm files.
 
     ./rename_db.py treenode.db my_lists.db          # same folder
+    ./rename_db.py treenode.db my_lists             # same: the old extension is kept
     ./rename_db.py ~/notes/a.db ~/archive/b.db      # or any path
     ./rename_db.py treenode.db my_lists.db --remount   # also re-point the web service
 
@@ -77,7 +78,8 @@ def web_mounts(db: Path) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Rename a treenode .db file with its -wal/-shm files")
     p.add_argument("old", type=Path, help="existing database file")
-    p.add_argument("new", type=Path, help="new name (a bare name stays in the same folder)")
+    p.add_argument("new", type=Path, help="new name; a bare name stays in the same folder and "
+                   "keeps the old extension if it has none (my_lists -> my_lists.db)")
     p.add_argument("--no-checkpoint", action="store_true",
                    help="move the files as they are, without folding the -wal in first")
     p.add_argument("--remount", action="store_true",
@@ -88,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
     new = args.new.expanduser()
     if new.parent == Path("."):        # bare name: same folder as the old file
         new = old.with_name(new.name)
+    if not new.suffix and old.suffix:  # "my_lists" -> "my_lists.db"
+        new = new.with_name(new.name + old.suffix)
     new = new.resolve()
 
     if not old.is_file():
