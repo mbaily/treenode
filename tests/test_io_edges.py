@@ -96,3 +96,28 @@ def test_import_into_readonly_refused(tmp_path):
     with pytest.raises(ReadOnlyError):
         import_text(ro, "txt", "x\n")
     ro.close()
+
+
+def _deep(n):
+    s = Store.memory()
+    with s.action("deep") as tx:
+        p = None
+        for i in range(n):
+            p = ops._create_node(tx, f"d{i}", p, None, 1)
+    return s
+
+
+@pytest.mark.parametrize("fmt", ["json", "opml", "md", "csv", "txt"])
+def test_deep_tree_round_trip(fmt):
+    s = _deep(3000)
+    d = Store.memory()
+    import_text(d, fmt, export_text(s, fmt))
+    assert len(d.index.entries) == 3000
+    assert len(d.index.ancestors(max(d.index.entries))) == 2999
+
+
+def test_deep_tree_clone():
+    s = _deep(3000)
+    (c,) = ops.clone_nodes(s, s.index.roots(), None)
+    assert len(s.index.descendants(c)) == 2999
+    assert [s.index.get(i).name for i in s.index.descendants(c)[:3]] == ["d1", "d2", "d3"]

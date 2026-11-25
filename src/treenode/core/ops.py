@@ -350,21 +350,33 @@ def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
             _require_live(tx, parent_id)
         roots = tx.index.topmost(ids)
         # Snapshot structure first: the target may lie inside a source subtree.
-        plans = [_clone_plan(tx, r, deep) for r in roots]
+        kids: dict[int, list[int]] = {}
+        if deep:
+            stack = list(roots)
+            while stack:
+                n = stack.pop()
+                kids[n] = list(tx.index.children(n))
+                stack.extend(kids[n])
         out = []
-        for k, plan in enumerate(plans):
+        for k, r in enumerate(roots):
             pos = None if position is None else position + k
-            out.append(_clone(tx, plan, parent_id, pos))
+            out.append(_clone_tree(tx, r, kids, parent_id, pos))
         return out
 
 
-def _clone_plan(tx: Tx, src_id: int, deep: bool) -> tuple[int, list]:
-    kids = tx.index.children(src_id) if deep else []
-    return (src_id, [_clone_plan(tx, k, True) for k in kids])
+def _clone_tree(tx: Tx, src_root: int, kids: dict[int, list[int]],
+                parent_id: int | None, position: int | None) -> int:
+    """Iterative (deep trees) copy of src_root and the snapshotted children."""
+    new_root = _clone_one(tx, src_root, parent_id, position)
+    stack = [(c, new_root) for c in reversed(kids.get(src_root, []))]
+    while stack:
+        src, par = stack.pop()
+        nid = _clone_one(tx, src, par, None)
+        stack.extend((c, nid) for c in reversed(kids.get(src, [])))
+    return new_root
 
 
-def _clone(tx: Tx, plan: tuple[int, list], parent_id: int | None, position: int | None) -> int:
-    src_id, kids = plan
+def _clone_one(tx: Tx, src_id: int, parent_id: int | None, position: int | None) -> int:
     src = _node(tx, src_id)
     nid = tx.insert("node", {
         "parent_id": parent_id, "position": -1, "type_id": src["type_id"], "name": src["name"],
@@ -383,8 +395,6 @@ def _clone(tx: Tx, plan: tuple[int, list], parent_id: int | None, position: int 
         tx.insert("field_value", v)
     for t in tx.read("SELECT * FROM node_tag WHERE node_id = ?", (src_id,)):
         tx.insert("node_tag", t | {"node_id": nid})
-    for child in kids:
-        _clone(tx, child, nid, None)
     return nid
 
 
