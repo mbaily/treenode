@@ -5,8 +5,9 @@ built with [Textual](https://textual.textualize.io/). Everything is stored in
 one self-contained SQLite file. See [SPEC.md](SPEC.md) for the full design.
 
 ```
-uv run treenode path/to/file.db             # created if missing
-uv run treenode path/to/file.db --readonly
+./run.sh                                    # opens ./treenode.db (created if missing)
+./run.sh path/to/file.db [--readonly]
+uv run treenode path/to/file.db             # same, without the wrapper
 uv run pytest                               # ~270 tests, a few minutes
 ```
 
