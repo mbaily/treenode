@@ -1,0 +1,850 @@
+"""The main node tree screen (SPEC §7, §8, §9, §11, §14)."""
+
+import shlex
+
+from textual.app import ComposeResult
+
+from treenode import clipboard
+from treenode.core import check as checkmod
+from treenode.core import ops
+from treenode.core import typesys as T
+from treenode.core.query import run_query
+from treenode.core.tags import normalize_tag
+from treenode.db.connection import backup
+from treenode.errors import NotFoundError, TreenodeError, ValidationError
+from treenode.io import FORMATS, export_file, export_text, import_file, import_text
+from treenode.ui.base import BaseScreen
+from treenode.ui.keymap import TREE_KEYS
+from treenode.ui.screens.picker import CommandPalette, PickerScreen, PickItem, node_items
+from treenode.ui.sources import NodeSource
+from treenode.ui.widgets import TreeView
+
+
+def _plural(n: int, w: str) -> str:
+    return f"{n} {w}" if n == 1 else f"{n} {w}s"
+
+
+class TreeScreen(BaseScreen):
+    KEYMAP = TREE_KEYS
+    SCREEN_NAME = "tree"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.visual_anchor: int | None = None
+        self.visual_base: set[int] = set()
+
+    def compose_body(self) -> ComposeResult:
+        yield TreeView(NodeSource(self.store, self.tapp.config), id="tree",
+                       empty_text="(empty — press o to add a node)")
+
+    @property
+    def tree(self) -> TreeView:
+        return self.query_one("#tree", TreeView)
+
+    def on_mount(self) -> None:
+        super().on_mount()
+        tree = self.tree
+        tree.indent = int(self.tapp.config["tree"].get("indent", 2) or 2)
+        tree.on_cursor_moved = self._cursor_moved
+        self.refresh_tree()
+        tree.focus()
+
+    def on_screen_resume(self) -> None:
+        self.refresh_tree()
+        self.tree.focus()
+
+    # ---- helpers ---------------------------------------------------------------
+
+    def refresh_tree(self, keep: int | None = None) -> None:
+        app = self.tapp
+        idx = self.store.index
+        app.selection.intersection_update({i for i in app.selection if idx.is_live(i)})
+        tree = self.tree
+        if tree.root is not None and not idx.is_live(tree.root):
+            tree.root = None
+        tree.marked = app.selection
+        tree.rebuild(keep)
+        self._update_title()
+        self.update_info()
+
+    def _update_title(self) -> None:
+        root = self.tree.root
+        name = self.store.path.name if self.store.path else "treenode"
+        if root is None:
+            self.set_title(f"treenode — {name}")
+        else:
+            self.set_title(f"⌂ {self.store.index.path(root, ' / ')}")
+
+    def info_text(self) -> str:
+        parts = []
+        if self.visual_anchor is not None:
+            parts.append("-- VISUAL --")
+        reg = self.tapp.register
+        if reg:
+            parts.append(f"{reg[0]}: {len(reg[1])}")
+        return "  ".join([*parts, super().info_text()])
+
+    @property
+    def cursor(self) -> int | None:
+        return self.tree.cursor_id
+
+    def targets(self) -> list[int]:
+        """Selection (tree order) if any, else the cursor node."""
+        sel = self.tapp.selection
+        idx = self.store.index
+        if sel:
+            return sorted((i for i in sel if idx.is_live(i)), key=idx.order_key)
+        return [self.cursor] if self.cursor is not None else []
+
+    def require_cursor(self) -> int:
+        if self.cursor is None:
+            raise ValidationError("no node here — press o to add one")
+        return self.cursor
+
+    def goto(self, node_id: int, record: bool = True) -> bool:
+        idx = self.store.index
+        if not idx.is_live(node_id):
+            self.flash("node is not in the tree", error=True)
+            return False
+        tree = self.tree
+        if tree.root is not None and tree.root != node_id and tree.root not in idx.ancestors(node_id):
+            tree.root = None
+            self._update_title()
+        if record and self.cursor is not None and self.cursor != node_id:
+            self.tapp.record_jump(self.cursor)
+        if not tree.reveal(node_id):
+            tree.rebuild(keep=node_id)
+        return True
+
+    def _cursor_moved(self) -> None:
+        if self.visual_anchor is not None:
+            tree = self.tree
+            lo, hi = sorted((self.visual_anchor, tree.cursor))
+            rng = {tree.items[i][0] for i in range(lo, min(hi, len(tree.items) - 1) + 1)}
+            sel = self.tapp.selection
+            sel.clear()
+            sel.update(self.visual_base | rng)
+            tree.refresh()
+            self.update_info()
+
+    def after_change(self, keep: int | None = None, message: str | None = None) -> None:
+        self.refresh_tree(keep)
+        if message:
+            self.flash(message)
+
+    # ---- navigation ---------------------------------------------------------------
+
+    def do_collapse_or_parent(self) -> None:
+        tree, cid = self.tree, self.cursor
+        if cid is None:
+            return
+        if cid in tree.expanded and self.store.index.has_children(cid):
+            tree.set_expanded(cid, False)
+            return
+        parent = self.store.index.get(cid).parent_id
+        if parent is not None and parent != tree.root:
+            i = tree.index_of(parent)
+            if i is not None:
+                tree.move_cursor(i)
+
+    def do_expand_or_child(self) -> None:
+        tree, cid = self.tree, self.cursor
+        if cid is None or not self.store.index.has_children(cid):
+            return
+        if cid not in tree.expanded:
+            tree.set_expanded(cid, True)
+        else:
+            tree.move_by(1)
+
+    def _search(self, text: str, backwards: bool, include_current: bool) -> int | None:
+        idx = self.store.index
+        matches = idx.search(text, root=self.tree.root)
+        if not matches:
+            return None
+        cur = self.cursor
+        if cur is None:
+            return matches[-1] if backwards else matches[0]
+        key = idx.order_key(cur)
+        if backwards:
+            before = [m for m in matches if idx.order_key(m) < key or (include_current and m == cur)]
+            return before[-1] if before else matches[-1]
+        after = [m for m in matches if idx.order_key(m) > key or (include_current and m == cur)]
+        return after[0] if after else matches[0]
+
+    async def do_search_forward(self, backwards: bool = False) -> None:
+        start = self.cursor
+        tree = self.tree
+
+        def on_change(text: str) -> None:
+            if start is not None and tree.cursor_id != start and self.store.index.is_live(start):
+                tree.reveal(start)
+            if not text:
+                return
+            m = self._search(text, backwards, include_current=True)
+            if m is None:
+                self.flash(f"no match: {text}", error=True)
+            else:
+                self.status.set("")
+                tree.reveal(m)
+
+        text = await self.ask("?" if backwards else "/", on_change=on_change)
+        if not text:
+            if start is not None and self.store.index.is_live(start):
+                tree.reveal(start)
+            return
+        self.tapp.last_search = (text, backwards)
+        if self.cursor is not None and start is not None and self.cursor != start:
+            self.tapp.record_jump(start)
+        elif self._search(text, backwards, include_current=True) is None:
+            self.flash(f"no match: {text}", error=True)
+
+    async def do_search_backward(self) -> None:
+        await self.do_search_forward(backwards=True)
+
+    def _repeat_search(self, reverse: bool) -> None:
+        last = self.tapp.last_search
+        if last is None:
+            self.flash("no previous search", error=True)
+            return
+        text, backwards = last
+        m = self._search(text, backwards != reverse, include_current=False)
+        if m is None:
+            self.flash(f"no match: {text}", error=True)
+        else:
+            self.goto(m)
+
+    def do_search_next(self) -> None:
+        self._repeat_search(False)
+
+    def do_search_prev(self) -> None:
+        self._repeat_search(True)
+
+    async def do_fuzzy_find(self) -> None:
+        items = node_items(self.store, root=self.tree.root)
+        nid = await self.app.push_screen_wait(
+            PickerScreen("Find node", items, fuzzy=True))
+        if nid is not None:
+            self.goto(nid)
+
+    def do_jump_back(self) -> None:
+        nid = self.tapp.jump_back(self.cursor)
+        if nid is not None:
+            self.goto(nid, record=False)
+
+    def do_jump_forward(self) -> None:
+        nid = self.tapp.jump_forward()
+        if nid is not None:
+            self.goto(nid, record=False)
+
+    def do_hoist(self) -> None:
+        cid = self.require_cursor()
+        if not self.store.index.has_children(cid):
+            raise ValidationError("node has no children to hoist into")
+        self.tree.root = cid
+        self.refresh_tree()
+        self.tree.move_cursor(0)
+
+    def do_unhoist(self) -> None:
+        root = self.tree.root
+        if root is None:
+            self.flash("not hoisted")
+            return
+        self.tree.root = self.store.index.get(root).parent_id
+        self.refresh_tree(keep=root)
+
+    def do_set_mark(self, letter: str) -> None:
+        ops.set_bookmark(self.store, self.require_cursor(), letter=letter)
+        self.flash(f"mark '{letter}' set")
+
+    def do_jump_mark(self, letter: str) -> None:
+        r = self.store.read_one("SELECT node_id FROM bookmark WHERE letter = ?", (letter,))
+        if r is None:
+            raise NotFoundError(f"mark '{letter}' not set")
+        self.goto(r["node_id"])
+
+    # ---- folding ---------------------------------------------------------------------
+
+    def do_fold_toggle(self) -> None:
+        cid = self.cursor
+        if cid is not None:
+            self.tree.set_expanded(cid, cid not in self.tree.expanded)
+
+    def do_fold_open(self) -> None:
+        if self.cursor is not None:
+            self.tree.set_expanded(self.cursor, True)
+
+    def do_fold_close(self) -> None:
+        if self.cursor is not None:
+            self.tree.set_expanded(self.cursor, False)
+
+    def _fold_all(self, expanded: bool, root: int | None) -> None:
+        idx = self.store.index
+        ids = [i for i in idx.walk(root, include_root=root is not None) if idx.has_children(i)]
+        ops.set_expanded_many(self.store, ids, expanded)
+        self.refresh_tree()
+
+    def do_fold_open_all(self) -> None:
+        self._fold_all(True, self.tree.root)
+
+    def do_fold_close_all(self) -> None:
+        keep = self.cursor
+        self._fold_all(False, self.tree.root)
+        # keep cursor on the top-level ancestor of the old cursor
+        if keep is not None and self.store.index.is_live(keep):
+            anc = [keep, *self.store.index.ancestors(keep)]
+            for a in anc:
+                if self.tree.index_of(a) is not None:
+                    self.tree.move_cursor(self.tree.index_of(a))  # type: ignore[arg-type]
+                    break
+
+    # ---- creating & editing ---------------------------------------------------------
+
+    async def _add(self, where: str) -> None:
+        tree, cid = self.tree, self.cursor
+        label = {"below": "New sibling:", "above": "New sibling above:", "child": "New child:"}[where]
+        if cid is None:
+            parent, pos = tree.root, None
+            label = "New node:"
+        elif where == "child":
+            parent, pos = cid, None
+        else:
+            e = self.store.index.get(cid)
+            parent = e.parent_id
+            pos = e.position + (1 if where == "below" else 0)
+        name = await self.ask(label)
+        if not name or not name.strip():
+            self.flash("cancelled")
+            return
+        nid = ops.create_node(self.store, name, parent, pos)
+        if where == "child" and cid is not None:
+            ops.set_expanded(self.store, cid, True)
+        self.refresh_tree()
+        self.goto(nid, record=False)
+
+    async def do_add_sibling_below(self) -> None:
+        await self._add("below")
+
+    async def do_add_sibling_above(self) -> None:
+        await self._add("above")
+
+    async def do_add_child(self) -> None:
+        await self._add("child")
+
+    async def do_rename(self) -> None:
+        cid = self.require_cursor()
+        old = self.store.index.get(cid).name
+        name = await self.ask("Rename:", old)
+        if name is None or name == old:
+            return
+        ops.rename_node(self.store, cid, name)
+        self.after_change(cid)
+
+    def do_details(self) -> None:
+        from treenode.ui.screens.details import DetailsScreen
+        self.app.push_screen(DetailsScreen(self.require_cursor()))
+
+    async def do_edit_notes(self) -> None:
+        cid = self.require_cursor()
+        row = self.store.get("node", cid)
+        assert row is not None
+        new = await self.tapp.edit_text(row["notes"])
+        if new is not None and new != row["notes"]:
+            ops.set_notes(self.store, cid, new)
+            self.after_change(cid, "notes saved")
+
+    async def pick_type(self, title: str = "Choose type") -> int | None:
+        items = []
+        for t in T.all_types(self.store):
+            chain = " / ".join(x.name for x in T.type_chain(self.store, t.id))
+            items.append(PickItem(t.id, t.name, chain))
+        items.sort(key=lambda i: i.path.casefold())
+        return await self.app.push_screen_wait(PickerScreen(title, items))
+
+    async def do_change_type(self) -> None:
+        targets = self.targets()
+        if not targets:
+            raise ValidationError("nothing to change")
+        tid = await self.pick_type(f"Type for {_plural(len(targets), 'node')}")
+        if tid is not None:
+            ops.change_node_type(self.store, targets, tid)
+            self.after_change(message=f"type set to {T.get_type(self.store, tid).name}")
+
+    def all_tag_names(self) -> list[str]:
+        return ["#" + r["tag"] for r in self.store.read("SELECT DISTINCT tag FROM node_tag ORDER BY tag")]
+
+    async def do_edit_tags(self) -> None:
+        targets = self.targets()
+        if not targets:
+            raise ValidationError("nothing to tag")
+        if len(targets) == 1:
+            nid = targets[0]
+            have = [r["tag"] for r in self.store.read(
+                "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual' ORDER BY tag", (nid,))]
+            default = " ".join("#" + t for t in have)
+            text = await self.ask("Manual tags:", default + (" " if default else ""),
+                                  suggestions=self.all_tag_names())
+            if text is None:
+                return
+            want = [normalize_tag(t) for t in text.split()]
+            with self.store.action("Edit tags"):
+                ops.remove_manual_tags(self.store, [nid], [t for t in have if t not in want])
+                ops.add_manual_tags(self.store, [nid], [t for t in want if t not in have])
+        else:
+            text = await self.ask(f"Tags for {len(targets)} nodes (+tag adds, -tag removes):",
+                                  suggestions=self.all_tag_names())
+            if not text:
+                return
+            add, rem = [], []
+            for tok in text.split():
+                if tok.startswith("-"):
+                    rem.append(normalize_tag(tok[1:]))
+                else:
+                    add.append(normalize_tag(tok.lstrip("+")))
+            with self.store.action("Edit tags"):
+                if add:
+                    ops.add_manual_tags(self.store, targets, add)
+                if rem:
+                    ops.remove_manual_tags(self.store, targets, rem)
+        self.after_change(message="tags updated")
+
+    # ---- selection --------------------------------------------------------------------
+
+    def do_toggle_select(self) -> None:
+        cid = self.cursor
+        if cid is None:
+            return
+        sel = self.tapp.selection
+        sel.symmetric_difference_update({cid})
+        self.tree.refresh()
+        self.tree.move_by(1)
+        self.update_info()
+
+    def do_visual(self) -> None:
+        if self.visual_anchor is not None:
+            self.visual_anchor = None
+            self.flash("")
+        else:
+            self.visual_anchor = self.tree.cursor
+            self.visual_base = set(self.tapp.selection)
+            self._cursor_moved()
+        self.update_info()
+
+    def do_select_subtree(self) -> None:
+        cid = self.require_cursor()
+        self.tapp.selection.update([cid, *self.store.index.walk(cid)])
+        self.tree.refresh()
+        self.update_info()
+
+    def do_select_all(self) -> None:
+        self.tapp.selection.update(i for i, _ in self.tree.items)
+        self.tree.refresh()
+        self.update_info()
+
+    def do_invert_selection(self) -> None:
+        sel = self.tapp.selection
+        sel.symmetric_difference_update({i for i, _ in self.tree.items})
+        self.tree.refresh()
+        self.update_info()
+
+    def do_escape(self) -> None:
+        if self.visual_anchor is not None:
+            self.visual_anchor = None
+        elif self.tapp.selection:
+            self.tapp.selection.clear()
+            self.tree.refresh()
+        self.status.set("")
+        self.update_info()
+
+    # ---- delete / move / clone ----------------------------------------------------------
+
+    async def do_delete(self) -> None:
+        targets = self.targets()
+        if not targets:
+            return
+        roots = self.store.index.topmost(targets)
+        n = len(roots) + sum(len(self.store.index.descendants(r)) for r in roots)
+        if len(targets) > self.tapp.config["confirm_bulk_delete_over"] or n > len(roots):
+            if not await self.confirm(f"Delete {_plural(n, 'node')} to trash?"):
+                self.flash("cancelled")
+                return
+        # cursor goes to the next visible row not being deleted
+        tree = self.tree
+        doomed = set(roots)
+        for r in roots:
+            doomed.update(self.store.index.descendants(r))
+        keep = None
+        for i in list(range(tree.cursor + 1, len(tree.items))) + list(range(tree.cursor - 1, -1, -1)):
+            if tree.items[i][0] not in doomed:
+                keep = tree.items[i][0]
+                break
+        ops.trash_nodes(self.store, roots)
+        self.visual_anchor = None
+        self.tapp.selection.clear()
+        self.after_change(keep, f"deleted {_plural(n, 'node')} to trash (u to undo)")
+
+    def do_cut(self) -> None:
+        targets = self.targets()
+        if targets:
+            self.tapp.register = ("cut", self.store.index.topmost(targets))
+            self.visual_anchor = None
+            self.flash(f"cut {_plural(len(self.tapp.register[1]), 'node')} — p/P to move here")
+            self.update_info()
+
+    def do_yank(self) -> None:
+        targets = self.targets()
+        if not targets:
+            return
+        roots = self.store.index.topmost(targets)
+        self.tapp.register = ("yank", roots)
+        text = export_text(self.store, "txt", roots)
+        self.tapp.copy_to_system(text)
+        self.visual_anchor = None
+        self.flash(f"yanked {_plural(len(roots), 'subtree')} (copied as text) — p/P to clone")
+        self.update_info()
+
+    def _paste(self, as_child: bool) -> None:
+        reg = self.tapp.register
+        if not reg:
+            raise ValidationError("nothing cut or yanked")
+        kind, ids = reg
+        ids = [i for i in ids if self.store.index.is_live(i)]
+        if not ids:
+            self.tapp.register = None
+            raise ValidationError("the cut/yanked nodes no longer exist")
+        cid = self.cursor
+        if cid is None:
+            parent, pos = self.tree.root, None
+        elif as_child:
+            parent, pos = cid, None
+        else:
+            e = self.store.index.get(cid)
+            parent, pos = e.parent_id, e.position + 1
+        if kind == "cut":
+            moved = ops.move_nodes(self.store, ids, parent, pos)
+            self.tapp.register = None
+            first, msg = moved[0], f"moved {_plural(len(moved), 'node')}"
+        else:
+            new = ops.clone_nodes(self.store, ids, parent, pos)
+            first, msg = new[0], f"cloned {_plural(len(new), 'subtree')}"
+        if as_child and cid is not None:
+            ops.set_expanded(self.store, cid, True)
+        self.tapp.selection.clear()
+        self.after_change(first, msg)
+        self.goto(first, record=False)
+
+    def do_paste_child(self) -> None:
+        self._paste(True)
+
+    def do_paste_sibling(self) -> None:
+        self._paste(False)
+
+    def do_paste_clipboard(self) -> None:
+        text = clipboard.paste()
+        if not text.strip():
+            raise ValidationError("clipboard is empty")
+        parent = self.cursor if self.cursor is not None else self.tree.root
+        new = import_text(self.store, "txt", text, parent)
+        if parent is not None:
+            ops.set_expanded(self.store, parent, True)
+        self.after_change(new[0] if new else None, f"pasted {_plural(len(new), 'top-level node')}")
+
+    async def do_move_to(self) -> None:
+        targets = self.targets()
+        if not targets:
+            return
+        roots = self.store.index.topmost(targets)
+        exclude = set(roots)
+        for r in roots:
+            exclude.update(self.store.index.descendants(r))
+        items = [PickItem(-1, "(top level)", "")] + node_items(self.store, exclude)
+        dest = await self.app.push_screen_wait(
+            PickerScreen(f"Move {_plural(len(roots), 'node')} to…", items))
+        if dest is None:
+            return
+        parent = None if dest == -1 else dest
+        ops.move_nodes(self.store, roots, parent)
+        if parent is not None:
+            ops.set_expanded(self.store, parent, True)
+        self.tapp.selection.clear()
+        self.after_change(roots[0], f"moved {_plural(len(roots), 'node')}")
+
+    def do_move_down(self) -> None:
+        self._shift(1)
+
+    def do_move_up(self) -> None:
+        self._shift(-1)
+
+    def _shift(self, delta: int) -> None:
+        targets = self.targets()
+        if not targets:
+            return
+        keep = self.cursor
+        if not ops.shift_nodes(self.store, targets, delta):
+            self.flash("can't move further")
+        self.after_change(keep)
+
+    def do_indent(self) -> None:
+        targets = self.targets()
+        if targets:
+            keep = self.cursor
+            ops.indent_nodes(self.store, targets)
+            self.after_change(keep)
+
+    def do_outdent(self) -> None:
+        targets = self.targets()
+        if targets:
+            keep = self.cursor
+            ops.outdent_nodes(self.store, targets)
+            self.after_change(keep)
+
+    # ---- undo ------------------------------------------------------------------------------
+
+    def do_undo(self) -> None:
+        label = self.store.undo()
+        self.after_change(message=f"undid: {label}" if label else "nothing to undo")
+
+    def do_redo(self) -> None:
+        label = self.store.redo()
+        self.after_change(message=f"redid: {label}" if label else "nothing to redo")
+
+    # ---- other screens -------------------------------------------------------------------
+
+    def do_type_tree(self) -> None:
+        from treenode.ui.screens.types import TypeTreeScreen
+        self.app.push_screen(TypeTreeScreen())
+
+    def do_back(self) -> None:
+        pass  # the main screen is never dismissed
+
+    def do_quit(self) -> None:
+        self.app.exit()
+
+    async def do_command(self, initial: str = "") -> None:
+        text = await self.app.push_screen_wait(CommandPalette(initial))
+        if text:
+            await self.run_command(text)
+
+    # ---- commands ----------------------------------------------------------------------------
+
+    async def run_command(self, line: str) -> None:
+        try:
+            argv = shlex.split(line)
+        except ValueError:
+            argv = line.split()
+        if not argv:
+            return
+        cmd, args = argv[0], argv[1:]
+        rest = line.strip()[len(cmd):].strip()
+        handler = getattr(self, "cmd_" + cmd.replace("!", "_bang"), None)
+        if handler is None:
+            raise ValidationError(f"unknown command: {cmd}")
+        result = handler(args, rest)
+        if hasattr(result, "__await__"):
+            await result
+
+    def cmd_q(self, args: list[str], rest: str) -> None:
+        self.app.exit()
+
+    async def cmd_new(self, args: list[str], rest: str) -> None:
+        tid = T.find_type(self.store, rest).id if rest else await self.pick_type()
+        if tid is None:
+            return
+        name = await self.ask(f"New {T.get_type(self.store, tid).name}:")
+        if not name:
+            return
+        parent = self.cursor if self.cursor is not None else self.tree.root
+        nid = ops.create_node(self.store, name, parent, type_id=tid)
+        if parent is not None:
+            ops.set_expanded(self.store, parent, True)
+        self.refresh_tree()
+        self.goto(nid, record=False)
+
+    async def cmd_type(self, args: list[str], rest: str) -> None:
+        if not rest:
+            await self.do_change_type()
+            return
+        t = T.find_type(self.store, rest)
+        ops.change_node_type(self.store, self.targets(), t.id)
+        self.after_change(message=f"type set to {t.name}")
+
+    def cmd_types(self, args: list[str], rest: str) -> None:
+        self.do_type_tree()
+
+    def cmd_tags(self, args: list[str], rest: str) -> None:
+        from treenode.ui.screens.lists import TagBrowserScreen
+        self.app.push_screen(TagBrowserScreen())
+
+    def cmd_trash(self, args: list[str], rest: str) -> None:
+        from treenode.ui.screens.lists import TrashScreen
+        self.app.push_screen(TrashScreen())
+
+    def cmd_bookmarks(self, args: list[str], rest: str) -> None:
+        from treenode.ui.screens.lists import BookmarksScreen
+        self.app.push_screen(BookmarksScreen())
+
+    def cmd_bookmark(self, args: list[str], rest: str) -> None:
+        ops.set_bookmark(self.store, self.require_cursor(), name=rest or None)
+        self.flash("bookmarked")
+
+    def cmd_searches(self, args: list[str], rest: str) -> None:
+        from treenode.ui.screens.lists import SavedSearchesScreen
+        self.app.push_screen(SavedSearchesScreen())
+
+    def cmd_search(self, args: list[str], rest: str) -> None:
+        if args and args[0] == "save":
+            if len(args) < 3:
+                raise ValidationError("usage: search save NAME QUERY")
+            name = args[1]
+            query = rest.split(None, 2)[2] if len(rest.split(None, 2)) > 2 else ""
+            run_query(self.store, query)  # validate
+            ops.save_search(self.store, name, query)
+            self.flash(f"saved search {name!r}")
+            return
+        if not rest:
+            raise ValidationError("usage: search QUERY")
+        self.show_results(rest)
+
+    def show_results(self, query: str, title: str | None = None) -> None:
+        from treenode.ui.screens.lists import SearchResultsScreen
+        ids = run_query(self.store, query, root=self.tree.root)
+        self.app.push_screen(SearchResultsScreen(query, ids, title))
+
+    def cmd_select(self, args: list[str], rest: str, replace: bool = False) -> None:
+        if not rest:
+            raise ValidationError("usage: select QUERY")
+        ids = run_query(self.store, rest, root=self.tree.root)
+        sel = self.tapp.selection
+        if replace:
+            sel.clear()
+        sel.update(ids)
+        self.refresh_tree()
+        self.flash(f"{_plural(len(ids), 'match')}; {len(sel)} selected")
+
+    def cmd_select_bang(self, args: list[str], rest: str) -> None:
+        self.cmd_select(args, rest, replace=True)
+
+    def cmd_sort(self, args: list[str], rest: str) -> None:
+        if not args:
+            raise ValidationError("usage: sort name|type|created|modified|FIELD [desc]")
+        desc = len(args) > 1 and args[-1].lower() == "desc"
+        key = " ".join(args[:-1] if desc else args)
+        parent = self.cursor if self.cursor is not None else self.tree.root
+        if parent is not None and not self.store.index.has_children(parent):
+            parent = self.store.index.get(parent).parent_id
+        ops.sort_children(self.store, parent, key, descending=desc)
+        self.after_change(message=f"sorted by {key}{' (desc)' if desc else ''}")
+
+    def cmd_clone(self, args: list[str], rest: str) -> None:
+        targets = self.targets()
+        if not targets:
+            return
+        deep = not (args and args[0] == "shallow")
+        last = self.store.index.get(targets[-1])
+        new = ops.clone_nodes(self.store, targets, last.parent_id, last.position + 1, deep=deep)
+        self.after_change(new[0], f"cloned {_plural(len(new), 'node')}")
+
+    def cmd_yank(self, args: list[str], rest: str) -> None:
+        cid = self.require_cursor()
+        what = args[0] if args else "path"
+        if what == "path":
+            text = self.store.index.path(cid)
+        elif what == "name":
+            text = self.store.index.get(cid).name
+        else:
+            raise ValidationError("usage: yank path|name")
+        self.tapp.copy_to_system(text)
+        self.flash(f"copied {what}: {text}")
+
+    def cmd_hoist(self, args: list[str], rest: str) -> None:
+        self.do_hoist()
+
+    def cmd_unhoist(self, args: list[str], rest: str) -> None:
+        keep = self.tree.root
+        self.tree.root = None
+        self.refresh_tree(keep)
+
+    async def cmd_undo(self, args: list[str], rest: str) -> None:
+        if args != ["clear"]:
+            raise ValidationError("usage: undo clear")
+        if await self.confirm("Clear all undo history?"):
+            self.store.clear_undo()
+            self.flash("undo history cleared")
+
+    def cmd_undolist(self, args: list[str], rest: str) -> None:
+        from treenode.ui.screens.lists import UndoHistoryScreen
+        self.app.push_screen(UndoHistoryScreen())
+
+    def cmd_import(self, args: list[str], rest: str) -> None:
+        top = "--top" in args
+        args = [a for a in args if a != "--top"]
+        if len(args) == 1:
+            fmt, path = None, args[0]
+        elif len(args) == 2 and args[0] in FORMATS:
+            fmt, path = args
+        else:
+            raise ValidationError("usage: import [FMT] PATH [--top]")
+        parent = None if top else (self.cursor if self.cursor is not None else self.tree.root)
+        try:
+            new = import_file(self.store, fmt, path, parent)
+        except OSError as e:
+            raise ValidationError(str(e)) from e
+        if parent is not None:
+            ops.set_expanded(self.store, parent, True)
+        self.after_change(new[0] if new else None, f"imported {_plural(len(new), 'top-level node')}")
+
+    def cmd_export(self, args: list[str], rest: str) -> None:
+        sub = "--subtree" in args
+        args = [a for a in args if a != "--subtree"]
+        if len(args) == 1:
+            fmt, path = None, args[0]
+        elif len(args) == 2 and args[0] in FORMATS:
+            fmt, path = args
+        else:
+            raise ValidationError("usage: export [FMT] PATH [--subtree]")
+        roots = self.targets() if sub else (None if self.tree.root is None else [self.tree.root])
+        try:
+            export_file(self.store, fmt, path, roots)
+        except OSError as e:
+            raise ValidationError(str(e)) from e
+        self.flash(f"exported to {path}")
+
+    def cmd_check(self, args: list[str], rest: str) -> None:
+        from treenode.ui.screens.lists import CheckScreen
+        if "--repair" in args:
+            issues = checkmod.repair(self.store)
+            self.refresh_tree()
+            self.flash(f"repaired {_plural(len([i for i in issues if i.repairable]), 'issue')}")
+            remaining = checkmod.check(self.store)
+        else:
+            remaining = checkmod.check(self.store)
+        if not remaining:
+            self.flash("no problems found")
+            return
+        self.app.push_screen(CheckScreen(remaining))
+
+    def cmd_backup(self, args: list[str], rest: str) -> None:
+        if self.store.path is None:
+            raise ValidationError("in-memory database")
+        dest = backup(self.store.path, max(1, self.tapp.config["backup"]["keep"]))
+        self.flash(f"backed up to {dest}")
+
+    def cmd_theme(self, args: list[str], rest: str) -> None:
+        if not rest:
+            self.flash("themes: " + ", ".join(sorted(self.app.available_themes)))
+            return
+        if rest not in self.app.available_themes:
+            raise ValidationError(f"unknown theme {rest!r}")
+        self.app.theme = rest
+        self.flash(f"theme: {rest} (set \"theme\" in config.json to keep it)")
+
+    def cmd_expand(self, args: list[str], rest: str) -> None:
+        self._fold_all(True, self.cursor)
+
+    def cmd_collapse(self, args: list[str], rest: str) -> None:
+        self._fold_all(False, self.cursor)
+
+    def cmd_help(self, args: list[str], rest: str) -> None:
+        self.do_help()
+
+
+__all__ = ["TreeScreen", "TreenodeError"]

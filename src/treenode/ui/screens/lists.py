@@ -1,0 +1,517 @@
+"""List screens: help, trash, tags, bookmarks, saved searches, search
+results, undo history, check results."""
+
+from datetime import datetime
+from typing import Any
+
+from rich.text import Text
+from textual.app import ComposeResult
+
+from treenode.core import ops
+from treenode.core.check import Issue
+from treenode.core.query import run_query
+from treenode.core.tagops import all_tags, rename_tag
+from treenode.errors import ValidationError
+from treenode.ui.base import BaseScreen
+from treenode.ui.keymap import LIST_KEYS, TREE_DESCRIPTIONS, Keymap
+from treenode.ui.widgets import RowList
+
+
+def _when(ts: str) -> str:
+    try:
+        return datetime.fromisoformat(ts).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return ts
+
+
+class ListScreen(BaseScreen):
+    """A titled RowList over `self.items`; subclasses implement load()."""
+
+    HELP = ""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.items: list[Any] = []
+
+    def compose_body(self) -> ComposeResult:
+        yield RowList(id="list", empty_text=self.empty_text())
+
+    def empty_text(self) -> str:
+        return "(nothing here)"
+
+    @property
+    def lst(self) -> RowList:
+        return self.query_one("#list", RowList)
+
+    def on_mount(self) -> None:
+        super().on_mount()
+        self.set_title(f"{self.TITLE_TEXT}   {self.HELP}".rstrip())
+        self.reload()
+        self.lst.focus()
+
+    def on_screen_resume(self) -> None:
+        self.reload()
+
+    def load(self) -> list[tuple[Any, Text]]:
+        return []
+
+    def reload(self, cursor: int | None = None) -> None:
+        pairs = self.load()
+        self.items = [p[0] for p in pairs]
+        self.lst.set_rows([p[1] for p in pairs], cursor)
+
+    @property
+    def current(self) -> Any:
+        i = self.lst.cursor
+        return self.items[i] if 0 <= i < len(self.items) else None
+
+    def do_undo(self) -> None:
+        label = self.store.undo()
+        self.flash(f"undid: {label}" if label else "nothing to undo")
+        self.reload()
+
+    def do_redo(self) -> None:
+        label = self.store.redo()
+        self.flash(f"redid: {label}" if label else "nothing to redo")
+        self.reload()
+
+
+UNDO_KEYS = {"undo": ["u"], "redo": ["ctrl+r"]}
+
+
+class HelpScreen(ListScreen):
+    TITLE_TEXT = "Help"
+    HELP = "(q: back)"
+
+    def __init__(self, for_screen: BaseScreen | None = None):
+        super().__init__()
+        self.for_screen = for_screen
+
+    def load(self) -> list[tuple[Any, Text]]:
+        out: list[tuple[Any, Text]] = []
+        scr = self.for_screen
+        km: Keymap = scr.keymap if scr is not None else self.keymap
+        out.append((None, Text(f"Keys for this screen ({scr.SCREEN_NAME if scr else 'list'})",
+                               style="bold underline")))
+        for action, seqs in km.bindings.items():
+            desc = TREE_DESCRIPTIONS.get(action, action.replace("_", " "))
+            t = Text.assemble((f"  {', '.join(seqs):<22}", "bold cyan"))
+            t.append(desc)
+            out.append((action, t))
+        if scr is not None and scr.SCREEN_NAME == "tree":
+            from treenode.ui.screens.picker import COMMANDS
+            out.append((None, Text("")))
+            out.append((None, Text("Commands (press : )", style="bold underline")))
+            for c in COMMANDS:
+                t = Text.assemble((f"  :{c.name} {c.args}".ljust(46), "bold cyan"))
+                t.append(c.help)
+                out.append((c.name, t))
+        cfg = self.tapp.config.path
+        out.append((None, Text("")))
+        out.append((None, Text(f"Rebind keys in {cfg} under \"keybindings\", e.g. "
+                               '{"tree.delete": ["d d", "delete"]}', style="dim")))
+        return out
+
+
+# ---- trash ---------------------------------------------------------------------------
+
+class TrashScreen(ListScreen):
+    KEYMAP = LIST_KEYS | UNDO_KEYS | {"restore": ["r", "enter"], "restore_batch": ["R"],
+                                      "purge": ["x", "d d"], "empty": ["X"]}
+    SCREEN_NAME = "trash"
+    TITLE_TEXT = "Trash"
+    HELP = "(r: restore · R: restore whole batch · x: purge · X: empty trash · q: back)"
+
+    def empty_text(self) -> str:
+        return "(trash is empty)"
+
+    def load(self) -> list[tuple[Any, Text]]:
+        out = []
+        idx = self.store.index
+        for r in ops.trash_items(self.store):
+            n = len(idx.descendants(r["id"]))
+            t = Text.assemble((f"[{r['deleted_batch']}] ", "dim"))
+            t.append(r["name"], style="bold")
+            if n:
+                t.append(f"  (+{n} below)", style="dim")
+            parent = r["orig_parent_id"]
+            where = idx.path(parent) if parent is not None and idx.is_live(parent) else "(top level)"
+            t.append(f"   from {where}   deleted {_when(r['deleted_at'])}", style="dim italic")
+            out.append((r, t))
+        return out
+
+    def do_restore(self) -> None:
+        r = self.current
+        if r is None:
+            return
+        fb = ops.restore_nodes(self.store, [r["id"]])
+        self.flash("restored" + (" to top level (original parent gone)" if fb else ""))
+        self.reload()
+
+    def do_restore_batch(self) -> None:
+        r = self.current
+        if r is None:
+            return
+        fb = ops.restore_batch(self.store, r["deleted_batch"])
+        self.flash(f"restored batch {r['deleted_batch']}" + (f"; {len(fb)} to top level" if fb else ""))
+        self.reload()
+
+    async def do_purge(self) -> None:
+        r = self.current
+        if r is None:
+            return
+        if await self.confirm(f"Permanently delete {r['name']!r} and everything below it?"):
+            ops.purge_nodes(self.store, [r["id"]])
+            self.reload()
+
+    async def do_empty(self) -> None:
+        if not self.items:
+            return
+        if await self.confirm(f"Permanently delete all {len(self.items)} trashed item(s)?"):
+            n = ops.empty_trash(self.store)
+            self.flash(f"purged {n} item(s) (u to undo)")
+            self.reload()
+
+
+# ---- tags ------------------------------------------------------------------------------
+
+class TagBrowserScreen(ListScreen):
+    KEYMAP = LIST_KEYS | UNDO_KEYS | {"open": ["enter"], "rename": ["r"], "filter": ["/"],
+                                      "select": ["s"]}
+    SCREEN_NAME = "tags"
+    TITLE_TEXT = "Tags"
+    HELP = "(enter: show nodes · s: select nodes · r: rename/merge · /: filter · q: back)"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.filter = ""
+
+    def empty_text(self) -> str:
+        return "(no tags)"
+
+    def load(self) -> list[tuple[Any, Text]]:
+        out = []
+        f = self.filter.casefold().lstrip("#")
+        for tag, count in all_tags(self.store).items():
+            if f and f not in tag:
+                continue
+            depth = tag.count("/")
+            leaf = tag.rsplit("/", 1)[-1]
+            t = Text.assemble(("  " * depth + "#" + (leaf if depth else tag), "bold"))
+            t.append(f"  {count}", style="dim")
+            if depth:
+                t.append(f"   #{tag}", style="dim italic")
+            out.append((tag, t))
+        return out
+
+    async def do_filter(self) -> None:
+        def on_change(v: str) -> None:
+            self.filter = v
+            self.reload(0)
+        v = await self.ask("filter tags:", self.filter, on_change=on_change)
+        if v is None:
+            self.filter = ""
+            self.reload()
+
+    def do_open(self) -> None:
+        tag = self.current
+        if tag:
+            self.app.push_screen(SearchResultsScreen(f"#{tag}", run_query(self.store, f"#{tag}")))
+
+    def do_select(self) -> None:
+        tag = self.current
+        if tag:
+            ids = run_query(self.store, f"#{tag}")
+            self.tapp.selection.update(ids)
+            self.flash(f"selected {len(ids)} node(s) tagged #{tag}")
+            self.update_info()
+
+    async def do_rename(self) -> None:
+        tag = self.current
+        if not tag:
+            return
+        new = await self.ask(f"Rename #{tag} to:", "#" + tag)
+        if not new or new.lstrip("#").lower() == tag:
+            return
+        target = new.lstrip("#").lower()
+        merge = target in all_tags(self.store)
+        if merge and not await self.confirm(f"#{target} exists — merge #{tag} into it?"):
+            return
+        n = rename_tag(self.store, tag, new)
+        self.flash(f"{'merged' if merge else 'renamed'} #{tag} → #{target} on {n} node(s)")
+        self.reload()
+
+
+# ---- bookmarks --------------------------------------------------------------------------
+
+class BookmarksScreen(ListScreen):
+    KEYMAP = LIST_KEYS | UNDO_KEYS | {"open": ["enter"], "rename": ["r"], "delete": ["d d", "x"],
+                                      "move_down": ["J"], "move_up": ["K"]}
+    SCREEN_NAME = "bookmarks"
+    TITLE_TEXT = "Bookmarks"
+    HELP = "(enter: jump · r: rename · dd: delete · J/K: reorder · q: back)"
+
+    def empty_text(self) -> str:
+        return "(no bookmarks — m<letter> or :bookmark NAME in the tree)"
+
+    def load(self) -> list[tuple[Any, Text]]:
+        out = []
+        idx = self.store.index
+        for b in self.store.read("SELECT * FROM bookmark ORDER BY position, id"):
+            t = Text.assemble((f"'{b['letter']} " if b["letter"] else "   ", "bold cyan"))
+            t.append(b["name"], style="bold")
+            nid = b["node_id"]
+            where = idx.path(nid) if idx.is_live(nid) else "(in trash)"
+            t.append(f"   {where}", style="dim")
+            out.append((b, t))
+        return out
+
+    def do_open(self) -> None:
+        b = self.current
+        if b:
+            self.tapp.goto_node(b["node_id"])
+
+    async def do_rename(self) -> None:
+        b = self.current
+        if b:
+            v = await self.ask("Bookmark name:", b["name"])
+            if v:
+                ops.rename_bookmark(self.store, b["id"], v)
+                self.reload()
+
+    def do_delete(self) -> None:
+        b = self.current
+        if b:
+            ops.delete_bookmark(self.store, b["id"])
+            self.reload()
+
+    def _shift(self, d: int) -> None:
+        b = self.current
+        if b and ops.shift_bookmark(self.store, b["id"], d):
+            self.reload(self.lst.cursor + d)
+
+    def do_move_down(self) -> None:
+        self._shift(1)
+
+    def do_move_up(self) -> None:
+        self._shift(-1)
+
+
+# ---- saved searches -----------------------------------------------------------------------
+
+class SavedSearchesScreen(ListScreen):
+    KEYMAP = LIST_KEYS | UNDO_KEYS | {"open": ["enter"], "add": ["a", "o"], "edit": ["e", "i"],
+                                      "rename": ["r"], "delete": ["d d", "x"], "select": ["s"]}
+    SCREEN_NAME = "searches"
+    TITLE_TEXT = "Saved searches"
+    HELP = "(enter: run · s: select matches · a: add · e: edit query · r: rename · dd: delete · q: back)"
+
+    def empty_text(self) -> str:
+        return "(no saved searches — press a to add one)"
+
+    def load(self) -> list[tuple[Any, Text]]:
+        out = []
+        for s in self.store.read("SELECT * FROM saved_search ORDER BY position, id"):
+            t = Text.assemble((s["name"], "bold"))
+            t.append(f"   {s['query']}", style="cyan")
+            out.append((s, t))
+        return out
+
+    def do_open(self) -> None:
+        s = self.current
+        if s:
+            self.app.push_screen(SearchResultsScreen(s["query"], run_query(self.store, s["query"]),
+                                                     title=s["name"]))
+
+    def do_select(self) -> None:
+        s = self.current
+        if s:
+            ids = run_query(self.store, s["query"])
+            self.tapp.selection.update(ids)
+            self.flash(f"selected {len(ids)} node(s)")
+            self.update_info()
+
+    async def do_add(self) -> None:
+        name = await self.ask("Search name:")
+        if not name:
+            return
+        q = await self.ask("Query:")
+        if not q:
+            return
+        run_query(self.store, q)
+        ops.save_search(self.store, name, q)
+        self.reload()
+
+    async def do_edit(self) -> None:
+        s = self.current
+        if s:
+            q = await self.ask("Query:", s["query"])
+            if q:
+                run_query(self.store, q)
+                ops.save_search(self.store, s["name"], q)
+                self.reload()
+
+    async def do_rename(self) -> None:
+        s = self.current
+        if s:
+            v = await self.ask("Name:", s["name"])
+            if v and v != s["name"]:
+                ops.rename_search(self.store, s["id"], v)
+                self.reload()
+
+    def do_delete(self) -> None:
+        s = self.current
+        if s:
+            ops.delete_search(self.store, s["id"])
+            self.reload()
+
+
+# ---- search results -------------------------------------------------------------------------
+
+class SearchResultsScreen(ListScreen):
+    KEYMAP = LIST_KEYS | {"open": ["enter"], "select_all": ["a"], "toggle_select": ["space"],
+                          "save": ["S"], "details": ["e"]}
+    SCREEN_NAME = "results"
+    HELP = "(enter: jump · space: select · a: select all · e: details · S: save search · q: back)"
+
+    def __init__(self, query: str, ids: list[int], title: str | None = None):
+        super().__init__()
+        self.query = query
+        self.ids = ids
+        self.TITLE_TEXT = f"{title or 'Results'}: {query}  — {len(ids)} match(es)"
+
+    def empty_text(self) -> str:
+        return "(no matches)"
+
+    def load(self) -> list[tuple[Any, Text]]:
+        idx = self.store.index
+        sel = self.tapp.selection
+        out = []
+        for nid in self.ids:
+            if nid not in idx:
+                continue
+            t = Text.assemble(("● " if nid in sel else "  ", "bold magenta"))
+            t.append(idx.get(nid).name, style="bold")
+            if idx.is_live(nid):
+                parent = idx.get(nid).parent_id
+                t.append(f"   {idx.path(parent) if parent is not None else '(top level)'}", style="dim")
+            else:
+                t.append("   (in trash)", style="dim italic")
+            out.append((nid, t))
+        return out
+
+    def do_open(self) -> None:
+        nid = self.current
+        if nid is not None:
+            self.tapp.goto_node(nid)
+
+    def do_details(self) -> None:
+        nid = self.current
+        if nid is not None and self.store.index.is_live(nid):
+            from treenode.ui.screens.details import DetailsScreen
+            self.app.push_screen(DetailsScreen(nid))
+
+    def do_select_all(self) -> None:
+        live = [i for i in self.ids if self.store.index.is_live(i)]
+        self.tapp.selection.update(live)
+        self.flash(f"selected {len(live)} node(s)")
+        self.reload()
+        self.update_info()
+
+    def do_toggle_select(self) -> None:
+        nid = self.current
+        if nid is not None and self.store.index.is_live(nid):
+            self.tapp.selection.symmetric_difference_update({nid})
+            self.reload()
+            self.lst.move_by(1)
+            self.update_info()
+
+    async def do_save(self) -> None:
+        name = await self.ask("Save search as:")
+        if name:
+            ops.save_search(self.store, name, self.query)
+            self.flash(f"saved {name!r}")
+
+
+# ---- undo history ------------------------------------------------------------------------------
+
+class UndoHistoryScreen(ListScreen):
+    KEYMAP = LIST_KEYS | UNDO_KEYS | {"jump": ["enter"], "clear": ["C"]}
+    SCREEN_NAME = "undo"
+    TITLE_TEXT = "Undo history"
+    HELP = "(enter: undo/redo to just after this action · u/ctrl+r · C: clear · q: back)"
+
+    def empty_text(self) -> str:
+        return "(no history)"
+
+    def load(self) -> list[tuple[Any, Text]]:
+        out = []
+        for g in reversed(self.store.undo_history()):
+            t = Text.assemble(("  undone  " if g["undone"] else "          ", "dim italic"))
+            t.append(f"{_when(g['created_at'])}  ", style="dim")
+            t.append(g["label"], style="dim" if g["undone"] else "bold")
+            out.append((g, t))
+        return out
+
+    def do_jump(self) -> None:
+        g = self.current
+        if g is None:
+            return
+        s = self.store
+        target = g["id"]
+        steps = 0
+        if g["undone"]:
+            while (nxt := s.read_one("SELECT id FROM undo_group WHERE undone = 1 ORDER BY id LIMIT 1")) \
+                    and nxt["id"] <= target:
+                s.redo()
+                steps += 1
+        else:
+            while (last := s.read_one("SELECT id FROM undo_group WHERE undone = 0 ORDER BY id DESC LIMIT 1")) \
+                    and last["id"] > target:
+                s.undo()
+                steps += 1
+        self.flash(f"{steps} step(s)")
+        self.reload(self.lst.cursor)
+
+    async def do_clear(self) -> None:
+        if await self.confirm("Clear all undo history?"):
+            self.store.clear_undo()
+            self.reload()
+
+
+# ---- check results -------------------------------------------------------------------------------
+
+class CheckScreen(ListScreen):
+    KEYMAP = LIST_KEYS | {"open": ["enter"], "repair": ["R"]}
+    SCREEN_NAME = "check"
+    TITLE_TEXT = "Integrity check"
+    HELP = "(enter: show affected nodes · R: repair all · q: back)"
+
+    def __init__(self, issues: list[Issue]):
+        super().__init__()
+        self.issues = issues
+
+    def load(self) -> list[tuple[Any, Text]]:
+        out = []
+        for i in self.issues:
+            t = Text("✓ fixable  " if i.repairable else "! manual   ",
+                     style="green" if i.repairable else "bold red")
+            t.append(i.message)
+            out.append((i, t))
+        return out
+
+    def do_open(self) -> None:
+        i = self.current
+        if i is None:
+            return
+        live = [n for n in i.ids if self.store.index.is_live(n)]
+        if not live:
+            raise ValidationError("no live nodes to show for this issue")
+        self.app.push_screen(SearchResultsScreen(i.kind, live, title="Affected"))
+
+    def do_repair(self) -> None:
+        from treenode.core.check import check, repair
+        repair(self.store)
+        self.issues = check(self.store)
+        self.flash("repaired" + ("" if not self.issues else f"; {len(self.issues)} issue(s) need manual fixing"))
+        self.reload()

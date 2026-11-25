@@ -173,3 +173,15 @@ def test_index_search(store):
     assert store.index.search("A", root=ids["A2"]) == [ids["A2a"]]
     ops.trash_nodes(store, [ids["A2"]])
     assert store.index.search("a2") == []
+
+
+def test_shift_nodes_block(store):
+    p = ops.create_node(store, "P")
+    a, b, c, d = (ops.create_node(store, n, p) for n in "abcd")
+    assert ops.shift_nodes(store, [b, c], -1)
+    assert names(store, p) == ["b", "c", "a", "d"]
+    assert not ops.shift_nodes(store, [b, c], -1)  # b at top blocks c
+    assert ops.shift_nodes(store, [b, c], 1)
+    assert names(store, p) == ["a", "b", "c", "d"]
+    assert store.undo() == "Move down"
+    assert names(store, p) == ["b", "c", "a", "d"]

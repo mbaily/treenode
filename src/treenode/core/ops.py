@@ -483,6 +483,10 @@ def missing_required(db: Store | Tx, node_id: int,
     return [d for d in node_fields(db, node_id, type_cache) if d.required and d.id not in have]
 
 
+def get_field_def(db: Store | Tx, def_id: int) -> FieldDef:
+    return _get_def(db, def_id)  # type: ignore[arg-type]
+
+
 def _get_def(tx: Tx, def_id: int) -> FieldDef:
     row = tx.get("field_def", def_id)
     if row is None:
@@ -972,3 +976,69 @@ def delete_search(store: Store, search_id: int) -> None:
 
 def _count(tx: Tx, table: str) -> int:
     return tx.scalar(f"SELECT COUNT(*) FROM {table}") or 0
+
+
+def rename_bookmark(store: Store, bookmark_id: int, name: str) -> None:
+    with store.action("Rename bookmark") as tx:
+        if not name.strip():
+            raise ValidationError("bookmark name cannot be empty")
+        tx.update("bookmark", bookmark_id, {"name": name.strip()})
+
+
+def shift_bookmark(store: Store, bookmark_id: int, delta: int) -> bool:
+    with store.action("Reorder bookmark") as tx:
+        ids = [r["id"] for r in tx.read("SELECT id FROM bookmark ORDER BY position, id")]
+        i = ids.index(bookmark_id)
+        j = max(0, min(len(ids) - 1, i + delta))
+        if i == j:
+            return False
+        ids.insert(j, ids.pop(i))
+        for pos, b in enumerate(ids):
+            tx.update("bookmark", b, {"position": pos})
+        return True
+
+
+def rename_search(store: Store, search_id: int, name: str) -> None:
+    with store.action("Rename saved search") as tx:
+        name = name.strip()
+        if not name:
+            raise ValidationError("search name cannot be empty")
+        other = tx.read_one("SELECT id FROM saved_search WHERE name = ?", (name,))
+        if other is not None and other["id"] != search_id:
+            raise NameConflictError(f"a saved search named {name!r} exists")
+        tx.update("saved_search", search_id, {"name": name})
+
+
+# =============================================================================
+# Bulk helpers used by the UI
+# =============================================================================
+
+def set_expanded_many(store: Store, ids: Iterable[int], expanded: bool) -> None:
+    """Fold state for many nodes at once (not undoable)."""
+    if store.readonly:
+        return
+    store.conn.executemany("UPDATE node SET expanded = ? WHERE id = ?",
+                           [(int(expanded), i) for i in ids])
+
+
+def shift_nodes(store: Store, ids: Iterable[int], delta: int) -> bool:
+    """Move each topmost node one step up (delta<0) or down among its
+    siblings, as one undo group. A node blocked by the list edge (or by a
+    blocked selected neighbour) stays put. Returns False if nothing moved."""
+    ids = list(ids)
+    step = -1 if delta < 0 else 1
+    moved = False
+    with store.action("Move up" if step < 0 else "Move down") as tx:
+        roots = tx.index.topmost(ids)
+        blocked: set[int] = set()
+        for r in roots if step < 0 else reversed(roots):
+            row = _node(tx, r)
+            sibs = _sibling_ids(tx, "node", row["parent_id"])
+            j = sibs.index(r) + step
+            if not 0 <= j < len(sibs) or sibs[j] in blocked:
+                blocked.add(r)
+                continue
+            _detach(tx, "node", r)
+            _attach(tx, "node", r, row["parent_id"], j)
+            moved = True
+    return moved

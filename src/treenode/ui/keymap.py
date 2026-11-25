@@ -1,0 +1,186 @@
+"""Vim-style key sequences (SPEC §14).
+
+A *sequence* is a space-separated string of key tokens, e.g. "d d", "g g",
+"ctrl+r", "m <letter>". A token is the typed character for printable keys
+(so "J", ">", "#"), "space" for the space bar, or Textual's key name
+("up", "enter", "escape", "ctrl+r", "f1"...). "<letter>" matches any single
+ASCII letter and passes it to the action as its argument.
+
+Each screen declares a KEYMAP {action_id: [sequences]}. The user's config
+`keybindings` overrides it by action id: "screen.action" (e.g.
+"tree.delete") or plain "action" (applies to every screen having it).
+"""
+
+from dataclasses import dataclass
+
+from textual import events
+
+LETTER = "<letter>"
+
+
+def key_token(event: events.Key) -> str:
+    ch = event.character
+    if event.is_printable and ch:
+        return "space" if ch == " " else ch
+    return event.key
+
+
+@dataclass(frozen=True, slots=True)
+class Match:
+    action: str
+    arg: str | None = None
+
+
+class Keymap:
+    def __init__(self, bindings: dict[str, list[str]]):
+        self.bindings = {a: list(seqs) for a, seqs in bindings.items()}
+        self._seqs: list[tuple[tuple[str, ...], str]] = []
+        for action, seqs in self.bindings.items():
+            for s in seqs:
+                self._seqs.append((tuple(s.split()), action))
+
+    @classmethod
+    def build(cls, defaults: dict[str, list[str]], screen: str,
+              overrides: dict[str, list[str]] | None) -> "Keymap":
+        b = {a: list(s) for a, s in defaults.items()}
+        for key, seqs in (overrides or {}).items():
+            scope, _, action = key.rpartition(".")
+            if scope and scope != screen:
+                continue
+            if action in b and isinstance(seqs, list):
+                b[action] = [str(s) for s in seqs]
+        return cls(b)
+
+    def lookup(self, pending: list[str]) -> Match | str | None:
+        """Match for a complete sequence, "prefix" if more keys could complete
+        one, else None."""
+        n = len(pending)
+        prefix = False
+        for seq, action in self._seqs:
+            if len(seq) < n:
+                continue
+            ok = True
+            arg = None
+            for want, got in zip(seq, pending):
+                if want == LETTER:
+                    if len(got) == 1 and got.isascii() and got.isalpha():
+                        arg = got
+                    else:
+                        ok = False
+                        break
+                elif want != got:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            if len(seq) == n:
+                return Match(action, arg)
+            prefix = True
+        return "prefix" if prefix else None
+
+    def describe(self, action: str) -> str:
+        return ", ".join(self.bindings.get(action, []))
+
+
+# ---- default keymaps ---------------------------------------------------------
+
+TREE_KEYS: dict[str, list[str]] = {
+    "cursor_down": ["j", "down"],
+    "cursor_up": ["k", "up"],
+    "collapse_or_parent": ["h", "left"],
+    "expand_or_child": ["l", "right"],
+    "top": ["g g", "home"],
+    "bottom": ["G", "end"],
+    "half_page_down": ["ctrl+d"],
+    "half_page_up": ["ctrl+u"],
+    "page_down": ["pagedown", "ctrl+f"],
+    "page_up": ["pageup", "ctrl+b"],
+    "search_forward": ["/"],
+    "search_backward": ["?"],
+    "search_next": ["n"],
+    "search_prev": ["N"],
+    "fuzzy_find": ["ctrl+p"],
+    "command": [":"],
+    "add_sibling_below": ["o"],
+    "add_sibling_above": ["O"],
+    "add_child": ["a"],
+    "rename": ["i", "enter"],
+    "details": ["e"],
+    "edit_notes": ["E"],
+    "change_type": ["T"],
+    "edit_tags": ["#"],
+    "toggle_select": ["space"],
+    "visual": ["V"],
+    "select_subtree": ["*"],
+    "select_all": ["g a"],
+    "invert_selection": ["g i"],
+    "escape": ["escape"],
+    "delete": ["d d"],
+    "cut": ["x"],
+    "yank": ["y"],
+    "paste_child": ["p"],
+    "paste_sibling": ["P"],
+    "paste_clipboard": ["g p"],
+    "move_to": ["M"],
+    "move_down": ["J"],
+    "move_up": ["K"],
+    "indent": [">"],
+    "outdent": ["<"],
+    "fold_toggle": ["z a"],
+    "fold_open": ["z o"],
+    "fold_close": ["z c"],
+    "fold_open_all": ["z R"],
+    "fold_close_all": ["z M"],
+    "hoist": ["g h"],
+    "unhoist": ["g u"],
+    "set_mark": ["m <letter>"],
+    "jump_mark": ["' <letter>"],
+    "jump_back": ["ctrl+o"],
+    "jump_forward": ["tab"],
+    "type_tree": ["g t"],
+    "undo": ["u"],
+    "redo": ["ctrl+r"],
+    "help": ["f1"],
+    "quit": ["Z Z"],
+}
+
+TREE_DESCRIPTIONS: dict[str, str] = {
+    "cursor_down": "cursor down", "cursor_up": "cursor up",
+    "collapse_or_parent": "collapse / go to parent", "expand_or_child": "expand / first child",
+    "top": "top", "bottom": "bottom", "half_page_down": "half page down",
+    "half_page_up": "half page up", "page_down": "page down", "page_up": "page up",
+    "search_forward": "search names forward", "search_backward": "search names backward",
+    "search_next": "next match", "search_prev": "previous match",
+    "fuzzy_find": "fuzzy find by path", "command": "command palette",
+    "add_sibling_below": "add sibling below", "add_sibling_above": "add sibling above",
+    "add_child": "add child", "rename": "rename", "details": "details screen",
+    "edit_notes": "edit notes in $EDITOR", "change_type": "change type",
+    "edit_tags": "edit manual tags", "toggle_select": "toggle selection",
+    "visual": "visual (range) select", "select_subtree": "select subtree",
+    "select_all": "select all visible", "invert_selection": "invert selection",
+    "escape": "end visual / clear selection", "delete": "delete to trash",
+    "cut": "cut (for move)", "yank": "yank (copy; also to clipboard)",
+    "paste_child": "paste as children", "paste_sibling": "paste as siblings below",
+    "paste_clipboard": "paste clipboard text as nodes", "move_to": "move to (picker)",
+    "move_down": "move down among siblings", "move_up": "move up among siblings",
+    "indent": "indent", "outdent": "outdent", "fold_toggle": "toggle fold",
+    "fold_open": "open fold", "fold_close": "close fold", "fold_open_all": "open all folds",
+    "fold_close_all": "close all folds", "hoist": "hoist (zoom into) node",
+    "unhoist": "un-hoist one level", "set_mark": "set bookmark letter",
+    "jump_mark": "jump to bookmark letter", "jump_back": "jump back",
+    "jump_forward": "jump forward", "type_tree": "type tree", "undo": "undo",
+    "redo": "redo", "help": "help", "quit": "quit",
+}
+
+LIST_KEYS: dict[str, list[str]] = {
+    "cursor_down": ["j", "down"],
+    "cursor_up": ["k", "up"],
+    "top": ["g g", "home"],
+    "bottom": ["G", "end"],
+    "half_page_down": ["ctrl+d"],
+    "half_page_up": ["ctrl+u"],
+    "page_down": ["pagedown", "ctrl+f"],
+    "page_up": ["pageup", "ctrl+b"],
+    "back": ["q", "escape"],
+    "help": ["f1"],
+}
