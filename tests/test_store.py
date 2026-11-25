@@ -116,20 +116,13 @@ def test_foreign_sqlite_database_refused(tmp_path):
     assert tables == ["stuff"]
 
 
-def test_second_instance_refused(tmp_path):
-    from treenode.db.connection import LockedError
+def test_two_stores_share_a_file(tmp_path):
     p = tmp_path / "t.db"
-    a = Store.open(p)
+    a = Store.open(p, session="a")
+    b = Store.open(p, session="b")
     ops.create_node(a, "A")
-    with pytest.raises(LockedError):
-        Store.open(p)
-    with pytest.raises(LockedError):
-        Store.open(p, readonly=True)
-    a.close()
-    b = Store.open(p)            # free again after close
-    assert [b.index.get(i).name for i in b.index.roots()] == ["A"]
-    b.close()
-    r1 = Store.open(p, readonly=True)
-    r2 = Store.open(p, readonly=True)  # several readers are fine
-    r1.close()
-    r2.close()
+    assert b.sync() and [b.index.get(i).name for i in b.index.roots()] == ["A"]
+    assert not b.sync()
+    r = Store.open(p, readonly=True)   # readers alongside writers are fine
+    assert len(r.index.roots()) == 1
+    a.close(); b.close(); r.close()

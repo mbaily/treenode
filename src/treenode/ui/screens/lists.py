@@ -457,19 +457,10 @@ class UndoHistoryScreen(ListScreen):
         g = self.current
         if g is None:
             return
-        s = self.store
-        target = g["id"]
-        steps = 0
-        if g["undone"]:
-            while (nxt := s.read_one("SELECT id FROM undo_group WHERE undone = 1 ORDER BY id LIMIT 1")) \
-                    and nxt["id"] <= target:
-                s.redo()
-                steps += 1
-        else:
-            while (last := s.read_one("SELECT id FROM undo_group WHERE undone = 0 ORDER BY id DESC LIMIT 1")) \
-                    and last["id"] > target:
-                s.undo()
-                steps += 1
+        try:
+            steps = self.store.undo_to(g["id"])
+        finally:
+            self.reload(self.lst.cursor)
         self.flash(f"{steps} step(s)")
         self.reload(self.lst.cursor)
 

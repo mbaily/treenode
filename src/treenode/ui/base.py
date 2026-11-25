@@ -104,6 +104,13 @@ class BaseScreen(Screen[Any]):
                                    self.tapp.config["keybindings"])
         self.update_info()
 
+    def on_external_change(self) -> None:
+        """Another session changed the file: redraw from the database."""
+        reload = getattr(self, "reload", None)
+        if callable(reload):
+            reload()
+        self.update_info()
+
     def set_title(self, text: str) -> None:
         self.query_one("#title", Title).update(Text(text))  # never markup
 
@@ -190,19 +197,28 @@ class BaseScreen(Screen[Any]):
         if inspect.iscoroutinefunction(fn):
             self.run_worker(self._guard(fn, *args), exclusive=False, group="actions")
             return
+        v = self.store.version
         try:
             fn(*args)
         except TreenodeError as e:
-            self.flash(str(e), error=True)
+            self._user_error(e, v)
         except Exception as e:  # noqa: BLE001
             self._internal_error(e)
         self.update_info()
 
+    def _user_error(self, e: Exception, version_before: int) -> None:
+        # a failed action may have pulled in other sessions' changes (that is
+        # often *why* it failed): redraw before showing the message
+        if self.store.version != version_before:
+            self.on_external_change()
+        self.flash(str(e), error=True)
+
     async def _guard(self, fn: Callable[..., Any], *args: Any) -> None:
+        v = self.store.version
         try:
             await fn(*args)
         except TreenodeError as e:
-            self.flash(str(e), error=True)
+            self._user_error(e, v)
         except Exception as e:  # noqa: BLE001
             self._internal_error(e)
         self.update_info()

@@ -477,13 +477,13 @@ Rules: `core` never imports `ui`; all mutations go through `ops` so undo is guar
 - Type templates (name templates, child scaffolding); allowed child types per type.
 - `OR` / grouping in queries; searching fields with `/`.
 - Multi-parent / graph structures.
-- Concurrent multi-process editing of one file.
 
 ## 20. Implementation decisions (v1)
 
 - **Dark only**: a single built-in dark theme on a pure black background; no theme switching (`theme` in old config files is ignored).
 
-- **One writer per file**: the editing process holds SQLite's exclusive lock for the session; a second instance (or a `--readonly` reader while a writer is open) exits with "open in another treenode". The startup backup is taken through the open connection.
+- **Simultaneous editing** (schema v2): several processes (TUI sessions, the web app) may edit one file at once. SQLite WAL mode with a 5 s busy timeout; every action runs in `BEGIN IMMEDIATE` and first rebuilds the in-memory index if another connection has committed (`PRAGMA data_version`), so operations validate against current data and stale ids fail cleanly. The TUI polls once a second and redraws when the file changed.
+- **Undo is per session**: `undo_group.session` (`tui` for the TUI, `web:<cookie id>` for browser sessions). `u` only undoes your own actions; a new action only discards your own redo branch; `:undo clear` clears only your history. Before an undo/redo is applied, every touched row must still be as the action left (or found) it, re-inserted rows' references must still exist, deleted rows must have no new dependents, and afterwards the touched area is validated (no parent cycles, no attached trashed nodes, no values for fields a node no longer has); otherwise it is refused with "changed by another session since" and nothing changes. Sibling positions and fold state never count as conflicts: positions are renumbered after each undo/redo.
 - Rename, add and other text entry happen on the bottom prompt line (vim command-line style) rather than inline in the row.
 - Tree rows show manual and type tags; parsed tags are already visible in the name.
 - `:` then Enter on an empty line does nothing.

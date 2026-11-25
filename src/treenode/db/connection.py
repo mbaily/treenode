@@ -7,51 +7,43 @@ from pathlib import Path
 from treenode.errors import TreenodeError
 
 
-class LockedError(TreenodeError):
-    pass
+BUSY_TIMEOUT = 5.0  # seconds to wait for another process's write to finish
 
 
 def connect(path: str | Path, readonly: bool = False) -> sqlite3.Connection:
-    """Open a connection in manual-transaction mode (we issue BEGIN/COMMIT)."""
+    """Open a connection in manual-transaction mode (we issue BEGIN/COMMIT).
+
+    Several processes (TUI sessions, the web app) may have the same file open:
+    WAL mode lets readers run alongside one writer; writers queue on the
+    busy timeout. check_same_thread=False because the web app uses one
+    connection from worker threads (always under its own lock)."""
     if str(path) == ":memory:":
-        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
     elif readonly:
         uri = Path(path).resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=1.0)
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=BUSY_TIMEOUT,
+                               check_same_thread=False)
     else:
-        conn = sqlite3.connect(str(path), isolation_level=None, timeout=1.0)
+        conn = sqlite3.connect(str(path), isolation_level=None, timeout=BUSY_TIMEOUT,
+                               check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    try:
-        if not readonly and str(path) != ":memory:":
-            # One editor per file: the in-memory index and undo state assume
-            # nobody else writes. EXCLUSIVE keeps the lock until close.
-            conn.execute("PRAGMA locking_mode = EXCLUSIVE")
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("COMMIT")
-        elif readonly:
-            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
-    except sqlite3.OperationalError as e:
-        conn.close()
-        if "locked" in str(e) or "busy" in str(e):
-            raise LockedError(f"{path} is open in another treenode (or locked)") from None
-        raise
+    if not readonly and str(path) != ":memory:":
+        conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 
 def backup(path: str | Path, keep: int, conn: sqlite3.Connection | None = None) -> Path | None:
     """Copy an existing database to PATH.bak-YYYYmmdd-HHMMSS using the SQLite
     backup API, keeping only the newest `keep` backups. Returns the new path.
-    Pass the open connection when the file is already open (it holds an
-    exclusive lock, so a second connection could not read it)."""
+    Pass an open connection to reuse it."""
     path = Path(path)
     if not path.exists() or keep <= 0:
         return None
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     dest = path.with_name(f"{path.name}.bak-{stamp}")
     own = conn is None
-    src = sqlite3.connect(str(path), timeout=1.0) if own else conn
+    src = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT) if own else conn
     try:
         dst = sqlite3.connect(str(dest))
         try:

@@ -56,7 +56,7 @@ def _attach(tx: Tx, table: str, row_id: int, parent_id: int | None, index: int |
         args = () if parent_id is None else (parent_id,)
         top = tx.scalar(f"SELECT MAX(position) FROM {table} WHERE {where}", args)
         n = 0 if top is None or top < 0 else top + 1
-        tx.update(table, row_id, {"parent_id": parent_id, "position": n})
+        tx.update(table, row_id, {"parent_id": parent_id, "position": n}, always=("parent_id",))
         return n
     sibs = [s for s in _sibling_ids(tx, table, parent_id) if s != row_id]
     if index is None or index > len(sibs):
@@ -65,7 +65,7 @@ def _attach(tx: Tx, table: str, row_id: int, parent_id: int | None, index: int |
     for i in range(len(sibs) - 1, index - 1, -1):
         tx.update(table, sibs[i], {"position": i + 1})
     changes: dict[str, Any] = {"parent_id": parent_id, "position": index}
-    tx.update(table, row_id, changes)
+    tx.update(table, row_id, changes, always=("parent_id",))
     return index
 
 
@@ -87,6 +87,12 @@ def _node(tx: Tx, node_id: int) -> dict:
 def _require_live(tx: Tx, node_id: int) -> None:
     if not tx.index.is_live(node_id):
         raise NotFoundError(f"node {node_id} is not in the tree")
+
+
+def _require_all_live(tx: Tx, ids: Iterable[int]) -> None:
+    """Ids may be stale (another session deleted them): fail cleanly."""
+    for i in ids:
+        _require_live(tx, i)
 
 
 def _check_name(name: str) -> str:
@@ -197,6 +203,7 @@ def indent_nodes(store: Store, ids: Iterable[int]) -> None:
     """Each topmost node becomes the last child of its previous sibling."""
     ids = list(ids)
     with store.action(f"Indent {_plural(len(ids), 'node')}") as tx:
+        _require_all_live(tx, ids)
         for r in tx.index.topmost(ids):
             row = _node(tx, r)
             sibs = _sibling_ids(tx, "node", row["parent_id"])
@@ -213,6 +220,7 @@ def outdent_nodes(store: Store, ids: Iterable[int]) -> None:
     """Each topmost node becomes the sibling directly after its parent."""
     ids = list(ids)
     with store.action(f"Outdent {_plural(len(ids), 'node')}") as tx:
+        _require_all_live(tx, ids)
         for r in reversed(tx.index.topmost(ids)):
             row = _node(tx, r)
             if row["parent_id"] is None:
@@ -226,6 +234,8 @@ def sort_children(store: Store, parent_id: int | None, key: str = "name",
                   descending: bool = False) -> None:
     """Reorder parent's children by name|type|created|modified|<field name>."""
     with store.action(f"Sort by {key}") as tx:
+        if parent_id is not None:
+            _require_live(tx, parent_id)
         kids = _sibling_ids(tx, "node", parent_id)
         rows = {k: _node(tx, k) for k in kids}
 
@@ -363,6 +373,7 @@ def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
     with store.action(f"Clone {_plural(len(ids), 'node')}") as tx:
         if parent_id is not None:
             _require_live(tx, parent_id)
+        _require_all_live(tx, ids)
         roots = tx.index.topmost(ids)
         # Snapshot structure first: the target may lie inside a source subtree.
         kids: dict[int, list[int]] = {}
@@ -1058,6 +1069,7 @@ def shift_nodes(store: Store, ids: Iterable[int], delta: int) -> bool:
     step = -1 if delta < 0 else 1
     moved = False
     with store.action("Move up" if step < 0 else "Move down") as tx:
+        _require_all_live(tx, ids)
         roots = tx.index.topmost(ids)
         blocked: set[int] = set()
         for r in roots if step < 0 else reversed(roots):

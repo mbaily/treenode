@@ -53,6 +53,11 @@ class TreeScreen(BaseScreen):
         self.refresh_tree()
         self.tree.focus()
 
+    def on_external_change(self) -> None:
+        self.refresh_tree()
+        if not self.prompting:
+            self.flash("updated with changes from another session")
+
     # ---- helpers ---------------------------------------------------------------
 
     def refresh_tree(self, keep: int | None = None) -> None:

@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -123,8 +123,10 @@ CREATE TABLE undo_group (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     label      TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    undone     INTEGER NOT NULL DEFAULT 0
+    undone     INTEGER NOT NULL DEFAULT 0,
+    session    TEXT NOT NULL DEFAULT 'tui'   -- who did it: undo is per session
 );
+CREATE INDEX undo_group_session ON undo_group(session, undone, id);
 
 CREATE TABLE undo_op (
     group_id INTEGER NOT NULL REFERENCES undo_group(id) ON DELETE CASCADE,
@@ -150,8 +152,11 @@ def get_version(conn: sqlite3.Connection) -> int | None:
 
 
 def initialize(conn: sqlite3.Connection) -> None:
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE")
     try:
+        if get_version(conn) is not None:  # another process got there first
+            conn.execute("COMMIT")
+            return
         for stmt in _split(DDL):
             conn.execute(stmt)
         conn.executemany(
@@ -177,7 +182,23 @@ def _split(script: str) -> list[str]:
 
 
 # version -> function migrating from (version) to (version + 1)
-MIGRATIONS: dict[int, object] = {}
+def _migrate_1_to_2(conn: sqlite3.Connection) -> None:
+    """Per-session undo (simultaneous editing): existing history belongs to the TUI."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) >= 2:  # migrated by another process meanwhile
+            conn.execute("COMMIT")
+            return
+        conn.execute("ALTER TABLE undo_group ADD COLUMN session TEXT NOT NULL DEFAULT 'tui'")
+        conn.execute("CREATE INDEX undo_group_session ON undo_group(session, undone, id)")
+        conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+MIGRATIONS: dict[int, object] = {1: _migrate_1_to_2}
 
 
 def ensure_schema(conn: sqlite3.Connection, readonly: bool) -> None:

@@ -17,7 +17,7 @@ from typing import Any
 from treenode.core.index import NodeIndex
 from treenode.db.connection import connect
 from treenode.db.schema import TABLE_KEYS, ensure_schema, utc_now
-from treenode.errors import NotFoundError, ReadOnlyError
+from treenode.errors import NotFoundError, ReadOnlyError, TreenodeError
 
 DEFAULT_UNDO_DEPTH = 1000
 
@@ -86,7 +86,10 @@ class Tx(_Reader):
         self.store._index_event(table, "i", full)
         return cur.lastrowid if keys == ("id",) else 0
 
-    def update(self, table: str, pk: dict | int, changes: dict) -> bool:
+    def update(self, table: str, pk: dict | int, changes: dict,
+               always: tuple[str, ...] = ()) -> bool:
+        """Record changed columns; `always` columns are recorded even when
+        unchanged, so undo/redo can verify them (concurrent sessions)."""
         pk = _pk(table, pk)
         before = self.get(table, pk)
         if before is None:
@@ -94,6 +97,7 @@ class Tx(_Reader):
         new = {k: v for k, v in changes.items() if before[k] != v}
         if not new:
             return False
+        new |= {k: changes[k] for k in always if k in changes}
         old = {k: before[k] for k in new}
         _exec_update(self.conn, table, pk, new)
         self.ops.append({"t": table, "op": "u", "pk": pk, "old": old, "new": new})
@@ -126,33 +130,95 @@ def _exec_insert(conn: sqlite3.Connection, table: str, row: dict) -> None:
     )
 
 
+class ConflictError(TreenodeError):
+    """Undo/redo refused because the rows were changed by someone else since."""
+
+
+# Columns ignored when checking for conflicting edits: fold state is not
+# undoable and may be changed freely by any session; sibling positions are
+# an ordering hint that is renumbered after every undo/redo (other sessions
+# adding or removing siblings must not block undo).
+_NO_CONFLICT = {"expanded", "position"}
+
+DEFAULT_SESSION = "tui"
+_ORDERED = ("node", "type")
+
+
 class Store(_Reader):
+    """One open database file.
+
+    Several Stores (in several processes: TUI sessions, the web app) may have
+    the same file open and edit it simultaneously:
+
+    * every action runs in BEGIN IMMEDIATE, and first re-syncs the in-memory
+      index if another connection committed since (PRAGMA data_version), so
+      ops always validate against current data;
+    * undo/redo are per *session* (`self.session`), and an undo/redo whose
+      rows were changed elsewhere since is refused with ConflictError;
+    * `sync()` lets a UI poll for outside changes; `version` increases on
+      every change this Store sees (its own or others')."""
+
     def __init__(self, conn: sqlite3.Connection, *, readonly: bool = False,
-                 path: Path | None = None, undo_depth: int = DEFAULT_UNDO_DEPTH):
+                 path: Path | None = None, undo_depth: int = DEFAULT_UNDO_DEPTH,
+                 session: str = DEFAULT_SESSION):
         self.conn = conn
         self.readonly = readonly
         self.path = path
         self.undo_depth = undo_depth
+        self.session = session
+        self.version = 0
         self._tx: Tx | None = None
         try:
             ensure_schema(conn, readonly)
             self.index = NodeIndex(conn)
+            self._data_version = self._dv()
         except BaseException:
-            conn.close()  # release the file lock
+            conn.close()
             raise
 
     @classmethod
     def open(cls, path: str | Path, *, readonly: bool = False,
-             undo_depth: int = DEFAULT_UNDO_DEPTH) -> "Store":
+             undo_depth: int = DEFAULT_UNDO_DEPTH, session: str = DEFAULT_SESSION) -> "Store":
         return cls(connect(path, readonly), readonly=readonly, path=Path(path),
-                   undo_depth=undo_depth)
+                   undo_depth=undo_depth, session=session)
 
     @classmethod
-    def memory(cls, undo_depth: int = DEFAULT_UNDO_DEPTH) -> "Store":
-        return cls(connect(":memory:"), undo_depth=undo_depth)
+    def memory(cls, undo_depth: int = DEFAULT_UNDO_DEPTH, session: str = DEFAULT_SESSION) -> "Store":
+        return cls(connect(":memory:"), undo_depth=undo_depth, session=session)
 
     def close(self) -> None:
         self.conn.close()
+
+    @contextmanager
+    def as_session(self, session: str) -> Iterator[None]:
+        """Temporarily act as another session (the web app shares one Store
+        between browser sessions, under its own lock)."""
+        old, self.session = self.session, session
+        try:
+            yield
+        finally:
+            self.session = old
+
+    # ---- outside changes -----------------------------------------------------
+
+    def _dv(self) -> int:
+        return self.conn.execute("PRAGMA data_version").fetchone()[0]
+
+    def sync(self) -> bool:
+        """Pick up changes committed by other connections. Returns True if
+        there were any (the index has then been rebuilt)."""
+        if self._tx is not None:
+            return False
+        return self._sync()
+
+    def _sync(self) -> bool:
+        dv = self._dv()
+        if dv == self._data_version:
+            return False
+        self._data_version = dv
+        self.index.rebuild()
+        self.version += 1
+        return True
 
     # ---- index sync --------------------------------------------------------
 
@@ -182,10 +248,13 @@ class Store(_Reader):
         self._tx = tx
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            self._sync()  # we hold the write lock: now see everyone's commits
             yield tx
             if tx.ops:
                 self._record(label, tx.ops)
             self.conn.execute("COMMIT")
+            if tx.ops:
+                self.version += 1
         except BaseException:
             self.conn.execute("ROLLBACK")
             self.index.rebuild()
@@ -203,11 +272,13 @@ class Store(_Reader):
 
     def _record(self, label: str, ops: list[dict]) -> None:
         c = self.conn
-        c.execute("DELETE FROM undo_op WHERE group_id IN (SELECT id FROM undo_group WHERE undone = 1)")
-        c.execute("DELETE FROM undo_group WHERE undone = 1")
+        # a new action discards *this session's* redo branch
+        c.execute("DELETE FROM undo_op WHERE group_id IN "
+                  "(SELECT id FROM undo_group WHERE undone = 1 AND session = ?)", (self.session,))
+        c.execute("DELETE FROM undo_group WHERE undone = 1 AND session = ?", (self.session,))
         gid = c.execute(
-            "INSERT INTO undo_group(label, created_at) VALUES (?, ?)", (label, utc_now())
-        ).lastrowid
+            "INSERT INTO undo_group(label, created_at, session) VALUES (?, ?, ?)",
+            (label, utc_now(), self.session)).lastrowid
         c.executemany(
             "INSERT INTO undo_op(group_id, seq, op) VALUES (?, ?, ?)",
             [(gid, i, json.dumps(op)) for i, op in enumerate(ops)],
@@ -216,11 +287,77 @@ class Store(_Reader):
 
     def _prune(self) -> None:
         cutoff = self.scalar(
-            "SELECT id FROM undo_group ORDER BY id DESC LIMIT 1 OFFSET ?", (self.undo_depth,)
-        )
+            "SELECT id FROM undo_group WHERE session = ? ORDER BY id DESC LIMIT 1 OFFSET ?",
+            (self.session, self.undo_depth))
         if cutoff is not None:
-            self.conn.execute("DELETE FROM undo_op WHERE group_id <= ?", (cutoff,))
-            self.conn.execute("DELETE FROM undo_group WHERE id <= ?", (cutoff,))
+            self.conn.execute("DELETE FROM undo_op WHERE group_id IN (SELECT id FROM undo_group "
+                              "WHERE session = ? AND id <= ?)", (self.session, cutoff))
+            self.conn.execute("DELETE FROM undo_group WHERE session = ? AND id <= ?",
+                              (self.session, cutoff))
+
+    def _check(self, op: dict, reverse: bool) -> bool:
+        """Before replaying op, the rows must still be as the op left them
+        (for undo) or as it found them (for redo). Returns False if the op
+        should be skipped (a position change for a node trashed since)."""
+        table, kind = op["t"], op["op"]
+        if kind == "u":
+            expect = op["new"] if reverse else op["old"]
+            cur = self.get(table, op["pk"])
+            ok = cur is not None and all(
+                cur[k] == v for k, v in expect.items() if k not in _NO_CONFLICT)
+            moved = {"parent_id", "position"} & set(expect)
+            if ok and table == "node" and moved and "deleted_at" not in expect \
+                    and cur["deleted_at"] is not None:
+                # structural change to a node another session has since trashed
+                # (trashed roots also have parent NULL, so the check above can't tell)
+                if "parent_id" in moved:
+                    ok = False
+                else:
+                    return False
+        else:
+            row = op["row"]
+            cur = self.get(table, _pk(table, row))
+            if (kind == "i") != reverse:      # about to insert: must be absent
+                ok = cur is None and self._soft_refs_exist(table, row)
+            else:                             # about to delete: must be unchanged
+                ok = cur is not None and all(
+                    cur[k] == v for k, v in row.items() if k not in _NO_CONFLICT)
+                ok = ok and not self._has_soft_dependents(table, row)
+        if not ok:
+            raise ConflictError("changed by another session since — cannot "
+                                + ("undo" if reverse else "redo"))
+        return True
+
+    def _soft_refs_exist(self, table: str, row: dict) -> bool:
+        """The things a re-inserted row refers to without a foreign key must
+        still exist (e.g. a field def's owning node or type)."""
+        if table == "field_def":
+            owner = "node" if row["owner_kind"] == "node" else "type"
+            return self.read_one(f"SELECT 1 FROM {owner} WHERE id = ?",
+                                 (row["owner_id"],)) is not None
+        if table == "field_value":
+            d = self.read_one("SELECT kind FROM field_def WHERE id = ?", (row["field_def_id"],))
+            if d is not None and d["kind"] == "node_link":
+                return self.read_one("SELECT 1 FROM node WHERE id = ?",
+                                     (int(row["value_text"]),)) is not None
+        return True
+
+    def _has_soft_dependents(self, table: str, row: dict) -> bool:
+        """References without a foreign key (FKs are enforced by SQLite):
+        field defs owned by a node/type, and link fields pointing at a node."""
+        if table == "node":
+            return self.read_one(
+                "SELECT 1 FROM field_def WHERE owner_kind = 'node' AND owner_id = ? "
+                "UNION ALL SELECT 1 FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
+                "WHERE fd.kind = 'node_link' AND fv.value_text = ? LIMIT 1",
+                (row["id"], str(row["id"]))) is not None
+        if table == "type":
+            return self.read_one("SELECT 1 FROM field_def WHERE owner_kind = 'type' "
+                                 "AND owner_id = ? LIMIT 1", (row["id"],)) is not None
+        if table == "field_def":
+            return self.read_one("SELECT 1 FROM field_def WHERE overrides_def_id = ? LIMIT 1",
+                                 (row["id"],)) is not None
+        return False
 
     def _apply(self, op: dict, reverse: bool) -> None:
         table = op["t"]
@@ -241,24 +378,138 @@ class Store(_Reader):
             self._index_event(table, "d", row)
 
     def _replay(self, group_id: int, reverse: bool, undone: int) -> None:
-        ops = [json.loads(r["op"]) for r in self.read(
-            "SELECT op FROM undo_op WHERE group_id = ? ORDER BY seq", (group_id,))]
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            self._sync()
+            ops = [json.loads(r["op"]) for r in self.read(
+                "SELECT op FROM undo_op WHERE group_id = ? ORDER BY seq", (group_id,))]
             for op in reversed(ops) if reverse else ops:
-                self._apply(op, reverse)
+                if self._check(op, reverse):
+                    self._apply(op, reverse)
+            # other sessions may have added/removed siblings meanwhile: close
+            # gaps/duplicates (a no-op when nobody else touched these lists)
+            self._renumber(self._affected_parents(ops))
+            # row-by-row checks can't see combined effects (e.g. a redone
+            # indent plus someone else's move forming a cycle): validate
+            if not self._valid_after(ops):
+                raise ConflictError("changed by another session since — cannot "
+                                    + ("undo" if reverse else "redo"))
             self.conn.execute("UPDATE undo_group SET undone = ? WHERE id = ?", (undone, group_id))
             self.conn.execute("COMMIT")
+            self.version += 1
+        except sqlite3.IntegrityError:
+            # e.g. undoing a creation another session has since attached data to
+            self.conn.execute("ROLLBACK")
+            self.index.rebuild()
+            raise ConflictError("changed by another session since — cannot "
+                                + ("undo" if reverse else "redo")) from None
         except BaseException:
             self.conn.execute("ROLLBACK")
             self.index.rebuild()
             raise
 
+    def _affected_parents(self, ops: list[dict]) -> set[tuple[str, int | None]]:
+        out: set[tuple[str, int | None]] = set()
+        for op in ops:
+            t = op["t"]
+            if t not in _ORDERED:
+                continue
+            if op["op"] == "u":
+                if not ({"parent_id", "position"} & (set(op["old"]) | set(op["new"]))):
+                    continue
+                for side in (op["old"], op["new"]):
+                    if "parent_id" in side:
+                        out.add((t, side["parent_id"]))
+                cur = self.get(t, op["pk"])
+                if cur is not None:
+                    out.add((t, cur["parent_id"]))
+            else:
+                out.add((t, op["row"]["parent_id"]))
+        return out
+
+    def _valid_after(self, ops: list[dict]) -> bool:
+        from treenode.core.typesys import effective_type_fields  # no import cycle at load
+
+        nodes: set[int] = set()
+        types: set[int] = set()
+        for op in ops:
+            data = op.get("pk") or op.get("row") or {}
+            if op["t"] == "node":
+                nodes.add(data["id"])
+            elif op["t"] == "type":
+                types.add(data["id"])
+            elif op["t"] in ("field_value", "node_tag"):
+                nodes.add(data["node_id"])
+            elif op["t"] == "field_def" and op.get("row", {}).get("owner_kind") == "node":
+                nodes.add(op["row"]["owner_id"])
+        for table, ids in (("node", nodes), ("type", types)):
+            for i in ids:
+                row = self.read_one(f"SELECT * FROM {_q(table)} WHERE id = ?", (i,))
+                if row is None:
+                    continue
+                if table == "node" and row["deleted_at"] is not None and row["parent_id"] is not None:
+                    return False
+                seen = {i}
+                p = row["parent_id"]
+                while p is not None:
+                    if p in seen:
+                        return False  # parent cycle
+                    seen.add(p)
+                    p = self.scalar(f"SELECT parent_id FROM {_q(table)} WHERE id = ?", (p,))
+        # nodes whose inherited fields may have changed with a touched type
+        if types:
+            sub = set(types)
+            frontier = list(types)
+            while frontier:
+                frontier = [r["id"] for r in self.read(
+                    f"SELECT id FROM type WHERE parent_id IN ({','.join('?' * len(frontier))})",
+                    frontier) if r["id"] not in sub]
+                sub.update(frontier)
+            nodes |= {r["id"] for r in self.read(
+                f"SELECT id FROM node WHERE type_id IN ({','.join('?' * len(sub))})", list(sub))}
+        cache: dict[int, set[int]] = {}
+        for nid in nodes:
+            row = self.read_one("SELECT type_id FROM node WHERE id = ?", (nid,))
+            if row is None:
+                continue
+            tid = row["type_id"]
+            if tid not in cache:
+                cache[tid] = {d.id for d in effective_type_fields(self, tid)}
+            for v in self.read("SELECT fd.id, fd.owner_kind, fd.owner_id FROM field_value fv "
+                               "JOIN field_def fd ON fd.id = fv.field_def_id WHERE fv.node_id = ?",
+                               (nid,)):
+                if v["owner_kind"] == "node":
+                    if v["owner_id"] != nid:
+                        return False
+                elif v["id"] not in cache[tid]:
+                    return False
+        return True
+
+    def _renumber(self, parents: set[tuple[str, int | None]]) -> None:
+        """Make live sibling positions 0..n-1, keeping their order."""
+        for table, parent in parents:
+            extra = " AND deleted_at IS NULL" if table == "node" else ""
+            kids = self.read(f"SELECT id, position FROM {_q(table)} WHERE parent_id IS ? "
+                             f"AND position >= 0{extra} ORDER BY position, id", (parent,))
+            for i, k in enumerate(kids):
+                if k["position"] != i:
+                    _exec_update(self.conn, table, {"id": k["id"]}, {"position": i})
+                    self._index_event(table, "u", {"id": k["id"], "position": i})
+
+    def _last_active(self) -> dict | None:
+        return self.read_one("SELECT id, label FROM undo_group WHERE undone = 0 AND session = ? "
+                             "ORDER BY id DESC LIMIT 1", (self.session,))
+
+    def _first_undone(self) -> dict | None:
+        return self.read_one("SELECT id, label FROM undo_group WHERE undone = 1 AND session = ? "
+                             "ORDER BY id ASC LIMIT 1", (self.session,))
+
     def undo(self) -> str | None:
-        """Undo the most recent action. Returns its label, or None."""
+        """Undo this session's most recent action. Returns its label, or None.
+        Raises ConflictError if another session has changed those rows since."""
         if self.readonly:
             raise ReadOnlyError()
-        g = self.read_one("SELECT id, label FROM undo_group WHERE undone = 0 ORDER BY id DESC LIMIT 1")
+        g = self._last_active()
         if g is None:
             return None
         self._replay(g["id"], reverse=True, undone=1)
@@ -267,26 +518,47 @@ class Store(_Reader):
     def redo(self) -> str | None:
         if self.readonly:
             raise ReadOnlyError()
-        g = self.read_one("SELECT id, label FROM undo_group WHERE undone = 1 ORDER BY id ASC LIMIT 1")
+        g = self._first_undone()
         if g is None:
             return None
         self._replay(g["id"], reverse=False, undone=0)
         return g["label"]
 
+    def undo_to(self, group_id: int) -> int:
+        """Undo/redo this session's history so that group_id is the last
+        applied action. Returns the number of steps taken."""
+        steps = 0
+        g = self.read_one("SELECT id, undone FROM undo_group WHERE id = ? AND session = ?",
+                          (group_id, self.session))
+        if g is None:
+            return 0
+        if g["undone"]:
+            while (nxt := self._first_undone()) and nxt["id"] <= group_id:
+                self.redo()
+                steps += 1
+        else:
+            while (last := self._last_active()) and last["id"] > group_id:
+                self.undo()
+                steps += 1
+        return steps
+
     def can_undo(self) -> bool:
-        return self.scalar("SELECT 1 FROM undo_group WHERE undone = 0 LIMIT 1") is not None
+        return self._last_active() is not None
 
     def can_redo(self) -> bool:
-        return self.scalar("SELECT 1 FROM undo_group WHERE undone = 1 LIMIT 1") is not None
+        return self._first_undone() is not None
 
     def undo_history(self) -> list[dict]:
-        """All groups, oldest first: {id, label, created_at, undone}."""
-        return self.read("SELECT id, label, created_at, undone FROM undo_group ORDER BY id")
+        """This session's groups, oldest first: {id, label, created_at, undone}."""
+        return self.read("SELECT id, label, created_at, undone FROM undo_group "
+                         "WHERE session = ? ORDER BY id", (self.session,))
 
     def clear_undo(self) -> None:
+        """Forget this session's undo history."""
         if self.readonly:
             raise ReadOnlyError()
         self.conn.execute("BEGIN IMMEDIATE")
-        self.conn.execute("DELETE FROM undo_op")
-        self.conn.execute("DELETE FROM undo_group")
+        self.conn.execute("DELETE FROM undo_op WHERE group_id IN "
+                          "(SELECT id FROM undo_group WHERE session = ?)", (self.session,))
+        self.conn.execute("DELETE FROM undo_group WHERE session = ?", (self.session,))
         self.conn.execute("COMMIT")

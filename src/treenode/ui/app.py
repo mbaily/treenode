@@ -60,11 +60,25 @@ class TreenodeApp(App[None]):
         self.register_theme(BLACK_THEME)
         self.theme = BLACK_THEME.name
 
+    SYNC_INTERVAL = 1.0  # seconds between checks for edits by other sessions
+
     def on_mount(self) -> None:
         from treenode.ui.screens.tree import TreeScreen
         self.push_screen(TreeScreen())
+        self.set_interval(self.SYNC_INTERVAL, self.check_external_changes)
         for w in self.config.warnings:
             self.notify(w, severity="warning", timeout=8, markup=False)
+
+    def check_external_changes(self) -> bool:
+        """Pick up edits made by other processes (another TUI, the web app)
+        and refresh the visible screen."""
+        if not self.store.sync():
+            return False
+        scr = self.screen
+        refresh = getattr(scr, "on_external_change", None)
+        if refresh is not None:
+            refresh()
+        return True
 
     # ---- navigation ------------------------------------------------------------
 

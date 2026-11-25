@@ -71,6 +71,9 @@ class TypeTreeScreen(BaseScreen):
     def on_screen_resume(self) -> None:
         self.tree.rebuild()
 
+    def on_external_change(self) -> None:
+        self.tree.rebuild()
+
     def require_cursor(self) -> int:
         cid = self.tree.cursor_id
         if cid is None:

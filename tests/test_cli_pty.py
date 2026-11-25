@@ -111,20 +111,6 @@ def test_cli_vim_keys_in_real_terminal(tmp_path):
     assert c.execute("SELECT tag, source FROM node_tag").fetchall() == [("tag", "manual")]
 
 
-def test_cli_second_instance_fails_fast(tmp_path):
-    from treenode.core.store import Store
-    db = tmp_path / "lock.db"
-    s = Store.open(db)
-    try:
-        r = subprocess.run([sys.executable, "-m", "treenode.cli", str(db)], capture_output=True,
-                           text=True, timeout=30, env=os.environ | {"XDG_CONFIG_HOME": str(tmp_path)})
-    finally:
-        s.close()
-    assert r.returncode == 1
-    assert "open in another treenode" in r.stderr
-    assert not list(tmp_path.glob("lock.db.bak-*"))
-
-
 def test_cli_backup_on_start(tmp_path):
     db = tmp_path / "b.db"
     env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
