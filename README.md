@@ -71,6 +71,9 @@ snippet (login via `basic_auth`, `/admin` not published, prefix stripped with
 
 ```
 sudo deploy/install.sh        # uv sync, unit, login user, Caddy route, reload
+./web_start.sh                # start / stop the service (uses sudo systemctl)
+./web_stop.sh
+./web_service.sh restart      # also: status (lists what is served), logs
 treenode-ctl add ~/notes/main.db main
 # → https://nucbox3.local:9443/treenode_web/main/   (…/treenode_web/ lists all)
 ```
