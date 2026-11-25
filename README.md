@@ -72,6 +72,10 @@ snippet (login via `basic_auth`, `/admin` not published, prefix stripped with
 
 ```
 sudo deploy/install.sh        # uv sync, unit, login user, Caddy route, reload
+# Data lives in /encrypted/web_apps_data/treenode_tui/ (e.g. my_lists.db), which
+# the gmktec_green_backup daily app-data archive covers automatically (ZFS
+# snapshot, so live SQLite + WAL are captured consistently). Move a database
+# there with:  ./rename_db.py old.db /encrypted/web_apps_data/treenode_tui/new.db
 ./web_start.sh                # start / stop the service (uses sudo systemctl)
 ./web_stop.sh
 ./web_service.sh restart      # also: status (lists what is served), logs

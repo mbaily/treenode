@@ -107,3 +107,33 @@ def test_new_name_without_extension_keeps_the_old_one(tmp_path):
     (tmp_path / "other.sqlite").unlink()
     r = run(tmp_path / "noext", "named.db")                 # fixing a file that lost its extension
     assert r.returncode == 0 and (tmp_path / "named.db").exists()
+
+
+def test_move_to_another_filesystem(tmp_path, monkeypatch):
+    """Simulate a cross-device move (EXDEV) by making the device ids differ."""
+    import importlib.util, os as _os
+    spec = importlib.util.spec_from_file_location("rename_db", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    (tmp_path / "src").mkdir()
+    old = tmp_path / "a.db"
+    crashed_copy(tmp_path / "src", old)
+    dest = tmp_path / "other_fs"
+    dest.mkdir()
+    real_stat = _os.stat
+
+    class FakeStat:
+        def __init__(self, st, dev):
+            self._st, self.st_dev = st, dev
+
+        def __getattr__(self, k):
+            return getattr(self._st, k)
+
+    def fake_stat(p, *a, **k):
+        st = real_stat(p, *a, **k)
+        return FakeStat(st, 999) if str(p).startswith(str(dest)) else st
+    monkeypatch.setattr(mod.os, "stat", fake_stat)
+    assert mod.main([str(old), str(dest / "b.db"), "--no-checkpoint"]) == 0
+    assert not any(Path(f"{old}{s}").exists() for s in ("", "-wal", "-shm"))
+    assert sorted(p.name for p in dest.iterdir()) == ["b.db", "b.db-shm", "b.db-wal"]
+    assert names_in(dest / "b.db") == ["only in the wal"]

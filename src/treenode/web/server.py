@@ -13,6 +13,7 @@ page URL is relative to <base href="{prefix}/{name}/">.
 
 import json
 import re
+import time
 import secrets
 import sqlite3
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ class MountEntry:
     store: Store | None = None
     app: Any = None
     error: str | None = None
+    last_try: float = 0.0
 
     def describe(self, prefix: str) -> dict[str, Any]:
         d: dict[str, Any] = {"name": self.name, "path": str(self.path), "readonly": self.readonly,
@@ -124,6 +126,24 @@ class Registry:
             entry.store.close()
         self.save()
         return entry
+
+    RETRY_SECONDS = 5.0
+
+    def retry(self, entry: MountEntry) -> bool:
+        """Reopen a mount that failed (e.g. its encrypted filesystem was not
+        unlocked yet at boot). Rate-limited; never creates files."""
+        if entry.store is not None:
+            return True
+        now = time.monotonic()
+        if now - entry.last_try < self.RETRY_SECONDS:
+            return False
+        entry.last_try = now
+        try:
+            self._open(entry)
+        except TreenodeError as e:
+            entry.error = str(e)
+            return False
+        return True
 
     def close_all(self) -> None:
         for e in self.mounts.values():
@@ -210,6 +230,8 @@ class Server:
             await self.top(dict(base, path=path, raw_path=path.encode()), receive, send)
             return
         entry = self.registry.mounts.get(seg)
+        if entry is not None and entry.app is None:
+            self.registry.retry(entry)  # may have become available since
         if entry is None or entry.app is None:
             await self.missing(scope, entry, prefix)(base, receive, send)
             return
@@ -232,6 +254,9 @@ class Server:
         return HTMLResponse(html, status_code=404 if entry is None else 503)
 
     def listing(self, prefix: str) -> list[dict[str, Any]]:
+        for e in self.registry.mounts.values():
+            if e.store is None:
+                self.registry.retry(e)
         return [e.describe(prefix) for e in self.registry.mounts.values()]
 
     async def index(self, request: Request) -> Response:

@@ -364,3 +364,22 @@ def test_browser_behind_caddy(behind_caddy):
         assert errors == []
         assert [u for u in failed if "/treenode_web/work/" not in u] == []
         browser.close()
+
+
+def test_unavailable_mount_recovers_when_file_appears(tmp_path, monkeypatch):
+    """E.g. the encrypted filesystem is unlocked only after the service started."""
+    a = make_db(tmp_path / "a.db", "alpha")
+    s1 = create_server(token=TOKEN, mounts_file=tmp_path / "m.json")
+    s1.registry.add(a, "a")
+    s1.registry.close_all()
+    hidden = tmp_path / "hidden.db"
+    a.rename(hidden)                                   # "locked"
+    s2 = create_server(token=TOKEN, mounts_file=tmp_path / "m.json")
+    s2.registry.restore()
+    monkeypatch.setattr(s2.registry, "RETRY_SECONDS", 0.0)
+    c = TestClient(s2)
+    assert c.get("/a/").status_code == 503
+    hidden.rename(a)                                   # "unlocked"
+    assert c.get("/a/").status_code == 200 and "alpha" in c.get("/a/tree").text
+    assert "error" not in c.get("/admin/mounts", headers=auth()).json()["mounts"][0]
+    s2.registry.close_all()

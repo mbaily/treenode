@@ -18,6 +18,7 @@ Uses only the Python standard library.
 import argparse
 import json
 import os
+import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -62,6 +63,33 @@ def checkpoint(db: Path) -> None:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
     finally:
         conn.close()
+
+
+def move_across(pairs: list[tuple[Path, Path]]) -> None:
+    """Move to another filesystem: copy every file (to a temporary name, synced
+    to disk), then put them all in place, and only then remove the originals.
+    An interruption leaves the originals untouched."""
+    tmps = []
+    try:
+        for src, dst in pairs:
+            tmp = dst.with_name(f".{dst.name}.moving")
+            shutil.copy2(src, tmp)
+            with open(tmp, "rb") as f:
+                os.fsync(f.fileno())
+            tmps.append((tmp, dst))
+        for tmp, dst in tmps:
+            tmp.rename(dst)
+        dirfd = os.open(pairs[0][1].parent, os.O_RDONLY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    except BaseException:
+        for tmp, dst in tmps:
+            tmp.unlink(missing_ok=True)
+        raise
+    for src, _ in pairs:
+        src.unlink()
 
 
 def web_mounts(db: Path) -> list[str]:
@@ -114,12 +142,14 @@ def main(argv: list[str] | None = None) -> int:
         except sqlite3.DatabaseError as e:
             sys.exit(f"rename_db: {old}: {e}")
 
-    moved = []
-    for src, dst in zip(family(old), family(new)):
-        if src.exists():
-            src.rename(dst)          # same folder/filesystem: atomic per file
-            moved.append(dst.name)
-    print(f"renamed {old.name} -> {new.name} in {new.parent}  ({', '.join(moved)})")
+    pairs = [(s, d) for s, d in zip(family(old), family(new)) if s.exists()]
+    if all(os.stat(s).st_dev == os.stat(new.parent).st_dev for s, _ in pairs):
+        for src, dst in pairs:
+            src.rename(dst)          # same filesystem: atomic per file
+    else:
+        move_across(pairs)
+    moved = [d.name for _, d in pairs]
+    print(f"moved {old} -> {new}  ({', '.join(moved)})")
 
     names = web_mounts(old)
     if names:
