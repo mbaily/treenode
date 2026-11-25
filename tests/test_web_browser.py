@@ -284,3 +284,22 @@ def test_add_child_under_one_selected(page):
     pg.click(f"#row-{nid(store, 'Projects')} input[aria-label=select]")
     pg.wait_for_selector("#tree:has-text('Select just one node')")
     assert pg.query_selector("input[aria-label='add child under selected']") is None
+
+
+def test_tree_text_alignment_with_checkboxes(page):
+    pg, store, tui, base = page
+    from test_child_type import _setup_mixed
+    with store.action("setup"):
+        _setup_mixed(store)
+    pg.reload()
+    pg.wait_for_selector("#tree a:has-text('Parent')")
+    pg.click(f"#row-{nid(store, 'Parent')} button[aria-label=toggle]")
+    wait_tree(pg, "two")
+    x = {n: pg.eval_on_selector(f"#row-{nid(store, n)} a", "e => e.getBoundingClientRect().left")
+         for n in ("Parent", "none", "one", "two", "Inbox")}
+    assert abs(x["none"] - x["one"]) < 1 and abs(x["one"] - x["two"]) < 1
+    assert abs(x["Parent"] - x["Inbox"]) < 1                     # top-level siblings too
+    assert x["none"] - x["Parent"] > 15                          # clearly indented under it
+    sel = {n: pg.eval_on_selector(f"#row-{nid(store, n)} input[aria-label=select]",
+                                  "e => e.getBoundingClientRect().left") for n in ("Parent", "two")}
+    assert abs(sel["Parent"] - sel["two"]) < 1                   # selection column fixed

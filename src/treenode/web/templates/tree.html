@@ -38,10 +38,14 @@
     {% if r.has_kids %}
       <button class="w-4 shrink-0 opacity-70" hx-post="toggle/{{ r.id }}" hx-target="#toast" aria-label="toggle">{{ '▾' if r.open else '▸' }}</button>
     {% else %}<span class="w-4 shrink-0"></span>{% endif %}
-    {% for did, fname, on in r.checks %}
-      <input type="checkbox" class="checkbox checkbox-sm checkbox-success shrink-0" {{ 'checked' if on }} title="{{ fname }}" aria-label="{{ fname }}"
-             hx-post="node/{{ r.id }}/field/{{ did }}/toggle" hx-target="#toast">
-    {% endfor %}
+    {% if r.slots %}
+    <span class="tn-checks shrink-0 flex justify-end gap-1" style="width: {{ r.slots * 1.5 }}rem">
+      {% for did, fname, on in r.checks %}
+        <input type="checkbox" class="checkbox checkbox-sm checkbox-success shrink-0" {{ 'checked' if on }} title="{{ fname }}" aria-label="{{ fname }}"
+               hx-post="node/{{ r.id }}/field/{{ did }}/toggle" hx-target="#toast">
+      {% endfor %}
+    </span>
+    {% endif %}
     <a class="cursor-pointer hover:underline truncate" hx-get="node/{{ r.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true"
        {% if r.color %}style="color: {{ r.color }}"{% endif %}>{% if r.icon %}{{ r.icon }} {% endif %}{{ r.name }}</a>
     {% for t in r.tags %}<span class="badge badge-ghost badge-xs shrink-0">#{{ t }}</span>{% endfor %}

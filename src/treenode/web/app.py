@@ -243,6 +243,11 @@ def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
                          "current": nid == ws.current})
         if open_:
             stack.extend((c, depth + 1) for c in reversed(idx.children(nid)))
+    # every row reserves room for the most checkboxes any row has, so text
+    # lines up between siblings and sits one indent step under its parent
+    slots = max((len(r["checks"]) for r in rows), default=0)
+    for r in rows:
+        r["slots"] = slots
     return rows, total
 
 

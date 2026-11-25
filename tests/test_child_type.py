@@ -100,3 +100,29 @@ def test_tui_add_child_and_type_editor(store, todo):
         await ui.press("enter")
         assert T.get_type(ui.store, todo["item"]).child_type_id == todo["item"]
     run_ui(store, s)
+
+
+def _setup_mixed(store):
+    """P (2 boxes) with children: none (0), one (1), two (2 boxes)."""
+    t1 = ops.create_type(store, "One")
+    ops.add_field_def(store, "type", t1, "done", "checkbox")
+    t2 = ops.create_type(store, "Two", t1)
+    ops.add_field_def(store, "type", t2, "urgent", "checkbox")
+    p = ops.create_node(store, "Parent", type_id=t2)
+    ops.create_node(store, "none", p, type_id=1)
+    ops.create_node(store, "one", p, type_id=t1)
+    ops.create_node(store, "two", p, type_id=t2)
+    ops.set_expanded(store, p, True)
+    return p
+
+
+def test_tui_names_align_with_mixed_checkboxes(store):
+    _setup_mixed(store)
+
+    async def s(ui):
+        tree = ui.app.tree_screen.tree
+        rows = [str(tree.get_row(i)) for i in range(4)]
+        col = {name: r.index(name) for r, name in zip(rows, ["Parent", "none", "one", "two"])}
+        assert col["none"] == col["one"] == col["two"]           # siblings line up
+        assert col["none"] == col["Parent"] + tree.indent        # one step under the parent
+    run_ui(store, s)

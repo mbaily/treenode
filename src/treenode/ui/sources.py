@@ -47,6 +47,7 @@ class NodeSource:
         self.config = config
         self.types = TypeStyles(store)
         self.checkbox_cache: dict = {}
+        self.check_slots = 0
         self._session: dict[int, bool] = {}   # fold state when read-only
 
     def children(self, item_id: int | None) -> list[int]:
@@ -69,6 +70,12 @@ class NodeSource:
             (ids.add if e else ids.discard)(i)
         return ids
 
+    def prepare(self, visible: list[int]) -> None:
+        """Before labels are drawn: room for the most checkboxes any visible
+        row has, so names line up between siblings."""
+        self.check_slots = max((len(ops.checkbox_states(self.store, i, self.checkbox_cache))
+                                for i in visible), default=0)
+
     def set_expanded(self, item_id: int, expanded: bool) -> None:
         if self.store.readonly:
             self._session[item_id] = expanded
@@ -80,7 +87,9 @@ class NodeSource:
         e = store.index.get(item_id)
         icon, style, type_tags = self.types.get(e.type_id)
         t = Text()
-        for _, on in ops.checkbox_states(store, item_id, self.checkbox_cache):
+        boxes = ops.checkbox_states(store, item_id, self.checkbox_cache)
+        t.append("  " * max(0, self.check_slots - len(boxes)))   # keep names aligned
+        for _, on in boxes:
             t.append("☑ " if on else "☐ ", style="bold green" if on else "")
         if icon:
             t.append(icon + " ", style=style)

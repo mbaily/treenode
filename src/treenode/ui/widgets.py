@@ -179,6 +179,9 @@ class TreeView(RowList):
                 stack.extend((c, d + 1) for c in reversed(self.source.children(nid)))
         self.items = items
         self._pos = {nid: i for i, (nid, _) in enumerate(items)}
+        prepare = getattr(self.source, "prepare", None)
+        if prepare is not None:
+            prepare([nid for nid, _ in items])
         cursor = self._pos.get(keep) if keep is not None else None
         self._after_change(cursor if cursor is not None else min(old_cursor, max(0, len(items) - 1)))
 
