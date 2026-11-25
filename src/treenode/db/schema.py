@@ -1,0 +1,199 @@
+"""SQLite schema, initialisation and migrations."""
+
+import sqlite3
+import uuid
+from datetime import UTC, datetime
+
+from treenode.errors import SchemaError
+
+SCHEMA_VERSION = 1
+ROOT_TYPE_ID = 1
+ROOT_TYPE_NAME = "Node"
+
+# Primary key columns for every table whose rows go through the undo log.
+TABLE_KEYS: dict[str, tuple[str, ...]] = {
+    "type": ("id",),
+    "type_default_tag": ("type_id", "tag"),
+    "node": ("id",),
+    "node_tag": ("node_id", "tag", "source"),
+    "field_def": ("id",),
+    "field_value": ("node_id", "field_def_id"),
+    "bookmark": ("id",),
+    "saved_search": ("id",),
+}
+
+# NOTE: no ON DELETE CASCADE on data tables. Every dependent row must be
+# deleted explicitly through a Tx so that the deletion is recorded for undo.
+DDL = """
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE type (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id INTEGER NULL REFERENCES type(id),
+    position  INTEGER NOT NULL,
+    name      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    icon      TEXT NULL,
+    color     TEXT NULL,
+    builtin   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE type_default_tag (
+    type_id INTEGER NOT NULL REFERENCES type(id),
+    tag     TEXT NOT NULL,
+    PRIMARY KEY (type_id, tag)
+);
+
+CREATE TABLE node (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id      INTEGER NULL REFERENCES node(id),
+    position       INTEGER NOT NULL,
+    type_id        INTEGER NOT NULL REFERENCES type(id),
+    name           TEXT NOT NULL,
+    notes          TEXT NOT NULL DEFAULT '',
+    expanded       INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL,
+    modified_at    TEXT NOT NULL,
+    deleted_at     TEXT NULL,
+    deleted_batch  INTEGER NULL,
+    orig_parent_id INTEGER NULL,
+    orig_position  INTEGER NULL
+);
+CREATE INDEX node_parent_pos ON node(parent_id, position);
+CREATE INDEX node_name ON node(name);
+CREATE INDEX node_type ON node(type_id);
+CREATE INDEX node_deleted ON node(deleted_batch) WHERE deleted_at IS NOT NULL;
+
+CREATE TABLE node_tag (
+    node_id INTEGER NOT NULL REFERENCES node(id),
+    tag     TEXT NOT NULL,
+    source  TEXT NOT NULL CHECK (source IN ('parsed', 'manual')),
+    PRIMARY KEY (node_id, tag, source)
+);
+CREATE INDEX node_tag_tag ON node_tag(tag);
+
+CREATE TABLE field_def (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_kind       TEXT NOT NULL CHECK (owner_kind IN ('type', 'node')),
+    owner_id         INTEGER NOT NULL,
+    name             TEXT NOT NULL,
+    kind             TEXT NOT NULL,
+    position         INTEGER NOT NULL,
+    required         INTEGER NOT NULL DEFAULT 0,
+    default_value    TEXT NULL,
+    min_value        TEXT NULL,
+    max_value        TEXT NULL,
+    regex            TEXT NULL,
+    enum_values      TEXT NULL,
+    rollup           TEXT NULL,
+    overrides_def_id INTEGER NULL REFERENCES field_def(id)
+);
+CREATE INDEX field_def_owner ON field_def(owner_kind, owner_id);
+
+CREATE TABLE field_value (
+    node_id       INTEGER NOT NULL REFERENCES node(id),
+    field_def_id  INTEGER NOT NULL REFERENCES field_def(id),
+    value_text    TEXT NOT NULL,
+    value_num     REAL NULL,
+    currency_code TEXT NULL,
+    PRIMARY KEY (node_id, field_def_id)
+);
+CREATE INDEX field_value_def ON field_value(field_def_id, value_num);
+
+CREATE TABLE bookmark (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    letter   TEXT NULL UNIQUE,
+    name     TEXT NOT NULL,
+    node_id  INTEGER NOT NULL REFERENCES node(id),
+    position INTEGER NOT NULL
+);
+
+CREATE TABLE saved_search (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    name     TEXT NOT NULL UNIQUE,
+    query    TEXT NOT NULL,
+    position INTEGER NOT NULL
+);
+
+CREATE TABLE undo_group (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    label      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    undone     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE undo_op (
+    group_id INTEGER NOT NULL REFERENCES undo_group(id) ON DELETE CASCADE,
+    seq      INTEGER NOT NULL,
+    op       TEXT NOT NULL,
+    PRIMARY KEY (group_id, seq)
+);
+"""
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def get_version(conn: sqlite3.Connection) -> int | None:
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='meta'"
+    ).fetchone()
+    if row is None:
+        return None
+    row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    return int(row[0]) if row else None
+
+
+def initialize(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        for stmt in _split(DDL):
+            conn.execute(stmt)
+        conn.executemany(
+            "INSERT INTO meta(key, value) VALUES (?, ?)",
+            [
+                ("schema_version", str(SCHEMA_VERSION)),
+                ("file_uuid", str(uuid.uuid4())),
+                ("created_at", utc_now()),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO type(id, parent_id, position, name, builtin) VALUES (?, NULL, 0, ?, 1)",
+            (ROOT_TYPE_ID, ROOT_TYPE_NAME),
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _split(script: str) -> list[str]:
+    return [s.strip() for s in script.split(";") if s.strip()]
+
+
+# version -> function migrating from (version) to (version + 1)
+MIGRATIONS: dict[int, object] = {}
+
+
+def ensure_schema(conn: sqlite3.Connection, readonly: bool) -> None:
+    version = get_version(conn)
+    if version is None:
+        if readonly:
+            raise SchemaError("file is not a treenode database (cannot initialise read-only)")
+        initialize(conn)
+        return
+    if version > SCHEMA_VERSION:
+        raise SchemaError(
+            f"file schema version {version} is newer than this program supports ({SCHEMA_VERSION})"
+        )
+    if version < SCHEMA_VERSION:
+        if readonly:
+            raise SchemaError(
+                f"file schema version {version} needs migrating; open without --readonly"
+            )
+        while version < SCHEMA_VERSION:
+            MIGRATIONS[version](conn)  # type: ignore[operator]
+            version += 1

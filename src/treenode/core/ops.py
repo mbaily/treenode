@@ -1,0 +1,974 @@
+"""All mutating operations (SPEC §5, §6, §11).
+
+Public functions open a `store.action(...)` (one undo group). Private `_x`
+helpers take a `Tx` and compose freely. The UI must only mutate through here.
+"""
+
+from collections.abc import Iterable
+from typing import Any
+
+from treenode.core import fields as F
+from treenode.core import typesys as T
+from treenode.core.fields import FieldDef, Kind
+from treenode.core.store import Store, Tx
+from treenode.core.tags import normalize_tag, parse_tags
+from treenode.db.schema import ROOT_TYPE_ID
+from treenode.errors import (MoveError, NameConflictError, NotFoundError, TypeInUseError,
+                             ValidationError)
+
+DEFAULT_CURRENCY = "AUD"
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+# =============================================================================
+# Sibling ordering helpers (shared by node and type tables)
+# =============================================================================
+
+def _sibling_ids(tx: Tx, table: str, parent_id: int | None) -> list[int]:
+    extra = " AND deleted_at IS NULL" if table == "node" else ""
+    return [r["id"] for r in tx.read(
+        f"SELECT id FROM {table} WHERE parent_id IS ? AND position >= 0{extra} ORDER BY position",
+        (parent_id,))]
+
+
+def _detach(tx: Tx, table: str, row_id: int) -> tuple[int | None, int]:
+    """Take a row out of its sibling list (position -1) and close the gap."""
+    row = tx.get(table, row_id)
+    assert row is not None
+    parent, pos = row["parent_id"], row["position"]
+    tx.update(table, row_id, {"position": -1})
+    for i, sid in enumerate(_sibling_ids(tx, table, parent)):
+        tx.update(table, sid, {"position": i})
+    return parent, pos
+
+
+def _attach(tx: Tx, table: str, row_id: int, parent_id: int | None, index: int | None) -> int:
+    """Insert a detached row into parent's sibling list at index (None = end)."""
+    sibs = [s for s in _sibling_ids(tx, table, parent_id) if s != row_id]
+    if index is None or index > len(sibs):
+        index = len(sibs)
+    index = max(index, 0)
+    for i in range(len(sibs) - 1, index - 1, -1):
+        tx.update(table, sibs[i], {"position": i + 1})
+    changes: dict[str, Any] = {"parent_id": parent_id, "position": index}
+    tx.update(table, row_id, changes)
+    return index
+
+
+def _next_position(tx: Tx, table: str, parent_id: int | None) -> int:
+    return len(_sibling_ids(tx, table, parent_id))
+
+
+# =============================================================================
+# Nodes
+# =============================================================================
+
+def _node(tx: Tx, node_id: int) -> dict:
+    row = tx.get("node", node_id)
+    if row is None:
+        raise NotFoundError(f"node {node_id} not found")
+    return row
+
+
+def _require_live(tx: Tx, node_id: int) -> None:
+    if not tx.index.is_live(node_id):
+        raise NotFoundError(f"node {node_id} is not in the tree")
+
+
+def _check_name(name: str) -> str:
+    if not name.strip():
+        raise ValidationError("name cannot be empty")
+    if "\n" in name:
+        raise ValidationError("name must be a single line")
+    return name
+
+
+def _touch(tx: Tx, node_id: int) -> None:
+    tx.update("node", node_id, {"modified_at": tx.now})
+
+
+def create_node(store: Store, name: str, parent_id: int | None = None,
+                position: int | None = None, type_id: int = ROOT_TYPE_ID,
+                notes: str = "") -> int:
+    with store.action(f"Create {name!r}") as tx:
+        return _create_node(tx, name, parent_id, position, type_id, notes)
+
+
+def _create_node(tx: Tx, name: str, parent_id: int | None, position: int | None,
+                 type_id: int, notes: str = "") -> int:
+    _check_name(name)
+    if parent_id is not None:
+        _require_live(tx, parent_id)
+    T.get_type(tx, type_id)
+    nid = tx.insert("node", {
+        "parent_id": parent_id, "position": -1, "type_id": type_id, "name": name,
+        "notes": notes, "created_at": tx.now, "modified_at": tx.now,
+    })
+    _attach(tx, "node", nid, parent_id, position)
+    _reconcile_fields(tx, nid)
+    _recompute_parsed_tags(tx, nid)
+    return nid
+
+
+def rename_node(store: Store, node_id: int, name: str) -> None:
+    with store.action(f"Rename to {name!r}") as tx:
+        _check_name(name)
+        _node(tx, node_id)
+        if tx.update("node", node_id, {"name": name}):
+            _touch(tx, node_id)
+            _recompute_parsed_tags(tx, node_id)
+
+
+def set_notes(store: Store, node_id: int, notes: str) -> None:
+    with store.action("Edit notes") as tx:
+        _node(tx, node_id)
+        if tx.update("node", node_id, {"notes": notes}):
+            _touch(tx, node_id)
+            _recompute_parsed_tags(tx, node_id)
+
+
+def set_expanded(store: Store, node_id: int, expanded: bool) -> None:
+    """Fold state: persisted but deliberately not undoable."""
+    store.set_untracked("node", node_id, {"expanded": int(expanded)})
+
+
+def move_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
+               position: int | None = None) -> list[int]:
+    """Bulk move: topmost of `ids` (in tree order) become consecutive children
+    of parent_id starting at `position` (index among parent's current
+    children; None = end). Returns the moved ids."""
+    ids = list(ids)
+    with store.action(f"Move {_plural(len(ids), 'node')}") as tx:
+        for i in ids:
+            _require_live(tx, i)
+        roots = tx.index.topmost(ids)
+        if parent_id is not None:
+            _require_live(tx, parent_id)
+            blocked = {parent_id, *tx.index.ancestors(parent_id)}
+            if any(r in blocked for r in roots):
+                raise MoveError("cannot move a node into itself or its own descendant")
+        current = _sibling_ids(tx, "node", parent_id)
+        anchor = None
+        if position is not None:
+            anchor = next((s for s in current[position:] if s not in roots), None)
+        for r in roots:
+            _detach(tx, "node", r)
+        index = None
+        if anchor is not None:
+            index = tx.get("node", anchor)["position"]  # type: ignore[index]
+        for k, r in enumerate(roots):
+            at = _attach(tx, "node", r, parent_id, None if index is None else index + k)
+            if index is None:
+                index = at - k
+            _touch(tx, r)
+        return roots
+
+
+def shift_node(store: Store, node_id: int, delta: int) -> bool:
+    """Move a node up (delta<0) or down among its siblings. False if at edge."""
+    with store.action("Move up" if delta < 0 else "Move down") as tx:
+        _require_live(tx, node_id)
+        row = _node(tx, node_id)
+        sibs = _sibling_ids(tx, "node", row["parent_id"])
+        i = sibs.index(node_id)
+        j = max(0, min(len(sibs) - 1, i + delta))
+        if i == j:
+            return False
+        _detach(tx, "node", node_id)
+        _attach(tx, "node", node_id, row["parent_id"], j)
+        return True
+
+
+def indent_nodes(store: Store, ids: Iterable[int]) -> None:
+    """Each topmost node becomes the last child of its previous sibling."""
+    ids = list(ids)
+    with store.action(f"Indent {_plural(len(ids), 'node')}") as tx:
+        for r in tx.index.topmost(ids):
+            row = _node(tx, r)
+            sibs = _sibling_ids(tx, "node", row["parent_id"])
+            i = sibs.index(r)
+            if i == 0:
+                continue
+            new_parent = sibs[i - 1]
+            _detach(tx, "node", r)
+            _attach(tx, "node", r, new_parent, None)
+            tx.update("node", new_parent, {"expanded": 1})
+
+
+def outdent_nodes(store: Store, ids: Iterable[int]) -> None:
+    """Each topmost node becomes the sibling directly after its parent."""
+    ids = list(ids)
+    with store.action(f"Outdent {_plural(len(ids), 'node')}") as tx:
+        for r in reversed(tx.index.topmost(ids)):
+            row = _node(tx, r)
+            if row["parent_id"] is None:
+                continue
+            parent = _node(tx, row["parent_id"])
+            _detach(tx, "node", r)
+            _attach(tx, "node", r, parent["parent_id"], parent["position"] + 1)
+
+
+def sort_children(store: Store, parent_id: int | None, key: str = "name",
+                  descending: bool = False) -> None:
+    """Reorder parent's children by name|type|created|modified|<field name>."""
+    with store.action(f"Sort by {key}") as tx:
+        kids = _sibling_ids(tx, "node", parent_id)
+        rows = {k: _node(tx, k) for k in kids}
+
+        def sort_key(nid: int) -> tuple:
+            r = rows[nid]
+            match key:
+                case "name":
+                    return (0, r["name"].casefold())
+                case "type":
+                    return (0, T.get_type(tx, r["type_id"]).name.casefold(), r["name"].casefold())
+                case "created":
+                    return (0, r["created_at"])
+                case "modified":
+                    return (0, r["modified_at"])
+            v = tx.read_one(
+                "SELECT fv.value_num, fv.value_text FROM field_value fv "
+                "JOIN field_def fd ON fd.id = fv.field_def_id "
+                "WHERE fv.node_id = ? AND fd.name = ? COLLATE NOCASE", (nid, key))
+            if v is None:
+                return (1,)  # missing values last
+            if v["value_num"] is not None:
+                return (0, v["value_num"])
+            return (0, v["value_text"].casefold())
+
+        present = sorted((k for k in kids if sort_key(k)[0] == 0), key=sort_key,
+                         reverse=descending)
+        missing = [k for k in kids if sort_key(k)[0] == 1]
+        for i, k in enumerate(present + missing):
+            tx.update("node", k, {"position": i})
+
+
+# ---- trash ------------------------------------------------------------------
+
+def trash_nodes(store: Store, ids: Iterable[int]) -> int | None:
+    """Soft-delete. Returns the trash batch id (None if nothing to do)."""
+    ids = list(ids)
+    with store.action(f"Delete {_plural(len(ids), 'node')}") as tx:
+        for i in ids:
+            _require_live(tx, i)
+        roots = tx.index.topmost(ids)
+        if not roots:
+            return None
+        batch = (tx.scalar("SELECT MAX(deleted_batch) FROM node") or 0) + 1
+        for r in roots:
+            parent, pos = _detach(tx, "node", r)
+            tx.update("node", r, {
+                "deleted_at": tx.now, "deleted_batch": batch, "orig_parent_id": parent,
+                "orig_position": pos, "parent_id": None,
+            })
+        return batch
+
+
+def trash_items(store: Store) -> list[dict]:
+    """Trashed subtree roots, newest batch first."""
+    return store.read(
+        "SELECT * FROM node WHERE deleted_at IS NOT NULL "
+        "ORDER BY deleted_batch DESC, orig_position")
+
+
+def restore_nodes(store: Store, ids: Iterable[int]) -> list[int]:
+    """Restore trashed roots to their original place (or top level if the
+    original parent is gone/trashed). Returns ids restored to top level instead."""
+    ids = list(ids)
+    fallback = []
+    with store.action(f"Restore {_plural(len(ids), 'node')}") as tx:
+        rows = sorted((_node(tx, i) for i in ids), key=lambda r: r["orig_position"] or 0)
+        for r in rows:
+            if r["deleted_at"] is None:
+                continue
+            parent = r["orig_parent_id"]
+            if parent is not None and not tx.index.is_live(parent):
+                parent = None
+                fallback.append(r["id"])
+            tx.update("node", r["id"], {"deleted_at": None, "deleted_batch": None,
+                                        "orig_parent_id": None, "orig_position": None})
+            _attach(tx, "node", r["id"], parent, r["orig_position"] if parent == r["orig_parent_id"] else None)
+    return fallback
+
+
+def restore_batch(store: Store, batch: int) -> list[int]:
+    ids = [r["id"] for r in store.read("SELECT id FROM node WHERE deleted_batch = ?", (batch,))]
+    return restore_nodes(store, ids)
+
+
+def purge_nodes(store: Store, ids: Iterable[int]) -> None:
+    """Hard-delete trashed roots and their subtrees (undoable)."""
+    ids = list(ids)
+    with store.action(f"Purge {_plural(len(ids), 'node')}") as tx:
+        for r in ids:
+            row = _node(tx, r)
+            if row["deleted_at"] is None:
+                raise ValidationError("only trashed nodes can be purged")
+            for nid in reversed([r, *tx.index.descendants(r)]):
+                _hard_delete(tx, nid)
+
+
+def empty_trash(store: Store) -> int:
+    ids = [r["id"] for r in trash_items(store)]
+    if ids:
+        purge_nodes(store, ids)
+    return len(ids)
+
+
+def _hard_delete(tx: Tx, nid: int) -> None:
+    for t in tx.read("SELECT * FROM node_tag WHERE node_id = ?", (nid,)):
+        tx.delete("node_tag", t)
+    for v in tx.read("SELECT * FROM field_value WHERE node_id = ?", (nid,)):
+        tx.delete("field_value", v)
+    for d in tx.read("SELECT id FROM field_def WHERE owner_kind = 'node' AND owner_id = ?", (nid,)):
+        tx.delete("field_def", d["id"])
+    # links pointing at this node are cleared
+    for v in tx.read(
+            "SELECT fv.* FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
+            "WHERE fd.kind = 'node_link' AND fv.value_text = ?", (str(nid),)):
+        tx.delete("field_value", v)
+    for b in tx.read("SELECT id FROM bookmark WHERE node_id = ?", (nid,)):
+        tx.delete("bookmark", b["id"])
+    tx.delete("node", nid)
+
+
+# ---- clone ------------------------------------------------------------------
+
+def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
+                position: int | None = None, deep: bool = True) -> list[int]:
+    """Copy topmost nodes (and subtrees if deep) under parent_id. Returns new root ids."""
+    ids = list(ids)
+    with store.action(f"Clone {_plural(len(ids), 'node')}") as tx:
+        if parent_id is not None:
+            _require_live(tx, parent_id)
+        roots = tx.index.topmost(ids)
+        # Snapshot structure first: the target may lie inside a source subtree.
+        plans = [_clone_plan(tx, r, deep) for r in roots]
+        out = []
+        for k, plan in enumerate(plans):
+            pos = None if position is None else position + k
+            out.append(_clone(tx, plan, parent_id, pos))
+        return out
+
+
+def _clone_plan(tx: Tx, src_id: int, deep: bool) -> tuple[int, list]:
+    kids = tx.index.children(src_id) if deep else []
+    return (src_id, [_clone_plan(tx, k, True) for k in kids])
+
+
+def _clone(tx: Tx, plan: tuple[int, list], parent_id: int | None, position: int | None) -> int:
+    src_id, kids = plan
+    src = _node(tx, src_id)
+    nid = tx.insert("node", {
+        "parent_id": parent_id, "position": -1, "type_id": src["type_id"], "name": src["name"],
+        "notes": src["notes"], "expanded": src["expanded"],
+        "created_at": tx.now, "modified_at": tx.now,
+    })
+    _attach(tx, "node", nid, parent_id, position)
+    def_map: dict[int, int] = {}
+    for d in tx.read("SELECT * FROM field_def WHERE owner_kind = 'node' AND owner_id = ?", (src_id,)):
+        old = d.pop("id")
+        d["owner_id"] = nid
+        def_map[old] = tx.insert("field_def", d)
+    for v in tx.read("SELECT * FROM field_value WHERE node_id = ?", (src_id,)):
+        v["node_id"] = nid
+        v["field_def_id"] = def_map.get(v["field_def_id"], v["field_def_id"])
+        tx.insert("field_value", v)
+    for t in tx.read("SELECT * FROM node_tag WHERE node_id = ?", (src_id,)):
+        tx.insert("node_tag", t | {"node_id": nid})
+    for child in kids:
+        _clone(tx, child, nid, None)
+    return nid
+
+
+# =============================================================================
+# Tags
+# =============================================================================
+
+def _node_text_sources(tx: Tx, node_id: int) -> list[str]:
+    row = _node(tx, node_id)
+    texts = [row["name"], row["notes"]]
+    kinds = tuple(k.value for k in F.TAG_PARSED_KINDS)
+    texts += [r["value_text"] for r in tx.read(
+        "SELECT fv.value_text FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
+        f"WHERE fv.node_id = ? AND fd.kind IN ({','.join('?' * len(kinds))})",
+        (node_id, *kinds))]
+    return texts
+
+
+def _recompute_parsed_tags(tx: Tx, node_id: int) -> None:
+    want: set[str] = set()
+    for text in _node_text_sources(tx, node_id):
+        want.update(parse_tags(text))
+    have = {r["tag"] for r in tx.read(
+        "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'parsed'", (node_id,))}
+    for t in sorted(have - want):
+        tx.delete("node_tag", {"node_id": node_id, "tag": t, "source": "parsed"})
+    for t in sorted(want - have):
+        tx.insert("node_tag", {"node_id": node_id, "tag": t, "source": "parsed"})
+
+
+def add_manual_tags(store: Store, ids: Iterable[int], tags: Iterable[str]) -> None:
+    ids, norm = list(ids), [normalize_tag(t) for t in tags]
+    with store.action(f"Tag {' '.join('#' + t for t in norm)}") as tx:
+        for nid in ids:
+            _node(tx, nid)
+            for t in norm:
+                pk = {"node_id": nid, "tag": t, "source": "manual"}
+                if tx.get("node_tag", pk) is None:
+                    tx.insert("node_tag", pk)
+
+
+def remove_manual_tags(store: Store, ids: Iterable[int], tags: Iterable[str]) -> None:
+    ids, norm = list(ids), [normalize_tag(t) for t in tags]
+    with store.action(f"Untag {' '.join('#' + t for t in norm)}") as tx:
+        for nid in ids:
+            for t in norm:
+                pk = {"node_id": nid, "tag": t, "source": "manual"}
+                if tx.get("node_tag", pk) is not None:
+                    tx.delete("node_tag", pk)
+
+
+def effective_tags(store: Store | Tx, node_id: int) -> dict[str, set[str]]:
+    """tag -> set of sources ('parsed', 'manual', 'type')."""
+    out: dict[str, set[str]] = {}
+    for r in store.read("SELECT tag, source FROM node_tag WHERE node_id = ?", (node_id,)):
+        out.setdefault(r["tag"], set()).add(r["source"])
+    row = store.read_one("SELECT type_id FROM node WHERE id = ?", (node_id,))
+    if row is None:
+        raise NotFoundError(f"node {node_id} not found")
+    for t in T.default_tags(store, row["type_id"]):
+        out.setdefault(t, set()).add("type")
+    return out
+
+
+# =============================================================================
+# Fields
+# =============================================================================
+
+def node_fields(db: Store | Tx, node_id: int,
+                type_cache: dict[int, list[FieldDef]] | None = None) -> list[FieldDef]:
+    """Effective field defs of a node: type fields then ad-hoc fields.
+    Pass a dict as type_cache when calling for many nodes in a read-only pass."""
+    row = db.read_one("SELECT type_id FROM node WHERE id = ?", (node_id,))
+    if row is None:
+        raise NotFoundError(f"node {node_id} not found")
+    tid = row["type_id"]
+    if type_cache is None:
+        type_defs = T.effective_type_fields(db, tid)
+    else:
+        if tid not in type_cache:
+            type_cache[tid] = T.effective_type_fields(db, tid)
+        type_defs = type_cache[tid]
+    return type_defs + T.own_field_defs(db, "node", node_id)
+
+
+def node_values(db: Store | Tx, node_id: int) -> dict[int, Any]:
+    """field_def_id -> parsed value, for every stored value of the node."""
+    out = {}
+    for r in db.read(
+            "SELECT fv.*, fd.kind FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
+            "WHERE fv.node_id = ?", (node_id,)):
+        out[r["field_def_id"]] = F.from_storage(r["kind"], r["value_text"], r["currency_code"])
+    return out
+
+
+def missing_required(db: Store | Tx, node_id: int,
+                     type_cache: dict[int, list[FieldDef]] | None = None) -> list[FieldDef]:
+    have = {r["field_def_id"] for r in db.read(
+        "SELECT field_def_id FROM field_value WHERE node_id = ?", (node_id,))}
+    return [d for d in node_fields(db, node_id, type_cache) if d.required and d.id not in have]
+
+
+def _get_def(tx: Tx, def_id: int) -> FieldDef:
+    row = tx.get("field_def", def_id)
+    if row is None:
+        raise NotFoundError(f"field {def_id} not found")
+    return FieldDef.from_row(row)
+
+
+def _find_def(defs: list[FieldDef], def_id: int) -> FieldDef:
+    for d in defs:
+        if d.id == def_id:
+            return d
+    raise NotFoundError(f"field {def_id} is not a field of this node")
+
+
+def set_field_value(store: Store, node_id: int, def_id: int, value: Any,
+                    *, default_currency: str = DEFAULT_CURRENCY) -> None:
+    """Set a value; `value` may be user text (parsed) or an already-parsed value."""
+    with store.action("Set field") as tx:
+        _node(tx, node_id)
+        d = _find_def(node_fields(tx, node_id), def_id)
+        if isinstance(value, str):
+            value = F.parse(d.kind, value, default_currency=default_currency)
+        F.validate(d, value)
+        if d.kind is Kind.NODE_LINK and value not in tx.index:
+            raise ValidationError(f"no node #{value}")
+        _write_value(tx, node_id, d, value)
+        _touch(tx, node_id)
+        if d.kind in F.TAG_PARSED_KINDS:
+            _recompute_parsed_tags(tx, node_id)
+
+
+def clear_field_value(store: Store, node_id: int, def_id: int) -> None:
+    with store.action("Clear field") as tx:
+        d = _find_def(node_fields(tx, node_id), def_id)
+        if d.required:
+            raise ValidationError(f"{d.name} is required")
+        pk = {"node_id": node_id, "field_def_id": def_id}
+        if tx.get("field_value", pk) is not None:
+            tx.delete("field_value", pk)
+            _touch(tx, node_id)
+            if d.kind in F.TAG_PARSED_KINDS:
+                _recompute_parsed_tags(tx, node_id)
+
+
+def _write_value(tx: Tx, node_id: int, d: FieldDef, value: Any) -> None:
+    text, num, code = F.to_storage(d.kind, value)
+    pk = {"node_id": node_id, "field_def_id": d.id}
+    data = {"value_text": text, "value_num": num, "currency_code": code}
+    if tx.get("field_value", pk) is None:
+        tx.insert("field_value", pk | data)
+    else:
+        tx.update("field_value", pk, data)
+
+
+def _type_names_in_scope(tx: Tx, type_id: int) -> set[str]:
+    """Names that would collide with a new field on type_id: the type's chain
+    plus the own (non-override) defs of every descendant type."""
+    names = {d.name.casefold() for d in T.effective_type_fields(tx, type_id)}
+    for t in T.type_subtree(tx, type_id)[1:]:
+        names.update(d.name.casefold() for d in T.own_field_defs(tx, "type", t)
+                     if d.overrides_def_id is None)
+    return names
+
+
+def _prepare_def(kind: Kind | str, opts: dict, default_currency: str) -> tuple[Kind, dict]:
+    kind = Kind(kind)
+    F.check_options(kind, opts)
+    if opts.get("default_value") is not None:
+        probe = FieldDef(0, "", 0, "default", kind, 0, False, None,
+                         opts.get("min_value"), opts.get("max_value"), opts.get("regex"),
+                         opts.get("enum_values"), None, None)
+        val = F.parse(kind, opts["default_value"], default_currency=default_currency)
+        F.validate(probe, val)
+        opts = opts | {"default_value": F.canonical_text(kind, val)}
+    return kind, opts
+
+
+def add_field_def(store: Store, owner_kind: str, owner_id: int, name: str, kind: Kind | str,
+                  *, default_currency: str = DEFAULT_CURRENCY, **opts: Any) -> int:
+    """Add a type field (owner_kind='type') or ad-hoc field (owner_kind='node').
+    Options: required, default_value, min_value, max_value, regex, enum_values, rollup."""
+    with store.action(f"Add field {name!r}") as tx:
+        return _add_field_def(tx, owner_kind, owner_id, name, kind, default_currency, opts)
+
+
+def _add_field_def(tx: Tx, owner_kind: str, owner_id: int, name: str, kind: Kind | str,
+                   default_currency: str, opts: dict) -> int:
+    name = name.strip()
+    if not name:
+        raise ValidationError("field name cannot be empty")
+    kind, opts = _prepare_def(kind, opts, default_currency)
+    if owner_kind == "type":
+        T.get_type(tx, owner_id)
+        taken = _type_names_in_scope(tx, owner_id)
+    elif owner_kind == "node":
+        _node(tx, owner_id)
+        taken = {d.name.casefold() for d in node_fields(tx, owner_id)}
+    else:
+        raise ValueError(owner_kind)
+    if name.casefold() in taken:
+        raise NameConflictError(f"a field named {name!r} already exists here")
+    pos = len(T.own_field_defs(tx, owner_kind, owner_id))
+    did = tx.insert("field_def", {
+        "owner_kind": owner_kind, "owner_id": owner_id, "name": name, "kind": kind.value,
+        "position": pos, **T.def_options_row(opts),
+    })
+    if owner_kind == "type":
+        _reconcile_type_subtree(tx, owner_id, default_currency, defaults_for={did})
+    else:
+        _reconcile_fields(tx, owner_id, default_currency, defaults_for={did})
+    return did
+
+
+def update_field_def(store: Store, def_id: int, *, name: str | None = None,
+                     kind: Kind | str | None = None,
+                     default_currency: str = DEFAULT_CURRENCY, **opts: Any) -> None:
+    """Rename, change kind (all values converted or the whole edit fails), or
+    change options of a base def."""
+    with store.action("Edit field") as tx:
+        d = _get_def(tx, def_id)
+        if d.overrides_def_id is not None:
+            raise ValidationError("edit overrides with set_field_override")
+        new_kind = Kind(kind) if kind is not None else d.kind
+        merged = {k: getattr(d, k) for k in F.OPTION_KEYS} | opts
+        new_kind, merged = _prepare_def(new_kind, merged, default_currency)
+        changes: dict[str, Any] = T.def_options_row(merged) | {"kind": new_kind.value}
+        if name is not None and name.strip().casefold() != d.name.casefold():
+            name = name.strip()
+            if d.owner_kind == "type":
+                taken = _type_names_in_scope(tx, d.owner_id)
+            else:
+                taken = {x.name.casefold() for x in node_fields(tx, d.owner_id)}
+            if name.casefold() in taken:
+                raise NameConflictError(f"a field named {name!r} already exists here")
+        if name is not None:
+            changes["name"] = name.strip()
+        if new_kind is not d.kind:
+            for v in tx.read("SELECT * FROM field_value WHERE field_def_id = ?", (def_id,)):
+                old = F.from_storage(d.kind, v["value_text"], v["currency_code"])
+                new = F.convert(old, d.kind, new_kind, default_currency=default_currency)
+                text, num, code = F.to_storage(new_kind, new)
+                tx.update("field_value", v, {"value_text": text, "value_num": num,
+                                             "currency_code": code})
+        tx.update("field_def", def_id, changes)
+        if d.owner_kind == "type" and "name" in changes:
+            _reconcile_type_subtree(tx, d.owner_id, default_currency)
+        affected = {v["node_id"] for v in tx.read(
+            "SELECT node_id FROM field_value WHERE field_def_id = ?", (def_id,))}
+        for nid in affected:
+            _recompute_parsed_tags(tx, nid)
+
+
+def delete_field_def(store: Store, def_id: int) -> None:
+    with store.action("Delete field") as tx:
+        _delete_def(tx, def_id)
+
+
+def _delete_def(tx: Tx, def_id: int) -> None:
+    d = _get_def(tx, def_id)
+    for o in tx.read("SELECT id FROM field_def WHERE overrides_def_id = ?", (def_id,)):
+        tx.delete("field_def", o["id"])
+    affected = []
+    for v in tx.read("SELECT * FROM field_value WHERE field_def_id = ?", (def_id,)):
+        tx.delete("field_value", v)
+        affected.append(v["node_id"])
+    tx.delete("field_def", def_id)
+    if d.kind in F.TAG_PARSED_KINDS:
+        for nid in affected:
+            _recompute_parsed_tags(tx, nid)
+
+
+def set_field_override(store: Store, type_id: int, base_def_id: int,
+                       **opts: Any) -> None:
+    """Override options of an inherited field on a subtype. Pass no options to
+    remove the override."""
+    with store.action("Override field") as tx:
+        base = _get_def(tx, base_def_id)
+        chain_ids = [t.id for t in T.type_chain(tx, type_id)]
+        if base.owner_kind != "type" or base.owner_id not in chain_ids[:-1]:
+            raise ValidationError("can only override a field inherited from an ancestor type")
+        existing = tx.read_one(
+            "SELECT id FROM field_def WHERE owner_kind = 'type' AND owner_id = ? "
+            "AND overrides_def_id = ?", (type_id, base_def_id))
+        if existing is not None:
+            tx.delete("field_def", existing["id"])
+        if not opts:
+            return
+        merged = {k: getattr(base, k) for k in F.OPTION_KEYS} | opts
+        _, merged = _prepare_def(base.kind, merged, DEFAULT_CURRENCY)
+        tx.insert("field_def", {
+            "owner_kind": "type", "owner_id": type_id, "name": base.name,
+            "kind": base.kind.value, "position": -1, "overrides_def_id": base_def_id,
+            **T.def_options_row(merged),
+        })
+        _reconcile_type_subtree(tx, type_id, DEFAULT_CURRENCY)
+
+
+def promote_field(store: Store, adhoc_def_id: int, type_id: int | None = None) -> int:
+    """Turn an ad-hoc field into a type field on the node's type (or an
+    ancestor), absorbing same-named convertible ad-hoc fields on all nodes of
+    that type subtree. Returns the new def id."""
+    with store.action("Promote field") as tx:
+        a = _get_def(tx, adhoc_def_id)
+        if not a.is_adhoc:
+            raise ValidationError("field is not an ad-hoc field")
+        node_type = _node(tx, a.owner_id)["type_id"]
+        target = node_type if type_id is None else type_id
+        if target not in [t.id for t in T.type_chain(tx, node_type)]:
+            raise ValidationError("target type must be the node's type or an ancestor")
+        opts = {k: getattr(a, k) for k in F.OPTION_KEYS}
+        return _add_field_def(tx, "type", target, a.name, a.kind, DEFAULT_CURRENCY, opts)
+
+
+# ---- reconciliation ------------------------------------------------------------
+
+def _unique_adhoc_name(base: str, taken: set[str]) -> str:
+    cand = f"{base} (old)"
+    n = 2
+    while cand.casefold() in taken:
+        cand = f"{base} (old {n})"
+        n += 1
+    return cand
+
+
+def _try_convert(value: Any, src: Kind, dst: FieldDef, cur: str) -> Any | None:
+    try:
+        v = F.convert(value, src, dst.kind, default_currency=cur)
+        F.validate(dst, v)
+        return v
+    except ValidationError:
+        return None
+
+
+def _reconcile_fields(tx: Tx, node_id: int, cur: str = DEFAULT_CURRENCY,
+                      defaults_for: set[int] | None = None) -> None:
+    """Make a node's stored fields consistent with its current type:
+    1. values of type fields no longer in its chain move to a same-named type
+       field if convertible, else become ad-hoc fields;
+    2. ad-hoc fields colliding with a type field are absorbed if convertible,
+       else renamed 'name (old)';
+    3. type fields with defaults but no value get the default (only defs in
+       `defaults_for`; None = all)."""
+    node = _node(tx, node_id)
+    type_defs = T.effective_type_fields(tx, node["type_id"])
+    by_name = {d.name.casefold(): d for d in type_defs}
+    eff_ids = {d.id for d in type_defs}
+    values = {r["field_def_id"]: r for r in tx.read(
+        "SELECT * FROM field_value WHERE node_id = ?", (node_id,))}
+
+    def taken() -> set[str]:
+        return set(by_name) | {d.name.casefold() for d in T.own_field_defs(tx, "node", node_id)}
+
+    def move_value(row: dict, src: FieldDef, dst: FieldDef, value: Any) -> None:
+        tx.delete("field_value", row)
+        text, num, code = F.to_storage(dst.kind, value)
+        tx.insert("field_value", {"node_id": node_id, "field_def_id": dst.id, "value_text": text,
+                                  "value_num": num, "currency_code": code})
+        values.pop(src.id, None)
+        values[dst.id] = {"field_def_id": dst.id}
+
+    def new_adhoc(src: FieldDef, name: str) -> FieldDef:
+        pos = len(T.own_field_defs(tx, "node", node_id))
+        did = tx.insert("field_def", {
+            "owner_kind": "node", "owner_id": node_id, "name": name, "kind": src.kind.value,
+            "position": pos, **T.def_options_row({k: getattr(src, k) for k in F.OPTION_KEYS}),
+        })
+        return _get_def(tx, did)
+
+    # 1. orphaned type-field values
+    for def_id, row in list(values.items()):
+        src = _get_def(tx, def_id)
+        if src.owner_kind != "type" or def_id in eff_ids:
+            continue
+        value = F.from_storage(src.kind, row["value_text"], row["currency_code"])
+        dst = by_name.get(src.name.casefold())
+        if dst is not None and dst.id not in values:
+            conv = _try_convert(value, src.kind, dst, cur)
+            if conv is not None:
+                move_value(row, src, dst, conv)
+                continue
+        name = src.name if src.name.casefold() not in taken() else _unique_adhoc_name(src.name, taken())
+        move_value(row, src, new_adhoc(src, name), value)
+
+    # 2. ad-hoc fields colliding with type fields
+    for a in T.own_field_defs(tx, "node", node_id):
+        dst = by_name.get(a.name.casefold())
+        if dst is None:
+            continue
+        row = values.get(a.id)
+        if row is None:
+            tx.delete("field_def", a.id)
+            continue
+        value = F.from_storage(a.kind, row["value_text"], row["currency_code"])
+        if dst.id not in values:
+            conv = _try_convert(value, a.kind, dst, cur)
+            if conv is not None:
+                move_value(row, a, dst, conv)
+                tx.delete("field_def", a.id)
+                continue
+        tx.update("field_def", a.id, {"name": _unique_adhoc_name(a.name, taken())})
+
+    # 3. defaults
+    for d in type_defs:
+        if d.id not in values and d.default_value is not None and (
+                defaults_for is None or d.id in defaults_for):
+            _write_value(tx, node_id, d, F.parse(d.kind, d.default_value, default_currency=cur))
+            values[d.id] = {"field_def_id": d.id}
+
+
+def _reconcile_type_subtree(tx: Tx, type_id: int, cur: str,
+                            defaults_for: set[int] | None = frozenset()) -> None:
+    subtree = T.type_subtree(tx, type_id)
+    for r in tx.read(
+            f"SELECT id FROM node WHERE type_id IN ({','.join('?' * len(subtree))})", subtree):
+        _reconcile_fields(tx, r["id"], cur, defaults_for)
+        _recompute_parsed_tags(tx, r["id"])
+
+
+# =============================================================================
+# Types
+# =============================================================================
+
+def _check_type_name(tx: Tx, name: str, exclude: int | None = None) -> str:
+    name = name.strip()
+    if not name:
+        raise ValidationError("type name cannot be empty")
+    r = tx.read_one("SELECT id FROM type WHERE name = ? COLLATE NOCASE", (name,))
+    if r is not None and r["id"] != exclude:
+        raise NameConflictError(f"a type named {name!r} already exists")
+    return name
+
+
+def create_type(store: Store, name: str, parent_id: int = ROOT_TYPE_ID,
+                position: int | None = None, icon: str | None = None,
+                color: str | None = None) -> int:
+    with store.action(f"Create type {name!r}") as tx:
+        name = _check_type_name(tx, name)
+        T.get_type(tx, parent_id)
+        tid = tx.insert("type", {"parent_id": parent_id, "position": -1, "name": name,
+                                 "icon": icon, "color": color})
+        _attach(tx, "type", tid, parent_id, position)
+        return tid
+
+
+def rename_type(store: Store, type_id: int, name: str) -> None:
+    with store.action(f"Rename type to {name!r}") as tx:
+        if T.get_type(tx, type_id).builtin:
+            raise ValidationError("the built-in type cannot be renamed")
+        tx.update("type", type_id, {"name": _check_type_name(tx, name, exclude=type_id)})
+
+
+def set_type_style(store: Store, type_id: int, *, icon: str | None = None,
+                   color: str | None = None) -> None:
+    with store.action("Edit type style") as tx:
+        T.get_type(tx, type_id)
+        tx.update("type", type_id, {"icon": icon or None, "color": color or None})
+
+
+def set_type_default_tags(store: Store, type_id: int, tags: Iterable[str]) -> None:
+    norm = {normalize_tag(t) for t in tags}
+    with store.action("Edit type default tags") as tx:
+        T.get_type(tx, type_id)
+        have = set(T.own_default_tags(tx, type_id))
+        for t in sorted(have - norm):
+            tx.delete("type_default_tag", {"type_id": type_id, "tag": t})
+        for t in sorted(norm - have):
+            tx.insert("type_default_tag", {"type_id": type_id, "tag": t})
+
+
+def move_type(store: Store, type_id: int, parent_id: int, position: int | None = None) -> None:
+    with store.action("Move type") as tx:
+        t = T.get_type(tx, type_id)
+        if t.builtin:
+            raise MoveError("the built-in type cannot be moved")
+        subtree = T.type_subtree(tx, type_id)
+        if parent_id in subtree:
+            raise MoveError("cannot move a type under itself")
+        T.get_type(tx, parent_id)
+        if parent_id != t.parent_id:
+            chain_names = {d.name.casefold() for d in T.effective_type_fields(tx, parent_id)}
+            own = {d.name.casefold() for s in subtree for d in T.own_field_defs(tx, "type", s)
+                   if d.overrides_def_id is None}
+            clash = chain_names & own
+            if clash:
+                raise NameConflictError(f"field name conflict: {', '.join(sorted(clash))}")
+        _detach(tx, "type", type_id)
+        _attach(tx, "type", type_id, parent_id, position)
+        if parent_id != t.parent_id:
+            # overrides of fields no longer inherited are dropped
+            for s in subtree:
+                inherited = {d.id for d in T.effective_type_fields(tx, s)}
+                for o in T.own_field_defs(tx, "type", s):
+                    if o.overrides_def_id is not None and o.overrides_def_id not in inherited:
+                        tx.delete("field_def", o.id)
+            _reconcile_type_subtree(tx, type_id, DEFAULT_CURRENCY, defaults_for=None)
+
+
+def change_node_type(store: Store, ids: Iterable[int], type_id: int) -> None:
+    ids = list(ids)
+    with store.action(f"Change type of {_plural(len(ids), 'node')}") as tx:
+        T.get_type(tx, type_id)
+        for nid in ids:
+            _node(tx, nid)
+            if tx.update("node", nid, {"type_id": type_id}):
+                _touch(tx, nid)
+                _reconcile_fields(tx, nid)
+                _recompute_parsed_tags(tx, nid)
+
+
+def delete_type(store: Store, type_id: int, reassign: bool = False) -> None:
+    """Delete a type. Child types move to its parent. If nodes use it, raise
+    TypeInUseError unless reassign=True (nodes then get the parent type)."""
+    with store.action("Delete type") as tx:
+        t = T.get_type(tx, type_id)
+        if t.builtin:
+            raise ValidationError("the built-in type cannot be deleted")
+        users = [r["id"] for r in tx.read("SELECT id FROM node WHERE type_id = ?", (type_id,))]
+        if users and not reassign:
+            raise TypeInUseError(t.name, len(users))
+        parent = t.parent_id
+        assert parent is not None
+        affected_types = T.type_subtree(tx, type_id)[1:]
+        for child in T.child_types(tx, type_id):
+            _detach(tx, "type", child.id)
+            _attach(tx, "type", child.id, parent, None)
+        for nid in users:
+            tx.update("node", nid, {"type_id": parent})
+            _touch(tx, nid)
+        nodes = set(users)
+        if affected_types:
+            nodes.update(r["id"] for r in tx.read(
+                f"SELECT id FROM node WHERE type_id IN ({','.join('?' * len(affected_types))})",
+                affected_types))
+        for nid in sorted(nodes):
+            _reconcile_fields(tx, nid, defaults_for=set())
+        for d in T.own_field_defs(tx, "type", type_id):
+            if tx.get("field_def", d.id) is not None:
+                _delete_def(tx, d.id)
+        for tag in T.own_default_tags(tx, type_id):
+            tx.delete("type_default_tag", {"type_id": type_id, "tag": tag})
+        _detach(tx, "type", type_id)
+        tx.delete("type", type_id)
+        for nid in sorted(nodes):
+            _recompute_parsed_tags(tx, nid)
+
+
+# =============================================================================
+# Bookmarks & saved searches
+# =============================================================================
+
+def set_bookmark(store: Store, node_id: int, *, letter: str | None = None,
+                 name: str | None = None) -> int:
+    with store.action("Set bookmark") as tx:
+        _node(tx, node_id)
+        if letter is not None:
+            if len(letter) != 1 or not letter.isalpha():
+                raise ValidationError("bookmark letter must be a single letter")
+            old = tx.read_one("SELECT id FROM bookmark WHERE letter = ?", (letter,))
+            if old is not None:
+                tx.delete("bookmark", old["id"])
+        label = name or tx.index.get(node_id).name
+        return tx.insert("bookmark", {"letter": letter, "name": label, "node_id": node_id,
+                                      "position": _count(tx, "bookmark")})
+
+
+def delete_bookmark(store: Store, bookmark_id: int) -> None:
+    with store.action("Delete bookmark") as tx:
+        tx.delete("bookmark", bookmark_id)
+
+
+def save_search(store: Store, name: str, query: str) -> int:
+    with store.action(f"Save search {name!r}") as tx:
+        if not name.strip():
+            raise ValidationError("search name cannot be empty")
+        old = tx.read_one("SELECT id FROM saved_search WHERE name = ?", (name,))
+        if old is not None:
+            tx.update("saved_search", old["id"], {"query": query})
+            return old["id"]
+        return tx.insert("saved_search", {"name": name, "query": query,
+                                          "position": _count(tx, "saved_search")})
+
+
+def delete_search(store: Store, search_id: int) -> None:
+    with store.action("Delete saved search") as tx:
+        tx.delete("saved_search", search_id)
+
+
+def _count(tx: Tx, table: str) -> int:
+    return tx.scalar(f"SELECT COUNT(*) FROM {table}") or 0

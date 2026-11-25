@@ -280,8 +280,10 @@ Space-separated terms, all ANDed. `-` prefix negates a term. Values with spaces 
 | `field=value`, `!=`, `<`, `<=`, `>`, `>=` | typed compare (numbers, dates, currency amount) |
 | `field~text` | field contains text |
 | `is:trashed` | only in Trash screen queries |
+| bare word | name contains word (case-insensitive) |
 
 `OR` / grouping are out of scope for v1. `/` is unaffected (names only).
+For currency fields, `amount>50` compares amounts in any currency; `"amount>50 AUD"` only matches AUD values.
 
 ---
 
@@ -400,7 +402,7 @@ Every action has a stable id; `keybindings` maps action id → list of keys, ove
 
 - Lists all effective tags with node counts, nested tags shown hierarchically.
 - Incremental filter; `Enter` → search results for that tag.
-- **Rename** `r`: rewrites the tag everywhere — manual tags, type default tags, and occurrences in source text (name, notes, string/text/url fields; case-insensitive whole-tag match). If the new name already exists, it's a **merge**. One undo group.
+- **Rename** `r`: rewrites the tag everywhere — manual tags, type default tags, and occurrences in source text (name, notes, string/text/url fields; case-insensitive whole-tag match). If the new name already exists, it's a **merge**. Nested tags follow (`#work/x` → `#job/x`). One undo group.
 
 ---
 
@@ -413,7 +415,7 @@ Commands `:import FMT PATH` (into cursor node as children, or top level if `--to
 | `json` | ✓ | ✓ | Full: nodes, types, field defs, values, tags, notes, bookmarks, saved searches. Types matched by name on import; missing types created. |
 | `opml` | ✓ | ✓ | Names, notes (`_note`), type and tags as attributes |
 | `md` | ✓ | ✓ | Nested bullet list; notes as indented paragraphs |
-| `csv` | ✓ | ✓ | One row per node: `path, name, type, tags, notes, <field columns…>` ; import rebuilds hierarchy from `path` |
+| `csv` | ✓ | ✓ | One row per node: `id, parent_id, path, name, type, tags, notes, <field columns…>`; import uses `id`/`parent_id` when present, else `path` (`/`-separated, `\/` escapes a slash in a name). Unknown field columns become ad-hoc string fields; a bad value aborts the whole import. |
 | `txt` | ✓ | ✓ | Indented names (same as clipboard format) |
 
 Imports are one undo group.
