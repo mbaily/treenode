@@ -134,8 +134,12 @@ class Store(_Reader):
         self.path = path
         self.undo_depth = undo_depth
         self._tx: Tx | None = None
-        ensure_schema(conn, readonly)
-        self.index = NodeIndex(conn)
+        try:
+            ensure_schema(conn, readonly)
+            self.index = NodeIndex(conn)
+        except BaseException:
+            conn.close()  # release the file lock
+            raise
 
     @classmethod
     def open(cls, path: str | Path, *, readonly: bool = False,

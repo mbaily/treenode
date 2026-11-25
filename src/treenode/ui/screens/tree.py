@@ -816,7 +816,7 @@ class TreeScreen(BaseScreen):
     def cmd_backup(self, args: list[str], rest: str) -> None:
         if self.store.path is None:
             raise ValidationError("in-memory database")
-        dest = backup(self.store.path, max(1, self.tapp.config["backup"]["keep"]))
+        dest = backup(self.store.path, max(1, self.tapp.config["backup"]["keep"]), self.store.conn)
         self.flash(f"backed up to {dest}")
 
     def cmd_theme(self, args: list[str], rest: str) -> None:

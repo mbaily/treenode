@@ -40,8 +40,14 @@ class UI:
         await self.press("enter")
 
     async def cmd(self, line: str) -> None:
+        """Run a ':' command (fills the palette input directly; typing is
+        exercised by other tests)."""
         await self.press("colon")
-        await self.enter_text(line)
+        inp = self.app.screen.query_one("#filter")
+        inp.value = line
+        inp.cursor_position = len(line)
+        await self.settle()
+        await self.press("enter")
 
     @property
     def screen(self):

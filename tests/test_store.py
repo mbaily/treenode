@@ -114,3 +114,22 @@ def test_foreign_sqlite_database_refused(tmp_path):
         Store.open(p)
     tables = [r[0] for r in sqlite3.connect(p).execute("SELECT name FROM sqlite_master")]
     assert tables == ["stuff"]
+
+
+def test_second_instance_refused(tmp_path):
+    from treenode.db.connection import LockedError
+    p = tmp_path / "t.db"
+    a = Store.open(p)
+    ops.create_node(a, "A")
+    with pytest.raises(LockedError):
+        Store.open(p)
+    with pytest.raises(LockedError):
+        Store.open(p, readonly=True)
+    a.close()
+    b = Store.open(p)            # free again after close
+    assert [b.index.get(i).name for i in b.index.roots()] == ["A"]
+    b.close()
+    r1 = Store.open(p, readonly=True)
+    r2 = Store.open(p, readonly=True)  # several readers are fine
+    r1.close()
+    r2.close()
