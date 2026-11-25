@@ -39,6 +39,27 @@
       <div class="text-xs opacity-60 flex-1">Select just one node to add children under it quickly.</div>
       {% endif %}
     </div>
+    <div class="flex flex-wrap gap-2 items-center">
+      <form class="flex flex-wrap gap-1 items-center flex-1 min-w-[16rem]" hx-post="nodes/field-add" hx-target="#toast"
+            hx-on::after-request="if (event.detail.successful) this.reset()">
+        <input name="name" required class="input input-xs input-bordered bg-black w-32" placeholder="field name" aria-label="field name for selected">
+        <select name="kind" class="select select-xs select-bordered bg-black" aria-label="field kind for selected">
+          {% for k in kinds %}<option>{{ k }}</option>{% endfor %}
+        </select>
+        <input name="value" class="input input-xs input-bordered bg-black w-28" placeholder="value (optional)" aria-label="field value for selected">
+        <input name="enum_values" class="input input-xs input-bordered bg-black w-24" placeholder="enum: a, b" aria-label="enum values for selected">
+        <button class="btn btn-xs">Add field to all</button>
+      </form>
+      {% if custom %}
+      <form class="flex gap-1 items-center" hx-post="nodes/field-delete" hx-target="#toast"
+            hx-confirm="Delete this field (and its values) from the selected nodes?">
+        <select name="name" class="select select-xs select-bordered bg-black" aria-label="custom field to delete">
+          {% for name, count in custom %}<option value="{{ name }}">{{ name }} ({{ count }} of {{ selected }})</option>{% endfor %}
+        </select>
+        <button class="btn btn-xs btn-error btn-outline">Delete field</button>
+      </form>
+      {% endif %}
+    </div>
   </div>
 </div>
 {% endif %}

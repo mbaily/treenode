@@ -1164,3 +1164,75 @@ def toggle_checkbox(store: Store, ids: Iterable[int], name: str) -> bool:
                 _write_value(tx, nid, d, new)
                 _touch(tx, nid)
         return new
+
+
+# =============================================================================
+# Bulk custom (ad-hoc) fields on many nodes
+# =============================================================================
+
+def adhoc_field_names(db: Store | Tx, ids: Iterable[int]) -> list[tuple[str, int]]:
+    """Custom fields on these nodes: (name, how many of the nodes have it),
+    by name (case-insensitive; first spelling kept), most common first."""
+    ids = list(ids)
+    if not ids:
+        return []
+    counts: dict[str, list] = {}
+    for r in db.read(
+            f"SELECT name, owner_id FROM field_def WHERE owner_kind = 'node' "
+            f"AND owner_id IN ({','.join('?' * len(ids))}) ORDER BY position", ids):
+        e = counts.setdefault(r["name"].casefold(), [r["name"], set()])
+        e[1].add(r["owner_id"])
+    out = [(name, len(owners)) for name, owners in counts.values()]
+    out.sort(key=lambda p: (-p[1], p[0].casefold()))
+    return out
+
+
+def add_adhoc_field_to_many(store: Store, ids: Iterable[int], name: str, kind: Kind | str,
+                            value: str | None = None, *, default_currency: str = DEFAULT_CURRENCY,
+                            **opts: Any) -> tuple[int, int]:
+    """Add the custom field `name` to every node (one undo step), with an
+    optional value. Nodes that already have a field of that name (custom or
+    from their type) are skipped. Returns (added, skipped)."""
+    ids = list(ids)
+    added = skipped = 0
+    with store.action(f"Add field {name!r} to {_plural(len(ids), 'node')}") as tx:
+        for nid in ids:
+            _require_live(tx, nid)
+            if any(d.name.casefold() == name.strip().casefold() for d in node_fields(tx, nid)):
+                skipped += 1
+                continue
+            did = _add_field_def(tx, "node", nid, name, kind, default_currency, dict(opts))
+            if value is not None and value.strip() != "":
+                d = _get_def(tx, did)
+                v = F.parse(d.kind, value, default_currency=default_currency)
+                F.validate(d, v)
+                if d.kind is Kind.NODE_LINK and v not in tx.index:
+                    raise ValidationError(f"no node #{v}")
+                _write_value(tx, nid, d, v)
+                if d.kind in F.TAG_PARSED_KINDS:
+                    _recompute_parsed_tags(tx, nid)
+            _touch(tx, nid)
+            added += 1
+        if not added:
+            raise ValidationError(f"every selected node already has a field named {name!r}")
+    return added, skipped
+
+
+def delete_adhoc_field_from_many(store: Store, ids: Iterable[int], name: str) -> int:
+    """Delete the custom field `name` (and its values) from these nodes, as
+    one undo step. Fields from a node's type are not touched. Returns how
+    many nodes had it."""
+    ids = list(ids)
+    key = name.strip().casefold()
+    n = 0
+    with store.action(f"Delete field {name!r} from {_plural(len(ids), 'node')}") as tx:
+        for nid in ids:
+            _require_live(tx, nid)
+            for d in T.own_field_defs(tx, "node", nid):
+                if d.name.casefold() == key:
+                    _delete_def(tx, d.id)
+                    _touch(tx, nid)
+                    n += 1
+        if not n:
+            raise ValidationError(f"no selected node has a custom field named {name!r}")
+    return n

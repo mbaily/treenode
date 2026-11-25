@@ -458,3 +458,30 @@ def test_bulk_change_type_of_selection(web):
     err(post(c, "/nodes/type", {"type_id": ""}), "choose a type")
     ok(post(c, "/select-clear"))
     err(post(c, "/nodes/type", {"type_id": str(todo)}), "nothing selected")
+
+
+def test_bulk_add_and_delete_custom_fields(web):
+    app, store = web
+    c = client(app)
+    a, b, keep = (ops.create_node(store, n) for n in ("a", "b", "keep"))
+    ok(post(c, f"/select/{a}"))
+    ok(post(c, f"/select/{b}"))
+    tree = c.get("/tree").text
+    assert 'aria-label="field name for selected"' in tree and "custom field to delete" not in tree
+    ok(post(c, "/nodes/field-add", {"name": "done", "kind": "checkbox"}), "added field &#39;done&#39; to 2 node(s)")
+    ok(post(c, "/nodes/field-add", {"name": "price", "kind": "currency", "value": "3 USD"}))
+    assert [d.name for d in ops.node_fields(store, a)] == ["done", "price"]
+    assert ops.node_fields(store, keep) == []
+    tree = c.get("/tree").text
+    assert "done (2 of 2)" in tree and tree.count('aria-label="done"') == 2   # checkboxes appear
+    ok(post(c, f"/select/{keep}"))
+    ok(post(c, "/nodes/field-add", {"name": "done", "kind": "checkbox"}), "2 already had")
+    ok(post(c, "/nodes/field-delete", {"name": "price"}), "deleted field &#39;price&#39; from 2 node(s)")
+    assert [d.name for d in ops.node_fields(store, a)] == ["done"]
+    err(post(c, "/nodes/field-delete", {"name": "price"}), "no selected node has")
+    err(post(c, "/nodes/field-add", {"name": "e", "kind": "enum"}), "allowed values")
+    err(post(c, "/nodes/field-add", {"name": "n", "kind": "integer", "value": "x"}), "not a valid integer")
+    ok(post(c, "/undo"), "Delete field")
+    assert [d.name for d in ops.node_fields(store, a)] == ["done", "price"]
+    ok(post(c, "/select-clear"))
+    err(post(c, "/nodes/field-delete", {"name": "done"}), "nothing selected")

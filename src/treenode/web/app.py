@@ -291,6 +291,15 @@ def only_selected(ctx: "Ctx") -> dict | None:
     return {"id": sel[0], "name": ctx.store.index.get(sel[0]).name}
 
 
+def bars_context(ctx: "Ctx") -> dict:
+    """What the selection bars show."""
+    sel = [i for i in ctx.ws.selection if ctx.store.index.is_live(i)]
+    return {"selected": len(ctx.ws.selection), "only": only_selected(ctx),
+            "types": type_options(ctx.store) if sel else [],
+            "kinds": [k.value for k in Kind] if sel else [],
+            "custom": ops.adhoc_field_names(ctx.store, sel) if sel else []}
+
+
 def type_options(store: Store) -> list[dict]:
     out = []
     for t in T.all_types(store):
@@ -350,8 +359,7 @@ def build_routes(state: WebState) -> list[Route]:
         """The main view: the tree."""
         rows, total = tree_rows(ctx)
         return panel(ctx, "home", "home.html", rows=rows, total=total, shown=len(rows),
-                     selected=len(ctx.ws.selection), only=only_selected(ctx), indent=1.25,
-                     types=type_options(ctx.store) if ctx.ws.selection else [])
+                     indent=1.25, **bars_context(ctx))
 
     welcome = home  # old URL
 
@@ -360,8 +368,7 @@ def build_routes(state: WebState) -> list[Route]:
             return HTMLResponse('<p class="opacity-60 p-2 text-sm">No database open.</p>')
         rows, total = tree_rows(ctx)
         return HTMLResponse(render("tree.html", rows=rows, total=total, shown=len(rows),
-                                   selected=len(ctx.ws.selection), only=only_selected(ctx), indent=1.25,
-                     types=type_options(ctx.store) if ctx.ws.selection else []))
+                                   indent=1.25, **bars_context(ctx)))
 
     tree.no_db_ok = True  # type: ignore[attr-defined]
 
@@ -402,8 +409,7 @@ def build_routes(state: WebState) -> list[Route]:
         if not ctx.store.index.is_live(nid):
             raise NotFoundError("node is not in the tree")
         ctx.ws.selection ^= {nid}
-        bars = render("selbars.html", selected=len(ctx.ws.selection), only=only_selected(ctx),
-                      types=type_options(ctx.store) if ctx.ws.selection else [])
+        bars = render("selbars.html", **bars_context(ctx))
         return HTMLResponse(f'<div id="sel-zone" hx-swap-oob="true">{bars}</div>',
                             headers={"HX-Retarget": "#toast", "HX-Reswap": "none"})
 
@@ -657,6 +663,39 @@ def build_routes(state: WebState) -> list[Route]:
         ops.change_node_type(ctx.store, ids, tid)
         return toast(ctx, f"{len(ids)} node(s) are now {T.get_type(ctx.store, tid).name}")
 
+    async def nodes_field_add(ctx: Ctx) -> Response:
+        """Add a custom field (optionally with a value) to every selected node."""
+        f = await ctx.form()
+        ids = sorted(ctx.ws.selection)
+        if not ids:
+            raise ValidationError("nothing selected")
+        name = (f.get("name") or "").strip()
+        kind = f.get("kind") or "string"
+        opts: dict[str, Any] = {}
+        if kind == "enum":
+            opts["enum_values"] = [v.strip() for v in (f.get("enum_values") or "").split(",") if v.strip()]
+            if not opts["enum_values"]:
+                raise ValidationError("enum fields need allowed values (comma-separated)")
+        added, skipped = ops.add_adhoc_field_to_many(
+            ctx.store, ids, name, kind, f.get("value") or None,
+            default_currency=ctx.state.default_currency, **opts)
+        msg = f"added field {name!r} to {added} node(s)"
+        if skipped:
+            msg += f"; {skipped} already had a field of that name"
+        return toast(ctx, msg)
+
+    async def nodes_field_delete(ctx: Ctx) -> Response:
+        """Delete a custom field from every selected node that has it."""
+        f = await ctx.form()
+        ids = sorted(ctx.ws.selection)
+        if not ids:
+            raise ValidationError("nothing selected")
+        name = (f.get("name") or "").strip()
+        if not name:
+            raise ValidationError("choose a field")
+        n = ops.delete_adhoc_field_from_many(ctx.store, ids, name)
+        return toast(ctx, f"deleted field {name!r} from {n} node(s)")
+
     async def nodes_delete(ctx: Ctx) -> Response:
         ids = sorted(ctx.ws.selection)
         if not ids:
@@ -828,7 +867,8 @@ def build_routes(state: WebState) -> list[Route]:
         post("/node/{id}/field/{did}/promote", field_promote),
         post("/node/{id}/field-add", field_add), post("/node/{id}/move/{how}", node_move),
         post("/node/{id}/clone", node_clone), post("/node/{id}/delete", node_delete),
-        post("/nodes/delete", nodes_delete), post("/nodes/type", nodes_type), post("/selection/add-child", selection_add_child), post("/nodes/move", nodes_move),
+        post("/nodes/delete", nodes_delete), post("/nodes/field-add", nodes_field_add),
+        post("/nodes/field-delete", nodes_field_delete), post("/nodes/type", nodes_type), post("/selection/add-child", selection_add_child), post("/nodes/move", nodes_move),
         get("/pick", pick), get("/search", search),
         get("/trash", trash), post("/trash/{id}/restore", trash_restore),
         post("/trash/{id}/purge", trash_purge), post("/trash/empty", trash_empty),

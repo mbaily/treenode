@@ -727,6 +727,27 @@ class TreeScreen(BaseScreen):
     def cmd_select_bang(self, args: list[str], rest: str) -> None:
         self.cmd_select(args, rest, replace=True)
 
+    def cmd_field(self, args: list[str], rest: str) -> None:
+        targets = self.targets()
+        if not targets:
+            raise ValidationError("no node selected")
+        if not args:
+            names = ops.adhoc_field_names(self.store, targets)
+            self.flash("custom fields: " + (", ".join(f"{n} ({c})" for n, c in names) or "none"))
+            return
+        if args[0] == "add" and len(args) >= 3:
+            value = " ".join(args[3:]) or None
+            added, skipped = ops.add_adhoc_field_to_many(
+                self.store, targets, args[1], args[2], value,
+                default_currency=self.tapp.config["default_currency"])
+            self.after_change(message=f"added field {args[1]!r} to {added} node(s)"
+                              + (f"; {skipped} already had it" if skipped else ""))
+        elif args[0] in ("delete", "del", "rm") and len(args) == 2:
+            n = ops.delete_adhoc_field_from_many(self.store, targets, args[1])
+            self.after_change(message=f"deleted field {args[1]!r} from {n} node(s)")
+        else:
+            raise ValidationError("usage: field add NAME KIND [VALUE] | field delete NAME")
+
     def cmd_sort(self, args: list[str], rest: str) -> None:
         if not args:
             raise ValidationError("usage: sort name|type|created|modified|FIELD [desc]")
