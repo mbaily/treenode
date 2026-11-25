@@ -210,3 +210,28 @@ def test_details_link_to_trashed_node(store):
         await ui.press("g", "d")
         assert "not in the tree" in ui.status
     run_ui(store, s)
+
+
+def test_undo_survives_app_restart(tmp_path):
+    from treenode.core.store import Store
+    p = tmp_path / "persist.db"
+
+    async def first(ui):
+        await ui.press("o")
+        await ui.enter_text("Keep")
+        await ui.press("o")
+        await ui.enter_text("Drop")
+
+    s1 = Store.open(p)
+    run_ui(s1, first)
+    s1.close()
+
+    async def second(ui):
+        assert ui.visible() == ["Keep", "Drop"]
+        await ui.press("u")
+        assert ui.visible() == ["Keep"]
+        assert "undid: Create 'Drop'" in ui.status
+
+    s2 = Store.open(p)
+    run_ui(s2, second)
+    s2.close()
