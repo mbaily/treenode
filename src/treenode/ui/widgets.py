@@ -18,7 +18,12 @@ class RowList(ScrollView, can_focus=True):
     Subclasses may override `row_count` / `get_row` to supply rows lazily."""
 
     DEFAULT_CSS = """
-    RowList { height: 1fr; background: $surface; scrollbar-size-vertical: 1; }
+    RowList {
+        height: 1fr; background: $surface; overflow-x: hidden; scrollbar-size-vertical: 1;
+        scrollbar-background: #000000; scrollbar-background-hover: #000000;
+        scrollbar-background-active: #000000; scrollbar-color: #333333;
+        scrollbar-color-hover: #555555; scrollbar-color-active: #777777;
+    }
     RowList > .rowlist--cursor { background: $accent 45%; text-style: bold; }
     RowList > .rowlist--selected { background: $secondary 35%; }
     RowList > .rowlist--empty { color: $text-muted; text-style: italic; }

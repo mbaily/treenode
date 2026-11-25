@@ -821,15 +821,6 @@ class TreeScreen(BaseScreen):
         dest = backup(self.store.path, max(1, self.tapp.config["backup"]["keep"]), self.store.conn)
         self.flash(f"backed up to {dest}")
 
-    def cmd_theme(self, args: list[str], rest: str) -> None:
-        if not rest:
-            self.flash("themes: " + ", ".join(sorted(self.app.available_themes)))
-            return
-        if rest not in self.app.available_themes:
-            raise ValidationError(f"unknown theme {rest!r}")
-        self.app.theme = rest
-        self.flash(f"theme: {rest} (set \"theme\" in config.json to keep it)")
-
     def cmd_expand(self, args: list[str], rest: str) -> None:
         self._fold_all(True, self.cursor)
 

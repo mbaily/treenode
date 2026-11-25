@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 DEFAULTS: dict[str, Any] = {
-    "theme": "textual-dark",
     "editor": None,
     "undo_depth": 1000,
     "backup": {"enabled": True, "keep": 5},
@@ -19,6 +18,10 @@ DEFAULTS: dict[str, Any] = {
     "confirm_bulk_delete_over": 1,
     "keybindings": {},
 }
+
+
+# keys from older versions that are accepted silently but no longer used
+IGNORED_KEYS = {"theme"}
 
 
 def config_path() -> Path:
@@ -43,6 +46,8 @@ class Config:
 def _merge(defaults: dict, user: dict, prefix: str, warnings: list[str]) -> dict:
     out = copy.deepcopy(defaults)
     for key, val in user.items():
+        if key in IGNORED_KEYS and not prefix:
+            continue
         if key not in defaults:
             warnings.append(f"unknown config key {prefix}{key}")
             continue

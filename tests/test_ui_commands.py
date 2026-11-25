@@ -224,14 +224,14 @@ def test_undo_clear_and_undolist(store):
     run_ui(store, s)
 
 
-def test_theme_and_expand_collapse_commands(store):
+def test_black_theme_and_expand_collapse_commands(store):
     seed(store)
 
     async def s(ui):
+        assert ui.app.theme == "treenode-black"
+        assert ui.app.current_theme.background == "#000000"
         await ui.cmd("theme nord")
-        assert ui.app.theme == "nord"
-        await ui.cmd("theme nonsense")
-        assert "unknown theme" in ui.status
+        assert "unknown command" in ui.status
         await ui.cmd("collapse")
         assert ui.visible() == ["A #work", "Z"]
         await ui.cmd("expand")

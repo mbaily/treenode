@@ -9,6 +9,7 @@ import webbrowser
 from collections.abc import Callable
 
 from textual.app import App
+from textual.theme import Theme
 
 from treenode import clipboard
 from treenode.config import Config
@@ -16,11 +17,29 @@ from treenode.core.store import Store
 from treenode.errors import ValidationError
 
 
+# The only theme: dark, on a pure black background.
+BLACK_THEME = Theme(
+    name="treenode-black",
+    primary="#0178D4",
+    secondary="#3a6ea5",
+    accent="#ffa62b",
+    warning="#ffa62b",
+    error="#e0445f",
+    success="#4EBF71",
+    foreground="#e0e0e0",
+    background="#000000",
+    surface="#000000",
+    panel="#161616",
+    boost="#1c1c1c",
+    dark=True,
+)
+
+
 class TreenodeApp(App[None]):
     TITLE = "treenode"
     ENABLE_COMMAND_PALETTE = False
     CSS = """
-    Screen { background: $surface; }
+    Screen { background: #000000; }
     """
 
     def __init__(self, store: Store, config: Config, *,
@@ -38,11 +57,8 @@ class TreenodeApp(App[None]):
         self.raise_errors = raise_errors
         self.url_opener: Callable[[str], None] = lambda url: threading.Thread(
             target=webbrowser.open, args=(url,), daemon=True).start()
-        theme = config["theme"]
-        if theme in self.available_themes:
-            self.theme = theme
-        else:
-            config.warnings.append(f"unknown theme {theme!r}")
+        self.register_theme(BLACK_THEME)
+        self.theme = BLACK_THEME.name
 
     def on_mount(self) -> None:
         from treenode.ui.screens.tree import TreeScreen

@@ -223,7 +223,6 @@ COMMANDS: list[CommandSpec] = [
     CommandSpec("export", "FMT PATH [--subtree]", "export whole tree or cursor/selection subtrees"),
     CommandSpec("check", "[--repair]", "integrity check"),
     CommandSpec("backup", "", "back up the database file now"),
-    CommandSpec("theme", "NAME", "switch theme"),
     CommandSpec("expand", "", "open all folds under cursor"),
     CommandSpec("collapse", "", "close all folds under cursor"),
     CommandSpec("help", "", "key help"),

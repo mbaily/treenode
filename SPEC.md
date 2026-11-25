@@ -340,7 +340,6 @@ Location: `$XDG_CONFIG_HOME/treenode/config.json` (default `~/.config/treenode/c
 
 ```json
 {
-  "theme": "textual-dark",
   "editor": null,
   "undo_depth": 1000,
   "backup": { "enabled": true, "keep": 5 },
@@ -393,7 +392,7 @@ Every action has a stable id; `keybindings` maps action id → list of keys, ove
 
 ### 14.1 Commands (`:`)
 
-`:q`, `:new TYPE`, `:type NAME`, `:types`, `:tags`, `:trash`, `:bookmarks`, `:bookmark NAME`, `:searches`, `:search save NAME QUERY`, `:search QUERY`, `:select[!] QUERY`, `:sort ...`, `:clone shallow`, `:yank path|name`, `:hoist`, `:undo clear`, `:undolist`, `:import FMT PATH`, `:export FMT PATH [--subtree]`, `:check [--repair]`, `:backup`, `:theme NAME`, `:help`.
+`:q`, `:new TYPE`, `:type NAME`, `:types`, `:tags`, `:trash`, `:bookmarks`, `:bookmark NAME`, `:searches`, `:search save NAME QUERY`, `:search QUERY`, `:select[!] QUERY`, `:sort ...`, `:clone shallow`, `:yank path|name`, `:hoist`, `:undo clear`, `:undolist`, `:import FMT PATH`, `:export FMT PATH [--subtree]`, `:check [--repair]`, `:backup`, `:help`.
 (Changes are written immediately; there is no `:w`.)
 
 ---
@@ -480,6 +479,8 @@ Rules: `core` never imports `ui`; all mutations go through `ops` so undo is guar
 
 ## 20. Implementation decisions (v1)
 
+- **Dark only**: a single built-in dark theme on a pure black background; no theme switching (`theme` in old config files is ignored).
+
 - **One writer per file**: the editing process holds SQLite's exclusive lock for the session; a second instance (or a `--readonly` reader while a writer is open) exits with "open in another treenode". The startup backup is taken through the open connection.
 - Rename, add and other text entry happen on the bottom prompt line (vim command-line style) rather than inline in the row.
 - Tree rows show manual and type tags; parsed tags are already visible in the name.
@@ -490,4 +491,3 @@ Rules: `core` never imports `ui`; all mutations go through `ops` so undo is guar
 ## 21. Open points (decide during implementation unless the user objects)
 
 - Default type for new nodes is always `Node`; consider "same type as sibling" later.
-- Exact Textual theme list exposed via `:theme`.
