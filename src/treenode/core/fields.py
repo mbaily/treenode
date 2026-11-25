@@ -2,6 +2,7 @@
 (SPEC §6)."""
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -113,7 +114,10 @@ def _parse(kind: Kind, text: str, default_currency: str) -> Any:
         case Kind.INTEGER:
             return int(text.strip().replace("_", "").replace(",", ""))
         case Kind.FLOAT:
-            return float(text.strip().replace("_", "").replace(",", ""))
+            v = float(text.strip().replace("_", "").replace(",", ""))
+            if math.isnan(v) or math.isinf(v):
+                raise ValidationError(f"not a finite number: {text!r}")
+            return v
         case Kind.CURRENCY:
             return _parse_money(text, default_currency)
         case Kind.BOOLEAN:
@@ -149,8 +153,10 @@ def _parse_money(text: str, default_currency: str) -> Money:
     if len(nums) != 1:
         raise ValueError(text)
     amount = Decimal(nums[0])
-    if not amount.is_finite():
+    if not amount.is_finite() or abs(amount) >= Decimal("1e30"):
         raise ValueError(text)
+    if amount.as_tuple().exponent > 0:  # 1E+2 -> 100
+        amount = amount.quantize(Decimal(1))
     return Money(amount, code or default_currency.upper())
 
 
@@ -161,7 +167,11 @@ def to_storage(kind: Kind | str, value: Any) -> tuple[str, float | None, str | N
         case Kind.STRING | Kind.TEXT | Kind.ENUM | Kind.URL:
             return value, None, None
         case Kind.INTEGER:
-            return str(value), float(value), None
+            try:
+                num = float(value)
+            except OverflowError:  # arbitrary precision: sort key saturates
+                num = math.inf if value > 0 else -math.inf
+            return str(value), num, None
         case Kind.FLOAT:
             return repr(float(value)), float(value), None
         case Kind.CURRENCY:

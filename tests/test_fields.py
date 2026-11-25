@@ -93,3 +93,17 @@ def test_check_options():
     with pytest.raises(ValidationError):
         F.check_options(Kind.INTEGER, {"min_value": "x"})
     F.check_options(Kind.CURRENCY, {"rollup": "sum", "min_value": "0"})
+
+
+def test_numeric_edge_values():
+    big = int("9" * 400)
+    assert F.parse("integer", "9" * 400) == big
+    assert F.to_storage("integer", big)[1] == float("inf")
+    assert F.to_storage("integer", -big)[1] == float("-inf")
+    for bad in ("nan", "inf", "-inf", "1e400"):
+        with pytest.raises(ValidationError):
+            F.parse("float", bad)
+    assert F.parse("currency", "1E+2") == Money(Decimal("100"), "AUD")
+    assert F.format_value("currency", F.parse("currency", "1E+2 usd")) == "100 USD"
+    with pytest.raises(ValidationError):
+        F.parse("currency", "1e40")
