@@ -382,7 +382,7 @@ Every action has a stable id; `keybindings` maps action id → list of keys, ove
 | `>` / `<` | indent / outdent |
 | `za` `zo` `zc` `zR` `zM` | folding |
 | `gh` / `gu` | hoist / un-hoist |
-| `m{a-z}` / `'{a-z}` or ``{a-z}` | set / jump to mark (vim marks; stored as lettered bookmarks) |
+| `m{a-z}` / `'{a-z}` or `` `{a-z} `` | set / jump to mark (vim marks; stored as lettered bookmarks) |
 | `Ctrl-o` / `Tab` | jump back / forward |
 | `gd` / `gx` | follow link field / open url field (in details) |
 | `gt` | toggle node tree ↔ type tree |
