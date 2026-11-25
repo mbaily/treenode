@@ -38,7 +38,8 @@ class Term:
     op: str | None = None
 
 
-_CMP_RE = re.compile(r"^([^\s:=<>!~\"]+)(<=|>=|!=|=|<|>|~)(.*)$", re.S)
+# field names may contain spaces when the term is quoted: "unit price>3"
+_CMP_RE = re.compile(r"^([^:=<>!~\"]+?)\s*(<=|>=|!=|=|<|>|~)\s*(.*)$", re.S)
 _PREFIXES = ("type", "name", "notes", "under", "has", "is")
 
 
@@ -95,7 +96,7 @@ def _parse_term(tok: str, negate: bool) -> Term:
         return Term(p, rest, negate)
     m = _CMP_RE.match(tok)
     if m:
-        return Term("cmp", m.group(3), negate, field=m.group(1), op=m.group(2))
+        return Term("cmp", m.group(3), negate, field=m.group(1).strip(), op=m.group(2))
     return Term("name", tok, negate)
 
 

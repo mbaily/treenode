@@ -78,3 +78,12 @@ def test_root_and_trash(store, tree):
     ops.trash_nodes(store, [tree["other"]])
     assert q(store, "#urgent") == []
     assert q(store, "is:trashed #urgent") == [tree["other"]]
+
+
+def test_field_names_with_spaces(store):
+    n = ops.create_node(store, "n")
+    d = ops.add_field_def(store, "node", n, "unit price", "float")
+    ops.set_field_value(store, n, d, "4.5")
+    assert run_query(store, '"unit price>3"') == [n]
+    assert run_query(store, '"unit price <= 3"') == []
+    assert run_query(store, 'has:"unit price"') == [n]
