@@ -1,12 +1,12 @@
 {% if only %}
 {# Quick add: pinned under the toolbar while exactly one node is selected. #}
-<div id="quick-add" class="sticky top-14 z-20 -mx-3 px-3 py-2 mb-2 bg-neutral-950/95 backdrop-blur border-b border-neutral-800">
-  <form class="flex gap-2 items-center max-w-3xl" hx-post="selection/add-child" hx-target="#toast"
+<div id="quick-add" class="sticky top-14 z-20 py-2 mb-2 bg-black/95 backdrop-blur border-b border-neutral-800">
+  <form class="flex gap-2 items-center" hx-post="selection/add-child" hx-target="#toast"
         hx-on::after-request="if (event.detail.successful) { this.reset(); window.tnQuickAddOld = this.querySelector('input[name=name]'); }">
-    <span class="text-sm opacity-70 whitespace-nowrap">Add child under <b class="opacity-100">{{ only.name }}</b></span>
-    <input name="name" required class="input input-sm input-bordered bg-black flex-1" placeholder="name, then Enter"
+    <input name="name" required class="input input-sm input-bordered bg-black flex-1 min-w-0" placeholder="child of {{ only.name }}"
            aria-label="add child under selected" autocomplete="off">
-    <button class="btn btn-sm btn-primary">Add</button>
+    {% import "icons.html" as icon %}
+    <button class="btn btn-sm btn-primary btn-square" title="Add child" aria-label="Add child">{{ icon.plus() }}</button>
   </form>
 </div>
 {% endif %}

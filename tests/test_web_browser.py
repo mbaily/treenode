@@ -349,7 +349,7 @@ def test_quick_add_keeps_focus_for_several_children(page):
     pg, store, tui, base = page
     inbox = nid(store, "Inbox")
     pg.click(f"#row-{inbox} input[aria-label=select]")
-    pg.wait_for_selector("#quick-add:has-text('Inbox')")
+    pg.wait_for_selector("#quick-add input[placeholder='child of Inbox']")
     pg.wait_for_load_state("networkidle")
     pg.click("#quick-add input[name=name]")
     for name in ("one", "two", "three"):
@@ -358,3 +358,17 @@ def test_quick_add_keeps_focus_for_several_children(page):
         wait_tree(pg, name)
         pg.wait_for_function("() => document.activeElement && document.activeElement.closest('#quick-add')")
     assert names(store, inbox) == ["one", "two", "three"]
+
+
+def test_no_horizontal_scroll(page):
+    pg, store, tui, base = page
+    for width in (1300, 800, 400):
+        pg.set_viewport_size({"width": width, "height": 700})
+        pg.click(f"#row-{nid(store, 'Inbox')} input[aria-label=select]")
+        pg.wait_for_selector("#quick-add")
+        assert pg.query_selector("#quick-add").inner_text().strip() == ""   # no text, just input + icon
+        assert pg.query_selector("#quick-add button svg") is not None
+        overflow = pg.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+        assert overflow <= 0, (width, overflow)
+        pg.click("#selection-bar button:has-text('Clear')")
+        pg.wait_for_selector("#quick-add", state="detached")
