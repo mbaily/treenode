@@ -101,3 +101,16 @@ def test_backup_keeps_n(tmp_path):
         time.sleep(1.05)
     left = sorted(tmp_path.glob("t.db.bak-*"))
     assert left == made[1:]
+
+
+def test_foreign_sqlite_database_refused(tmp_path):
+    import sqlite3
+    p = tmp_path / "other.db"
+    c = sqlite3.connect(p)
+    c.execute("CREATE TABLE stuff(x)")
+    c.commit()
+    c.close()
+    with pytest.raises(SchemaError, match="not a treenode database"):
+        Store.open(p)
+    tables = [r[0] for r in sqlite3.connect(p).execute("SELECT name FROM sqlite_master")]
+    assert tables == ["stuff"]

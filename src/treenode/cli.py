@@ -1,6 +1,7 @@
 """Command-line entry point: `treenode PATH.db [--readonly]`."""
 
 import argparse
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -29,6 +30,9 @@ def main(argv: list[str] | None = None) -> int:
         if not args.readonly and config["backup"]["enabled"]:
             backup(args.path, config["backup"]["keep"])
         store = Store.open(args.path, readonly=args.readonly, undo_depth=config["undo_depth"])
+    except sqlite3.DatabaseError as e:
+        print(f"treenode: {args.path}: {e}", file=sys.stderr)
+        return 1
     except (TreenodeError, OSError) as e:
         print(f"treenode: {e}", file=sys.stderr)
         return 1

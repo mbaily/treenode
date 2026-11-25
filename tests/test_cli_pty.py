@@ -1,0 +1,72 @@
+"""Launch the real CLI in a pseudo-terminal and drive it with keystrokes."""
+
+import os
+import pty
+import select
+import sqlite3
+import subprocess
+import sys
+import time
+
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="needs a pty")
+
+
+def drive(args, keys, env_extra, timeout=20.0):
+    master, slave = pty.openpty()
+    env = os.environ | {"TERM": "xterm-256color", "COLUMNS": "100", "LINES": "30"} | env_extra
+    proc = subprocess.Popen([sys.executable, "-m", "treenode.cli", *args], stdin=slave,
+                            stdout=slave, stderr=slave, env=env, close_fds=True)
+    os.close(slave)
+    out = bytearray()
+
+    def pump(seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    out.extend(os.read(master, 65536))
+                except OSError:
+                    return
+
+    pump(2.5)  # startup
+    for k in keys:
+        os.write(master, k.encode() if isinstance(k, str) else k)
+        pump(0.4)
+    deadline = time.time() + timeout
+    while proc.poll() is None and time.time() < deadline:
+        pump(0.2)
+    if proc.poll() is None:
+        proc.kill()
+    os.close(master)
+    return proc.wait(), out.decode(errors="replace")
+
+
+def test_cli_create_and_quit(tmp_path):
+    db = tmp_path / "real.db"
+    cfg = tmp_path / "cfg"
+    rc, out = drive([str(db)], ["o", "Hello #pty\r", "a", "child\r", "ZZ"],
+                    {"XDG_CONFIG_HOME": str(cfg)})
+    assert rc == 0, out[-2000:]
+    names = [r[0] for r in sqlite3.connect(db).execute("SELECT name FROM node ORDER BY id")]
+    assert names == ["Hello #pty", "child"]
+    assert (cfg / "treenode" / "config.json").exists()
+
+
+def test_cli_readonly_missing_file(tmp_path):
+    r = subprocess.run([sys.executable, "-m", "treenode.cli", str(tmp_path / "nope.db"), "--readonly"],
+                       capture_output=True, text=True,
+                       env=os.environ | {"XDG_CONFIG_HOME": str(tmp_path)})
+    assert r.returncode == 1 and "no such file" in r.stderr
+
+
+def test_cli_not_a_database(tmp_path):
+    bad = tmp_path / "bad.db"
+    bad.write_text("this is not sqlite")
+    r = subprocess.run([sys.executable, "-m", "treenode.cli", str(bad)], capture_output=True,
+                       text=True, env=os.environ | {"XDG_CONFIG_HOME": str(tmp_path)})
+    assert r.returncode == 1 and "treenode:" in r.stderr
+    assert "not a database" in r.stderr
+    assert not list(tmp_path.glob("bad.db.bak-*"))

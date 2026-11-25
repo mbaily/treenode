@@ -181,6 +181,11 @@ MIGRATIONS: dict[int, object] = {}
 def ensure_schema(conn: sqlite3.Connection, readonly: bool) -> None:
     version = get_version(conn)
     if version is None:
+        other = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchone()
+        if other is not None:
+            raise SchemaError("file is an SQLite database but not a treenode database")
         if readonly:
             raise SchemaError("file is not a treenode database (cannot initialise read-only)")
         initialize(conn)

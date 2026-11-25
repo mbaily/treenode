@@ -34,6 +34,10 @@ def backup(path: str | Path, keep: int) -> Path | None:
         dst = sqlite3.connect(str(dest))
         try:
             src.backup(dst)
+        except BaseException:
+            dst.close()
+            dest.unlink(missing_ok=True)
+            raise
         finally:
             dst.close()
     finally:
