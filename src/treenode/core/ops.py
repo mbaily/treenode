@@ -258,8 +258,12 @@ def trash_nodes(store: Store, ids: Iterable[int]) -> int | None:
         if not roots:
             return None
         batch = (tx.scalar("SELECT MAX(deleted_batch) FROM node") or 0) + 1
+        # positions before any detaching, so restoring the batch in
+        # ascending order rebuilds the original sibling order
+        orig = {r: _node(tx, r)["position"] for r in roots}
         for r in roots:
-            parent, pos = _detach(tx, "node", r)
+            parent, _ = _detach(tx, "node", r)
+            pos = orig[r]
             tx.update("node", r, {
                 "deleted_at": tx.now, "deleted_batch": batch, "orig_parent_id": parent,
                 "orig_position": pos, "parent_id": None,

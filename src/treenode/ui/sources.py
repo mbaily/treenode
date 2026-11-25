@@ -46,6 +46,7 @@ class NodeSource:
         self.store = store
         self.config = config
         self.types = TypeStyles(store)
+        self._session: dict[int, bool] = {}   # fold state when read-only
 
     def children(self, item_id: int | None) -> list[int]:
         return self.store.index.children(item_id)
@@ -61,10 +62,16 @@ class NodeSource:
 
     def expanded_ids(self) -> set[int]:
         self.types.clear()
-        return {r["id"] for r in self.store.read("SELECT id FROM node WHERE expanded = 1")}
+        ids = {r["id"] for r in self.store.read("SELECT id FROM node WHERE expanded = 1")}
+        for i, e in self._session.items():
+            (ids.add if e else ids.discard)(i)
+        return ids
 
     def set_expanded(self, item_id: int, expanded: bool) -> None:
-        ops.set_expanded(self.store, item_id, expanded)
+        if self.store.readonly:
+            self._session[item_id] = expanded
+        else:
+            ops.set_expanded(self.store, item_id, expanded)
 
     def label(self, item_id: int) -> Text:
         store = self.store

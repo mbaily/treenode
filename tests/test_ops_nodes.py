@@ -185,3 +185,10 @@ def test_shift_nodes_block(store):
     assert names(store, p) == ["a", "b", "c", "d"]
     assert store.undo() == "Move down"
     assert names(store, p) == ["b", "c", "a", "d"]
+
+
+def test_restore_batch_keeps_sibling_order(store):
+    ids = [ops.create_node(store, n) for n in "abcd"]
+    b = ops.trash_nodes(store, [ids[1], ids[2]])
+    ops.restore_batch(store, b)
+    assert names(store) == ["a", "b", "c", "d"]
