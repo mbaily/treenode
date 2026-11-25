@@ -1,5 +1,8 @@
 """End-to-end: real Chrome (via Playwright) against a real uvicorn server,
-with a TUI-side Store editing the same file at the same time."""
+with a TUI-side Store editing the same file at the same time.
+
+Layout: one main pane — the tree — which flips to a node's details (or to
+trash, tags, types, history) and back; toolbar buttons are icons."""
 
 import shutil
 import socket
@@ -63,13 +66,9 @@ def page(server):
         pg.on("dialog", lambda d: d.accept())
         pg.goto(server[0] + "/")
         pg.wait_for_selector("#tree li")
-        yield pg, server[1], server[2]
+        yield pg, server[1], server[2], server[0]
         assert errors == []
         browser.close()
-
-
-def tree_text(pg) -> str:
-    return pg.inner_text("#tree")
 
 
 def names(store, parent=None):
@@ -83,78 +82,123 @@ def nid(store, name):
 
 
 def wait_tree(pg, text, present=True, timeout=6000):
-    if present:
-        pg.wait_for_function("t => document.querySelector('#tree').innerText.includes(t)",
-                             arg=text, timeout=timeout)
-    else:
-        pg.wait_for_function("t => !document.querySelector('#tree').innerText.includes(t)",
-                             arg=text, timeout=timeout)
+    expr = ("t => { const e = document.querySelector('#tree'); return e && e.innerText.includes(t); }"
+            if present else
+            "t => { const e = document.querySelector('#tree'); return e && !e.innerText.includes(t); }")
+    pg.wait_for_function(expr, arg=text, timeout=timeout)
 
 
-def test_browse_edit_undo(page):
-    pg, store, tui = page
-    assert "Projects" in tree_text(pg) and "Alpha" not in tree_text(pg)
+def to_tree(pg):
+    pg.click("button[aria-label=Tree]")
+    pg.wait_for_selector("#tree")
+
+
+def open_node(pg, store, name):
+    pg.click(f"#row-{nid(store, name)} a")
+    pg.wait_for_selector("#panel input[aria-label=name]")
+    assert pg.query_selector("#tree") is None          # the pane flipped: no tree
+
+
+def toast_has(pg, text):
+    pg.wait_for_function("t => document.querySelector('#toast').innerText.includes(t)", arg=text)
+
+
+def test_toolbar_is_icons(page):
+    pg, store, tui, base = page
+    for label in ("All databases", "Tree", "Undo", "Redo", "Trash", "Tags", "Types", "History"):
+        btn = pg.query_selector(f"[aria-label='{label}']")
+        assert btn is not None, label
+        assert btn.inner_text().strip() == "" and btn.query_selector("svg") is not None, label
+        assert btn.get_attribute("title")                 # tooltip
+
+
+def test_flip_to_node_and_back(page):
+    pg, store, tui, base = page
     projects = nid(store, "Projects")
     pg.click(f"#row-{projects} button[aria-label=toggle]")
     wait_tree(pg, "Alpha")
-    # open details, rename
-    pg.click(f"#row-{nid(store, 'Alpha')} a")
-    pg.wait_for_selector("#panel input[aria-label=name]")
+    open_node(pg, store, "Alpha")
+    assert pg.url == f"{base}/node/{nid(store, 'Alpha')}"
     pg.fill("#panel input[aria-label=name]", "Alpha renamed #x")
     pg.click("#panel button:has-text('Rename')")
+    toast_has(pg, "renamed")
+    # back via the browser's Back button: the tree, with the node highlighted
+    pg.go_back()
     wait_tree(pg, "Alpha renamed #x")
-    assert "renamed" in pg.inner_text("#toast")
-    # add a child from the details panel
+    assert pg.url.rstrip("/") == base
+    assert "Alpha renamed #x" in pg.inner_text("#tree .tn-current")
+    pg.go_forward()
+    pg.wait_for_selector("#panel input[aria-label=name]")
+    # a reload of a node URL gives the full page with that node
+    pg.reload()
+    pg.wait_for_selector("#panel input[aria-label=name]")
+    assert pg.input_value("#panel input[aria-label=name]") == "Alpha renamed #x"
+    # the breadcrumb and the Tree icon also go back
+    pg.click("#panel .breadcrumbs a:has-text('Tree')")
+    wait_tree(pg, "Alpha renamed #x")
+    open_node(pg, store, "Beta")
+    to_tree(pg)
+    wait_tree(pg, "Beta")
+
+
+def test_edit_in_details_and_undo(page):
+    pg, store, tui, base = page
+    open_node(pg, store, "Inbox")
     pg.fill("#panel input[placeholder='New child']", "Grandchild")
     pg.click("#panel button:has-text('Add child')")
-    wait_tree(pg, "Grandchild")
-    # ad-hoc field with a value
+    toast_has(pg, "created")
+    pg.wait_for_selector("#panel a:has-text('Grandchild')")        # children list
     pg.fill("#panel input[placeholder='new field name']", "price")
     pg.select_option("#panel select[name=kind]", "currency")
     pg.fill("#panel input[placeholder='value (optional)']", "12.50 EUR")
     pg.click("#panel button:has-text('Add field')")
     pg.wait_for_selector("#panel input[aria-label=price]")
     assert pg.input_value("#panel input[aria-label=price]") == "12.50 EUR"
-    # undo the field, then the child
-    pg.click("text=↶ Undo")
+    pg.click("[aria-label=Undo]")
     pg.wait_for_selector("#panel input[aria-label=price]", state="detached")
-    pg.click("text=↶ Undo")
-    wait_tree(pg, "Grandchild", present=False)
-    assert names(store, projects) == ["Alpha renamed #x", "Beta"]
-    pg.click("text=↷ Redo")
-    wait_tree(pg, "Grandchild")
+    pg.click("[aria-label=Undo]")
+    pg.wait_for_selector("#panel a:has-text('Grandchild')", state="detached")
+    assert names(store, nid(store, "Inbox")) == []
+    pg.click("[aria-label=Redo]")
+    pg.wait_for_selector("#panel a:has-text('Grandchild')")
+    # deleting the node you are looking at flips back to the tree
+    pg.click("#panel button:has-text('Delete')")
+    wait_tree(pg, "Inbox", present=False)
+    assert pg.url.endswith("/home")
 
 
 def test_edits_from_tui_appear_live(page):
-    pg, store, tui = page
+    pg, store, tui, base = page
     ops.create_node(tui, "Typed in the terminal")
     wait_tree(pg, "Typed in the terminal")            # via the poll, no reload
     inbox = nid(tui, "Inbox")
-    pg.click(f"#row-{inbox} a")
-    pg.wait_for_selector("#panel textarea[aria-label=notes]")
+    open_node(pg, store, "Inbox")
     # while typing in a field, a refresh must not wipe the text
     pg.click("#panel textarea[aria-label=notes]")
     pg.keyboard.type("half-written note")
-    ops.rename_node(tui, nid(tui, "Projects"), "Projects (renamed in TUI)")
-    wait_tree(pg, "Projects (renamed in TUI)")
+    ops.rename_node(tui, inbox, "Inbox (renamed in TUI)")
+    time.sleep(3)                                     # a poll cycle passes
     assert pg.input_value("#panel textarea[aria-label=notes]") == "half-written note"
     pg.click("#panel button:has-text('Save notes')")
-    pg.wait_for_function("() => document.querySelector('#toast').innerText.includes('notes saved')")
+    toast_has(pg, "notes saved")
+    pg.wait_for_selector("#panel input[aria-label=name][value='Inbox (renamed in TUI)']")
     tui.sync()
     assert tui.get("node", inbox)["notes"] == "half-written note"
-    # the TUI deletes the node the browser is showing
-    ops.trash_nodes(tui, [inbox])
+    ops.trash_nodes(tui, [inbox])                     # the TUI deletes what we're viewing
     pg.wait_for_selector("#panel:has-text('no longer in the tree')", timeout=6000)
+    pg.click("#panel button:has-text('Back to the tree')")
+    wait_tree(pg, "Projects")
 
 
 def test_search_reveal_and_query(page):
-    pg, store, tui = page
+    pg, store, tui, base = page
     pg.fill("#search", "bet")
     pg.wait_for_selector("#search-results a:has-text('Beta')")
     pg.click("#search-results a:has-text('Beta')")
     pg.wait_for_selector("#panel input[aria-label=name]")
     assert pg.input_value("#panel input[aria-label=name]") == "Beta"
-    wait_tree(pg, "Beta")                              # ancestors expanded
+    to_tree(pg)
+    wait_tree(pg, "Beta")                              # ancestors were expanded
     pg.fill("#search", "?name:alp")
     pg.wait_for_selector("#search-results a:has-text('Alpha')")
     pg.fill("#search", "?type:Nope")
@@ -162,7 +206,7 @@ def test_search_reveal_and_query(page):
 
 
 def test_bulk_select_move_and_delete(page):
-    pg, store, tui = page
+    pg, store, tui, base = page
     projects = nid(store, "Projects")
     pg.click(f"#row-{projects} button[aria-label=toggle]")
     wait_tree(pg, "Alpha")
@@ -170,11 +214,12 @@ def test_bulk_select_move_and_delete(page):
         pg.click(f"#row-{nid(store, name)} input[aria-label=select]")
         pg.wait_for_function(f"() => document.querySelector('#row-{nid(store, name)} input').checked")
     pg.wait_for_selector("#tree:has-text('2 selected')")
+    pg.wait_for_load_state("networkidle")   # let htmx finish wiring the new pane
     pg.fill("#tree input[placeholder^='Move selected']", "inb")
     pg.click("#pick-results a:has-text('Inbox')")
     pg.wait_for_function("() => !document.querySelector('#tree').innerText.includes('selected')")
     assert names(store, nid(store, "Inbox")) == ["Alpha", "Beta"]
-    # select by query, bulk delete (confirm dialog auto-accepted)
+    pg.wait_for_load_state("networkidle")   # let the post-move refresh land before typing
     pg.fill("input[placeholder='select by query']", "name:o")   # Projects, Inbox
     pg.press("input[placeholder='select by query']", "Enter")
     pg.wait_for_selector("#tree:has-text('selected')")
@@ -185,25 +230,30 @@ def test_bulk_select_move_and_delete(page):
     assert sorted(r["name"] for r in ops.trash_items(store)) == ["Inbox", "Projects"]
 
 
-def test_types_trash_history_panels(page):
-    pg, store, tui = page
-    pg.click("text=Types")
+def test_types_trash_history_views(page):
+    pg, store, tui, base = page
+    pg.click("[aria-label=Types]")
+    pg.wait_for_selector("#panel h2:has-text('Types')")
+    assert pg.query_selector("#tree") is None
     pg.fill("#panel input[placeholder='New type name']", "Task")
     pg.click("#panel button:has-text('Create type')")
     pg.wait_for_selector("#panel span:has-text('Task')")
-    inbox = nid(store, "Inbox")
-    pg.click(f"#row-{inbox} a")
-    pg.wait_for_selector("#panel select[aria-label=type]")
+    to_tree(pg)
+    open_node(pg, store, "Inbox")
     task = [o for o in pg.eval_on_selector_all("#panel select[aria-label=type] option",
                                                "os => os.map(o => [o.value, o.textContent])")
             if "Task" in o[1]][0][0]
     pg.select_option("#panel select[aria-label=type]", task)
-    pg.wait_for_function("() => document.querySelector('#toast').innerText.includes('type set')")
+    toast_has(pg, "type set")
     pg.click("#panel button:has-text('Delete')")
     wait_tree(pg, "Inbox", present=False)
-    pg.click("text=Trash")
+    pg.click("[aria-label=Trash]")
     pg.wait_for_selector("#panel td:has-text('Inbox')")
     pg.click("#panel button:has-text('Restore')")
-    wait_tree(pg, "Inbox")
-    pg.click("text=History")
+    pg.wait_for_selector("#panel:has-text('The trash is empty')")
+    pg.click("[aria-label=History]")
     pg.wait_for_selector("#panel li:has-text('Restore 1 node')")
+    pg.click("[aria-label=Tags]")
+    pg.wait_for_selector("#panel h2:has-text('Tags')")
+    to_tree(pg)
+    wait_tree(pg, "Inbox")

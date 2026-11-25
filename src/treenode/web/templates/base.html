@@ -11,49 +11,35 @@
   <script src="static/htmx.min.js"></script>
   <style>
     html, body { background: #000; }
-    .tn-pane { height: calc(100vh - 4rem); overflow-y: auto; }
     .tn-row:hover { background: rgba(255,255,255,0.06); }
-    .htmx-request.tn-busy { opacity: .5; }
+    .tn-icon { width: 1.25rem; height: 1.25rem; }
   </style>
 </head>
 <body class="min-h-screen bg-black text-base-content">
-  <div class="navbar bg-neutral-950 border-b border-neutral-800 gap-2 px-3 min-h-0 h-14">
-    <a class="font-bold text-lg" href="../" title="All databases">treenode</a>
-    <span class="text-sm opacity-60">{{ title }}{% if readonly %} · read-only{% endif %}</span>
+  {% import "icons.html" as icon %}
+  <div class="navbar bg-neutral-950 border-b border-neutral-800 gap-1 px-2 min-h-0 h-14 sticky top-0 z-30">
+    <a class="btn btn-sm btn-ghost btn-square" href="../" title="All databases" aria-label="All databases">{{ icon.databases() }}</a>
+    <button class="btn btn-sm btn-ghost btn-square" hx-get="home" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true"
+            title="Tree" aria-label="Tree">{{ icon.tree() }}</button>
+    <span class="text-sm opacity-60 hidden sm:inline px-1">{{ title }}{% if readonly %} · read-only{% endif %}</span>
     <div class="flex-1 relative">
       <input id="search" type="search" name="q" placeholder="Search names…  (start with ? for a query: ?#tag type:Task amount>5)"
              class="input input-sm input-bordered w-full bg-black"
              hx-get="search" hx-trigger="input changed delay:200ms, search" hx-target="#search-results"
-             autocomplete="off">
+             autocomplete="off" aria-label="search">
       <div id="search-results" class="absolute z-20 w-full"></div>
     </div>
-    <button class="btn btn-sm btn-ghost" hx-post="undo" hx-target="#toast" title="Undo your last action">↶ Undo</button>
-    <button class="btn btn-sm btn-ghost" hx-post="redo" hx-target="#toast" title="Redo">↷ Redo</button>
-    <button class="btn btn-sm btn-ghost" hx-get="trash" hx-target="#panel" hx-swap="outerHTML">Trash</button>
-    <button class="btn btn-sm btn-ghost" hx-get="tags" hx-target="#panel" hx-swap="outerHTML">Tags</button>
-    <button class="btn btn-sm btn-ghost" hx-get="types" hx-target="#panel" hx-swap="outerHTML">Types</button>
-    <button class="btn btn-sm btn-ghost" hx-get="history" hx-target="#panel" hx-swap="outerHTML">History</button>
+    <button class="btn btn-sm btn-ghost btn-square" hx-post="undo" hx-target="#toast" title="Undo your last action" aria-label="Undo">{{ icon.undo() }}</button>
+    <button class="btn btn-sm btn-ghost btn-square" hx-post="redo" hx-target="#toast" title="Redo" aria-label="Redo">{{ icon.redo() }}</button>
+    <button class="btn btn-sm btn-ghost btn-square" hx-get="trash" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" title="Trash" aria-label="Trash">{{ icon.trash() }}</button>
+    <button class="btn btn-sm btn-ghost btn-square" hx-get="tags" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" title="Tags" aria-label="Tags">{{ icon.tag() }}</button>
+    <button class="btn btn-sm btn-ghost btn-square" hx-get="types" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" title="Types" aria-label="Types">{{ icon.types() }}</button>
+    <button class="btn btn-sm btn-ghost btn-square" hx-get="history" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" title="Your history" aria-label="History">{{ icon.history() }}</button>
   </div>
 
-  <div class="flex">
-    <aside class="w-2/5 max-w-xl border-r border-neutral-800 tn-pane p-2 flex flex-col gap-2">
-      <div class="flex gap-1 flex-wrap items-center text-xs">
-        <button class="btn btn-xs btn-ghost" hx-post="expand-all" hx-target="#toast">Expand all</button>
-        <button class="btn btn-xs btn-ghost" hx-post="collapse-all" hx-target="#toast">Collapse all</button>
-        <form class="flex gap-1" hx-post="select-query" hx-target="#toast">
-          <input name="q" class="input input-xs input-bordered bg-black w-40" placeholder="select by query">
-        </form>
-      </div>
-      <div id="tree" hx-get="tree" hx-trigger="load, changed from:body, current from:body" hx-swap="innerHTML"></div>
-      <form class="flex gap-1 mt-auto" hx-post="node/new" hx-target="#toast" hx-on::after-request="this.reset()">
-        <input name="name" required class="input input-sm input-bordered bg-black flex-1" placeholder="New top-level node">
-        <button class="btn btn-sm btn-primary">Add</button>
-      </form>
-    </aside>
-    <main class="flex-1 tn-pane p-4">
-      <div id="panel" hx-get="{{ panel_url }}" hx-trigger="load" hx-swap="outerHTML"></div>
-    </main>
-  </div>
+  <main class="p-3 max-w-6xl mx-auto">
+    {{ panel }}
+  </main>
 
   <div id="toast" class="toast toast-end z-50"></div>
   {% set version = state.store.version if state.store else 0 %}{% set generation = state.generation %}
@@ -67,18 +53,32 @@
         t._timer = setTimeout(() => { t.innerHTML = ""; }, 3500);
       }
     });
-    // Unsaved typing in the panel is protected from live refreshes: a form you
-    // type in is "dirty" until submitted; then the panel catches up.
+    // back on the tree: bring the node you came from into view
+    document.body.addEventListener("htmx:afterSettle", () => {
+      const cur = document.querySelector("#tree .tn-current");
+      if (cur && !cur.dataset.scrolled) { cur.dataset.scrolled = "1"; cur.scrollIntoView({block: "center"}); }
+    });
+    // Unsaved typing in the main pane is protected from live refreshes: a form
+    // you type in is "dirty" until submitted; then the pane catches up.
     document.body.addEventListener("input", (e) => {
       const f = e.target.closest("form");
       if (f && f.closest("#panel")) f.dataset.dirty = "1";
     });
     document.body.addEventListener("htmx:afterRequest", (e) => {
+      if (!e.detail.requestConfig || e.detail.requestConfig.verb !== "post") return;  // only saves
       const elt = e.detail.elt;
       const f = elt && elt.closest ? elt.closest("form") : null;
       if (f && f.dataset.dirty) {
         delete f.dataset.dirty;
         if (!document.querySelector("#panel form[data-dirty]")) htmx.trigger(document.body, "changed");
+      }
+    });
+    // A live refresh requested before you started typing must not land after:
+    // re-check at swap time (navigation is issued by links, refreshes by #panel).
+    document.body.addEventListener("htmx:beforeSwap", (e) => {
+      const elt = e.detail.elt;
+      if (elt && elt.id === "panel" && document.querySelector("#panel form[data-dirty]")) {
+        e.detail.shouldSwap = false;
       }
     });
     // close search results after choosing one

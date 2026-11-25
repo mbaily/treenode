@@ -2,7 +2,8 @@
 <div class="flex flex-col gap-4 max-w-4xl">
   <div class="text-sm breadcrumbs py-0">
     <ul>
-      {% for p in path %}<li><a hx-get="node/{{ p.id }}" hx-target="#panel" hx-swap="outerHTML">{{ p.name }}</a></li>{% endfor %}
+      <li><a hx-get="home" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" class="opacity-70">Tree</a></li>
+      {% for p in path %}<li><a hx-get="node/{{ p.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ p.name }}</a></li>{% endfor %}
       <li class="font-bold">{{ node.name }}</li>
     </ul>
   </div>
@@ -76,7 +77,7 @@
             {% endif %}
             <div class="text-xs mt-1 flex gap-2">
               {% if f.missing %}<span class="text-error">required</span>{% endif %}
-              {% if f.link_live %}<a class="link" hx-post="reveal/{{ f.value }}" hx-target="#panel" hx-swap="outerHTML">→ {{ f.shown }}</a>{% endif %}
+              {% if f.link_live %}<a class="link" hx-post="reveal/{{ f.value }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">→ {{ f.shown }}</a>{% endif %}
               {% if f.kind == 'url' and f.has %}<a class="link" href="{{ f.raw }}" target="_blank" rel="noopener noreferrer">open ↗</a>{% endif %}
               {% if f.has and not f.d.required %}<a class="link opacity-60" hx-post="node/{{ nid }}/field/{{ f.d.id }}/clear" hx-target="#toast">clear</a>{% endif %}
               {% if f.d.is_adhoc %}
@@ -125,7 +126,7 @@
   {% if children %}
   <div>
     <h3 class="font-bold mb-1">Children</h3>
-    <ul class="text-sm">{% for c in children %}<li><a class="link" hx-get="node/{{ c.id }}" hx-target="#panel" hx-swap="outerHTML">{{ c.name }}</a></li>{% endfor %}</ul>
+    <ul class="text-sm">{% for c in children %}<li><a class="link" hx-get="node/{{ c.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ c.name }}</a></li>{% endfor %}</ul>
   </div>
   {% endif %}
 </div>

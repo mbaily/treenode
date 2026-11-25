@@ -39,8 +39,9 @@ with a message, if someone else has changed the same thing since).
 ## Web UI
 
 `treenode-web FILE.db` (or `./run_web.sh`) serves a browser UI built with htmx
-and DaisyUI (pure black theme; assets are bundled, so it works offline): a tree
-with per-browser folding and selection, a details panel for name, type, tags,
+and DaisyUI (pure black theme; assets are bundled, so it works offline): one
+main pane showing the tree (per-browser folding and selection) that flips to a
+node's details for name, type, tags,
 notes and every field kind, bulk move/delete, search and queries, trash, tags,
 types and your own undo history. It listens on 127.0.0.1:3109 by default and has
 no login of its own — publish it only behind an authenticating proxy.

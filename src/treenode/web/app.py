@@ -10,6 +10,7 @@ the tree and panel re-fetch themselves on `changed`. A poll element checks
 for edits made by other sessions every few seconds.
 """
 
+import json
 import re
 import secrets
 from collections.abc import Awaitable, Callable
@@ -285,8 +286,21 @@ def type_options(store: Store) -> list[dict]:
 
 
 def panel(ctx: Ctx, url: str, template: str, **kw: Any) -> HTMLResponse:
-    html = render(template, url=url, **kw)
-    return HTMLResponse(render("panel.html", url=url, inner=Markup(html)))
+    """A view in the main pane. htmx navigation gets just the pane; a direct
+    visit, reload or history restore of the same URL gets the whole page."""
+    inner = render(template, url=url, **kw)
+    wrapper = Markup(render("panel.html", url=url, inner=Markup(inner)))
+    h = ctx.request.headers
+    if h.get("hx-request") == "true" and h.get("hx-history-restore-request") != "true":
+        return HTMLResponse(wrapper)
+    store = ctx.store
+    if store is None:
+        title = "no database"
+    else:
+        title = store.path.name if store.path else "memory"
+    return HTMLResponse(render("base.html", title=title, readonly=bool(store and store.readonly),
+                               state=ctx.state, poll_seconds=POLL_SECONDS,
+                               base=url_prefix(ctx.request) + "/", panel=wrapper))
 
 
 # ---- pages & fragments ----------------------------------------------------------------
@@ -300,36 +314,30 @@ def build_routes(state: WebState) -> list[Route]:
 
     async def index(ctx: Ctx) -> Response:
         store = ctx.store
-        base = url_prefix(ctx.request) + "/"
         if store is None:
-            return HTMLResponse(render("base.html", title="no database", readonly=False,
-                                       state=state, poll_seconds=POLL_SECONDS,
-                                       panel_url="nodb", base=base))
-        name = store.path.name if store.path else "memory"
-        cur = ctx.ws.current
+            return panel(ctx, "nodb", "nodb.html")
         wanted = ctx.request.query_params.get("node", "")
         if wanted.isdigit() and store.index.is_live(int(wanted)):  # direct link to a node
-            cur = int(wanted)
-            ctx.ws.current = cur
-            ctx.ws.expanded |= set(store.index.ancestors(cur))
-        start = f"node/{cur}" if cur is not None and store.index.is_live(cur) else "welcome"
-        return HTMLResponse(render("base.html", title=name, readonly=store.readonly,
-                                   state=state, poll_seconds=POLL_SECONDS,
-                                   panel_url=start, base=base))
+            ctx.ws.expanded |= set(store.index.ancestors(int(wanted)))
+            return node_panel(ctx, int(wanted))
+        return await home(ctx)
 
     index.no_db_ok = True  # type: ignore[attr-defined]
 
     async def nodb(ctx: Ctx) -> Response:
         if ctx.store is not None:
-            return await welcome(ctx)
+            return await home(ctx)
         return panel(ctx, "nodb", "nodb.html")
 
     nodb.no_db_ok = True  # type: ignore[attr-defined]
 
-    async def welcome(ctx: Ctx) -> Response:
-        idx = ctx.store.index
-        return panel(ctx, "welcome", "welcome.html", count=len(list(idx.walk())),
-                     readonly=ctx.store.readonly)
+    async def home(ctx: Ctx) -> Response:
+        """The main view: the tree."""
+        rows, total = tree_rows(ctx)
+        return panel(ctx, "home", "home.html", rows=rows, total=total, shown=len(rows),
+                     selected=len(ctx.ws.selection), indent=1.25)
+
+    welcome = home  # old URL
 
     async def tree(ctx: Ctx) -> Response:
         if ctx.store is None:
@@ -593,9 +601,17 @@ def build_routes(state: WebState) -> list[Route]:
     async def node_delete(ctx: Ctx) -> Response:
         nid = ctx.int_param("id")
         ops.trash_nodes(ctx.store, [nid])
+        resp = toast(ctx, "moved to trash")
+        if re.search(rf"/node/{nid}(?:[/?#]|$)", ctx.request.headers.get("hx-current-url", "")):
+            # deleted the node being viewed: flip the main pane back to the tree
+            resp.headers["HX-Location"] = json.dumps(
+                {"path": "home", "target": "#panel", "swap": "outerHTML"})
+            # no "changed" refresh as well: it would race the navigation and
+            # re-show the deleted node's page
+            del resp.headers["HX-Trigger"]
         if ctx.ws.current == nid:
             ctx.ws.current = None
-        return toast(ctx, "moved to trash")
+        return resp
 
     async def nodes_delete(ctx: Ctx) -> Response:
         ids = sorted(ctx.ws.selection)
@@ -746,7 +762,7 @@ def build_routes(state: WebState) -> list[Route]:
         return toast(ctx, f"redid: {label}" if label else "nothing to redo", changed=bool(label))
 
     return [
-        get("/", index), get("/nodb", nodb), get("/welcome", welcome), get("/tree", tree), get("/poll", poll),
+        get("/", index), get("/nodb", nodb), get("/welcome", welcome), get("/home", home), get("/tree", tree), get("/poll", poll),
         post("/toggle/{id}", toggle), post("/expand-all", expand_all),
         post("/collapse-all", collapse_all), post("/select/{id}", select),
         post("/select-clear", select_clear), post("/select-query", select_query),

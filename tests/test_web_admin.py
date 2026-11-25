@@ -341,15 +341,20 @@ def test_browser_behind_caddy(behind_caddy):
         pg.click("a:has-text('work')")
         pg.wait_for_selector("#tree li:has-text('work item')")
         assert pg.url == base + "/treenode_web/work/"
-        pg.fill("aside input[placeholder='New top-level node']", "added in browser")
-        pg.click("aside button:has-text('Add')")
+        pg.fill("input[placeholder='New top-level node']", "added in browser")
+        pg.click("form:has(input[placeholder='New top-level node']) button")
         pg.wait_for_selector("#tree li:has-text('added in browser')")
         pg.click("#tree a:has-text('added in browser')")
         pg.wait_for_selector("#panel input[aria-label=name]")
+        assert pg.url.startswith(base + "/treenode_web/work/node/")
         pg.fill("#panel input[aria-label=name]", "renamed in browser")
         pg.click("#panel button:has-text('Rename')")
+        pg.wait_for_selector("#panel input[aria-label=name][value='renamed in browser']")
+        pg.reload()                                   # node URL works through the proxy
+        pg.wait_for_selector("#panel input[aria-label=name][value='renamed in browser']")
+        pg.click("[aria-label=Tree]")
         pg.wait_for_selector("#tree li:has-text('renamed in browser')")
-        pg.click("a[title='All databases']")
+        pg.click("[aria-label='All databases']")
         pg.wait_for_selector("td:has-text('2 node(s)')")
         # removing the mapping from the command line sends the open page back
         pg.goto(base + "/treenode_web/work/")

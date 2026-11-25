@@ -1,0 +1,14 @@
+<div class="flex flex-col gap-2">
+  <div class="flex gap-1 flex-wrap items-center text-xs">
+    <button class="btn btn-xs btn-ghost" hx-post="expand-all" hx-target="#toast">Expand all</button>
+    <button class="btn btn-xs btn-ghost" hx-post="collapse-all" hx-target="#toast">Collapse all</button>
+    <form class="flex gap-1" hx-post="select-query" hx-target="#toast">
+      <input name="q" class="input input-xs input-bordered bg-black w-44" placeholder="select by query" aria-label="select by query">
+    </form>
+  </div>
+  <div id="tree">{% include "tree.html" %}</div>
+  <form class="flex gap-1 mt-2 max-w-xl" hx-post="node/new" hx-target="#toast" hx-on::after-request="this.reset()">
+    <input name="name" required class="input input-sm input-bordered bg-black flex-1" placeholder="New top-level node" aria-label="new top-level node">
+    <button class="btn btn-sm btn-primary">Add</button>
+  </form>
+</div>

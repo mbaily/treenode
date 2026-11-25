@@ -494,7 +494,7 @@ Rules: `core` never imports `ui`; all mutations go through `ops` so undo is guar
 
 `treenode-web PATH.db [--host 127.0.0.1] [--port 8000] [--readonly]` (also `run_web.sh`): Starlette + Jinja2 + htmx + DaisyUI (`black` theme), assets vendored under `web/static` so it works offline. A separate process that edits the same file as any TUI sessions (§20).
 
-- Layout: tree pane (left) and a panel (right) showing node details, trash, tags, types or history. Deep link: `/?node=ID`.
+- Layout: a single main pane (no split). It shows the tree; opening a node flips it to the node's details (and the toolbar flips it to trash, tags, types or history). Each view has its own URL (`home`, `node/ID`, `trash`, …) pushed to browser history, so Back returns to the tree and reloading a view works; deleting the node being viewed returns to the tree. The top toolbar is icon-only (all databases, tree, undo, redo, trash, tags, types, history) with tooltips. Deep link: `?node=ID`.
 - Each browser gets a cookie session `web:<id>`: its own undo history, fold state (the TUI's fold state is not touched) and selection.
 - Details: rename, change type, move up/down/indent/outdent, clone, delete, manual tags, notes, typed inputs for every field kind (date/datetime pickers, enum select, boolean toggle, link by path/name/#id), add/clear/delete/promote ad-hoc fields, add child/sibling, rollups.
 - Tree: expand/collapse, expand/collapse all, checkbox selection, select by query, bulk delete, bulk move with incremental target search.
