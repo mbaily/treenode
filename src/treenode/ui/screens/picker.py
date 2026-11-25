@@ -251,7 +251,10 @@ class CommandPalette(PickerScreen):
 
     def choose(self) -> None:
         text = self.query_one("#filter", Input).value.strip()
-        first = text.split(" ", 1)[0] if text else ""
+        if not text:
+            self.dismiss(None)  # like vim: ':' then Enter does nothing
+            return
+        first = text.split(" ", 1)[0]
         if first in COMMAND_NAMES:
             self.dismiss(text)
             return

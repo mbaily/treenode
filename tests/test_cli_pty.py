@@ -70,3 +70,17 @@ def test_cli_not_a_database(tmp_path):
     assert r.returncode == 1 and "treenode:" in r.stderr
     assert "not a database" in r.stderr
     assert not list(tmp_path.glob("bad.db.bak-*"))
+
+
+def test_cli_notes_in_real_editor(tmp_path):
+    db = tmp_path / "ed.db"
+    script = tmp_path / "fake-editor.sh"
+    script.write_text('#!/bin/sh\nprintf "written by editor #ed\\n" > "$1"\n')
+    script.chmod(0o755)
+    rc, out = drive([str(db)], ["o", "Node\r", "E", "ZZ"],
+                    {"XDG_CONFIG_HOME": str(tmp_path / "cfg"), "EDITOR": str(script),
+                     "VISUAL": ""})
+    assert rc == 0, out[-2000:]
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT notes FROM node").fetchone()[0] == "written by editor #ed"
+    assert c.execute("SELECT tag FROM node_tag").fetchall() == [("ed",)]

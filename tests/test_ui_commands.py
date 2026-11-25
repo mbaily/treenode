@@ -268,3 +268,11 @@ def test_quit_command(store):
         await ui.settle()
         assert not ui.app.is_running or ui.app._exit_renderables is not None
     run_ui(store, s)
+
+
+def test_empty_palette_enter_does_nothing(store):
+    async def s(ui):
+        await ui.press("colon", "enter")
+        assert ui.app.is_running
+        assert ui.screen_name == "TreeScreen"
+    run_ui(store, s)
