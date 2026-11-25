@@ -8,8 +8,8 @@ one self-contained SQLite file. See [SPEC.md](SPEC.md) for the full design.
 ./run.sh                                    # opens ./treenode.db (created if missing)
 ./run.sh path/to/file.db [--readonly]
 uv run treenode path/to/file.db             # same, without the wrapper
-./run_web.sh notes.db                       # web UI on http://127.0.0.1:3109/
-treenode-ctl open other.db                  # switch the running web UI to another file
+./run_web.sh notes.db                       # web UI on http://127.0.0.1:3109/notes/
+treenode-ctl add other.db                   # also serve other.db at …/other/
 uv run pytest                               # ~330 tests, about 5 minutes
 ```
 
@@ -45,19 +45,22 @@ notes and every field kind, bulk move/delete, search and queries, trash, tags,
 types and your own undo history. It listens on 127.0.0.1:3109 by default and has
 no login of its own — publish it only behind an authenticating proxy.
 
-Switch the database a running server serves at any time:
+One server serves many databases, each at its own subpath. Manage the
+mappings from a terminal at any time:
 
 ```
-treenode-ctl open ~/notes/work.db          # relative paths are fine
-treenode-ctl open --create ~/notes/new.db
-treenode-ctl open --readonly ~/archive.db
-treenode-ctl status
+treenode-ctl add ~/notes/work.db work      # serve it at …/work/  (name defaults to the file name)
+treenode-ctl add --create ~/notes/new.db   # make a new database, serve it at …/new/
+treenode-ctl add --readonly ~/archive.db
+treenode-ctl list                          # every subpath -> file, with node counts or errors
+treenode-ctl remove work                   # stop serving it (the file is kept)
 ```
 
-`treenode-ctl` talks to the server's `/admin` API on its loopback port, using
-a token the server keeps in `~/.config/treenode/web-token` (mode 0600). The
-server remembers the last database (`~/.config/treenode/web-state.json`) and
-reopens it after a restart; open browser pages reload by themselves.
+The root page lists all mounted databases. `treenode-ctl` talks to the
+server's `/admin` API on its loopback port, using a token the server keeps in
+`~/.config/treenode/web-token` (mode 0600). Mappings are saved in
+`~/.config/treenode/web-mounts.json` and restored after a restart; a page whose
+database was removed reloads to the list.
 
 ### Running as a service behind Caddy (`/treenode_web`)
 
@@ -67,8 +70,8 @@ snippet (login via `basic_auth`, `/admin` not published, prefix stripped with
 
 ```
 sudo deploy/install.sh        # uv sync, unit, login user, Caddy route, reload
-treenode-ctl open ~/notes/main.db
-# → https://nucbox3.local:9443/treenode_web/
+treenode-ctl add ~/notes/main.db main
+# → https://nucbox3.local:9443/treenode_web/main/   (…/treenode_web/ lists all)
 ```
 
 ## Keys (tree)

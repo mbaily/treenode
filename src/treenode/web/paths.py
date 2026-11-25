@@ -16,9 +16,9 @@ def token_file() -> Path:
     return config_dir() / "web-token"
 
 
-def state_file() -> Path:
-    """Remembers the database the web server last opened (survives restarts)."""
-    return config_dir() / "web-state.json"
+def mounts_file() -> Path:
+    """Name -> database file mappings served by treenode-web (survive restarts)."""
+    return config_dir() / "web-mounts.json"
 
 
 def default_url() -> str:

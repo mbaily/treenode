@@ -7,7 +7,8 @@ Type=simple
 User=mbaily
 Group=mbaily
 WorkingDirectory=/home/mbaily/other_git/treenode_tui
-# No PATH argument: reopens the database last chosen with `treenode-ctl open`.
+# Serves every database mapped with `treenode-ctl add PATH NAME` at /treenode_web/NAME/
+# (mappings live in ~/.config/treenode/web-mounts.json and survive restarts).
 ExecStart=/home/mbaily/other_git/treenode_tui/.venv/bin/treenode-web --host 127.0.0.1 --port 3109 --root-path /treenode_web
 Environment=HOME=/home/mbaily
 Environment=PYTHONUNBUFFERED=1

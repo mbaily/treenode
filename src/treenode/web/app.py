@@ -10,10 +10,8 @@ the tree and panel re-fetch themselves on `changed`. A poll element checks
 for edits made by other sessions every few seconds.
 """
 
-import json
 import re
 import secrets
-import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -25,7 +23,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from markupsafe import Markup
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, Response
 from starlette.middleware import Middleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.routing import Mount, Route
@@ -60,18 +58,13 @@ class WebSession:
 
 
 class WebState:
-    """The open database (switchable at runtime via the admin endpoint) and
-    per-browser view state. `generation` increases on every switch so open
-    pages know to reload."""
+    """One database's web state: the Store and per-browser view state.
+    (Several of these run side by side, one per mounted database: see
+    treenode.web.server.)"""
 
-    def __init__(self, store: Store | None, default_currency: str = "AUD", *,
-                 token: str | None = None, state_file: Path | None = None,
-                 undo_depth: int = 1000):
+    def __init__(self, store: Store | None, default_currency: str = "AUD"):
         self.store = store
         self.default_currency = default_currency
-        self.token = token
-        self.state_file = state_file
-        self.undo_depth = undo_depth
         self.generation = 1 if store is not None else 0
         self.sessions: dict[str, WebSession] = {}
 
@@ -83,52 +76,6 @@ class WebState:
                 initial = {r["id"] for r in self.store.read("SELECT id FROM node WHERE expanded = 1")}
             ws = self.sessions[sid] = WebSession(sid, initial)
         return ws
-
-    def open_db(self, path: str | Path, *, create: bool = False, readonly: bool = False) -> Store:
-        """Switch to another database file. The old one is closed only once
-        the new one has opened successfully."""
-        p = Path(path).expanduser()
-        if not p.is_absolute():
-            raise ValidationError(f"path must be absolute: {path}")
-        if p.is_dir():
-            raise ValidationError(f"{p} is a directory")
-        if not p.exists():
-            if readonly:
-                raise ValidationError(f"{p} does not exist")
-            if not create:
-                raise ValidationError(f"{p} does not exist (use --create to make a new database)")
-            if not p.parent.is_dir():
-                raise ValidationError(f"directory {p.parent} does not exist")
-        try:
-            new = Store.open(p, readonly=readonly, session="web", undo_depth=self.undo_depth)
-        except sqlite3.DatabaseError as e:
-            raise ValidationError(f"{p}: {e}") from None
-        old, self.store = self.store, new
-        self.sessions = {}
-        self.generation += 1
-        if old is not None:
-            old.close()
-        self._remember(p, readonly)
-        return new
-
-    def _remember(self, path: Path, readonly: bool) -> None:
-        if self.state_file is None:
-            return
-        try:
-            self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"db": str(path), "readonly": readonly}) + "\n")
-            tmp.replace(self.state_file)
-        except OSError:
-            pass  # remembering is a convenience only
-
-    def status(self) -> dict[str, Any]:
-        st = self.store
-        if st is None:
-            return {"open": False, "generation": self.generation}
-        return {"open": True, "path": str(st.path), "readonly": st.readonly,
-                "nodes": len(list(st.index.walk())), "generation": self.generation,
-                "browser_sessions": len(self.sessions)}
 
 
 # ---- helpers ------------------------------------------------------------------------
@@ -182,6 +129,8 @@ def url_prefix(request: Request) -> str:
     """Public path prefix ('' or e.g. '/treenode_web'): X-Forwarded-Prefix from
     the reverse proxy (the server only listens on loopback), else uvicorn's
     --root-path. All page URLs are relative to <base href="{prefix}/">."""
+    if "tn_prefix" in request.scope:  # set by the multi-database dispatcher
+        return request.scope["tn_prefix"]
     for cand in (request.headers.get("x-forwarded-prefix"), request.scope.get("root_path")):
         if cand:
             cand = cand.rstrip("/")
@@ -234,7 +183,7 @@ def endpoint(state: WebState, fn: Handler, *, mutating: bool = False) -> Callabl
             if getattr(fn, "no_db_ok", False):
                 response = await fn(ctx)
             else:
-                response = toast(ctx, "No database is open — run: treenode-ctl open PATH",
+                response = toast(ctx, "No database is open — run: treenode-ctl add PATH",
                                  error=True, changed=False)
         else:
             store.sync()
@@ -796,39 +745,7 @@ def build_routes(state: WebState) -> list[Route]:
         label = ctx.store.redo()
         return toast(ctx, f"redid: {label}" if label else "nothing to redo", changed=bool(label))
 
-    # -- admin (treenode-ctl): JSON, bearer token, loopback only --
-    def admin(fn: Callable[[Request], Awaitable[Response]]) -> Callable[[Request], Awaitable[Response]]:
-        async def run(request: Request) -> Response:
-            if any(h in request.headers for h in ("x-forwarded-for", "x-forwarded-prefix",
-                                                   "x-forwarded-host", "forwarded", "via")):
-                return JSONResponse({"error": "admin is only available on the local port"}, 403)
-            auth = request.headers.get("authorization", "")
-            given = auth[7:] if auth.lower().startswith("bearer ") else ""
-            if not state.token or not secrets.compare_digest(given.encode(), state.token.encode()):
-                return JSONResponse({"error": "bad or missing token"}, 401)
-            try:
-                return await fn(request)
-            except TreenodeError as e:
-                return JSONResponse({"error": str(e)}, 400)
-        return run
-
-    async def admin_status(request: Request) -> Response:
-        return JSONResponse(state.status())
-
-    async def admin_open(request: Request) -> Response:
-        try:
-            body = await request.json()
-        except ValueError:
-            return JSONResponse({"error": "expected a JSON body"}, 400)
-        if not isinstance(body, dict) or not isinstance(body.get("path"), str):
-            return JSONResponse({"error": "expected {\"path\": \"/abs/file.db\"}"}, 400)
-        state.open_db(body["path"], create=bool(body.get("create")),
-                      readonly=bool(body.get("readonly")))
-        return JSONResponse(state.status())
-
     return [
-        Route("/admin/status", admin(admin_status), methods=["GET"]),
-        Route("/admin/open", admin(admin_open), methods=["POST"]),
         get("/", index), get("/nodb", nodb), get("/welcome", welcome), get("/tree", tree), get("/poll", poll),
         post("/toggle/{id}", toggle), post("/expand-all", expand_all),
         post("/collapse-all", collapse_all), post("/select/{id}", select),
@@ -855,10 +772,8 @@ def build_routes(state: WebState) -> list[Route]:
     ]
 
 
-def create_app(store: Store | None, *, default_currency: str = "AUD", token: str | None = None,
-                state_file: Path | None = None, undo_depth: int = 1000) -> Starlette:
-    state = WebState(store, default_currency, token=token, state_file=state_file,
-                     undo_depth=undo_depth)
+def create_app(store: Store | None, *, default_currency: str = "AUD") -> Starlette:
+    state = WebState(store, default_currency)
     routes: list = [*build_routes(state), Mount("/static", StaticFiles(directory=STATIC), name="static")]
     app = Starlette(routes=routes, middleware=[Middleware(GZipMiddleware, minimum_size=1000)])
     app.state.tn = state

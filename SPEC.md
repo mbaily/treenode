@@ -503,13 +503,15 @@ Rules: `core` never imports `ui`; all mutations go through `ops` so undo is guar
 - Live updates: every mutation answers `HX-Trigger: changed`; a poll every 2 s compares `Store.version` and triggers `changed` when another session edited the file. The panel does not refresh while a form in it has unsaved typing.
 - Security: listens on localhost by default (warning otherwise; there is no login). POSTs require the `HX-Request` header and a same-origin `Origin`/`Referer` (CSRF); templates autoescape; type colours are restricted before going into style attributes.
 
-### 21.1 Switching databases, service deployment
+### 21.1 Several databases at subpaths; service deployment
 
-- `treenode-web [PATH]`: without PATH, reopens the database recorded in `~/.config/treenode/web-state.json`, or starts with none open (pages say so; edits are refused). Default port 3109.
-- Admin API (JSON, `Authorization: Bearer <token>`; token in `~/.config/treenode/web-token`, created 0600 on first start; requests carrying proxy headers are refused): `GET /admin/status`, `POST /admin/open {"path", "create", "readonly"}`. Opening validates the path (absolute, not a directory, exists unless `create`, real treenode/SQLite file) and only then swaps and closes the old file. Each switch bumps a generation number; open pages' polls see it and reload.
-- `treenode-ctl open PATH [--create] [--readonly]`, `treenode-ctl status` (stdlib HTTP client; `--url`/`$TREENODE_WEB_URL`, `--token-file`). Paths are resolved by the caller.
-- Path prefix: every page URL is relative to `<base href="{prefix}/">`; prefix from `X-Forwarded-Prefix` (validated) or `--root-path`; the session cookie path is the prefix.
-- `deploy/`: systemd unit (User=mbaily, 127.0.0.1:3109), Caddy snippet for `/treenode_web` (redir, `handle_path`, `basic_auth` from `/etc/caddy/treenode-users`, `/admin` → 404, `X-Forwarded-Prefix`), `install.sh`.
+- One `treenode-web` process serves many databases at once, each at `/<name>/` with its own Store, browser sessions and undo (`treenode.web.server`: a dispatcher in front of one web app per database). `/` lists them; `/static` is shared.
+- `treenode-ctl add PATH [NAME] [--create] [--readonly]`, `treenode-ctl list`, `treenode-ctl remove NAME` (stdlib HTTP client; `--url`/`$TREENODE_WEB_URL`, `--token-file`; paths resolved by the caller). NAME defaults to the file name (sanitised); names are `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, not `admin`/`static`; a name or a file can only be mounted once. Removing a mapping closes the file and leaves it untouched.
+- Admin API (JSON, `Authorization: Bearer <token>`; token in `~/.config/treenode/web-token`, created 0600; requests carrying proxy headers are refused): `GET /admin/mounts`, `POST /admin/mounts {"path", "name", "create", "readonly"}`, `DELETE /admin/mounts/<name>`. Opening validates the path (absolute, not a directory, exists unless `create`, a real treenode database).
+- Mappings are saved in `~/.config/treenode/web-mounts.json` and restored on start; a mapping whose file can't be opened stays listed with its error (its pages answer 503) until removed. `treenode-web PATH` also mounts PATH unless that file is already mounted.
+- Open pages of a removed database reload (poll gets `HX-Refresh`) and land on the list with a notice.
+- Path prefix: page URLs are relative to `<base href="{prefix}/{name}/">`; prefix from `X-Forwarded-Prefix` (validated) or `--root-path`; each database's session cookie is scoped to its subpath. `/name` redirects to `/name/`.
+- `deploy/`: systemd unit (User=mbaily, 127.0.0.1:3109, `--root-path /treenode_web`), Caddy snippet for `/treenode_web` (redir, `handle_path`, `basic_auth` from `/etc/caddy/treenode-users`, `/admin` → 404, `X-Forwarded-Prefix`), `install.sh`.
 
 ## 22. Open points (decide during implementation unless the user objects)
 

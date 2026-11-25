@@ -75,6 +75,9 @@ def test_tui_web_and_browser_together(tmp_path):
             except httpx.TransportError:
                 time.sleep(0.1)
         with httpx.Client(base_url=base, timeout=10) as browser:
+            # the server mounted the file under its name
+            assert 'href="together/"' in browser.get("/").text
+            browser.base_url = base + "/together"
             assert "Hello from TUI" in browser.get("/tree").text   # TUI's edit visible
             r = browser.post("/node/new", data={"name": "Hello from web"}, headers=HX)
             assert r.status_code == 200 and "alert-success" in r.text, r.text

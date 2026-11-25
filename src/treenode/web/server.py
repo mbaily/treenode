@@ -1,0 +1,291 @@
+"""Multi-database web server: each database is mounted at its own subpath.
+
+    /                     list of mounted databases
+    /<name>/...           the web UI for that database (treenode.web.app)
+    /admin/mounts         GET list, POST add   (treenode-ctl; token, loopback only)
+    /admin/mounts/<name>  DELETE remove
+    /static/...           shared assets
+
+Mounts are remembered in a JSON file and restored on start. Behind a reverse
+proxy the public prefix comes from X-Forwarded-Prefix (or --root-path); every
+page URL is relative to <base href="{prefix}/{name}/">.
+"""
+
+import json
+import re
+import secrets
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from treenode.core.store import Store
+from treenode.errors import TreenodeError, ValidationError
+from treenode.web.app import STATIC, create_app, render
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+RESERVED = {"admin", "static"}
+_PREFIX_RE = re.compile(r"^(/[A-Za-z0-9._~-]+)*$")
+_PROXY_HEADERS = (b"x-forwarded-for", b"x-forwarded-prefix", b"x-forwarded-host", b"forwarded",
+                  b"via")
+
+
+@dataclass
+class MountEntry:
+    name: str
+    path: Path
+    readonly: bool
+    store: Store | None = None
+    app: Any = None
+    error: str | None = None
+
+    def describe(self, prefix: str) -> dict[str, Any]:
+        d: dict[str, Any] = {"name": self.name, "path": str(self.path), "readonly": self.readonly,
+                             "url": f"{prefix}/{self.name}/"}
+        if self.store is not None:
+            d["nodes"] = len(list(self.store.index.walk()))
+        else:
+            d["error"] = self.error
+        return d
+
+
+def default_name(path: Path) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", path.stem).strip("-.") or "db"
+    if not stem[0].isalnum():
+        stem = "db" + stem
+    return stem[:64]
+
+
+class Registry:
+    def __init__(self, mounts_file: Path | None = None, *, default_currency: str = "AUD",
+                 undo_depth: int = 1000):
+        self.mounts_file = mounts_file
+        self.default_currency = default_currency
+        self.undo_depth = undo_depth
+        self.mounts: dict[str, MountEntry] = {}
+
+    # ---- validation & opening ------------------------------------------------------
+
+    def _open(self, entry: MountEntry, create: bool = False) -> None:
+        p = entry.path
+        if p.is_dir():
+            raise ValidationError(f"{p} is a directory")
+        if not p.exists():
+            if entry.readonly:
+                raise ValidationError(f"{p} does not exist")
+            if not create:
+                raise ValidationError(f"{p} does not exist (use --create to make a new database)")
+            if not p.parent.is_dir():
+                raise ValidationError(f"directory {p.parent} does not exist")
+        try:
+            store = Store.open(p, readonly=entry.readonly, session="web",
+                               undo_depth=self.undo_depth)
+        except sqlite3.DatabaseError as e:
+            raise ValidationError(f"{p}: {e}") from None
+        entry.store = store
+        entry.app = create_app(store, default_currency=self.default_currency)
+        entry.error = None
+
+    def add(self, path: str | Path, name: str | None = None, *, create: bool = False,
+            readonly: bool = False) -> MountEntry:
+        p = Path(path).expanduser()
+        if not p.is_absolute():
+            raise ValidationError(f"path must be absolute: {path}")
+        p = p.resolve()
+        name = name or default_name(p)
+        if not NAME_RE.match(name) or name.lower() in RESERVED:
+            raise ValidationError(f"invalid name {name!r}: use letters, digits, '.', '_' or '-' "
+                                  "(not 'admin' or 'static')")
+        if name in self.mounts:
+            raise ValidationError(f"{name!r} is already mounted ({self.mounts[name].path}); "
+                                  "remove it first or choose another name")
+        for other in self.mounts.values():
+            if other.path == p:
+                raise ValidationError(f"{p} is already mounted as {other.name!r}")
+        entry = MountEntry(name, p, readonly)
+        self._open(entry, create=create)
+        self.mounts[name] = entry
+        self.save()
+        return entry
+
+    def remove(self, name: str) -> MountEntry:
+        entry = self.mounts.pop(name, None)
+        if entry is None:
+            raise ValidationError(f"no database is mounted as {name!r}")
+        if entry.store is not None:
+            entry.store.close()
+        self.save()
+        return entry
+
+    def close_all(self) -> None:
+        for e in self.mounts.values():
+            if e.store is not None:
+                e.store.close()
+
+    # ---- persistence -------------------------------------------------------------------
+
+    def save(self) -> None:
+        if self.mounts_file is None:
+            return
+        data = {"mounts": [{"name": e.name, "path": str(e.path), "readonly": e.readonly}
+                           for e in self.mounts.values()]}
+        self.mounts_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.mounts_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        tmp.replace(self.mounts_file)
+
+    def restore(self) -> list[str]:
+        """Reopen saved mounts. Ones that fail stay listed with their error."""
+        problems = []
+        if self.mounts_file is None or not self.mounts_file.exists():
+            return problems
+        try:
+            items = json.loads(self.mounts_file.read_text())["mounts"]
+        except (ValueError, KeyError, OSError) as e:
+            return [f"could not read {self.mounts_file}: {e}"]
+        for it in items:
+            try:
+                entry = MountEntry(str(it["name"]), Path(it["path"]), bool(it.get("readonly")))
+            except (KeyError, TypeError):
+                continue
+            try:
+                self._open(entry)
+            except TreenodeError as e:
+                entry.error = str(e)
+                problems.append(f"{entry.name}: {e}")
+            self.mounts[entry.name] = entry
+        return problems
+
+
+# ---- ASGI dispatcher --------------------------------------------------------------------
+
+def _header(scope: dict, name: bytes) -> str | None:
+    for k, v in scope.get("headers", []):
+        if k == name:
+            return v.decode("latin-1")
+    return None
+
+
+class Server:
+    def __init__(self, registry: Registry, *, root_path: str = "", token: str | None = None):
+        self.registry = registry
+        self.root_path = root_path.rstrip("/")
+        self.token = token
+        self.top = Starlette(routes=[
+            Route("/", self.index, methods=["GET"]),
+            Route("/admin/mounts", self.admin_list, methods=["GET"]),
+            Route("/admin/mounts", self.admin_add, methods=["POST"]),
+            Route("/admin/mounts/{name}", self.admin_remove, methods=["DELETE"]),
+            Mount("/static", StaticFiles(directory=STATIC), name="static"),
+        ], middleware=[Middleware(GZipMiddleware, minimum_size=1000)])
+
+    def public_prefix(self, scope: dict) -> str:
+        fwd = _header(scope, b"x-forwarded-prefix")
+        if fwd:
+            fwd = fwd.rstrip("/")
+            if _PREFIX_RE.match(fwd):
+                return fwd
+        return self.root_path
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.top(scope, receive, send)  # lifespan
+            return
+        path = scope["path"]
+        rp = scope.get("root_path", "")
+        if rp and path.startswith(rp + "/"):
+            path = path[len(rp):]  # uvicorn includes --root-path in path
+        seg, slash, rest = path.lstrip("/").partition("/")
+        prefix = self.public_prefix(scope)
+        base = dict(scope, root_path="", tn_prefix=prefix)
+        if seg == "" or seg in RESERVED:
+            await self.top(dict(base, path=path, raw_path=path.encode()), receive, send)
+            return
+        entry = self.registry.mounts.get(seg)
+        if entry is None or entry.app is None:
+            await self.missing(scope, entry, prefix)(base, receive, send)
+            return
+        if not slash:  # /name -> /name/ so relative URLs work
+            q = scope.get("query_string", b"").decode()
+            await RedirectResponse(f"{prefix}/{seg}/" + (f"?{q}" if q else ""), 308)(
+                base, receive, send)
+            return
+        sub = "/" + rest
+        await entry.app(dict(base, path=sub, raw_path=sub.encode(),
+                             tn_prefix=f"{prefix}/{seg}"), receive, send)
+
+    def missing(self, scope: dict, entry: MountEntry | None, prefix: str) -> Response:
+        if _header(scope, b"hx-request") == "true":
+            # an open page whose database was removed: reload to this message
+            return Response(status_code=204, headers={"HX-Refresh": "true"})
+        name = scope["path"].lstrip("/").split("/")[0]
+        html = render("mounts.html", base=prefix + "/", mounts=self.listing(prefix),
+                      missing=name, error=entry.error if entry else None)
+        return HTMLResponse(html, status_code=404 if entry is None else 503)
+
+    def listing(self, prefix: str) -> list[dict[str, Any]]:
+        return [e.describe(prefix) for e in self.registry.mounts.values()]
+
+    async def index(self, request: Request) -> Response:
+        prefix = request.scope.get("tn_prefix", "")
+        return HTMLResponse(render("mounts.html", base=prefix + "/", mounts=self.listing(prefix),
+                                   missing=None, error=None),
+                            headers={"Cache-Control": "no-store"})
+
+    # ---- admin ------------------------------------------------------------------------
+
+    def _authorized(self, request: Request) -> Response | None:
+        if any(k in request.headers for k in (h.decode() for h in _PROXY_HEADERS)):
+            return JSONResponse({"error": "admin is only available on the local port"}, 403)
+        auth = request.headers.get("authorization", "")
+        given = auth[7:] if auth.lower().startswith("bearer ") else ""
+        if not self.token or not secrets.compare_digest(given.encode(), self.token.encode()):
+            return JSONResponse({"error": "bad or missing token"}, 401)
+        return None
+
+    async def admin_list(self, request: Request) -> Response:
+        if (denied := self._authorized(request)) is not None:
+            return denied
+        return JSONResponse({"mounts": self.listing(self.root_path)})
+
+    async def admin_add(self, request: Request) -> Response:
+        if (denied := self._authorized(request)) is not None:
+            return denied
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"error": "expected a JSON body"}, 400)
+        if not isinstance(body, dict) or not isinstance(body.get("path"), str) or \
+                not isinstance(body.get("name") or "", str):
+            return JSONResponse({"error": 'expected {"path": "/abs/file.db", "name": "..."}'}, 400)
+        try:
+            entry = self.registry.add(body["path"], body.get("name") or None,
+                                      create=bool(body.get("create")),
+                                      readonly=bool(body.get("readonly")))
+        except TreenodeError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        return JSONResponse(entry.describe(self.root_path))
+
+    async def admin_remove(self, request: Request) -> Response:
+        if (denied := self._authorized(request)) is not None:
+            return denied
+        try:
+            entry = self.registry.remove(request.path_params["name"])
+        except TreenodeError as e:
+            return JSONResponse({"error": str(e)}, 404)
+        return JSONResponse({"removed": entry.name, "path": str(entry.path)})
+
+
+def create_server(*, root_path: str = "", token: str | None = None,
+                  mounts_file: Path | None = None, default_currency: str = "AUD",
+                  undo_depth: int = 1000) -> Server:
+    registry = Registry(mounts_file, default_currency=default_currency, undo_depth=undo_depth)
+    return Server(registry, root_path=root_path, token=token)

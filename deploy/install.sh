@@ -48,5 +48,6 @@ systemctl reload caddy
 echo "== done"
 systemctl --no-pager --lines=3 status treenode-web || true
 echo
-echo "Choose the database to serve (as $user):  treenode-ctl open /path/to/file.db"
-echo "Then browse to https://nucbox3.local:9443/treenode_web/"
+echo "Map databases to subpaths (as $user):  treenode-ctl add ~/notes/work.db work"
+echo "                                        treenode-ctl list | treenode-ctl remove work"
+echo "Then browse to https://nucbox3.local:9443/treenode_web/  (lists them all)"

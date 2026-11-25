@@ -1,5 +1,5 @@
-"""Switching databases at runtime (admin API, treenode-ctl), running with no
-database, and serving under a path prefix behind Caddy."""
+"""Several databases served at once, each at its own subpath, managed with
+treenode-ctl; and the whole thing behind a real Caddy as deployed."""
 
 import json
 import os
@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 
 from treenode.core import ops
 from treenode.core.store import Store
-from treenode.web.app import create_app
+from treenode.web.server import create_server, default_name
 
 HX = {"HX-Request": "true"}
 TOKEN = "s3cret-token"
@@ -36,100 +36,140 @@ def make_db(path: Path, *names: str) -> Path:
 
 
 @pytest.fixture
-def app(tmp_path):
-    return create_app(None, token=TOKEN, state_file=tmp_path / "state.json")
+def server(tmp_path):
+    srv = create_server(token=TOKEN, mounts_file=tmp_path / "mounts.json")
+    yield srv
+    srv.registry.close_all()
 
 
-def test_starts_without_a_database(app):
-    c = TestClient(app)
-    r = c.get("/")
-    assert r.status_code == 200 and "no database" in r.text
-    assert "No database open" in c.get("/nodb").text
-    assert "No database open" in c.get("/tree").text
-    r = c.post("/node/new", data={"name": "x"}, headers=HX)
-    assert "alert-error" in r.text and "treenode-ctl open" in r.text
-    assert c.get("/admin/status", headers=auth()).json() == {"open": False, "generation": 0}
+def add(c, path, name=None, **kw):
+    return c.post("/admin/mounts", json={"path": str(path), "name": name, **kw}, headers=auth())
 
 
-def test_admin_auth(app):
-    c = TestClient(app)
-    assert c.get("/admin/status").status_code == 401
-    assert c.get("/admin/status", headers=auth("wrong")).status_code == 401
-    assert c.get("/admin/status", headers=auth() | {"X-Forwarded-For": "1.2.3.4"}).status_code == 403
-    assert c.get("/admin/status", headers=auth() | {"X-Forwarded-Prefix": "/treenode_web"}).status_code == 403
-    assert c.post("/admin/open", json={"path": "/x"}).status_code == 401
-    no_token = create_app(None)            # no token configured: admin disabled
-    assert TestClient(no_token).get("/admin/status", headers=auth("")).status_code == 401
+def test_admin_auth(server):
+    c = TestClient(server)
+    assert c.get("/admin/mounts").status_code == 401
+    assert c.get("/admin/mounts", headers=auth("wrong")).status_code == 401
+    for h in ("X-Forwarded-For", "X-Forwarded-Prefix", "Via"):
+        assert c.get("/admin/mounts", headers=auth() | {h: "/x"}).status_code == 403
+    assert c.post("/admin/mounts", json={"path": "/x"}).status_code == 401
+    assert c.delete("/admin/mounts/x").status_code == 401
+    no_token = create_server()
+    assert TestClient(no_token).get("/admin/mounts", headers=auth("")).status_code == 401
 
 
-def test_open_switch_and_errors(app, tmp_path):
-    a = make_db(tmp_path / "a.db", "in A")
+def test_add_list_remove_and_serve(server, tmp_path):
+    a = make_db(tmp_path / "work notes.db", "in A")
     b = make_db(tmp_path / "b.db", "in B")
-    (tmp_path / "junk.db").write_text("not sqlite")
-    c = TestClient(app)
-    browser = TestClient(app)
+    c = TestClient(server)
+    assert c.get("/admin/mounts", headers=auth()).json() == {"mounts": []}
+    assert "No databases mounted yet" in c.get("/").text
 
-    def open_(path, **kw):
-        return c.post("/admin/open", json={"path": str(path), **kw}, headers=auth())
+    r = add(c, a)                                   # default name from the file
+    assert r.status_code == 200, r.text
+    assert r.json() == {"name": "work-notes", "path": str(a), "readonly": False,
+                        "url": "/work-notes/", "nodes": 1}
+    assert add(c, b, "bee", readonly=True).json()["readonly"] is True
+    names = [m["name"] for m in c.get("/admin/mounts", headers=auth()).json()["mounts"]]
+    assert names == ["work-notes", "bee"]
+    saved = json.loads((tmp_path / "mounts.json").read_text())
+    assert [m["name"] for m in saved["mounts"]] == ["work-notes", "bee"]
 
-    r = open_(a)
-    assert r.status_code == 200 and r.json()["path"] == str(a) and r.json()["nodes"] == 1
-    assert "in A" in browser.get("/tree").text
-    q = browser.get("/").text.split('hx-get="poll?')[1].split('"')[0].replace("&amp;", "&")
-    assert browser.get(f"/poll?{q}").status_code == 204
-    ok = browser.post("/node/new", data={"name": "added in A"}, headers=HX)
+    # each subpath serves its own file, simultaneously
+    r = c.get("/work-notes/")
+    assert '<base href="/work-notes/">' in r.text and "Path=/work-notes/" in r.headers["set-cookie"]
+    assert "in A" in c.get("/work-notes/tree").text and "in B" not in c.get("/work-notes/tree").text
+    assert "in B" in c.get("/bee/tree").text
+    assert c.get("/bee", follow_redirects=False).headers["location"] == "/bee/"
+    ok = c.post("/work-notes/node/new", data={"name": "added to A"}, headers=HX)
     assert "alert-success" in ok.text
-    first_store = app.state.tn.store
+    assert "alert-error" in c.post("/bee/node/new", data={"name": "x"}, headers=HX).text  # read-only
+    assert c.get("/work-notes/static/htmx.min.js").status_code == 200
+    index = c.get("/").text
+    assert 'href="work-notes/"' in index and "read-only" in index
 
-    r = open_(b)
-    assert r.json()["generation"] == 2
-    poll = browser.get(f"/poll?{q}")                         # open pages reload
-    assert poll.status_code == 204 and poll.headers["HX-Refresh"] == "true"
-    assert "in B" in browser.get("/tree").text and "in A" not in browser.get("/tree").text
-    with pytest.raises(Exception):
-        first_store.read("SELECT 1")                         # old file was closed
-    assert json.loads((tmp_path / "state.json").read_text()) == {"db": str(b), "readonly": False}
-
-    for path, kw, msg in [
-        (tmp_path / "missing.db", {}, "does not exist (use --create"),
-        ("relative.db", {}, "must be absolute"),
-        (tmp_path, {}, "is a directory"),
-        (tmp_path / "nodir" / "x.db", {"create": True}, "does not exist"),
-        (tmp_path / "junk.db", {}, "not a database"),
-        (tmp_path / "missing.db", {"readonly": True}, "does not exist"),
+    # errors
+    for path, name, kw, msg in [
+        (a, "other", {}, "already mounted as 'work-notes'"),
+        (tmp_path / "c.db", "bee", {"create": True}, "'bee' is already mounted"),
+        (tmp_path / "missing.db", None, {}, "use --create"),
+        ("relative.db", None, {}, "must be absolute"),
+        (tmp_path, None, {}, "is a directory"),
+        (tmp_path / "c.db", "admin", {"create": True}, "invalid name"),
+        (tmp_path / "c.db", "has/slash", {"create": True}, "invalid name"),
+        (tmp_path / "c.db", "-x", {"create": True}, "invalid name"),
     ]:
-        r = open_(path, **kw)
-        assert r.status_code == 400 and msg in r.json()["error"], (path, r.json())
-    assert app.state.tn.store.path == b                      # failed opens change nothing
+        r = add(c, path, name, **kw)
+        assert r.status_code == 400 and msg in r.json()["error"], (path, name, r.json())
+    (tmp_path / "junk.db").write_text("not sqlite")
+    assert "not a database" in add(c, tmp_path / "junk.db").json()["error"]
+    assert add(c, tmp_path / "fresh.db", create=True).json()["nodes"] == 0
+    assert c.post("/admin/mounts", content=b"x", headers=auth()).status_code == 400
 
-    r = open_(tmp_path / "new.db", create=True)
-    assert r.status_code == 200 and r.json()["nodes"] == 0
-    r = open_(a, readonly=True)
-    assert r.json()["readonly"] is True
-    assert "alert-error" in browser.post("/node/new", data={"name": "x"}, headers=HX).text
-    assert c.post("/admin/open", content=b"nope", headers=auth()).status_code == 400
-    assert c.post("/admin/open", json={"x": 1}, headers=auth()).status_code == 400
-    # A's edits are there; undo history from before the switch still works
-    open_(a)
-    assert "added in A" in browser.get("/tree").text
-    assert "undid" in browser.post("/undo", headers=HX).text
-
-
-def test_prefix_base_href_and_cookie_path(tmp_path):
-    store = Store.open(make_db(tmp_path / "p.db", "x"), session="web")
-    app = create_app(store)
-    c = TestClient(app)
-    r = c.get("/", headers={"X-Forwarded-Prefix": "/treenode_web"})
-    assert '<base href="/treenode_web/">' in r.text
-    assert "Path=/treenode_web/" in r.headers["set-cookie"]
-    evil = TestClient(app).get("/", headers={"X-Forwarded-Prefix": '/a"><script>'})
-    assert '<base href="/">' in evil.text and "<script>" not in evil.text.split("<body")[0]
-    rp = TestClient(app, root_path="/treenode_web").get("/")
-    assert '<base href="/treenode_web/">' in rp.text
-    store.close()
+    # remove: the subpath stops; open pages reload; the file is untouched
+    store_b = server.registry.mounts["bee"].store
+    r = c.delete("/admin/mounts/bee", headers=auth())
+    assert r.json() == {"removed": "bee", "path": str(b)}
+    with pytest.raises(Exception):
+        store_b.read("SELECT 1")
+    assert c.get("/bee/tree").status_code == 404
+    assert "Nothing is mounted at" in c.get("/bee/").text
+    poll = c.get("/bee/poll?v=1&g=1", headers=HX)
+    assert poll.status_code == 204 and poll.headers["HX-Refresh"] == "true"
+    assert c.delete("/admin/mounts/bee", headers=auth()).status_code == 404
+    check_b = Store.open(b)
+    assert [check_b.index.get(i).name for i in check_b.index.roots()] == ["in B"]
+    check_b.close()
 
 
-# ---- real processes: treenode-web + treenode-ctl -----------------------------------------
+def test_restore_after_restart(tmp_path):
+    a = make_db(tmp_path / "a.db", "alpha")
+    b = make_db(tmp_path / "b.db", "beta")
+    s1 = create_server(token=TOKEN, mounts_file=tmp_path / "m.json")
+    s1.registry.add(a, "a")
+    s1.registry.add(b, "b", readonly=True)
+    s1.registry.close_all()
+    b.unlink()
+    s2 = create_server(token=TOKEN, mounts_file=tmp_path / "m.json")
+    problems = s2.registry.restore()
+    assert len(problems) == 1 and problems[0].startswith("b:")
+    c = TestClient(s2)
+    ms = c.get("/admin/mounts", headers=auth()).json()["mounts"]
+    assert ms[0]["nodes"] == 1 and "does not exist" in ms[1]["error"]
+    assert "alpha" in c.get("/a/tree").text
+    r = c.get("/b/")
+    assert r.status_code == 503 and "could not be opened" in r.text
+    c.delete("/admin/mounts/b", headers=auth())
+    assert [m["name"] for m in c.get("/admin/mounts", headers=auth()).json()["mounts"]] == ["a"]
+    s2.registry.close_all()
+
+
+def test_prefixes(server, tmp_path):
+    a = make_db(tmp_path / "a.db", "x")
+    server.registry.add(a, "a")
+    c = TestClient(server)
+    r = c.get("/a/", headers={"X-Forwarded-Prefix": "/treenode_web"})
+    assert '<base href="/treenode_web/a/">' in r.text
+    assert "Path=/treenode_web/a/" in r.headers["set-cookie"]
+    assert '<base href="/treenode_web/">' in c.get("/", headers={"X-Forwarded-Prefix": "/treenode_web"}).text
+    assert c.get("/a", headers={"X-Forwarded-Prefix": "/treenode_web"},
+                 follow_redirects=False).headers["location"] == "/treenode_web/a/"
+    evil = c.get("/a/", headers={"X-Forwarded-Prefix": '/x"><script>'})
+    assert '<base href="/a/">' in evil.text
+    rooted = create_server(root_path="/treenode_web")
+    rooted.registry.add(make_db(tmp_path / "r.db", "r"), "r")
+    rc = TestClient(rooted, root_path="/treenode_web")
+    assert '<base href="/treenode_web/r/">' in rc.get("/treenode_web/r/").text
+    rooted.registry.close_all()
+
+
+def test_default_names():
+    assert default_name(Path("/x/My Notes (2026).db")) == "My-Notes-2026"
+    assert default_name(Path("/x/.hidden.db")) == "hidden"
+    assert default_name(Path("/x/___.db")) == "db___"
+
+
+# ---- real processes -------------------------------------------------------------------------
 
 def free_port() -> int:
     with socket.socket() as s:
@@ -137,9 +177,9 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-class Server:
-    def __init__(self, tmp: Path, *args: str):
-        self.port = free_port()
+class Proc:
+    def __init__(self, tmp: Path, *args: str, port: int | None = None):
+        self.port = port or free_port()
         self.env = os.environ | {"XDG_CONFIG_HOME": str(tmp / "cfg"),
                                  "TREENODE_WEB_URL": f"http://127.0.0.1:{self.port}"}
         self.proc = subprocess.Popen(
@@ -166,56 +206,53 @@ class Server:
         return err
 
 
-def test_ctl_switches_running_server(tmp_path):
+def test_ctl_with_real_server(tmp_path):
     a = make_db(tmp_path / "a.db", "alpha")
     make_db(tmp_path / "b.db", "beta")
-    srv = Server(tmp_path)                      # no path: starts with nothing open
+    srv = Proc(tmp_path)
     try:
-        token_file = tmp_path / "cfg" / "treenode" / "web-token"
-        assert oct(token_file.stat().st_mode & 0o777) == "0o600"
-        r = srv.ctl("status")
-        assert r.returncode == 0 and r.stdout.strip() == "no database open"
-        r = srv.ctl("open", "a.db", cwd=tmp_path)            # relative to the caller's cwd
-        assert r.returncode == 0 and r.stdout.strip() == f"serving {a} — 1 node(s)"
-        assert "alpha" in httpx.get(srv.url + "/tree").text
-        r = srv.ctl("open", str(tmp_path / "b.db"), "--readonly")
-        assert "(read-only)" in r.stdout and "beta" in httpx.get(srv.url + "/tree").text
-        r = srv.ctl("open", str(tmp_path / "nope.db"))
-        assert r.returncode != 0 and "use --create" in r.stderr
-        r = srv.ctl("open", "--create", str(tmp_path / "fresh.db"))
+        tf = tmp_path / "cfg" / "treenode" / "web-token"
+        assert oct(tf.stat().st_mode & 0o777) == "0o600"
+        assert srv.ctl("list").stdout.strip() == "no databases mounted"
+        r = srv.ctl("add", "a.db", cwd=tmp_path)                  # relative to the caller
+        assert r.returncode == 0 and r.stdout.startswith("added  /a/") and str(a) in r.stdout
+        r = srv.ctl("add", str(tmp_path / "b.db"), "beta-docs", "--readonly")
+        assert r.returncode == 0 and "read-only" in r.stdout
+        r = srv.ctl("add", "--create", str(tmp_path / "new.db"), "new")
         assert r.returncode == 0 and "0 node(s)" in r.stdout
-        r = srv.ctl("--token-file", str(tmp_path / "missing-token"), "status")
-        assert r.returncode != 0 and "cannot read token file" in r.stderr
-        (tmp_path / "bad-token").write_text("wrong\n")
-        r = srv.ctl("--token-file", str(tmp_path / "bad-token"), "status")
+        lines = srv.ctl("ls").stdout.strip().splitlines()
+        assert [ln.split()[0] for ln in lines] == ["/a/", "/beta-docs/", "/new/"]
+        assert "alpha" in httpx.get(srv.url + "/a/tree").text
+        assert "beta" in httpx.get(srv.url + "/beta-docs/tree").text
+        r = srv.ctl("add", str(a), "again")
+        assert r.returncode != 0 and "already mounted as 'a'" in r.stderr
+        r = srv.ctl("rm", "new")
+        assert r.returncode == 0 and "removed new" in r.stdout and (tmp_path / "new.db").exists()
+        r = srv.ctl("remove", "nope")
+        assert r.returncode != 0 and "no database is mounted as 'nope'" in r.stderr
+        (tmp_path / "bad").write_text("wrong\n")
+        r = srv.ctl("--token-file", str(tmp_path / "bad"), "list")
         assert r.returncode != 0 and "bad or missing token" in r.stderr
+        r = srv.ctl("--token-file", str(tmp_path / "missing"), "list")
+        assert r.returncode != 0 and "cannot read token file" in r.stderr
     finally:
         srv.stop()
-    # restarted without a path: reopens the last database
-    srv2 = Server(tmp_path)
+    srv2 = Proc(tmp_path)                              # restart: mappings come back
     try:
-        assert srv2.ctl("status").stdout.strip() == f"serving {tmp_path / 'fresh.db'} — 0 node(s)"
+        assert [ln.split()[0] for ln in srv2.ctl("list").stdout.splitlines()] == ["/a/", "/beta-docs/"]
     finally:
         srv2.stop()
+    srv3 = Proc(tmp_path, str(a))                      # PATH already mounted: not duplicated
+    try:
+        assert len(srv3.ctl("list").stdout.splitlines()) == 2
+    finally:
+        srv3.stop()
     r = subprocess.run([sys.executable, "-m", "treenode.web.ctl", "--url", "http://127.0.0.1:1",
-                        "status"], env=srv.env, capture_output=True, text=True, timeout=30)
+                        "list"], env=srv.env, capture_output=True, text=True, timeout=30)
     assert r.returncode != 0 and "is the service running" in r.stderr
 
 
-def test_server_remembered_file_gone(tmp_path):
-    a = make_db(tmp_path / "a.db", "alpha")
-    srv = Server(tmp_path, str(a))
-    srv.stop()
-    a.unlink()
-    srv = Server(tmp_path)
-    try:
-        assert srv.ctl("status").stdout.strip() == "no database open"
-    finally:
-        err = srv.stop()
-    assert "could not reopen" in err
-
-
-# ---- behind a real Caddy, exactly as deployed ------------------------------------------------
+# ---- behind a real Caddy, exactly as deployed --------------------------------------------------
 
 CADDY = shutil.which("caddy")
 
@@ -224,8 +261,8 @@ CADDY = shutil.which("caddy")
 def behind_caddy(tmp_path):
     if CADDY is None:
         pytest.skip("caddy not installed")
-    db = make_db(tmp_path / "c.db", "via caddy")
-    srv = Server(tmp_path, str(db))
+    srv = Proc(tmp_path, "--root-path", "/treenode_web")
+    assert srv.ctl("add", str(make_db(tmp_path / "work.db", "work item")), "work").returncode == 0
     hashed = subprocess.run([CADDY, "hash-password", "--plaintext", "pw"], capture_output=True,
                             text=True, check=True).stdout.strip()
     users = tmp_path / "users"
@@ -256,28 +293,34 @@ def behind_caddy(tmp_path):
     srv.stop()
 
 
-def test_behind_caddy_subpath(behind_caddy):
+def test_behind_caddy_subpaths(behind_caddy):
     base, srv, tmp = behind_caddy
     assert httpx.get(base + "/treenode_web/").status_code == 401        # login required
     with httpx.Client(base_url=base, auth=("tester", "pw"), timeout=10) as c:
-        r = c.get("/treenode_web", follow_redirects=False)
-        assert r.status_code == 308 and r.headers["location"] in ("/treenode_web/", "/treenode_web/?")
-        r = c.get("/treenode_web/")
-        assert r.status_code == 200 and '<base href="/treenode_web/">' in r.text
-        assert "Path=/treenode_web/" in r.headers["set-cookie"]
-        assert "via caddy" in c.get("/treenode_web/tree").text
-        assert c.get("/treenode_web/static/htmx.min.js").status_code == 200
-        # a browser POST through the proxy (same origin) works
-        r = c.post("/treenode_web/node/new", data={"name": "posted via caddy"},
+        assert c.get("/treenode_web", follow_redirects=False).status_code == 308
+        idx = c.get("/treenode_web/")
+        assert idx.status_code == 200 and '<base href="/treenode_web/">' in idx.text
+        assert 'href="work/"' in idx.text
+        r = c.get("/treenode_web/work/")
+        assert '<base href="/treenode_web/work/">' in r.text
+        assert "Path=/treenode_web/work/" in r.headers["set-cookie"]
+        assert "work item" in c.get("/treenode_web/work/tree").text
+        r = c.get("/treenode_web/work", follow_redirects=False)
+        assert r.status_code == 308 and r.headers["location"] == "/treenode_web/work/"
+        r = c.post("/treenode_web/work/node/new", data={"name": "posted via caddy"},
                    headers=HX | {"Origin": base})
         assert "alert-success" in r.text
+        # a second database added from the command line appears at its own subpath
+        assert srv.ctl("add", "--create", str(tmp / "home.db"), "home").returncode == 0
+        assert c.get("/treenode_web/home/").status_code == 200
+        assert 'href="home/"' in c.get("/treenode_web/").text
         # the admin API is not reachable through the proxy, even with the token
         token = (tmp / "cfg" / "treenode" / "web-token").read_text().strip()
-        for path in ("/treenode_web/admin/status", "/treenode_web/admin/open", "/treenode_web/admin"):
+        for path in ("/treenode_web/admin/mounts", "/treenode_web/admin"):
             assert c.get(path, headers={"Authorization": f"Bearer {token}"}).status_code == 404
-        # ... while treenode-ctl on the loopback port works
-        assert "2 node(s)" in srv.ctl("status").stdout
-        assert c.get("/elsewhere").status_code == 404
+        # ... while treenode-ctl on the loopback port reports the public URLs
+        listing = srv.ctl("list").stdout
+        assert "/treenode_web/work/" in listing and "/treenode_web/home/" in listing
 
 
 def test_browser_behind_caddy(behind_caddy):
@@ -295,7 +338,9 @@ def test_browser_behind_caddy(behind_caddy):
         failed: list[str] = []
         pg.on("response", lambda r: failed.append(r.url) if r.status >= 400 else None)
         pg.goto(base + "/treenode_web/")
-        pg.wait_for_selector("#tree li:has-text('via caddy')")
+        pg.click("a:has-text('work')")
+        pg.wait_for_selector("#tree li:has-text('work item')")
+        assert pg.url == base + "/treenode_web/work/"
         pg.fill("aside input[placeholder='New top-level node']", "added in browser")
         pg.click("aside button:has-text('Add')")
         pg.wait_for_selector("#tree li:has-text('added in browser')")
@@ -304,9 +349,13 @@ def test_browser_behind_caddy(behind_caddy):
         pg.fill("#panel input[aria-label=name]", "renamed in browser")
         pg.click("#panel button:has-text('Rename')")
         pg.wait_for_selector("#tree li:has-text('renamed in browser')")
-        # switching the database from the command line reloads the open page
-        other = make_db(tmp / "other.db", "in the other file")
-        assert srv.ctl("open", str(other)).returncode == 0
-        pg.wait_for_selector("#tree li:has-text('in the other file')", timeout=10000)
-        assert errors == [] and failed == []
+        pg.click("a[title='All databases']")
+        pg.wait_for_selector("td:has-text('2 node(s)')")
+        # removing the mapping from the command line sends the open page back
+        pg.goto(base + "/treenode_web/work/")
+        pg.wait_for_selector("#tree li")
+        assert srv.ctl("rm", "work").returncode == 0
+        pg.wait_for_selector("text=Nothing is mounted at", timeout=10000)
+        assert errors == []
+        assert [u for u in failed if "/treenode_web/work/" not in u] == []
         browser.close()
