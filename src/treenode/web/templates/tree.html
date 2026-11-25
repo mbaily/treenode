@@ -1,31 +1,36 @@
 {% if selected %}
-<div class="bg-neutral-900 rounded p-2 mb-2 flex flex-col gap-1 text-sm">
-  <div class="flex gap-2 items-center">
-    <span class="font-bold">{{ selected }} selected</span>
-    <button class="btn btn-xs btn-error" hx-post="nodes/delete" hx-target="#toast" hx-confirm="Move {{ selected }} node(s) to trash?">Delete</button>
-    <button class="btn btn-xs btn-ghost" hx-post="select-clear" hx-target="#toast">Clear</button>
+{# Floats at the bottom of the screen so it is reachable wherever you have scrolled. #}
+<div id="selection-bar" class="fixed bottom-0 inset-x-0 z-40 border-t border-neutral-700 bg-neutral-950/95 backdrop-blur">
+  <div class="max-w-6xl mx-auto p-2 flex flex-col gap-2 text-sm">
+    <form onsubmit="return false" class="flex flex-col gap-1" id="move-form">
+      {# in a form so live refreshes don't wipe what you type; matches open upwards #}
+      <div id="pick-results" class="max-h-60 overflow-y-auto"></div>
+      <div class="flex flex-wrap gap-2 items-center">
+        <span class="font-bold whitespace-nowrap">{{ selected }} selected</span>
+        <button class="btn btn-xs btn-ghost" hx-post="select-clear" hx-target="#toast">Clear</button>
+        <button class="btn btn-xs btn-error btn-outline" hx-post="nodes/delete" hx-target="#toast" hx-confirm="Move {{ selected }} node(s) to trash?">Delete</button>
+        <input type="search" name="q" class="input input-xs input-bordered bg-black flex-1 min-w-[12rem]" placeholder="Move selected under… (type a name)"
+               hx-get="pick" hx-trigger="input changed delay:200ms" hx-target="#pick-results" hx-swap="innerHTML" autocomplete="off">
+      </div>
+    </form>
+    <div class="flex flex-wrap gap-2 items-center">
+      <form class="flex gap-1 items-center flex-1 min-w-[14rem]" hx-post="nodes/type" hx-target="#toast">
+        <select name="type_id" class="select select-xs select-bordered bg-black flex-1" aria-label="type for selected">
+          <option value="">Change type of selected to…</option>
+          {% for t in types %}<option value="{{ t.id }}">{{ t.label }}</option>{% endfor %}
+        </select>
+        <button class="btn btn-xs">Set type</button>
+      </form>
+      {% if only %}
+      <form class="flex gap-1 flex-1 min-w-[14rem]" hx-post="selection/add-child" hx-target="#toast" hx-on::after-request="if (event.detail.successful) this.reset()">
+        <input name="name" required class="input input-xs input-bordered bg-black flex-1" placeholder="Add child under ‘{{ only.name }}’" aria-label="add child under selected">
+        <button class="btn btn-xs btn-primary">Add child</button>
+      </form>
+      {% else %}
+      <div class="text-xs opacity-60 flex-1">Select just one node to add a child under it.</div>
+      {% endif %}
+    </div>
   </div>
-  <form class="flex gap-1 items-center" hx-post="nodes/type" hx-target="#toast">
-    <select name="type_id" class="select select-xs select-bordered bg-black flex-1" aria-label="type for selected">
-      <option value="">Change type of selected to…</option>
-      {% for t in types %}<option value="{{ t.id }}">{{ t.label }}</option>{% endfor %}
-    </select>
-    <button class="btn btn-xs">Set type</button>
-  </form>
-  {% if only %}
-  <form class="flex gap-1" hx-post="selection/add-child" hx-target="#toast" hx-on::after-request="if (event.detail.successful) this.reset()">
-    <input name="name" required class="input input-xs input-bordered bg-black flex-1" placeholder="Add child under ‘{{ only.name }}’" aria-label="add child under selected">
-    <button class="btn btn-xs btn-primary">Add child</button>
-  </form>
-  {% else %}
-  <div class="text-xs opacity-60">Select just one node to add a child under it.</div>
-  {% endif %}
-  <form onsubmit="return false" class="flex flex-col gap-1">
-    {# in a form so live refreshes don't wipe what you type #}
-    <input type="search" name="q" class="input input-xs input-bordered bg-black" placeholder="Move selected under… (type a name)"
-           hx-get="pick" hx-trigger="input changed delay:200ms" hx-target="#pick-results" hx-swap="innerHTML" autocomplete="off">
-    <div id="pick-results"></div>
-  </form>
 </div>
 {% endif %}
 {% if total == 0 %}<p class="opacity-60 p-2 text-sm">Empty — add a node below.</p>{% endif %}
@@ -53,3 +58,4 @@
 {% endfor %}
 </ul>
 {% if shown < total %}<p class="text-xs opacity-60 p-2">Showing {{ shown }} of {{ total }} visible rows — collapse branches or search.</p>{% endif %}
+{% if selected %}<div class="h-40" aria-hidden="true"></div>{% endif %}

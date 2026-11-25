@@ -40,7 +40,8 @@
     {{ panel }}
   </main>
 
-  <div id="toast" class="toast toast-end z-50"></div>
+  {# top right, below the toolbar, so it never covers the selection bar #}
+  <div id="toast" class="toast toast-top toast-end z-50 mt-14"></div>
   {% set version = state.store.version if state.store else 0 %}{% set generation = state.generation %}
   {% include "poll.html" %}
   <script>

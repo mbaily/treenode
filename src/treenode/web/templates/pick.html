@@ -2,7 +2,7 @@
 <ul class="menu menu-xs bg-black border border-neutral-800 rounded mt-1">
   <li><a hx-post="nodes/move" hx-vals='{"target": ""}' hx-target="#toast">(top level)</a></li>
   {% for h in hits %}
-  <li><a hx-post="nodes/move" hx-vals='{"target": "{{ h.id }}"}' hx-target="#toast">{{ h.name }} <span class="opacity-50">{{ h.path }}</span></a></li>
+  <li><a hx-post="nodes/move" hx-vals='{"target": "{{ h.id }}"}' hx-target="#toast">{{ h.name }}{% if h.path != h.name %} <span class="opacity-50">{{ h.path }}</span>{% endif %}</a></li>
   {% else %}<li class="disabled"><span>no matches</span></li>{% endfor %}
 </ul>
 {% endif %}

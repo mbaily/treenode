@@ -313,3 +313,30 @@ def test_database_name_goes_back_to_tree(page):
     open_node(pg, store, "Inbox")
     pg.click("[aria-label=Tree]")
     wait_tree(pg, "Inbox")
+
+
+def test_selection_bar_reachable_when_scrolled(page):
+    pg, store, tui, base = page
+    with store.action("many"):
+        for i in range(120):
+            ops.create_node(store, f"row {i:03}")
+    pg.set_viewport_size({"width": 1000, "height": 600})
+    pg.reload()
+    pg.wait_for_selector("#tree a:has-text('row 119')")
+    last = nid(store, "row 119")
+    pg.eval_on_selector(f"#row-{last}", "e => e.scrollIntoView()")
+    pg.click(f"#row-{last} input[aria-label=select]")
+    bar = pg.wait_for_selector("#selection-bar")
+    box = bar.bounding_box()
+    assert box["y"] + box["height"] <= 600 + 1 and box["y"] > 300     # on screen, at the bottom
+    # the selected row is not hidden behind the bar
+    pg.evaluate("() => window.scrollTo({top: document.documentElement.scrollHeight, behavior: 'instant'})")
+    pg.wait_for_function("() => window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 1")
+    row = pg.query_selector(f"#row-{last}").bounding_box()
+    assert row["y"] + row["height"] <= box["y"] + 1
+    # use it without scrolling: add a child under the one selected node
+    pg.wait_for_load_state("networkidle")
+    pg.fill("#selection-bar input[aria-label='add child under selected']", "added from the bar")
+    pg.press("#selection-bar input[aria-label='add child under selected']", "Enter")
+    wait_tree(pg, "added from the bar")
+    assert names(store, last) == ["added from the bar"]
