@@ -1,0 +1,455 @@
+"""Tree screen behaviour, driven through real key presses."""
+
+from treenode.core import ops
+from uihelp import run_ui
+
+
+def seed(store):
+    """A(A1, A2(A2a)), B, C — all expanded."""
+    a = ops.create_node(store, "A")
+    ops.create_node(store, "A1", a)
+    a2 = ops.create_node(store, "A2", a)
+    ops.create_node(store, "A2a", a2)
+    ops.create_node(store, "B")
+    ops.create_node(store, "C")
+    ops.set_expanded_many(store, [a, a2], True)
+
+
+def test_create_on_empty_and_siblings_children(store):
+    async def s(ui):
+        assert ui.visible() == []
+        await ui.press("o")
+        await ui.enter_text("First")
+        await ui.press("a")
+        await ui.enter_text("Kid")
+        await ui.press("O")
+        await ui.enter_text("Above kid")
+        await ui.press("o")
+        await ui.enter_text("Second kid")
+        assert ui.visible() == ["First", "  Above kid", "  Second kid", "  Kid"]
+        assert ui.cursor_name == "Second kid"
+        await ui.press("o")
+        await ui.press("escape")  # cancelled add: nothing created
+        assert len(ui.store.index.entries) == 4
+        assert ui.status == "cancelled"
+    run_ui(store, s)
+
+
+def test_rename_and_undo_redo(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("i")
+        await ui.press("ctrl+u")  # clear input line
+        await ui.enter_text("Alpha")
+        assert ui.visible()[0] == "Alpha"
+        await ui.press("u")
+        assert ui.visible()[0] == "A"
+        assert "undid" in ui.status
+        await ui.press("ctrl+r")
+        assert ui.visible()[0] == "Alpha"
+    run_ui(store, s)
+
+
+def test_navigation_fold_and_parent(store):
+    seed(store)
+
+    async def s(ui):
+        assert ui.visible() == ["A", "  A1", "  A2", "    A2a", "B", "C"]
+        await ui.press("G")
+        assert ui.cursor_name == "C"
+        await ui.press("g", "g")
+        assert ui.cursor_name == "A"
+        await ui.press("j", "j", "j")
+        assert ui.cursor_name == "A2a"
+        await ui.press("h")  # leaf: go to parent
+        assert ui.cursor_name == "A2"
+        await ui.press("h")  # expanded: collapse
+        assert ui.visible() == ["A", "  A1", "  A2", "B", "C"]
+        await ui.press("l")  # expand
+        await ui.press("l")  # go to first child
+        assert ui.cursor_name == "A2a"
+        await ui.press("g", "g", "z", "a")
+        assert ui.visible() == ["A", "B", "C"]
+        await ui.press("z", "R")
+        assert len(ui.visible()) == 6
+        await ui.press("j", "j", "j", "z", "M")
+        assert ui.visible() == ["A", "B", "C"]
+        assert ui.cursor_name == "A"
+    run_ui(store, s)
+
+
+def test_fold_state_persists_and_is_not_undoable(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("z", "c")
+        assert ui.store.get("node", ui.node("A"))["expanded"] == 0
+        n = len(ui.store.undo_history())
+        await ui.press("z", "o")
+        assert len(ui.store.undo_history()) == n
+    run_ui(store, s)
+
+
+def test_delete_single_and_bulk_with_confirm(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.goto("B")
+        await ui.press("d", "d")  # single leaf: no confirmation
+        assert ui.visible() == ["A", "  A1", "  A2", "    A2a", "C"]
+        assert ui.cursor_name == "C"
+        await ui.goto("A")
+        await ui.press("d", "d")  # has descendants: confirm
+        assert "Delete 4 nodes" in ui.status
+        await ui.press("n")
+        assert ui.visible()[0] == "A"
+        await ui.press("d", "d", "y")
+        assert ui.visible() == ["C"]
+        await ui.press("u")
+        assert ui.visible()[0] == "A"
+    run_ui(store, s)
+
+
+def test_selection_space_visual_and_bulk_delete(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("space")             # A selected, cursor -> A1
+        assert ui.cursor_name == "A1"
+        await ui.press("space", "space")    # A1, A2 -> cursor A2a
+        sel = {ui.store.index.get(i).name for i in ui.app.selection}
+        assert sel == {"A", "A1", "A2"}
+        await ui.press("escape")
+        assert ui.app.selection == set()
+        await ui.goto("A1")
+        await ui.press("V", "j", "j", "V")
+        assert {ui.store.index.get(i).name for i in ui.app.selection} == {"A1", "A2", "A2a"}
+        await ui.press("j", "j", "j", "space")   # add C (cursor on C)
+        assert len(ui.app.selection) == 4
+        await ui.press("d", "d", "y")
+        assert ui.visible() == ["A", "B"]
+        assert ui.app.selection == set()
+    run_ui(store, s)
+
+
+def test_select_subtree_all_invert(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("*")
+        assert len(ui.app.selection) == 4
+        await ui.press("g", "i")
+        assert {ui.store.index.get(i).name for i in ui.app.selection} == {"B", "C"}
+        await ui.press("g", "a")
+        assert len(ui.app.selection) == 6
+    run_ui(store, s)
+
+
+def test_cut_paste_moves_selection(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.goto("B")
+        await ui.press("space", "space")    # B and C
+        await ui.press("x")
+        assert "cut 2 nodes" in ui.status
+        await ui.goto("A1")
+        await ui.press("p")                 # as children of A1
+        assert ui.children("A1") == ["B", "C"]
+        assert ui.children(None) == ["A"]
+        assert ui.app.register is None
+        await ui.press("u")
+        assert ui.children(None) == ["A", "B", "C"]
+    run_ui(store, s)
+
+
+def test_cut_paste_sibling_position(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.goto("C")
+        await ui.press("x")
+        await ui.goto("A1")
+        await ui.press("P")
+        assert ui.children("A") == ["A1", "C", "A2"]
+    run_ui(store, s)
+
+
+def test_cut_into_own_subtree_errors(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("x")                 # cut A
+        await ui.goto("A2a")
+        await ui.press("p")
+        assert "cannot move" in ui.status
+        assert ui.children(None) == ["A", "B", "C"]
+    run_ui(store, s)
+
+
+def test_yank_paste_clones_and_copies_text(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.goto("A2")
+        await ui.press("y")
+        assert ui.copied == ["A2\n  A2a\n"]
+        await ui.goto("C")
+        await ui.press("p")
+        assert ui.children("C") == ["A2"]
+        await ui.press("p")                 # yank register persists: clone again
+        assert len([i for i in ui.store.index.walk() if ui.store.index.get(i).name == "A2"]) == 3
+    run_ui(store, s)
+
+
+def test_move_up_down_indent_outdent(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.goto("C")
+        await ui.press("K")
+        assert ui.children(None) == ["A", "C", "B"]
+        assert ui.cursor_name == "C"
+        await ui.press("J", "J")
+        assert ui.children(None) == ["A", "B", "C"]
+        assert "can't move" in ui.status
+        await ui.press(">")
+        assert ui.children("B") == ["C"]
+        await ui.press("<")
+        assert ui.children(None) == ["A", "B", "C"]
+    run_ui(store, s)
+
+
+def test_move_to_picker(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.goto("C")
+        await ui.press("M")
+        assert ui.screen_name == "PickerScreen"
+        await ui.type("a2a")
+        await ui.press("enter")
+        assert ui.screen_name == "TreeScreen"
+        assert ui.children("A2a") == ["C"]
+        await ui.press("M")
+        await ui.type("top")
+        await ui.press("enter")
+        assert ui.children(None) == ["A", "B", "C"]
+    run_ui(store, s)
+
+
+def test_move_to_excludes_own_subtree(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("M")
+        names = [it.name for it in ui.screen.items]
+        assert "A1" not in names and "A2a" not in names and "B" in names
+        await ui.press("escape")
+    run_ui(store, s)
+
+
+def test_incremental_search_and_n_N(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("slash")
+        await ui.type("a2")
+        assert ui.cursor_name == "A2"       # moved while typing
+        await ui.type("a")
+        assert ui.cursor_name == "A2a"
+        await ui.press("enter")
+        await ui.press("slash")
+        await ui.type("zzz")
+        assert "no match" in ui.status
+        await ui.press("escape")
+        assert ui.cursor_name == "A2a"      # escape restores
+        await ui.press("g", "g", "slash")
+        await ui.enter_text("a")
+        assert ui.cursor_name == "A"
+        await ui.press("n")
+        assert ui.cursor_name == "A1"
+        await ui.press("n", "n", "n")
+        assert ui.cursor_name == "A"        # wraps
+        await ui.press("N")
+        assert ui.cursor_name == "A2a"
+    run_ui(store, s)
+
+
+def test_search_reveals_collapsed(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("z", "M")
+        await ui.press("slash")
+        await ui.enter_text("A2a")
+        assert ui.cursor_name == "A2a"
+        assert "    A2a" in ui.visible()
+    run_ui(store, s)
+
+
+def test_backward_search(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("G", "question_mark")
+        await ui.enter_text("a")
+        assert ui.cursor_name == "A2a"
+    run_ui(store, s)
+
+
+def test_fuzzy_finder(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("ctrl+p")
+        assert ui.screen.fuzzy
+        await ui.type("aa2")
+        assert ui.screen.shown[0].name in ("A2", "A2a")
+        await ui.type("a")
+        await ui.press("enter")
+        assert ui.cursor_name == "A2a"
+        await ui.press("ctrl+o")
+        assert ui.cursor_name == "A"
+        await ui.press("tab")
+        assert ui.cursor_name == "A2a"
+    run_ui(store, s)
+
+
+def test_picker_toggle_fuzzy_and_navigation(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("M")
+        assert not ui.screen.fuzzy
+        await ui.press("ctrl+f")
+        assert ui.screen.fuzzy
+        await ui.press("down", "down", "up")
+        assert ui.screen.results.cursor == 1
+        await ui.press("escape")
+        assert ui.screen_name == "TreeScreen"
+    run_ui(store, s)
+
+
+def test_hoist_unhoist(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("g", "h")
+        assert ui.visible() == ["A1", "A2", "  A2a"]
+        assert "A" in str(ui.screen.query_one("#title").render())
+        await ui.press("o")
+        await ui.enter_text("New")
+        assert ui.children("A") == ["A1", "New", "A2"]
+        await ui.press("g", "u")
+        assert ui.visible()[0] == "A"
+        assert ui.cursor_name == "A"
+        await ui.goto("B")
+        await ui.press("g", "h")
+        assert "no children" in ui.status
+    run_ui(store, s)
+
+
+def test_search_respects_hoist(store):
+    seed(store)
+    ops.create_node(store, "B2", store.index.roots()[1])
+
+    async def s(ui):
+        await ui.press("g", "h", "slash")
+        await ui.type("b")
+        assert "no match" in ui.status
+        await ui.press("escape")
+    run_ui(store, s)
+
+
+def test_marks_and_jumps(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.goto("A2a")
+        await ui.press("m", "q")
+        assert "mark 'q' set" in ui.status
+        await ui.press("g", "g", "apostrophe", "q")
+        assert ui.cursor_name == "A2a"
+        await ui.press("apostrophe", "z")
+        assert "not set" in ui.status
+        await ui.press("ctrl+o")
+        assert ui.cursor_name == "A"
+    run_ui(store, s)
+
+
+def test_edit_tags_single_and_multi(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("number_sign")
+        await ui.enter_text("#Foo bar")
+        assert ops.effective_tags(ui.store, ui.node("A")) == {"foo": {"manual"}, "bar": {"manual"}}
+        await ui.press("number_sign", "ctrl+u")
+        await ui.enter_text("#bar")
+        assert ops.effective_tags(ui.store, ui.node("A")) == {"bar": {"manual"}}
+        assert ui.store.undo() == "Edit tags"
+        await ui.goto("B")
+        await ui.press("space", "space")
+        await ui.press("number_sign")
+        await ui.enter_text("x -bar")
+        assert set(ops.effective_tags(ui.store, ui.node("B"))) == {"x"}
+        await ui.press("number_sign")
+        await ui.enter_text("#1")
+        assert "invalid tag" in ui.status
+    run_ui(store, s)
+
+
+def test_change_type_picker(store):
+    seed(store)
+    t = ops.create_type(store, "Task")
+
+    async def s(ui):
+        await ui.press("space", "space", "T")
+        await ui.type("task")
+        await ui.press("enter")
+        assert ui.store.get("node", ui.node("A"))["type_id"] == t
+        assert ui.store.get("node", ui.node("A1"))["type_id"] == t
+        assert "type set to Task" in ui.status
+    run_ui(store, s)
+
+
+def test_edit_notes_via_editor(store):
+    seed(store)
+    seen = []
+
+    def editor(text):
+        seen.append(text)
+        return "new notes #fromeditor"
+
+    async def s(ui):
+        await ui.press("E")
+        assert ui.store.get("node", ui.node("A"))["notes"] == "new notes #fromeditor"
+        assert "fromeditor" in ops.effective_tags(ui.store, ui.node("A"))
+    run_ui(store, s, editor=editor)
+    assert seen == [""]
+
+
+def test_operations_on_empty_tree_are_harmless(store):
+    async def s(ui):
+        for keys in (["d", "d"], ["x"], ["y"], ["p"], ["J"], ["greater_than_sign"], ["i"], ["e"],
+                     ["z", "a"], ["space"], ["V"], ["asterisk"], ["T"], ["M"], ["E"], ["g", "h"]):
+            await ui.press(*keys)
+            if ui.screen_name != "TreeScreen":
+                await ui.press("escape")
+        assert ui.screen_name == "TreeScreen"
+    run_ui(store, s)
+
+
+def test_unknown_key_and_prefix_reset(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.press("g")
+        assert "g …" in ui.status
+        await ui.press("j")        # 'g j' is not bound: falls back to 'j'
+        assert ui.cursor_name == "A1"
+        await ui.press("d", "j")   # 'd j' not bound: j still moves
+        assert ui.cursor_name == "A2"
+    run_ui(store, s)

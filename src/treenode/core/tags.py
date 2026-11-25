@@ -2,6 +2,12 @@
 
 import re
 
+from treenode.errors import ValidationError
+
+
+class InvalidTagError(ValidationError, ValueError):
+    """Raised for text that is not a valid hashtag."""
+
 # `#` at start of text or after whitespace / an opening bracket or quote,
 # followed by a run of letters, digits, `_`, `@`, `-`, `/`.
 _TAG_RE = re.compile(r"""(?<![^\s(\[{"'])#([\w@/-]+)""")
@@ -31,10 +37,10 @@ def normalize_tag(tag: str) -> str:
     if body.startswith("#"):
         body = body[1:]
     if not re.fullmatch(r"[\w@/-]+", body):
-        raise ValueError(f"invalid tag: {tag!r}")
+        raise InvalidTagError(f"invalid tag: {tag!r}")
     cleaned = _clean(body)
     if cleaned is None:
-        raise ValueError(f"invalid tag: {tag!r}")
+        raise InvalidTagError(f"invalid tag: {tag!r}")
     return cleaned
 
 
