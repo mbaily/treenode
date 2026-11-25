@@ -10,7 +10,10 @@ the tree and panel re-fetch themselves on `changed`. A poll element checks
 for edits made by other sessions every few seconds.
 """
 
+import json
+import re
 import secrets
+import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -22,7 +25,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from markupsafe import Markup
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.middleware import Middleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.routing import Mount, Route
@@ -57,17 +60,75 @@ class WebSession:
 
 
 class WebState:
-    def __init__(self, store: Store, default_currency: str = "AUD"):
+    """The open database (switchable at runtime via the admin endpoint) and
+    per-browser view state. `generation` increases on every switch so open
+    pages know to reload."""
+
+    def __init__(self, store: Store | None, default_currency: str = "AUD", *,
+                 token: str | None = None, state_file: Path | None = None,
+                 undo_depth: int = 1000):
         self.store = store
         self.default_currency = default_currency
+        self.token = token
+        self.state_file = state_file
+        self.undo_depth = undo_depth
+        self.generation = 1 if store is not None else 0
         self.sessions: dict[str, WebSession] = {}
 
     def session(self, sid: str) -> WebSession:
         ws = self.sessions.get(sid)
         if ws is None:
-            initial = {r["id"] for r in self.store.read("SELECT id FROM node WHERE expanded = 1")}
+            initial: set[int] = set()
+            if self.store is not None:
+                initial = {r["id"] for r in self.store.read("SELECT id FROM node WHERE expanded = 1")}
             ws = self.sessions[sid] = WebSession(sid, initial)
         return ws
+
+    def open_db(self, path: str | Path, *, create: bool = False, readonly: bool = False) -> Store:
+        """Switch to another database file. The old one is closed only once
+        the new one has opened successfully."""
+        p = Path(path).expanduser()
+        if not p.is_absolute():
+            raise ValidationError(f"path must be absolute: {path}")
+        if p.is_dir():
+            raise ValidationError(f"{p} is a directory")
+        if not p.exists():
+            if readonly:
+                raise ValidationError(f"{p} does not exist")
+            if not create:
+                raise ValidationError(f"{p} does not exist (use --create to make a new database)")
+            if not p.parent.is_dir():
+                raise ValidationError(f"directory {p.parent} does not exist")
+        try:
+            new = Store.open(p, readonly=readonly, session="web", undo_depth=self.undo_depth)
+        except sqlite3.DatabaseError as e:
+            raise ValidationError(f"{p}: {e}") from None
+        old, self.store = self.store, new
+        self.sessions = {}
+        self.generation += 1
+        if old is not None:
+            old.close()
+        self._remember(p, readonly)
+        return new
+
+    def _remember(self, path: Path, readonly: bool) -> None:
+        if self.state_file is None:
+            return
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"db": str(path), "readonly": readonly}) + "\n")
+            tmp.replace(self.state_file)
+        except OSError:
+            pass  # remembering is a convenience only
+
+    def status(self) -> dict[str, Any]:
+        st = self.store
+        if st is None:
+            return {"open": False, "generation": self.generation}
+        return {"open": True, "path": str(st.path), "readonly": st.readonly,
+                "nodes": len(list(st.index.walk())), "generation": self.generation,
+                "browser_sessions": len(self.sessions)}
 
 
 # ---- helpers ------------------------------------------------------------------------
@@ -114,8 +175,25 @@ class Ctx:
             raise NotFoundError(f"bad {name}") from None
 
 
-def poll_div(version: int, oob: bool = False) -> str:
-    return render("poll.html", version=version, seconds=POLL_SECONDS, oob=oob)
+_PREFIX_RE = re.compile(r"^(/[A-Za-z0-9._~-]+)*$")
+
+
+def url_prefix(request: Request) -> str:
+    """Public path prefix ('' or e.g. '/treenode_web'): X-Forwarded-Prefix from
+    the reverse proxy (the server only listens on loopback), else uvicorn's
+    --root-path. All page URLs are relative to <base href="{prefix}/">."""
+    for cand in (request.headers.get("x-forwarded-prefix"), request.scope.get("root_path")):
+        if cand:
+            cand = cand.rstrip("/")
+            if _PREFIX_RE.match(cand):
+                return cand
+    return ""
+
+
+def poll_div(state: "WebState", oob: bool = False) -> str:
+    version = state.store.version if state.store is not None else 0
+    return render("poll.html", version=version, generation=state.generation,
+                  seconds=POLL_SECONDS, oob=oob)
 
 
 def toast(ctx: Ctx, message: str, error: bool = False, changed: bool = True,
@@ -124,7 +202,7 @@ def toast(ctx: Ctx, message: str, error: bool = False, changed: bool = True,
     headers = {"HX-Retarget": "#toast", "HX-Reswap": "innerHTML"}
     if changed:
         headers["HX-Trigger"] = "changed"
-        body += poll_div(ctx.store.version, oob=True)
+        body += poll_div(ctx.state, oob=True)
     return HTMLResponse(body, status_code=status, headers=headers)
 
 
@@ -151,16 +229,23 @@ def endpoint(state: WebState, fn: Handler, *, mutating: bool = False) -> Callabl
                 return HTMLResponse("forbidden", status_code=403)
         ws = state.session(sid)
         store = state.store
-        store.sync()
         ctx = Ctx(request, state, ws)
-        try:
-            with store.as_session("web:" + sid):
+        if store is None:
+            if getattr(fn, "no_db_ok", False):
                 response = await fn(ctx)
-        except TreenodeError as e:
-            response = toast(ctx, str(e), error=True)
+            else:
+                response = toast(ctx, "No database is open — run: treenode-ctl open PATH",
+                                 error=True, changed=False)
+        else:
+            store.sync()
+            try:
+                with store.as_session("web:" + sid):
+                    response = await fn(ctx)
+            except TreenodeError as e:
+                response = toast(ctx, str(e), error=True)
         if new_cookie:
             response.set_cookie(COOKIE, sid, max_age=10 * 365 * 24 * 3600, httponly=True,
-                                samesite="strict")
+                                samesite="strict", path=url_prefix(request) + "/")
         response.headers["Cache-Control"] = "no-store"
         return response
     run.__name__ = fn.__name__
@@ -266,6 +351,11 @@ def build_routes(state: WebState) -> list[Route]:
 
     async def index(ctx: Ctx) -> Response:
         store = ctx.store
+        base = url_prefix(ctx.request) + "/"
+        if store is None:
+            return HTMLResponse(render("base.html", title="no database", readonly=False,
+                                       state=state, poll_seconds=POLL_SECONDS,
+                                       panel_url="nodb", base=base))
         name = store.path.name if store.path else "memory"
         cur = ctx.ws.current
         wanted = ctx.request.query_params.get("node", "")
@@ -273,29 +363,48 @@ def build_routes(state: WebState) -> list[Route]:
             cur = int(wanted)
             ctx.ws.current = cur
             ctx.ws.expanded |= set(store.index.ancestors(cur))
-        start = f"/node/{cur}" if cur is not None and store.index.is_live(cur) else "/welcome"
+        start = f"node/{cur}" if cur is not None and store.index.is_live(cur) else "welcome"
         return HTMLResponse(render("base.html", title=name, readonly=store.readonly,
-                                   version=store.version, poll_seconds=POLL_SECONDS,
-                                   panel_url=start))
+                                   state=state, poll_seconds=POLL_SECONDS,
+                                   panel_url=start, base=base))
+
+    index.no_db_ok = True  # type: ignore[attr-defined]
+
+    async def nodb(ctx: Ctx) -> Response:
+        if ctx.store is not None:
+            return await welcome(ctx)
+        return panel(ctx, "nodb", "nodb.html")
+
+    nodb.no_db_ok = True  # type: ignore[attr-defined]
 
     async def welcome(ctx: Ctx) -> Response:
         idx = ctx.store.index
-        return panel(ctx, "/welcome", "welcome.html", count=len(list(idx.walk())),
+        return panel(ctx, "welcome", "welcome.html", count=len(list(idx.walk())),
                      readonly=ctx.store.readonly)
 
     async def tree(ctx: Ctx) -> Response:
+        if ctx.store is None:
+            return HTMLResponse('<p class="opacity-60 p-2 text-sm">No database open.</p>')
         rows, total = tree_rows(ctx)
         return HTMLResponse(render("tree.html", rows=rows, total=total, shown=len(rows),
                                    selected=len(ctx.ws.selection), indent=1.25))
 
+    tree.no_db_ok = True  # type: ignore[attr-defined]
+
     async def poll(ctx: Ctx) -> Response:
+        q = ctx.request.query_params
         try:
-            v = int(ctx.request.query_params.get("v", "-1"))
+            v, g = int(q.get("v", "-1")), int(q.get("g", "-1"))
         except ValueError:
-            v = -1
-        if v == ctx.store.version:
+            v = g = -1
+        if g != state.generation:  # another database was opened: reload the page
+            return Response(status_code=204, headers={"HX-Refresh": "true"})
+        current = ctx.store.version if ctx.store is not None else 0
+        if v == current:
             return Response(status_code=204)
-        return HTMLResponse(poll_div(ctx.store.version), headers={"HX-Trigger": "changed"})
+        return HTMLResponse(poll_div(state), headers={"HX-Trigger": "changed"})
+
+    poll.no_db_ok = True  # type: ignore[attr-defined]
 
     # -- tree state (per browser) --
     async def toggle(ctx: Ctx) -> Response:
@@ -346,7 +455,7 @@ def build_routes(state: WebState) -> list[Route]:
     def node_panel(ctx: Ctx, nid: int) -> HTMLResponse:
         store = ctx.store
         if not store.index.is_live(nid):
-            return panel(ctx, f"/node/{nid}", "gone.html")
+            return panel(ctx, f"node/{nid}", "gone.html")
         moved = ctx.ws.current != nid
         ctx.ws.current = nid
         node = store.get("node", nid)
@@ -357,7 +466,7 @@ def build_routes(state: WebState) -> list[Route]:
         manual = sorted(t for t, src in tags.items() if "manual" in src)
         ru = [r for r in rollups(store, nid) if r.count]
         children = [{"id": c, "name": idx.get(c).name} for c in idx.children(nid)]
-        resp = panel(ctx, f"/node/{nid}", "details.html", node=node, path=path,
+        resp = panel(ctx, f"node/{nid}", "details.html", node=node, path=path,
                      tags=sorted(tags.items()), manual=" ".join("#" + t for t in manual),
                      fields=field_rows(store, nid), types=type_options(store),
                      kinds=[k.value for k in Kind], rollups=ru, children=children,
@@ -601,7 +710,7 @@ def build_routes(state: WebState) -> list[Route]:
                           "below": len(idx.descendants(r["id"])), "when": r["deleted_at"],
                           "where": idx.path(parent) if parent is not None and idx.is_live(parent)
                           else "(top level)"})
-        return panel(ctx, "/trash", "trash.html", items=items)
+        return panel(ctx, "trash", "trash.html", items=items)
 
     async def trash_restore(ctx: Ctx) -> Response:
         fb = ops.restore_nodes(ctx.store, [ctx.int_param("id")])
@@ -618,7 +727,7 @@ def build_routes(state: WebState) -> list[Route]:
     # -- tags & types --
     async def tags(ctx: Ctx) -> Response:
         items = [{"tag": t, "count": c, "depth": t.count("/")} for t, c in all_tags(ctx.store).items()]
-        return panel(ctx, "/tags", "tags.html", items=items)
+        return panel(ctx, "tags", "tags.html", items=items)
 
     async def types(ctx: Ctx) -> Response:
         store = ctx.store
@@ -634,7 +743,7 @@ def build_routes(state: WebState) -> list[Route]:
                          "color": safe_color(T.effective_color(store, tid)),
                          "tags": T.own_default_tags(store, tid)})
             stack.extend((c.id, depth + 1) for c in reversed(T.child_types(store, tid)))
-        return panel(ctx, "/types", "types.html", rows=rows, types=type_options(store),
+        return panel(ctx, "types", "types.html", rows=rows, types=type_options(store),
                      kinds=[k.value for k in Kind])
 
     async def type_new(ctx: Ctx) -> Response:
@@ -677,7 +786,7 @@ def build_routes(state: WebState) -> list[Route]:
     # -- undo --
     async def history(ctx: Ctx) -> Response:
         items = list(reversed(ctx.store.undo_history()))
-        return panel(ctx, "/history", "history.html", items=items)
+        return panel(ctx, "history", "history.html", items=items)
 
     async def undo(ctx: Ctx) -> Response:
         label = ctx.store.undo()
@@ -687,8 +796,40 @@ def build_routes(state: WebState) -> list[Route]:
         label = ctx.store.redo()
         return toast(ctx, f"redid: {label}" if label else "nothing to redo", changed=bool(label))
 
+    # -- admin (treenode-ctl): JSON, bearer token, loopback only --
+    def admin(fn: Callable[[Request], Awaitable[Response]]) -> Callable[[Request], Awaitable[Response]]:
+        async def run(request: Request) -> Response:
+            if any(h in request.headers for h in ("x-forwarded-for", "x-forwarded-prefix",
+                                                   "x-forwarded-host", "forwarded", "via")):
+                return JSONResponse({"error": "admin is only available on the local port"}, 403)
+            auth = request.headers.get("authorization", "")
+            given = auth[7:] if auth.lower().startswith("bearer ") else ""
+            if not state.token or not secrets.compare_digest(given.encode(), state.token.encode()):
+                return JSONResponse({"error": "bad or missing token"}, 401)
+            try:
+                return await fn(request)
+            except TreenodeError as e:
+                return JSONResponse({"error": str(e)}, 400)
+        return run
+
+    async def admin_status(request: Request) -> Response:
+        return JSONResponse(state.status())
+
+    async def admin_open(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"error": "expected a JSON body"}, 400)
+        if not isinstance(body, dict) or not isinstance(body.get("path"), str):
+            return JSONResponse({"error": "expected {\"path\": \"/abs/file.db\"}"}, 400)
+        state.open_db(body["path"], create=bool(body.get("create")),
+                      readonly=bool(body.get("readonly")))
+        return JSONResponse(state.status())
+
     return [
-        get("/", index), get("/welcome", welcome), get("/tree", tree), get("/poll", poll),
+        Route("/admin/status", admin(admin_status), methods=["GET"]),
+        Route("/admin/open", admin(admin_open), methods=["POST"]),
+        get("/", index), get("/nodb", nodb), get("/welcome", welcome), get("/tree", tree), get("/poll", poll),
         post("/toggle/{id}", toggle), post("/expand-all", expand_all),
         post("/collapse-all", collapse_all), post("/select/{id}", select),
         post("/select-clear", select_clear), post("/select-query", select_query),
@@ -714,8 +855,10 @@ def build_routes(state: WebState) -> list[Route]:
     ]
 
 
-def create_app(store: Store, *, default_currency: str = "AUD") -> Starlette:
-    state = WebState(store, default_currency)
+def create_app(store: Store | None, *, default_currency: str = "AUD", token: str | None = None,
+                state_file: Path | None = None, undo_depth: int = 1000) -> Starlette:
+    state = WebState(store, default_currency, token=token, state_file=state_file,
+                     undo_depth=undo_depth)
     routes: list = [*build_routes(state), Mount("/static", StaticFiles(directory=STATIC), name="static")]
     app = Starlette(routes=routes, middleware=[Middleware(GZipMiddleware, minimum_size=1000)])
     app.state.tn = state

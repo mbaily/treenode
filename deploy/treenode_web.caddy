@@ -1,0 +1,17 @@
+	# treenode web UI (treenode-web, system service treenode-web, loopback 3109).
+	# Login required; the app's admin API is never published (treenode-ctl uses
+	# the loopback port directly). Paste inside the HTTPS site block, before the
+	# final catch-all `handle { respond "Not found" 404 }`.
+	redir /treenode_web /treenode_web/?{query} 308
+
+	handle_path /treenode_web/* {
+		basic_auth {
+			import "/etc/caddy/treenode-users"
+		}
+		@treenode_admin path /admin /admin/*
+		respond @treenode_admin "Not found" 404
+		reverse_proxy 127.0.0.1:3109 {
+			header_up X-Forwarded-Prefix /treenode_web
+			header_up -Authorization
+		}
+	}

@@ -8,7 +8,8 @@ one self-contained SQLite file. See [SPEC.md](SPEC.md) for the full design.
 ./run.sh                                    # opens ./treenode.db (created if missing)
 ./run.sh path/to/file.db [--readonly]
 uv run treenode path/to/file.db             # same, without the wrapper
-./run_web.sh notes.db [--port 8000]         # web UI on http://127.0.0.1:8000/
+./run_web.sh notes.db                       # web UI on http://127.0.0.1:3109/
+treenode-ctl open other.db                  # switch the running web UI to another file
 uv run pytest                               # ~330 tests, about 5 minutes
 ```
 
@@ -41,8 +42,34 @@ with a message, if someone else has changed the same thing since).
 and DaisyUI (pure black theme; assets are bundled, so it works offline): a tree
 with per-browser folding and selection, a details panel for name, type, tags,
 notes and every field kind, bulk move/delete, search and queries, trash, tags,
-types and your own undo history. It listens on 127.0.0.1 by default and has no
-login — don't expose it to a network you don't trust.
+types and your own undo history. It listens on 127.0.0.1:3109 by default and has
+no login of its own — publish it only behind an authenticating proxy.
+
+Switch the database a running server serves at any time:
+
+```
+treenode-ctl open ~/notes/work.db          # relative paths are fine
+treenode-ctl open --create ~/notes/new.db
+treenode-ctl open --readonly ~/archive.db
+treenode-ctl status
+```
+
+`treenode-ctl` talks to the server's `/admin` API on its loopback port, using
+a token the server keeps in `~/.config/treenode/web-token` (mode 0600). The
+server remembers the last database (`~/.config/treenode/web-state.json`) and
+reopens it after a restart; open browser pages reload by themselves.
+
+### Running as a service behind Caddy (`/treenode_web`)
+
+`deploy/` has a systemd unit (runs as mbaily on 127.0.0.1:3109), a Caddy
+snippet (login via `basic_auth`, `/admin` not published, prefix stripped with
+`X-Forwarded-Prefix`) and an installer:
+
+```
+sudo deploy/install.sh        # uv sync, unit, login user, Caddy route, reload
+treenode-ctl open ~/notes/main.db
+# → https://nucbox3.local:9443/treenode_web/
+```
 
 ## Keys (tree)
 

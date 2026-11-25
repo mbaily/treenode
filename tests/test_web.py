@@ -68,7 +68,7 @@ def test_pages_render_and_cookie(web):
     app, store = web
     c = client(app)
     r = c.get("/")
-    assert r.status_code == 200 and "/static/htmx.min.js" in r.text and 'data-theme="black"' in r.text
+    assert r.status_code == 200 and "static/htmx.min.js" in r.text and '<base href="/">' in r.text and 'data-theme="black"' in r.text
     sid = r.cookies.get("tn_sid")
     assert sid and len(sid) == 32
     assert c.get("/tree").status_code == 200
@@ -274,7 +274,7 @@ def test_search_query_and_reveal(web):
     assert "Deep #x" in c.get("/tree").text       # ancestors expanded
     assert "bg-primary/30" in c.get("/tree").text  # current row highlighted
     r = client(app).get(f"/?node={deep}")
-    assert f'hx-get="/node/{deep}"' in r.text
+    assert f'hx-get="node/{deep}"' in r.text
 
 
 def test_trash_restore_purge_empty(web):
@@ -335,10 +335,10 @@ def test_tui_and_web_share_the_file(db, web):
     app, store = web
     tui = Store.open(db)              # the terminal app, session "tui"
     c = client(app)
-    v = int(c.get("/").text.split("/poll?v=")[1].split('"')[0])
-    assert c.get(f"/poll?v={v}").status_code == 204
+    q = c.get("/").text.split('hx-get="poll?')[1].split('"')[0].replace("&amp;", "&")
+    assert c.get(f"/poll?{q}").status_code == 204
     ops.create_node(tui, "typed in the TUI")
-    r = c.get(f"/poll?v={v}")
+    r = c.get(f"/poll?{q}")
     assert r.status_code == 200 and r.headers["HX-Trigger"] == "changed"
     assert "typed in the TUI" in c.get("/tree").text
     ok(post(c, "/node/new", {"name": "typed in the browser"}))

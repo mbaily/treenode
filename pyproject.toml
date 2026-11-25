@@ -15,6 +15,7 @@ dependencies = [
 [project.scripts]
 treenode = "treenode.cli:main"
 treenode-web = "treenode.web.cli:main"
+treenode-ctl = "treenode.web.ctl:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -1,6 +1,6 @@
 <div class="flex flex-col gap-4 max-w-5xl">
   <h2 class="text-xl font-bold">Types</h2>
-  <form class="flex gap-1 items-center" hx-post="/types" hx-target="#toast" hx-on::after-request="this.reset()">
+  <form class="flex gap-1 items-center" hx-post="types" hx-target="#toast" hx-on::after-request="this.reset()">
     <input name="name" required class="input input-sm input-bordered bg-black" placeholder="New type name">
     <span class="text-sm opacity-60">under</span>
     <select name="parent_id" class="select select-sm select-bordered bg-black">
@@ -13,9 +13,9 @@
     <div class="flex items-center gap-2">
       <span class="font-bold">{% if r.icon %}{{ r.icon }} {% endif %}{{ r.t.name }}</span>
       <span class="text-xs opacity-50">{{ r.count }} node(s){% if r.t.builtin %} · built-in{% endif %}</span>
-      {% if not r.t.builtin %}<button class="btn btn-xs btn-ghost text-error ml-auto" hx-post="/types/{{ r.t.id }}/delete" hx-target="#toast" hx-confirm="Delete type '{{ r.t.name }}'? Its nodes get the parent type.">delete type</button>{% endif %}
+      {% if not r.t.builtin %}<button class="btn btn-xs btn-ghost text-error ml-auto" hx-post="types/{{ r.t.id }}/delete" hx-target="#toast" hx-confirm="Delete type '{{ r.t.name }}'? Its nodes get the parent type.">delete type</button>{% endif %}
     </div>
-    <form class="flex flex-wrap gap-1 mt-2 items-center text-sm" hx-post="/types/{{ r.t.id }}/style" hx-target="#toast">
+    <form class="flex flex-wrap gap-1 mt-2 items-center text-sm" hx-post="types/{{ r.t.id }}/style" hx-target="#toast">
       <input name="icon" value="{{ r.t.icon or '' }}" class="input input-xs input-bordered bg-black w-16" placeholder="icon">
       <input name="color" value="{{ r.t.color or '' }}" class="input input-xs input-bordered bg-black w-28" placeholder="colour">
       <input name="tags" value="{% for t in r.tags %}#{{ t }} {% endfor %}" class="input input-xs input-bordered bg-black w-48" placeholder="default tags">
@@ -24,10 +24,10 @@
     <ul class="text-sm mt-2">
       {% for d in r.fields %}
       <li>{{ d.name }} <span class="opacity-50">{{ d.kind.value }}{% if d.required %}, required{% endif %}{% if d.default_value is not none %}, default {{ d.default_value }}{% endif %}{% if d.enum_values %}, {{ d.enum_values|join('/') }}{% endif %}</span>
-        <a class="link text-error opacity-60 text-xs" hx-post="/types/{{ r.t.id }}/field/{{ d.id }}/delete" hx-target="#toast" hx-confirm="Delete field '{{ d.name }}' and all its values?">delete</a></li>
+        <a class="link text-error opacity-60 text-xs" hx-post="types/{{ r.t.id }}/field/{{ d.id }}/delete" hx-target="#toast" hx-confirm="Delete field '{{ d.name }}' and all its values?">delete</a></li>
       {% endfor %}
     </ul>
-    <form class="flex flex-wrap gap-1 mt-2 items-center text-sm" hx-post="/types/{{ r.t.id }}/field" hx-target="#toast" hx-on::after-request="this.reset()">
+    <form class="flex flex-wrap gap-1 mt-2 items-center text-sm" hx-post="types/{{ r.t.id }}/field" hx-target="#toast" hx-on::after-request="this.reset()">
       <input name="name" required class="input input-xs input-bordered bg-black w-32" placeholder="field name">
       <select name="kind" class="select select-xs select-bordered bg-black">{% for k in kinds %}<option>{{ k }}</option>{% endfor %}</select>
       <input name="default_value" class="input input-xs input-bordered bg-black w-28" placeholder="default">
