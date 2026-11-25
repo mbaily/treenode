@@ -14,7 +14,8 @@ tree of nodes.
       i           rename        e / Enter   edit the type
       dd          delete        J K > < M   reorder / move in the type tree
       s           show the nodes of that type          q   back
-  * Web app: the Types icon (four squares) in the toolbar.
+  * Web app: the Types icon (four squares) in the toolbar; click the database
+    name at the top to get back to the tree.
 
 2. What a type holds
 --------------------

@@ -105,7 +105,7 @@ def toast_has(pg, text):
 
 def test_toolbar_is_icons(page):
     pg, store, tui, base = page
-    for label in ("All databases", "Tree", "Undo", "Redo", "Trash", "Tags", "Types", "History"):
+    for label in ("All databases", "Undo", "Redo", "Trash", "Tags", "Types", "History"):
         btn = pg.query_selector(f"[aria-label='{label}']")
         assert btn is not None, label
         assert btn.inner_text().strip() == "" and btn.query_selector("svg") is not None, label
@@ -303,3 +303,13 @@ def test_tree_text_alignment_with_checkboxes(page):
     sel = {n: pg.eval_on_selector(f"#row-{nid(store, n)} input[aria-label=select]",
                                   "e => e.getBoundingClientRect().left") for n in ("Parent", "two")}
     assert abs(sel["Parent"] - sel["two"]) < 1                   # selection column fixed
+
+
+def test_database_name_goes_back_to_tree(page):
+    pg, store, tui, base = page
+    assert pg.query_selector("[aria-label=Tree] svg") is None      # no separate tree icon
+    name_btn = pg.query_selector("[aria-label=Tree]")
+    assert name_btn.inner_text().strip() == "e2e.db"
+    open_node(pg, store, "Inbox")
+    pg.click("[aria-label=Tree]")
+    wait_tree(pg, "Inbox")

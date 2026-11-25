@@ -19,9 +19,8 @@
   {% import "icons.html" as icon %}
   <div class="navbar bg-neutral-950 border-b border-neutral-800 gap-1 px-2 min-h-0 h-14 sticky top-0 z-30">
     <a class="btn btn-sm btn-ghost btn-square" href="../" title="All databases" aria-label="All databases">{{ icon.databases() }}</a>
-    <button class="btn btn-sm btn-ghost btn-square" hx-get="home" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true"
-            title="Tree" aria-label="Tree">{{ icon.tree() }}</button>
-    <span class="text-sm opacity-60 hidden sm:inline px-1">{{ title }}{% if readonly %} · read-only{% endif %}</span>
+    <button class="btn btn-sm btn-ghost normal-case font-normal opacity-80 px-2 max-w-[12rem] sm:max-w-xs" hx-get="home" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true"
+            title="Back to the tree" aria-label="Tree"><span class="truncate">{{ title }}{% if readonly %} · read-only{% endif %}</span></button>
     <div class="flex-1 relative">
       <input id="search" type="search" name="q" placeholder="Search names…  (start with ? for a query: ?#tag type:Task amount>5)"
              class="input input-sm input-bordered w-full bg-black"
