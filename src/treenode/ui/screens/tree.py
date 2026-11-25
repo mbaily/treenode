@@ -157,19 +157,8 @@ class TreeScreen(BaseScreen):
             tree.move_by(1)
 
     def _search(self, text: str, backwards: bool, include_current: bool) -> int | None:
-        idx = self.store.index
-        matches = idx.search(text, root=self.tree.root)
-        if not matches:
-            return None
-        cur = self.cursor
-        if cur is None:
-            return matches[-1] if backwards else matches[0]
-        key = idx.order_key(cur)
-        if backwards:
-            before = [m for m in matches if idx.order_key(m) < key or (include_current and m == cur)]
-            return before[-1] if before else matches[-1]
-        after = [m for m in matches if idx.order_key(m) > key or (include_current and m == cur)]
-        return after[0] if after else matches[0]
+        return self.store.index.find(text, self.cursor, backwards=backwards,
+                                     include_start=include_current, root=self.tree.root)
 
     async def do_search_forward(self, backwards: bool = False) -> None:
         start = self.cursor

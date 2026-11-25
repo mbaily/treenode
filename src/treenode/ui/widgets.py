@@ -215,6 +215,10 @@ class TreeView(RowList):
         """Expand ancestors (below root) so item is visible, and move to it."""
         if not self.source.exists(item_id):
             return False
+        i = self._pos.get(item_id)
+        if i is not None:  # already visible: no rebuild needed
+            self.move_cursor(i)
+            return True
         chain = []
         p = self.source.parent(item_id)
         while p is not None and p != self.root:

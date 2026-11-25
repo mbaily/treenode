@@ -192,3 +192,18 @@ def test_restore_batch_keeps_sibling_order(store):
     b = ops.trash_nodes(store, [ids[1], ids[2]])
     ops.restore_batch(store, b)
     assert names(store) == ["a", "b", "c", "d"]
+
+
+def test_index_find_order_and_wrap(store):
+    ids = build(store)  # A(A1, A2(A2a)), B, C
+    idx = store.index
+    assert idx.find("a", ids["A1"]) == ids["A2"]
+    assert idx.find("a", ids["A2a"]) == ids["A"]                      # wraps
+    assert idx.find("a", ids["A1"], include_start=True) == ids["A1"]
+    assert idx.find("a", ids["A1"], backwards=True) == ids["A"]
+    assert idx.find("a", ids["A"], backwards=True) == ids["A2a"]      # wraps backwards
+    assert idx.find("a", ids["C"], backwards=True) == ids["A2a"]
+    assert idx.find("a2", None) == ids["A2"]
+    assert idx.find("a2", None, backwards=True) == ids["A2a"]
+    assert idx.find("zz", ids["A"]) is None
+    assert idx.find("a", ids["A"], root=ids["A2"]) == ids["A2a"]

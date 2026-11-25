@@ -159,3 +159,35 @@ class NodeIndex:
         if not needle:
             return []
         return [i for i in self.walk(root) if needle in self.entries[i].name.casefold()]
+
+    def find(self, text: str, start: int | None, *, backwards: bool = False,
+             include_start: bool = False, root: int | None = None) -> int | None:
+        """Next name match after `start` in tree order (wrapping), or before
+        it when backwards. One pass over the tree, stopping early when it can."""
+        needle = text.casefold()
+        if not needle:
+            return None
+        first = last = None
+        before_start = None   # last match strictly before start
+        passed = start is None
+        for i in self.walk(root):
+            if i == start:
+                passed = True
+                if include_start and needle in self.entries[i].name.casefold():
+                    return i
+                if not backwards:
+                    continue
+                if before_start is not None:
+                    return before_start
+                continue
+            if needle in self.entries[i].name.casefold():
+                if passed and not backwards:
+                    return i
+                if first is None:
+                    first = i
+                last = i
+                if not passed:
+                    before_start = i
+        if backwards:
+            return before_start if (before_start is not None and not passed) else last
+        return first
