@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -89,7 +90,7 @@ class BaseScreen(Screen[Any]):
     # ---- layout ---------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
-        yield Title(self.TITLE_TEXT, id="title")
+        yield Title(Text(self.TITLE_TEXT), id="title")
         yield from self.compose_body()
         with Vertical(id="bottom"):
             yield PromptBar(id="prompt")
@@ -104,7 +105,7 @@ class BaseScreen(Screen[Any]):
         self.update_info()
 
     def set_title(self, text: str) -> None:
-        self.query_one("#title", Title).update(text)
+        self.query_one("#title", Title).update(Text(text))  # never markup
 
     @property
     def status(self) -> StatusBar:
@@ -221,7 +222,7 @@ class BaseScreen(Screen[Any]):
         if self._prompt_future is not None:
             self._finish_prompt(None)
         bar = self.query_one(PromptBar)
-        self.query_one("#prompt-label", Label).update(label)
+        self.query_one("#prompt-label", Label).update(Text(label))
         inp = self.query_one("#prompt-input", Input)
         inp.suggester = WordSuggester(suggestions) if suggestions else None
         inp.value = default

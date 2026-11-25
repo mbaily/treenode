@@ -48,7 +48,7 @@ class TreenodeApp(App[None]):
         from treenode.ui.screens.tree import TreeScreen
         self.push_screen(TreeScreen())
         for w in self.config.warnings:
-            self.notify(w, severity="warning", timeout=8)
+            self.notify(w, severity="warning", timeout=8, markup=False)
 
     # ---- navigation ------------------------------------------------------------
 
