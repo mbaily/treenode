@@ -27,9 +27,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"treenode: {args.path}: no such file", file=sys.stderr)
         return 1
     try:
-        if not args.readonly and config["backup"]["enabled"]:
-            backup(args.path, config["backup"]["keep"])
+        existed = args.path.exists()
+        # open first: this takes the single-writer lock (or fails cleanly)
         store = Store.open(args.path, readonly=args.readonly, undo_depth=config["undo_depth"])
+        if existed and not args.readonly and config["backup"]["enabled"]:
+            backup(args.path, config["backup"]["keep"], store.conn)
     except sqlite3.DatabaseError as e:
         print(f"treenode: {args.path}: {e}", file=sys.stderr)
         return 1
