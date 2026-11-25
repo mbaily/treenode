@@ -84,7 +84,7 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
             return parent_id
         if parts not in by_path:
             par = ensure_path(parts[:-1])
-            by_path[parts] = ops._create_node(tx, parts[-1], par, None, 1)
+            by_path[parts] = ops._create_node(tx, parts[-1], par, None, None)
             if par == parent_id:
                 roots.append(by_path[parts])
         return by_path[parts]

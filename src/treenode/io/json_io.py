@@ -41,6 +41,7 @@ def export(store: Store, roots: list[int] | None = None) -> str:
             "name": t.name,
             "parent": T.get_type(store, t.parent_id).name if t.parent_id else None,
             "icon": t.icon, "color": t.color,
+            "child_type": T.get_type(store, t.child_type_id).name if t.child_type_id else None,
             "default_tags": T.own_default_tags(store, t.id),
             "fields": [{"name": d.name, "kind": d.kind.value, **_opts(d)}
                        for d in own if d.overrides_def_id is None],
@@ -114,6 +115,11 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
             ops._add_field_def(tx, "type", tid, f["name"], f["kind"], ops.DEFAULT_CURRENCY, opts)
         created.append(t | {"id": tid})
     for t in created:
+        if t.get("child_type"):
+            try:
+                ops.set_type_child_type(store, t["id"], T.find_type(tx, t["child_type"]).id)
+            except NotFoundError:
+                pass
         eff = {d.name.casefold(): d for d in T.effective_type_fields(tx, t["id"])}
         for o in t.get("overrides", []):
             base = eff.get(o["field"].casefold())
@@ -150,9 +156,9 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
 
     def make(n: dict, parent: int | None) -> int:
         try:
-            tid = T.find_type(tx, n.get("type") or "Node").id
+            tid: int | None = T.find_type(tx, n.get("type") or "Node").id
         except NotFoundError:
-            tid = 1
+            tid = None
         nid = ops._create_node(tx, n["name"], parent, None, tid, n.get("notes", ""))
         upd = {k: n[k] for k in ("created_at", "modified_at") if n.get(k)}
         if n.get("expanded"):

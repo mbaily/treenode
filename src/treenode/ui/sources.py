@@ -139,6 +139,8 @@ class TypeSource:
         own = [d for d in T.own_field_defs(self.store, "type", item_id) if d.overrides_def_id is None]
         if own:
             out.append("  " + ", ".join(f"{d.name}:{d.kind.value}" for d in own), style="dim")
+        if t.child_type_id:
+            out.append(f"  children: {T.get_type(self.store, t.child_type_id).name}", style="dim cyan")
         tags = T.own_default_tags(self.store, item_id)
         if tags:
             out.append("  " + " ".join("#" + x for x in tags), style="dim italic")

@@ -24,11 +24,12 @@ class TypeInfo:
     icon: str | None
     color: str | None
     builtin: bool
+    child_type_id: int | None = None
 
     @classmethod
     def from_row(cls, r: dict) -> "TypeInfo":
         return cls(r["id"], r["parent_id"], r["position"], r["name"], r["icon"],
-                   r["color"], bool(r["builtin"]))
+                   r["color"], bool(r["builtin"]), r.get("child_type_id"))
 
 
 def get_type(db: Reader, type_id: int) -> TypeInfo:
@@ -115,6 +116,15 @@ def effective_color(db: Reader, type_id: int) -> str | None:
     for t in reversed(type_chain(db, type_id)):
         if t.color:
             return t.color
+    return None
+
+
+def effective_child_type(db: Reader, type_id: int) -> int | None:
+    """Type for new children of a node of this type: the nearest setting up
+    the inheritance chain, or None (plain Node)."""
+    for t in reversed(type_chain(db, type_id)):
+        if t.child_type_id is not None:
+            return t.child_type_id
     return None
 
 

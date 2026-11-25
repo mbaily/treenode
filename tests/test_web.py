@@ -416,3 +416,23 @@ def test_add_child_under_single_selection(web):
     err(post(c, "/selection/add-child", {"name": "x"}), "select exactly one node")
     ok(post(c, f"/select/{b}"))
     err(post(c, "/selection/add-child", {"name": "  "}), "name cannot be empty")
+
+
+def test_child_type_from_types_panel(web):
+    app, store = web
+    c = client(app)
+    item = ops.create_type(store, "Todo")
+    ops.add_field_def(store, "type", item, "completed", "checkbox")
+    lst = ops.create_type(store, "Todo list")
+    assert f'aria-label="new children of Todo list"' in c.get("/types").text
+    ok(post(c, f"/types/{lst}/child-type", {"child_type_id": str(item)}), "new children of Todo list: Todo")
+    top = ops.create_node(store, "Groceries", type_id=lst)
+    ok(post(c, "/node/new", {"name": "milk", "ref": str(top), "where": "child"}))
+    milk = node(store, "milk")
+    assert T.get_type(store, store.get("node", milk)["type_id"]).name == "Todo"
+    ok(post(c, f"/select/{top}"))
+    ok(post(c, "/selection/add-child", {"name": "eggs"}))
+    tree = c.get("/tree").text
+    assert tree.count('aria-label="completed"') == 2
+    ok(post(c, f"/types/{lst}/child-type", {"child_type_id": ""}))
+    assert T.get_type(store, lst).child_type_id is None

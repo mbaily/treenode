@@ -108,17 +108,21 @@ def _touch(tx: Tx, node_id: int) -> None:
 
 
 def create_node(store: Store, name: str, parent_id: int | None = None,
-                position: int | None = None, type_id: int = ROOT_TYPE_ID,
+                position: int | None = None, type_id: int | None = None,
                 notes: str = "") -> int:
+    """type_id None: the parent's type decides (its "new children are"
+    setting), else plain Node."""
     with store.action(f"Create {name!r}") as tx:
         return _create_node(tx, name, parent_id, position, type_id, notes)
 
 
 def _create_node(tx: Tx, name: str, parent_id: int | None, position: int | None,
-                 type_id: int, notes: str = "") -> int:
+                 type_id: int | None, notes: str = "") -> int:
     _check_name(name)
     if parent_id is not None:
         _require_live(tx, parent_id)
+    if type_id is None:
+        type_id = default_child_type(tx, parent_id)
     T.get_type(tx, type_id)
     nid = tx.insert("node", {
         "parent_id": parent_id, "position": -1, "type_id": type_id, "name": name,
@@ -128,6 +132,16 @@ def _create_node(tx: Tx, name: str, parent_id: int | None, position: int | None,
     _reconcile_fields(tx, nid)
     _recompute_parsed_tags(tx, nid)
     return nid
+
+
+def default_child_type(db: Store | Tx, parent_id: int | None) -> int:
+    """The type a new node under parent_id gets when none is chosen."""
+    if parent_id is None:
+        return ROOT_TYPE_ID
+    row = db.read_one("SELECT type_id FROM node WHERE id = ?", (parent_id,))
+    if row is None:
+        return ROOT_TYPE_ID
+    return T.effective_child_type(db, row["type_id"]) or ROOT_TYPE_ID
 
 
 def rename_node(store: Store, node_id: int, name: str) -> None:
@@ -886,6 +900,16 @@ def set_type_style(store: Store, type_id: int, *, icon: str | None = None,
         tx.update("type", type_id, {"icon": icon or None, "color": color or None})
 
 
+def set_type_child_type(store: Store, type_id: int, child_type_id: int | None) -> None:
+    """New nodes created under a node of type_id get child_type_id (None:
+    inherit the setting from the parent type, or plain Node)."""
+    with store.action("Set child type") as tx:
+        T.get_type(tx, type_id)
+        if child_type_id is not None:
+            T.get_type(tx, child_type_id)
+        tx.update("type", type_id, {"child_type_id": child_type_id})
+
+
 def set_type_default_tags(store: Store, type_id: int, tags: Iterable[str]) -> None:
     norm = {normalize_tag(t) for t in tags}
     with store.action("Edit type default tags") as tx:
@@ -968,6 +992,9 @@ def delete_type(store: Store, type_id: int, reassign: bool = False) -> None:
                 _delete_def(tx, d.id)
         for tag in T.own_default_tags(tx, type_id):
             tx.delete("type_default_tag", {"type_id": type_id, "tag": tag})
+        for r in tx.read("SELECT id FROM type WHERE child_type_id = ?", (type_id,)):
+            tx.update("type", r["id"], {"child_type_id": None})
+        tx.update("type", type_id, {"child_type_id": None})
         _detach(tx, "type", type_id)
         tx.delete("type", type_id)
         for nid in sorted(nodes):

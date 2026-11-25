@@ -166,7 +166,7 @@ The hashtags display marks the source of each tag. Removing a parsed tag from th
   - A type may not define a field whose name collides with an inherited field.
   - `icon` and `color` inherit when unset. Default tags are the union along the chain.
   - Moving a type in the type tree is blocked if it would create a field-name collision in it or its descendants.
-- **Type attributes v1**: name, icon (single glyph), colour, default tags, field defs. *Templates and allowed-child-types are out of scope for v1.*
+- **Type attributes v1**: name, icon (single glyph), colour, default tags, field defs, and **New children are** (`child_type_id`, schema v3): the type a new node created under a node of this type gets when no type is chosen (inherited by subtypes; an explicitly chosen type wins; applies to TUI/web creation and text/CSV pastes). *Templates and allowed-child-types are out of scope for v1.*
 - **Changing a node's type**: fields not defined by the new type are converted to ad-hoc fields on the node (no data lost). Ad-hoc fields whose name matches a field of the new type are absorbed into it if the value converts to the new kind; otherwise the ad-hoc field is renamed `name (old)`.
 - **Deleting a type**:
   - Its child types are reparented to its parent type.

@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -37,7 +37,8 @@ CREATE TABLE type (
     name      TEXT NOT NULL UNIQUE COLLATE NOCASE,
     icon      TEXT NULL,
     color     TEXT NULL,
-    builtin   INTEGER NOT NULL DEFAULT 0
+    builtin   INTEGER NOT NULL DEFAULT 0,
+    child_type_id INTEGER NULL REFERENCES type(id)   -- default type for new children
 );
 
 CREATE INDEX type_parent_pos ON type(parent_id, position);
@@ -189,8 +190,10 @@ def _migrate_1_to_2(conn: sqlite3.Connection) -> None:
         if (get_version(conn) or 0) >= 2:  # migrated by another process meanwhile
             conn.execute("COMMIT")
             return
-        conn.execute("ALTER TABLE undo_group ADD COLUMN session TEXT NOT NULL DEFAULT 'tui'")
-        conn.execute("CREATE INDEX undo_group_session ON undo_group(session, undone, id)")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(undo_group)")}
+        if "session" not in cols:
+            conn.execute("ALTER TABLE undo_group ADD COLUMN session TEXT NOT NULL DEFAULT 'tui'")
+        conn.execute("CREATE INDEX IF NOT EXISTS undo_group_session ON undo_group(session, undone, id)")
         conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
         conn.execute("COMMIT")
     except BaseException:
@@ -198,7 +201,24 @@ def _migrate_1_to_2(conn: sqlite3.Connection) -> None:
         raise
 
 
-MIGRATIONS: dict[int, object] = {1: _migrate_1_to_2}
+def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
+    """Per-type default type for new child nodes."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) >= 3:  # migrated by another process meanwhile
+            conn.execute("COMMIT")
+            return
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(type)")}
+        if "child_type_id" not in cols:
+            conn.execute("ALTER TABLE type ADD COLUMN child_type_id INTEGER NULL REFERENCES type(id)")
+        conn.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+MIGRATIONS: dict[int, object] = {1: _migrate_1_to_2, 2: _migrate_2_to_3}
 
 
 def ensure_schema(conn: sqlite3.Connection, readonly: bool) -> None:

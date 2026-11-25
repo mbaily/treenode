@@ -5,7 +5,6 @@ from collections.abc import Iterator
 from treenode.core import ops
 from treenode.core import typesys as T
 from treenode.core.store import Store, Tx
-from treenode.db.schema import ROOT_TYPE_ID
 from treenode.core.tags import normalize_tag
 from treenode.errors import NotFoundError
 
@@ -33,10 +32,11 @@ def type_name(store: Store, type_id: int) -> str:
     return T.get_type(store, type_id).name
 
 
-def resolve_type(tx: Tx, name: str | None, cache: dict[str, int]) -> int:
-    """Type id by name (case-insensitive); missing types are created under Node."""
+def resolve_type(tx: Tx, name: str | None, cache: dict[str, int]) -> int | None:
+    """Type id by name (case-insensitive); missing types are created under Node.
+    No name: None, i.e. the parent's "new children are" type decides."""
     if not name:
-        return ROOT_TYPE_ID
+        return None
     key = name.casefold()
     if key not in cache:
         try:

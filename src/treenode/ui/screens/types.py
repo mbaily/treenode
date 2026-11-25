@@ -279,6 +279,14 @@ class TypeEditorScreen(BaseScreen):
         if inh:
             tg.append("   inherited: " + " ".join("#" + x for x in sorted(inh)), style="dim")
         rows.append(TRow("tags", self._line("Default tags", tg)))
+        child = T.effective_child_type(s, self.type_id)
+        if t.child_type_id:
+            ct = T.get_type(s, t.child_type_id).name
+        elif child:
+            ct = f"— (inherited: {T.get_type(s, child).name})"
+        else:
+            ct = "— (plain Node)"
+        rows.append(TRow("child", self._line("Children are", ct)))
         rows.append(TRow("blank", Text("")))
         rows.append(TRow("header", Text("Fields", style="bold underline")))
         own = [d for d in T.own_field_defs(s, "type", self.type_id) if d.overrides_def_id is None]
@@ -330,6 +338,13 @@ class TypeEditorScreen(BaseScreen):
                 v = await self.ask("Default tags:", " ".join("#" + x for x in have))
                 if v is not None:
                     ops.set_type_default_tags(s, tid, [normalize_tag(x) for x in v.split()])
+            case "child":
+                items = [PickItem(0, "(none — inherit / plain Node)")] + [
+                    PickItem(x.id, x.name, " / ".join(y.name for y in T.type_chain(s, x.id)))
+                    for x in T.all_types(s)]
+                v = await self.app.push_screen_wait(PickerScreen("New children are…", items))
+                if v is not None:
+                    ops.set_type_child_type(s, tid, v or None)
             case "own":
                 assert row.field is not None
                 self.app.push_screen(FieldDefScreen(row.field.id))

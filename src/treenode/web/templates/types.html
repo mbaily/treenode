@@ -21,6 +21,13 @@
       <input name="tags" value="{% for t in r.tags %}#{{ t }} {% endfor %}" class="input input-xs input-bordered bg-black w-48" placeholder="default tags">
       <button class="btn btn-xs">Save</button>
     </form>
+    <form class="flex gap-1 mt-2 items-center text-sm" hx-post="types/{{ r.t.id }}/child-type" hx-target="#toast" hx-trigger="change">
+      <span class="opacity-70">New children are</span>
+      <select name="child_type_id" class="select select-xs select-bordered bg-black" aria-label="new children of {{ r.t.name }}">
+        <option value="">— (inherited, or plain Node)</option>
+        {% for t in types %}<option value="{{ t.id }}" {{ 'selected' if t.id == r.t.child_type_id }}>{{ t.label }}</option>{% endfor %}
+      </select>
+    </form>
     <ul class="text-sm mt-2">
       {% for d in r.fields %}
       <li>{{ d.name }} <span class="opacity-50">{{ d.kind.value }}{% if d.required %}, required{% endif %}{% if d.default_value is not none %}, default {{ d.default_value }}{% endif %}{% if d.enum_values %}, {{ d.enum_values|join('/') }}{% endif %}</span>

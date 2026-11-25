@@ -174,6 +174,7 @@ def test_migrate_v1_file(tmp_path):
     c.executescript("""
         DROP INDEX undo_group_session;
         ALTER TABLE undo_group DROP COLUMN session;
+        ALTER TABLE type DROP COLUMN child_type_id;
         UPDATE meta SET value = '1' WHERE key = 'schema_version';
     """)
     c.commit()
@@ -181,7 +182,7 @@ def test_migrate_v1_file(tmp_path):
     with pytest.raises(TreenodeError, match="needs migrating"):
         Store.open(p, readonly=True)
     s = Store.open(p)        # TUI session: inherits the old history
-    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == "2"
+    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == "3"
     assert s.undo() == "Create 'old'"
     s.close()
 

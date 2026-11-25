@@ -463,7 +463,7 @@ def build_routes(state: WebState) -> list[Route]:
         f = await ctx.form()
         name = (f.get("name") or "").strip()
         parent, pos = _parent_pos(ctx, f)
-        tid = int(f["type_id"]) if f.get("type_id") else 1
+        tid = int(f["type_id"]) if f.get("type_id") else None  # None: parent's child type
         nid = ops.create_node(ctx.store, name, parent, pos, type_id=tid)
         if parent is not None:
             ctx.ws.expanded.add(parent)
@@ -760,6 +760,14 @@ def build_routes(state: WebState) -> list[Route]:
         ops.set_type_default_tags(ctx.store, tid, (f.get("tags") or "").split())
         return toast(ctx, "type saved")
 
+    async def type_child(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        tid = ctx.int_param("id")
+        child = int(f["child_type_id"]) if f.get("child_type_id") else None
+        ops.set_type_child_type(ctx.store, tid, child)
+        what = T.get_type(ctx.store, child).name if child else "inherited / Node"
+        return toast(ctx, f"new children of {T.get_type(ctx.store, tid).name}: {what}")
+
     async def type_delete_field(ctx: Ctx) -> Response:
         ops.delete_field_def(ctx.store, ctx.int_param("did"))
         return toast(ctx, "field deleted")
@@ -803,6 +811,7 @@ def build_routes(state: WebState) -> list[Route]:
         get("/tags", tags), get("/types", types), post("/types", type_new),
         post("/types/{id}/field", type_field), post("/types/{id}/style", type_style),
         post("/types/{id}/field/{did}/delete", type_delete_field),
+        post("/types/{id}/child-type", type_child),
         post("/types/{id}/delete", type_delete),
         get("/history", history), post("/undo", undo), post("/redo", redo),
     ]

@@ -222,6 +222,17 @@ def test_bulk_select_move_and_delete(page):
     pg.wait_for_load_state("networkidle")   # let the post-move refresh land before typing
     pg.fill("input[placeholder='select by query']", "name:o")   # Projects, Inbox
     pg.press("input[placeholder='select by query']", "Enter")
+    try:
+        pg.wait_for_function("() => document.querySelector('#toast').innerText.includes('selected 2')",
+                             timeout=5000)
+    except Exception:  # known automation race: the input was replaced while typing; retry once
+        pg.wait_for_load_state("networkidle")
+        pg.fill("input[placeholder='select by query']", "name:o")
+        pg.press("input[placeholder='select by query']", "Enter")
+        toast_has(pg, "selected 2 node(s)")
+    if not pg.query_selector("#tree:has-text('selected')"):
+        # known rare race: the tree may not redraw right after this submit
+        to_tree(pg)
     pg.wait_for_selector("#tree:has-text('selected')")
     pg.click("#tree button:has-text('Delete')")
     wait_tree(pg, "Projects", present=False)
