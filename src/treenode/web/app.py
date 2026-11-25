@@ -278,6 +278,14 @@ def field_rows(store: Store, nid: int) -> list[dict]:
     return out
 
 
+def only_selected(ctx: "Ctx") -> dict | None:
+    """The selected node when exactly one is selected (for 'add child')."""
+    sel = [i for i in ctx.ws.selection if ctx.store.index.is_live(i)]
+    if len(sel) != 1:
+        return None
+    return {"id": sel[0], "name": ctx.store.index.get(sel[0]).name}
+
+
 def type_options(store: Store) -> list[dict]:
     out = []
     for t in T.all_types(store):
@@ -337,7 +345,7 @@ def build_routes(state: WebState) -> list[Route]:
         """The main view: the tree."""
         rows, total = tree_rows(ctx)
         return panel(ctx, "home", "home.html", rows=rows, total=total, shown=len(rows),
-                     selected=len(ctx.ws.selection), indent=1.25)
+                     selected=len(ctx.ws.selection), only=only_selected(ctx), indent=1.25)
 
     welcome = home  # old URL
 
@@ -346,7 +354,7 @@ def build_routes(state: WebState) -> list[Route]:
             return HTMLResponse('<p class="opacity-60 p-2 text-sm">No database open.</p>')
         rows, total = tree_rows(ctx)
         return HTMLResponse(render("tree.html", rows=rows, total=total, shown=len(rows),
-                                   selected=len(ctx.ws.selection), indent=1.25))
+                                   selected=len(ctx.ws.selection), only=only_selected(ctx), indent=1.25))
 
     tree.no_db_ok = True  # type: ignore[attr-defined]
 
@@ -615,6 +623,16 @@ def build_routes(state: WebState) -> list[Route]:
             ctx.ws.current = None
         return resp
 
+    async def selection_add_child(ctx: Ctx) -> Response:
+        """Add a child under the selected node — only when exactly one is selected."""
+        f = await ctx.form()
+        only = only_selected(ctx)
+        if only is None:
+            raise ValidationError("select exactly one node to add a child under it")
+        nid = ops.create_node(ctx.store, f.get("name") or "", only["id"])
+        ctx.ws.expanded.add(only["id"])
+        return toast(ctx, f"added {ctx.store.index.get(nid).name!r} under {only['name']!r}")
+
     async def nodes_delete(ctx: Ctx) -> Response:
         ids = sorted(ctx.ws.selection)
         if not ids:
@@ -778,7 +796,7 @@ def build_routes(state: WebState) -> list[Route]:
         post("/node/{id}/field/{did}/promote", field_promote),
         post("/node/{id}/field-add", field_add), post("/node/{id}/move/{how}", node_move),
         post("/node/{id}/clone", node_clone), post("/node/{id}/delete", node_delete),
-        post("/nodes/delete", nodes_delete), post("/nodes/move", nodes_move),
+        post("/nodes/delete", nodes_delete), post("/selection/add-child", selection_add_child), post("/nodes/move", nodes_move),
         get("/pick", pick), get("/search", search),
         get("/trash", trash), post("/trash/{id}/restore", trash_restore),
         post("/trash/{id}/purge", trash_purge), post("/trash/empty", trash_empty),

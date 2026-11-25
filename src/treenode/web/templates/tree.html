@@ -5,6 +5,14 @@
     <button class="btn btn-xs btn-error" hx-post="nodes/delete" hx-target="#toast" hx-confirm="Move {{ selected }} node(s) to trash?">Delete</button>
     <button class="btn btn-xs btn-ghost" hx-post="select-clear" hx-target="#toast">Clear</button>
   </div>
+  {% if only %}
+  <form class="flex gap-1" hx-post="selection/add-child" hx-target="#toast" hx-on::after-request="if (event.detail.successful) this.reset()">
+    <input name="name" required class="input input-xs input-bordered bg-black flex-1" placeholder="Add child under ‘{{ only.name }}’" aria-label="add child under selected">
+    <button class="btn btn-xs btn-primary">Add child</button>
+  </form>
+  {% else %}
+  <div class="text-xs opacity-60">Select just one node to add a child under it.</div>
+  {% endif %}
   <form onsubmit="return false" class="flex flex-col gap-1">
     {# in a form so live refreshes don't wipe what you type #}
     <input type="search" name="q" class="input input-xs input-bordered bg-black" placeholder="Move selected under… (type a name)"

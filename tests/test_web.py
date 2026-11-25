@@ -393,3 +393,26 @@ def test_checkbox_fields_in_tree(web):
     ok(post(c, f"/node/{n}/field/{d}/toggle"))
     assert ops.checkbox_states(store, n)[0][1] is True
     assert "checked" in c.get("/tree").text.split('aria-label="completed"')[0].rsplit("<input", 1)[1]
+
+
+def test_add_child_under_single_selection(web):
+    app, store = web
+    c = client(app)
+    a = ops.create_node(store, "A")
+    b = ops.create_node(store, "B")
+    assert "add child under selected" not in c.get("/tree").text
+    ok(post(c, f"/select/{a}"))
+    tree = c.get("/tree").text
+    assert "Add child under ‘A’" in tree
+    ok(post(c, "/selection/add-child", {"name": "kid 1"}), "under &#39;A&#39;")
+    ok(post(c, "/selection/add-child", {"name": "kid 2"}))
+    assert names(store, a) == ["kid 1", "kid 2"]
+    assert "kid 1" in c.get("/tree").text                 # parent expanded; selection kept
+    ok(post(c, f"/select/{b}"))                            # two selected: not allowed
+    tree = c.get("/tree").text
+    assert "add child under selected" not in tree and "Select just one node" in tree
+    err(post(c, "/selection/add-child", {"name": "x"}), "select exactly one node")
+    ok(post(c, "/select-clear"))
+    err(post(c, "/selection/add-child", {"name": "x"}), "select exactly one node")
+    ok(post(c, f"/select/{b}"))
+    err(post(c, "/selection/add-child", {"name": "  "}), "name cannot be empty")

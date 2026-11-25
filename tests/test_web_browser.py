@@ -257,3 +257,19 @@ def test_types_trash_history_views(page):
     pg.wait_for_selector("#panel h2:has-text('Tags')")
     to_tree(pg)
     wait_tree(pg, "Inbox")
+
+
+def test_add_child_under_one_selected(page):
+    pg, store, tui, base = page
+    inbox = nid(store, "Inbox")
+    pg.click(f"#row-{inbox} input[aria-label=select]")
+    pg.wait_for_selector("input[aria-label='add child under selected']")
+    pg.wait_for_load_state("networkidle")
+    pg.fill("input[aria-label='add child under selected']", "first child")
+    pg.press("input[aria-label='add child under selected']", "Enter")
+    wait_tree(pg, "first child")
+    assert names(store, inbox) == ["first child"]
+    assert pg.input_value("input[aria-label='add child under selected']") == ""
+    pg.click(f"#row-{nid(store, 'Projects')} input[aria-label=select]")
+    pg.wait_for_selector("#tree:has-text('Select just one node')")
+    assert pg.query_selector("input[aria-label='add child under selected']") is None
