@@ -376,7 +376,7 @@ class SearchResultsScreen(ListScreen):
 
     def __init__(self, query: str, ids: list[int], title: str | None = None):
         super().__init__()
-        self.query = query
+        self.query_text = query
         self.ids = ids
         self.TITLE_TEXT = f"{title or 'Results'}: {query}  — {len(ids)} match(es)"
 
@@ -429,7 +429,7 @@ class SearchResultsScreen(ListScreen):
     async def do_save(self) -> None:
         name = await self.ask("Save search as:")
         if name:
-            ops.save_search(self.store, name, self.query)
+            ops.save_search(self.store, name, self.query_text)
             self.flash(f"saved {name!r}")
 
 

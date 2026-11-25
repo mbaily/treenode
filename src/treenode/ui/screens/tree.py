@@ -695,7 +695,9 @@ class TreeScreen(BaseScreen):
             if len(args) < 3:
                 raise ValidationError("usage: search save NAME QUERY")
             name = args[1]
-            query = rest.split(None, 2)[2] if len(rest.split(None, 2)) > 2 else ""
+            query = rest.split(None, 2)[2].strip() if len(rest.split(None, 2)) > 2 else ""
+            if len(query) > 1 and query[0] == query[-1] == '"' and query.count('"') == 2:
+                query = query[1:-1]  # whole query quoted
             run_query(self.store, query)  # validate
             ops.save_search(self.store, name, query)
             self.flash(f"saved search {name!r}")
