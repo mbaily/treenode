@@ -84,3 +84,28 @@ def test_cli_notes_in_real_editor(tmp_path):
     c = sqlite3.connect(db)
     assert c.execute("SELECT notes FROM node").fetchone()[0] == "written by editor #ed"
     assert c.execute("SELECT tag FROM node_tag").fetchall() == [("ed",)]
+
+
+def test_cli_vim_keys_in_real_terminal(tmp_path):
+    db = tmp_path / "keys.db"
+    keys = [
+        "o", "A\r", "o", "B\r", "o", "C\r",
+        "K",                 # shift+k: C above B
+        ">",                 # indent C under A
+        "gg", "#", "#tag\r",  # manual tag on A
+        ":", "new Node\r", "child\r",   # palette with args, then name prompt
+        "G", "dd",           # delete last row (no children)
+        "u",                 # undo it
+        "/", "B\r",          # search
+        "\x12",              # ctrl+r: redo the delete
+        "\x1b",              # escape
+        "ZZ",
+    ]
+    rc, out = drive([str(db)], keys, {"XDG_CONFIG_HOME": str(tmp_path / "cfg")})
+    assert rc == 0, out[-3000:]
+    c = sqlite3.connect(db)
+    rows = c.execute("SELECT n.name, p.name, n.position FROM node n LEFT JOIN node p "
+                     "ON p.id = n.parent_id WHERE n.deleted_at IS NULL ORDER BY n.id").fetchall()
+    assert rows == [("A", None, 0), ("C", "A", 0), ("child", "A", 1)]
+    assert c.execute("SELECT name FROM node WHERE deleted_at IS NOT NULL").fetchall() == [("B",)]
+    assert c.execute("SELECT tag, source FROM node_tag").fetchall() == [("tag", "manual")]
