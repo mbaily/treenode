@@ -132,3 +132,18 @@ def test_cli_backup_on_start(tmp_path):
     assert not list(tmp_path.glob("b.db.bak-*"))      # new file: nothing to back up
     assert drive([str(db)], ["ZZ"], env)[0] == 0
     assert len(list(tmp_path.glob("b.db.bak-*"))) == 1
+
+
+def test_cli_ctrl_g_edit_node_in_real_editor(tmp_path):
+    db = tmp_path / "g.db"
+    script = tmp_path / "ed.sh"
+    script.write_text('#!/bin/sh\nsed -i -e "s/^Name: .*/Name: Edited #e/" '
+                      '-e "s/^Tags:.*/Tags: #t1 #t2/" "$1"\n')
+    script.chmod(0o755)
+    rc, out = drive([str(db)], ["o", "Orig\r", "e", "\x07", "q", "ZZ"],
+                    {"XDG_CONFIG_HOME": str(tmp_path / "cfg"), "EDITOR": str(script), "VISUAL": ""})
+    assert rc == 0, out[-2000:]
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT name FROM node").fetchall() == [("Edited #e",)]
+    assert sorted(c.execute("SELECT tag, source FROM node_tag").fetchall()) == [
+        ("e", "parsed"), ("t1", "manual"), ("t2", "manual")]

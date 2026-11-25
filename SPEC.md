@@ -295,6 +295,7 @@ All operations are undoable (§12) and act on selection-or-cursor where it makes
 |---|---|
 | Add sibling below/above, add child | Enters name edit; `Esc` on empty name cancels creation. |
 | Rename | Inline. |
+| Edit whole node | `ctrl+g` (tree or details) opens one plain-text document — `Name:` and `Tags:` header lines, an `@@@ notes` section and an `@@@ field: NAME` section per string/text/url field — in `$EDITOR`. Saving applies everything as one undo step; an empty field section clears the field. If anything is invalid the editor reopens with `# ERROR:` lines on top and the user's edits kept; quitting without changes cancels. |
 | Edit notes | `E` opens notes in `$VISUAL` → `$EDITOR` → `vi` (config overrides). App suspends, resumes, saves on editor exit if changed. |
 | Change type | `:type NAME` or `T` (type picker). |
 | Move up/down among siblings | `K`/`J` |
@@ -370,6 +371,7 @@ Every action has a stable id; `keybindings` maps action id → list of keys, ove
 | `o` / `O` / `a` | add sibling below / above / child |
 | `i`, `Enter` | rename |
 | `e` | details screen |
+| `ctrl+g` | edit name, manual tags, notes and string/text/url fields together in `$EDITOR` (tree and details) |
 | `E` | notes in `$EDITOR` |
 | `T` | change type |
 | `#` | edit manual tags |

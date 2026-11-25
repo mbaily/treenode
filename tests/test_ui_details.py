@@ -269,3 +269,46 @@ def test_details_closes_if_node_trashed_by_undo(store):
         assert ui.screen_name == "TreeScreen"
         assert ui.visible() == []
     run_ui(store, s)
+
+
+def test_ctrl_g_edits_whole_node_in_editor(store):
+    n = ops.create_node(store, "Old #a", notes="n")
+    d = ops.add_field_def(store, "node", n, "where", "string")
+    seen = []
+
+    def editor(text):
+        seen.append(text)
+        if len(seen) == 1:   # first attempt: invalid tag -> editor reopens with error
+            return text.replace("Name: Old #a", "Name: New #b").replace("Tags: ", "Tags: #1")
+        assert text.startswith("# ERROR: invalid tag")
+        assert "Name: New #b" in text   # previous edits kept
+        return text.replace("Tags: #1", "Tags: #m").replace("@@@ field: where\n", "@@@ field: where\nhere\n")
+
+    async def s(ui):
+        await ui.press("e", "ctrl+g")
+        assert ui.store.index.get(n).name == "New #b"
+        assert vals(ui.store, n)["where"] == "here"
+        assert "m" in ops.effective_tags(ui.store, n)
+        assert "saved" in ui.status
+        assert "New #b" in str(ui.screen.query_one("#title").render())
+        await ui.press("u")                # one undo step reverts it all
+        assert ui.store.index.get(n).name == "Old #a"
+        assert vals(ui.store, n)["where"] is None
+    run_ui(store, s, editor=editor)
+    assert len(seen) == 2
+    del d
+
+
+def test_ctrl_g_cancel_and_from_tree(store):
+    n = ops.create_node(store, "Keep")
+
+    async def s(ui):
+        await ui.press("ctrl+g")           # from the tree; editor returns unchanged
+        assert ui.status == "no changes"
+        assert ui.store.index.get(n).name == "Keep"
+    run_ui(store, s, editor=lambda t: t)
+
+    async def s2(ui):
+        await ui.press("ctrl+g")
+        assert ui.visible() == ["Renamed"]
+    run_ui(store, s2, editor=lambda t: t.replace("Name: Keep", "Name: Renamed"))

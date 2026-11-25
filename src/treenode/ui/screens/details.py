@@ -8,7 +8,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 
 from treenode.core import fields as F
-from treenode.core import ops
+from treenode.core import nodedoc, ops
 from treenode.core import typesys as T
 from treenode.core.fields import FieldDef, Kind
 from treenode.core.rollup import rollups
@@ -22,6 +22,7 @@ from treenode.ui.widgets import RowList
 DETAIL_KEYS = LIST_KEYS | {
     "edit": ["enter", "i"],
     "edit_notes": ["E"],
+    "edit_in_editor": ["ctrl+g"],
     "add_field": ["a"],
     "clear_value": ["d d", "delete"],
     "delete_field": ["D"],
@@ -185,6 +186,10 @@ class DetailsScreen(BaseScreen):
                 return
         self.reload()
 
+    async def do_edit_in_editor(self) -> None:
+        await edit_node_in_editor(self, self.node_id)
+        self.reload()
+
     async def edit_value(self, d: FieldDef, current: Any) -> None:
         store = self.store
         nid = self.node_id
@@ -341,6 +346,27 @@ class DetailsScreen(BaseScreen):
         label = self.store.redo()
         self.flash(f"redid: {label}" if label else "nothing to redo")
         self.reload()
+
+
+async def edit_node_in_editor(screen: BaseScreen, node_id: int) -> bool:
+    """Open name, tags, notes and text fields in $EDITOR; apply as one undo
+    step. On a mistake, reopen the editor with the error on top (edits kept).
+    Returns True if the node changed."""
+    store = screen.store
+    text = nodedoc.render(store, node_id)
+    while True:
+        new = await screen.tapp.edit_text(text, suffix=".txt")
+        if new is None or new == text:
+            screen.flash("no changes")
+            return False
+        try:
+            changed = nodedoc.apply(store, node_id, nodedoc.parse(new))
+        except ValidationError as e:
+            kept = [ln for ln in new.splitlines() if not ln.startswith("# ERROR:")]
+            text = "\n".join([f"# ERROR: {ln}" for ln in str(e).splitlines()] + kept) + "\n"
+            continue
+        screen.flash("saved (u to undo)" if changed else "no changes")
+        return changed
 
 
 def _local(ts: str) -> str:

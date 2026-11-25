@@ -19,7 +19,7 @@ uv run pytest                               # ~270 tests, a few minutes
 - Bulk move (`x` then `p`/`P`, or `M` with a picker), bulk delete to trash, clone
 - Persistent undo/redo (survives restarts; `:undolist`, `:undo clear`)
 - Hashtags parsed from name, notes and text fields, plus manual and per-type tags
-- Notes edited in `$EDITOR`
+- Notes edited in `$EDITOR`; `ctrl+g` edits name, tags, notes and text fields together in `$EDITOR`
 - Custom fields: string, text, integer, float, currency (per-value code), boolean,
   date, datetime, enum, url, node link — with required/default/min/max/regex/rollups
 - Node types in their own tree with field inheritance and per-subtype overrides
