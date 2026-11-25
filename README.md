@@ -10,7 +10,8 @@ one self-contained SQLite file. See [SPEC.md](SPEC.md) for the full design.
 uv run treenode path/to/file.db             # same, without the wrapper
 ./run_web.sh notes.db                       # web UI on http://127.0.0.1:3109/notes/
 treenode-ctl add other.db                   # also serve other.db at …/other/
-uv run pytest                               # ~330 tests, about 5 minutes
+./rename_db.py treenode.db my_lists.db      # rename a database with its -wal/-shm files
+uv run pytest                               # ~350 tests, about 5 minutes
 ```
 
 The terminal app and the web app can have the **same file open at the same
