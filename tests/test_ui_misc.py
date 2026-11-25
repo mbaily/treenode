@@ -164,3 +164,49 @@ def test_jump_list_back_forward_skips_deleted(store):
         await ui.press("g", "g", "tab")
         assert ui.cursor_name == "c"
     run_ui(store, s)
+
+
+def test_tiny_terminal_sizes(store):
+    a = ops.create_node(store, "A rather long node name #with #tags")
+    ops.create_node(store, "child", a)
+    ops.set_expanded(store, a, True)
+
+    async def s(ui):
+        for keys in (["e"], ["q", "g", "t"], ["q", "f1"], ["q", "colon"], ["escape", "ctrl+p"],
+                     ["escape", "slash"], ["escape"]):
+            await ui.press(*keys)
+        assert ui.screen_name == "TreeScreen"
+    for size in [(10, 4), (20, 6), (1, 1)]:
+        run_ui(store, s, size=size)
+
+
+def test_mouse_click_moves_cursor(store):
+    for n in "abcde":
+        ops.create_node(store, n)
+
+    async def s(ui):
+        tree = ui.app.tree_screen.tree
+        await ui.pilot.click(tree, offset=(3, 3))
+        await ui.settle()
+        assert ui.cursor_name == "d"
+        await ui.pilot.click(tree, offset=(3, 20))   # below the last row: no change
+        await ui.settle()
+        assert ui.cursor_name == "d"
+    run_ui(store, s)
+
+
+def test_details_link_to_trashed_node(store):
+    a = ops.create_node(store, "A")
+    b = ops.create_node(store, "B")
+    d = ops.add_field_def(store, "node", a, "see", "node_link")
+    ops.set_field_value(store, a, d, str(b))
+    ops.trash_nodes(store, [b])
+
+    async def s(ui):
+        await ui.press("e")
+        row = next(r for r in ui.screen.rows if r.field is not None)
+        assert "(in trash)" in str(row.text)
+        ui.screen.lst.move_cursor(ui.screen.rows.index(row))
+        await ui.press("g", "d")
+        assert "not in the tree" in ui.status
+    run_ui(store, s)
