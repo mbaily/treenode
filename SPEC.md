@@ -490,6 +490,19 @@ Rules: `core` never imports `ui`; all mutations go through `ops` so undo is guar
 - Imports tolerate a UTF-8 byte-order mark; trees up to 20k levels deep import/export.
 - Float fields reject NaN/infinity; currency amounts are limited to < 1e30 and exponent forms are normalised.
 
-## 21. Open points (decide during implementation unless the user objects)
+## 21. Web UI
+
+`treenode-web PATH.db [--host 127.0.0.1] [--port 8000] [--readonly]` (also `run_web.sh`): Starlette + Jinja2 + htmx + DaisyUI (`black` theme), assets vendored under `web/static` so it works offline. A separate process that edits the same file as any TUI sessions (§20).
+
+- Layout: tree pane (left) and a panel (right) showing node details, trash, tags, types or history. Deep link: `/?node=ID`.
+- Each browser gets a cookie session `web:<id>`: its own undo history, fold state (the TUI's fold state is not touched) and selection.
+- Details: rename, change type, move up/down/indent/outdent, clone, delete, manual tags, notes, typed inputs for every field kind (date/datetime pickers, enum select, boolean toggle, link by path/name/#id), add/clear/delete/promote ad-hoc fields, add child/sibling, rollups.
+- Tree: expand/collapse, expand/collapse all, checkbox selection, select by query, bulk delete, bulk move with incremental target search.
+- Search box: name substring, or `?query` in the §10 language; results reveal the node.
+- Types panel: create types, add fields (required/default/enum), icon/colour/default tags, delete fields and types (nodes move to the parent type).
+- Live updates: every mutation answers `HX-Trigger: changed`; a poll every 2 s compares `Store.version` and triggers `changed` when another session edited the file. The panel does not refresh while a form in it has unsaved typing.
+- Security: listens on localhost by default (warning otherwise; there is no login). POSTs require the `HX-Request` header and a same-origin `Origin`/`Referer` (CSRF); templates autoescape; type colours are restricted before going into style attributes.
+
+## 22. Open points (decide during implementation unless the user objects)
 
 - Default type for new nodes is always `Node`; consider "same type as sibling" later.

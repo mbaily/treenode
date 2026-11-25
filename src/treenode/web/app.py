@@ -1,0 +1,722 @@
+"""Web UI for a treenode database: Starlette + Jinja2 + htmx + DaisyUI.
+
+Runs as its own process alongside any number of TUI sessions on the same
+file (see Store: simultaneous editing). One Store per web process; every
+browser gets its own undo session (cookie) and its own fold/selection state.
+
+Layout: a tree pane (left) and a panel (right: details, trash, tags, types,
+history). Mutations answer with a toast and an `HX-Trigger: changed` header;
+the tree and panel re-fetch themselves on `changed`. A poll element checks
+for edits made by other sessions every few seconds.
+"""
+
+import secrets
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+from markupsafe import Markup
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, Response
+from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from treenode.core import fields as F
+from treenode.core import ops
+from treenode.core import typesys as T
+from treenode.core.fields import Kind
+from treenode.core.query import QueryError, resolve_node_ref, run_query
+from treenode.core.rollup import rollups
+from treenode.core.store import Store
+from treenode.core.tagops import all_tags
+from treenode.core.tags import normalize_tag
+from treenode.errors import NotFoundError, TreenodeError, ValidationError
+
+COOKIE = "tn_sid"
+MAX_TREE_ROWS = 3000
+MAX_RESULTS = 200
+POLL_SECONDS = 2
+
+TEMPLATES = Path(__file__).parent / "templates"
+STATIC = Path(__file__).parent / "static"
+
+
+@dataclass
+class WebSession:
+    sid: str
+    expanded: set[int]
+    selection: set[int] = field(default_factory=set)
+    current: int | None = None
+
+
+class WebState:
+    def __init__(self, store: Store, default_currency: str = "AUD"):
+        self.store = store
+        self.default_currency = default_currency
+        self.sessions: dict[str, WebSession] = {}
+
+    def session(self, sid: str) -> WebSession:
+        ws = self.sessions.get(sid)
+        if ws is None:
+            initial = {r["id"] for r in self.store.read("SELECT id FROM node WHERE expanded = 1")}
+            ws = self.sessions[sid] = WebSession(sid, initial)
+        return ws
+
+
+# ---- helpers ------------------------------------------------------------------------
+
+env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=select_autoescape(["html"]))
+
+
+def _local(ts: str | None) -> str:
+    if not ts:
+        return ""
+    try:
+        return datetime.fromisoformat(ts).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return ts
+
+
+env.filters["local"] = _local
+
+
+def render(name: str, **ctx: Any) -> str:
+    return env.get_template(name).render(**ctx)
+
+
+class Ctx:
+    """Per-request context handed to handlers."""
+
+    def __init__(self, request: Request, state: WebState, ws: WebSession):
+        self.request = request
+        self.state = state
+        self.store = state.store
+        self.ws = ws
+
+    async def form(self) -> dict[str, Any]:
+        f = await self.request.form()
+        out: dict[str, Any] = {}
+        for k, v in f.multi_items():
+            out.setdefault(k, []).append(v)
+        return {k: v[0] if len(v) == 1 else v for k, v in out.items()}
+
+    def int_param(self, name: str) -> int:
+        try:
+            return int(self.request.path_params[name])
+        except (KeyError, ValueError):
+            raise NotFoundError(f"bad {name}") from None
+
+
+def poll_div(version: int, oob: bool = False) -> str:
+    return render("poll.html", version=version, seconds=POLL_SECONDS, oob=oob)
+
+
+def toast(ctx: Ctx, message: str, error: bool = False, changed: bool = True,
+          status: int = 200) -> HTMLResponse:
+    body = render("toast.html", message=message, error=error)
+    headers = {"HX-Retarget": "#toast", "HX-Reswap": "innerHTML"}
+    if changed:
+        headers["HX-Trigger"] = "changed"
+        body += poll_div(ctx.store.version, oob=True)
+    return HTMLResponse(body, status_code=status, headers=headers)
+
+
+def same_origin(request: Request) -> bool:
+    origin = request.headers.get("origin") or request.headers.get("referer")
+    if not origin:
+        return True
+    return urlsplit(origin).netloc == request.headers.get("host", "")
+
+
+Handler = Callable[[Ctx], Awaitable[Response]]
+
+
+def endpoint(state: WebState, fn: Handler, *, mutating: bool = False) -> Callable[[Request], Awaitable[Response]]:
+    async def run(request: Request) -> Response:
+        sid = request.cookies.get(COOKIE)
+        new_cookie = not sid or len(sid) > 64 or not sid.isalnum()
+        if new_cookie:
+            sid = secrets.token_hex(16)
+        if request.method == "POST":
+            # CSRF: htmx sends HX-Request (a custom header needs a CORS
+            # preflight cross-site) and the origin must be this host
+            if request.headers.get("hx-request") != "true" or not same_origin(request):
+                return HTMLResponse("forbidden", status_code=403)
+        ws = state.session(sid)
+        store = state.store
+        store.sync()
+        ctx = Ctx(request, state, ws)
+        try:
+            with store.as_session("web:" + sid):
+                response = await fn(ctx)
+        except TreenodeError as e:
+            response = toast(ctx, str(e), error=True)
+        if new_cookie:
+            response.set_cookie(COOKIE, sid, max_age=10 * 365 * 24 * 3600, httponly=True,
+                                samesite="strict")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    run.__name__ = fn.__name__
+    return run
+
+
+# ---- view models ---------------------------------------------------------------------
+
+_SAFE_COLOR = __import__("re").compile(r"^#?[A-Za-z0-9]{1,30}$")
+
+
+def safe_color(c: str | None) -> str | None:
+    """Type colours go into a style attribute: allow names and hex only."""
+    return c if c and _SAFE_COLOR.match(c) else None
+
+
+def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
+    store, ws = ctx.store, ctx.ws
+    idx = store.index
+    ws.selection &= {i for i in ws.selection if idx.is_live(i)}
+    ws.expanded &= set(idx.entries)
+    styles: dict[int, tuple[str | None, str | None, set[str]]] = {}
+    rows: list[dict] = []
+    total = 0
+    stack = [(c, 0) for c in reversed(idx.children(None))]
+    while stack:
+        nid, depth = stack.pop()
+        total += 1
+        e = idx.get(nid)
+        has_kids = idx.has_children(nid)
+        open_ = has_kids and nid in ws.expanded
+        if len(rows) < MAX_TREE_ROWS:
+            if e.type_id not in styles:
+                styles[e.type_id] = (T.effective_icon(store, e.type_id),
+                                     safe_color(T.effective_color(store, e.type_id)),
+                                     T.default_tags(store, e.type_id))
+            icon, color, ttags = styles[e.type_id]
+            manual = {r["tag"] for r in store.read(
+                "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual'", (nid,))}
+            rows.append({"id": nid, "depth": depth, "name": e.name, "has_kids": has_kids,
+                         "open": open_, "icon": icon, "color": color,
+                         "tags": sorted(manual | ttags), "selected": nid in ws.selection,
+                         "current": nid == ws.current})
+        if open_:
+            stack.extend((c, depth + 1) for c in reversed(idx.children(nid)))
+    return rows, total
+
+
+INPUT_TYPES = {Kind.INTEGER: "number", Kind.FLOAT: "number", Kind.DATE: "date",
+               Kind.DATETIME: "datetime-local", Kind.URL: "url"}
+
+
+def field_rows(store: Store, nid: int) -> list[dict]:
+    vals = ops.node_values(store, nid)
+    missing = {d.id for d in ops.missing_required(store, nid)}
+    out = []
+    for d in ops.node_fields(store, nid):
+        v = vals.get(d.id)
+        has = d.id in vals
+        if not has:
+            raw = ""
+        elif d.kind is Kind.DATETIME:
+            raw = v.astimezone().strftime("%Y-%m-%dT%H:%M")
+        elif d.kind is Kind.NODE_LINK:
+            raw = store.index.path(v) if store.index.is_live(v) else f"#{v}"
+        else:
+            raw = F.canonical_text(d.kind, v)
+        if has and d.kind is Kind.NODE_LINK:
+            shown = store.index.path(v) if store.index.is_live(v) else f"#{v} (not in tree)"
+        else:
+            shown = F.format_value(d.kind, v) if has else ""
+        source = "ad-hoc" if d.is_adhoc else T.get_type(store, d.owner_id).name
+        out.append({"d": d, "kind": d.kind.value, "has": has, "raw": raw, "shown": shown,
+                    "value": v, "input": INPUT_TYPES.get(d.kind, "text"),
+                    "step": "1" if d.kind is Kind.INTEGER else "any",
+                    "missing": d.id in missing, "source": source,
+                    "link_live": has and d.kind is Kind.NODE_LINK and store.index.is_live(v)})
+    return out
+
+
+def type_options(store: Store) -> list[dict]:
+    out = []
+    for t in T.all_types(store):
+        chain = T.type_chain(store, t.id)
+        out.append({"id": t.id, "name": t.name, "label": " / ".join(x.name for x in chain)})
+    out.sort(key=lambda o: o["label"].casefold())
+    return out
+
+
+def panel(ctx: Ctx, url: str, template: str, **kw: Any) -> HTMLResponse:
+    html = render(template, url=url, **kw)
+    return HTMLResponse(render("panel.html", url=url, inner=Markup(html)))
+
+
+# ---- pages & fragments ----------------------------------------------------------------
+
+def build_routes(state: WebState) -> list[Route]:
+    def get(path: str, fn: Handler) -> Route:
+        return Route(path, endpoint(state, fn), methods=["GET"])
+
+    def post(path: str, fn: Handler) -> Route:
+        return Route(path, endpoint(state, fn, mutating=True), methods=["POST"])
+
+    async def index(ctx: Ctx) -> Response:
+        store = ctx.store
+        name = store.path.name if store.path else "memory"
+        cur = ctx.ws.current
+        wanted = ctx.request.query_params.get("node", "")
+        if wanted.isdigit() and store.index.is_live(int(wanted)):  # direct link to a node
+            cur = int(wanted)
+            ctx.ws.current = cur
+            ctx.ws.expanded |= set(store.index.ancestors(cur))
+        start = f"/node/{cur}" if cur is not None and store.index.is_live(cur) else "/welcome"
+        return HTMLResponse(render("base.html", title=name, readonly=store.readonly,
+                                   version=store.version, poll_seconds=POLL_SECONDS,
+                                   panel_url=start))
+
+    async def welcome(ctx: Ctx) -> Response:
+        idx = ctx.store.index
+        return panel(ctx, "/welcome", "welcome.html", count=len(list(idx.walk())),
+                     readonly=ctx.store.readonly)
+
+    async def tree(ctx: Ctx) -> Response:
+        rows, total = tree_rows(ctx)
+        return HTMLResponse(render("tree.html", rows=rows, total=total, shown=len(rows),
+                                   selected=len(ctx.ws.selection), indent=1.25))
+
+    async def poll(ctx: Ctx) -> Response:
+        try:
+            v = int(ctx.request.query_params.get("v", "-1"))
+        except ValueError:
+            v = -1
+        if v == ctx.store.version:
+            return Response(status_code=204)
+        return HTMLResponse(poll_div(ctx.store.version), headers={"HX-Trigger": "changed"})
+
+    # -- tree state (per browser) --
+    async def toggle(ctx: Ctx) -> Response:
+        nid = ctx.int_param("id")
+        ctx.ws.expanded ^= {nid}
+        return toast(ctx, "", changed=True)
+
+    async def expand_all(ctx: Ctx) -> Response:
+        idx = ctx.store.index
+        ctx.ws.expanded = {i for i in idx.walk() if idx.has_children(i)}
+        return toast(ctx, "expanded all")
+
+    async def collapse_all(ctx: Ctx) -> Response:
+        ctx.ws.expanded = set()
+        return toast(ctx, "collapsed all")
+
+    async def select(ctx: Ctx) -> Response:
+        nid = ctx.int_param("id")
+        if not ctx.store.index.is_live(nid):
+            raise NotFoundError("node is not in the tree")
+        ctx.ws.selection ^= {nid}
+        return toast(ctx, "", changed=True)
+
+    async def select_clear(ctx: Ctx) -> Response:
+        ctx.ws.selection.clear()
+        return toast(ctx, "selection cleared")
+
+    async def select_query(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        q = (f.get("q") or "").strip()
+        if not q:
+            raise ValidationError("enter a query")
+        ids = run_query(ctx.store, q)
+        ctx.ws.selection |= set(ids)
+        return toast(ctx, f"selected {len(ids)} node(s)")
+
+    async def reveal(ctx: Ctx) -> Response:
+        nid = ctx.int_param("id")
+        idx = ctx.store.index
+        if not idx.is_live(nid):
+            raise NotFoundError("node is not in the tree")
+        ctx.ws.expanded |= set(idx.ancestors(nid))
+        resp = node_panel(ctx, nid)
+        resp.headers["HX-Trigger"] = "current"
+        return resp
+
+    # -- node details --
+    def node_panel(ctx: Ctx, nid: int) -> HTMLResponse:
+        store = ctx.store
+        if not store.index.is_live(nid):
+            return panel(ctx, f"/node/{nid}", "gone.html")
+        moved = ctx.ws.current != nid
+        ctx.ws.current = nid
+        node = store.get("node", nid)
+        assert node is not None
+        idx = store.index
+        path = [{"id": a, "name": idx.get(a).name} for a in reversed(idx.ancestors(nid))]
+        tags = ops.effective_tags(store, nid)
+        manual = sorted(t for t, src in tags.items() if "manual" in src)
+        ru = [r for r in rollups(store, nid) if r.count]
+        children = [{"id": c, "name": idx.get(c).name} for c in idx.children(nid)]
+        resp = panel(ctx, f"/node/{nid}", "details.html", node=node, path=path,
+                     tags=sorted(tags.items()), manual=" ".join("#" + t for t in manual),
+                     fields=field_rows(store, nid), types=type_options(store),
+                     kinds=[k.value for k in Kind], rollups=ru, children=children,
+                     readonly=store.readonly)
+        if moved:  # highlight the new current row in the tree
+            resp.headers["HX-Trigger"] = "current"
+        return resp
+
+    async def node_get(ctx: Ctx) -> Response:
+        return node_panel(ctx, ctx.int_param("id"))
+
+    def _parent_pos(ctx: Ctx, f: dict) -> tuple[int | None, int | None]:
+        where = f.get("where", "child")
+        ref = f.get("ref") or ""
+        if not ref:
+            return None, None
+        rid = int(ref)
+        idx = ctx.store.index
+        if not idx.is_live(rid):
+            raise NotFoundError("node is not in the tree")
+        if where == "child":
+            return rid, None
+        e = idx.get(rid)
+        return e.parent_id, e.position + (1 if where == "after" else 0)
+
+    async def node_new(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        name = (f.get("name") or "").strip()
+        parent, pos = _parent_pos(ctx, f)
+        tid = int(f["type_id"]) if f.get("type_id") else 1
+        nid = ops.create_node(ctx.store, name, parent, pos, type_id=tid)
+        if parent is not None:
+            ctx.ws.expanded.add(parent)
+        ctx.ws.current = nid
+        return toast(ctx, f"created {name!r}")
+
+    async def node_rename(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        ops.rename_node(ctx.store, ctx.int_param("id"), f.get("name") or "")
+        return toast(ctx, "renamed")
+
+    async def node_notes(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        notes = (f.get("notes") or "").replace("\r\n", "\n")
+        ops.set_notes(ctx.store, ctx.int_param("id"), notes)
+        return toast(ctx, "notes saved")
+
+    async def node_tags(ctx: Ctx) -> Response:
+        nid = ctx.int_param("id")
+        f = await ctx.form()
+        want = [normalize_tag(t) for t in (f.get("tags") or "").split()]
+        store = ctx.store
+        have = [r["tag"] for r in store.read(
+            "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual'", (nid,))]
+        with store.action("Edit tags"):
+            ops.remove_manual_tags(store, [nid], [t for t in have if t not in want])
+            ops.add_manual_tags(store, [nid], [t for t in want if t not in have])
+        return toast(ctx, "tags saved")
+
+    async def node_type(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        tid = int(f.get("type_id") or 0)
+        ops.change_node_type(ctx.store, [ctx.int_param("id")], tid)
+        return toast(ctx, f"type set to {T.get_type(ctx.store, tid).name}")
+
+    def _field_def(ctx: Ctx, nid: int, did: int) -> F.FieldDef:
+        for d in ops.node_fields(ctx.store, nid):
+            if d.id == did:
+                return d
+        raise NotFoundError("field not found on this node")
+
+    async def field_set(ctx: Ctx) -> Response:
+        nid, did = ctx.int_param("id"), ctx.int_param("did")
+        f = await ctx.form()
+        raw = (f.get("value") or "").replace("\r\n", "\n")
+        d = _field_def(ctx, nid, did)
+        store = ctx.store
+        if raw.strip() == "" and d.kind is not Kind.TEXT:
+            ops.clear_field_value(store, nid, did)
+            return toast(ctx, f"{d.name} cleared")
+        if d.kind is Kind.NODE_LINK:
+            text = raw.strip()
+            if text.startswith("#") and text[1:].isdigit():
+                target = int(text[1:])
+            else:
+                hits = resolve_node_ref(store, text)
+                if len(hits) != 1:
+                    raise ValidationError(f"{'no' if not hits else len(hits)} node(s) named {text!r}"
+                                          " — use a path like A/B or #id")
+                target = hits[0]
+            ops.set_field_value(store, nid, did, target)
+        else:
+            if raw == "" and d.kind is Kind.TEXT:
+                ops.clear_field_value(store, nid, did)
+                return toast(ctx, f"{d.name} cleared")
+            ops.set_field_value(store, nid, did, raw, default_currency=ctx.state.default_currency)
+        return toast(ctx, f"{d.name} saved")
+
+    async def field_toggle(ctx: Ctx) -> Response:
+        nid, did = ctx.int_param("id"), ctx.int_param("did")
+        d = _field_def(ctx, nid, did)
+        if d.kind is not Kind.BOOLEAN:
+            raise ValidationError("not a yes/no field")
+        cur = ops.node_values(ctx.store, nid).get(did)
+        ops.set_field_value(ctx.store, nid, did, not bool(cur))
+        return toast(ctx, f"{d.name}: {'no' if cur else 'yes'}")
+
+    async def field_clear(ctx: Ctx) -> Response:
+        nid, did = ctx.int_param("id"), ctx.int_param("did")
+        ops.clear_field_value(ctx.store, nid, did)
+        return toast(ctx, "cleared")
+
+    async def field_delete(ctx: Ctx) -> Response:
+        nid, did = ctx.int_param("id"), ctx.int_param("did")
+        d = _field_def(ctx, nid, did)
+        if not d.is_adhoc:
+            raise ValidationError("this field comes from the type — edit the type to remove it")
+        ops.delete_field_def(ctx.store, did)
+        return toast(ctx, f"deleted field {d.name!r}")
+
+    async def field_promote(ctx: Ctx) -> Response:
+        nid, did = ctx.int_param("id"), ctx.int_param("did")
+        d = _field_def(ctx, nid, did)
+        new = ops.promote_field(ctx.store, d.id)
+        tname = T.get_type(ctx.store, ops.get_field_def(ctx.store, new).owner_id).name
+        return toast(ctx, f"{d.name!r} is now a field of {tname}")
+
+    async def field_add(ctx: Ctx) -> Response:
+        nid = ctx.int_param("id")
+        f = await ctx.form()
+        kind = f.get("kind") or "string"
+        opts: dict[str, Any] = {}
+        if kind == "enum":
+            vals = [v.strip() for v in (f.get("enum_values") or "").split(",") if v.strip()]
+            if not vals:
+                raise ValidationError("enum fields need allowed values (comma-separated)")
+            opts["enum_values"] = vals
+        store = ctx.store
+        with store.action(f"Add field {f.get('name')!r}"):
+            did = ops.add_field_def(store, "node", nid, f.get("name") or "", kind, **opts)
+            value = (f.get("value") or "").replace("\r\n", "\n").strip()
+            if value:
+                ops.set_field_value(store, nid, did, value,
+                                    default_currency=ctx.state.default_currency)
+        return toast(ctx, f"added field {f.get('name')!r}")
+
+    async def node_move(ctx: Ctx) -> Response:
+        nid = ctx.int_param("id")
+        how = ctx.request.path_params["how"]
+        store = ctx.store
+        match how:
+            case "up" | "down":
+                if not ops.shift_nodes(store, [nid], -1 if how == "up" else 1):
+                    return toast(ctx, "can't move further", changed=False)
+            case "indent":
+                ops.indent_nodes(store, [nid])
+                p = store.index.get(nid).parent_id
+                if p is not None:
+                    ctx.ws.expanded.add(p)
+            case "outdent":
+                ops.outdent_nodes(store, [nid])
+            case _:
+                raise NotFoundError(how)
+        return toast(ctx, f"moved {how}")
+
+    async def node_clone(ctx: Ctx) -> Response:
+        nid = ctx.int_param("id")
+        e = ctx.store.index.get(nid) if nid in ctx.store.index else None
+        if e is None:
+            raise NotFoundError("node not found")
+        (new,) = ops.clone_nodes(ctx.store, [nid], e.parent_id, e.position + 1)
+        ctx.ws.current = new
+        return toast(ctx, "cloned")
+
+    async def node_delete(ctx: Ctx) -> Response:
+        nid = ctx.int_param("id")
+        ops.trash_nodes(ctx.store, [nid])
+        if ctx.ws.current == nid:
+            ctx.ws.current = None
+        return toast(ctx, "moved to trash")
+
+    async def nodes_delete(ctx: Ctx) -> Response:
+        ids = sorted(ctx.ws.selection)
+        if not ids:
+            raise ValidationError("nothing selected")
+        ops.trash_nodes(ctx.store, ids)
+        ctx.ws.selection.clear()
+        return toast(ctx, f"moved {len(ids)} node(s) to trash")
+
+    async def nodes_move(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        ids = sorted(ctx.ws.selection)
+        if not ids:
+            raise ValidationError("nothing selected")
+        target = f.get("target") or ""
+        parent = int(target) if target else None
+        moved = ops.move_nodes(ctx.store, ids, parent)
+        if parent is not None:
+            ctx.ws.expanded.add(parent)
+        ctx.ws.selection.clear()
+        return toast(ctx, f"moved {len(moved)} node(s)")
+
+    async def pick(ctx: Ctx) -> Response:
+        q = (ctx.request.query_params.get("q") or "").strip().casefold()
+        idx = ctx.store.index
+        roots = idx.topmost(sorted(ctx.ws.selection)) if ctx.ws.selection else []
+        exclude = set(roots)
+        for r in roots:
+            exclude.update(idx.descendants(r))
+        hits = []
+        if q:
+            for i in idx.walk():
+                if i not in exclude and q in idx.get(i).name.casefold():
+                    hits.append({"id": i, "name": idx.get(i).name, "path": idx.path(i)})
+                    if len(hits) >= 30:
+                        break
+        return HTMLResponse(render("pick.html", hits=hits, q=q))
+
+    async def search(ctx: Ctx) -> Response:
+        q = (ctx.request.query_params.get("q") or "").strip()
+        idx = ctx.store.index
+        error = None
+        ids: list[int] = []
+        if q.startswith("?"):
+            try:
+                ids = run_query(ctx.store, q[1:])
+            except QueryError as e:
+                error = str(e)
+        elif q:
+            ids = idx.search(q)
+        hits = [{"id": i, "name": idx.get(i).name, "path": idx.path(i)} for i in ids[:MAX_RESULTS]]
+        return HTMLResponse(render("search.html", hits=hits, total=len(ids), q=q, error=error))
+
+    # -- trash --
+    async def trash(ctx: Ctx) -> Response:
+        idx = ctx.store.index
+        items = []
+        for r in ops.trash_items(ctx.store):
+            parent = r["orig_parent_id"]
+            items.append({"id": r["id"], "name": r["name"], "batch": r["deleted_batch"],
+                          "below": len(idx.descendants(r["id"])), "when": r["deleted_at"],
+                          "where": idx.path(parent) if parent is not None and idx.is_live(parent)
+                          else "(top level)"})
+        return panel(ctx, "/trash", "trash.html", items=items)
+
+    async def trash_restore(ctx: Ctx) -> Response:
+        fb = ops.restore_nodes(ctx.store, [ctx.int_param("id")])
+        return toast(ctx, "restored" + (" to top level" if fb else ""))
+
+    async def trash_purge(ctx: Ctx) -> Response:
+        ops.purge_nodes(ctx.store, [ctx.int_param("id")])
+        return toast(ctx, "permanently deleted (undo still possible)")
+
+    async def trash_empty(ctx: Ctx) -> Response:
+        n = ops.empty_trash(ctx.store)
+        return toast(ctx, f"purged {n} item(s)")
+
+    # -- tags & types --
+    async def tags(ctx: Ctx) -> Response:
+        items = [{"tag": t, "count": c, "depth": t.count("/")} for t, c in all_tags(ctx.store).items()]
+        return panel(ctx, "/tags", "tags.html", items=items)
+
+    async def types(ctx: Ctx) -> Response:
+        store = ctx.store
+        rows = []
+        stack = [(t.id, 0) for t in reversed(T.child_types(store, None))]
+        while stack:
+            tid, depth = stack.pop()
+            t = T.get_type(store, tid)
+            own = [d for d in T.own_field_defs(store, "type", tid) if d.overrides_def_id is None]
+            n = store.scalar("SELECT COUNT(*) FROM node WHERE type_id = ? AND deleted_at IS NULL", (tid,))
+            rows.append({"t": t, "depth": depth, "fields": own, "count": n,
+                         "icon": T.effective_icon(store, tid),
+                         "color": safe_color(T.effective_color(store, tid)),
+                         "tags": T.own_default_tags(store, tid)})
+            stack.extend((c.id, depth + 1) for c in reversed(T.child_types(store, tid)))
+        return panel(ctx, "/types", "types.html", rows=rows, types=type_options(store),
+                     kinds=[k.value for k in Kind])
+
+    async def type_new(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        parent = int(f.get("parent_id") or 1)
+        ops.create_type(ctx.store, f.get("name") or "", parent)
+        return toast(ctx, f"created type {f.get('name')!r}")
+
+    async def type_field(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        tid = ctx.int_param("id")
+        opts: dict[str, Any] = {}
+        if f.get("required"):
+            opts["required"] = True
+        if (f.get("default_value") or "").strip():
+            opts["default_value"] = f["default_value"].strip()
+        if f.get("kind") == "enum":
+            opts["enum_values"] = [v.strip() for v in (f.get("enum_values") or "").split(",")
+                                   if v.strip()]
+        ops.add_field_def(ctx.store, "type", tid, f.get("name") or "", f.get("kind") or "string",
+                          default_currency=ctx.state.default_currency, **opts)
+        return toast(ctx, f"added field {f.get('name')!r}")
+
+    async def type_style(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        tid = ctx.int_param("id")
+        ops.set_type_style(ctx.store, tid, icon=(f.get("icon") or "").strip() or None,
+                           color=(f.get("color") or "").strip() or None)
+        ops.set_type_default_tags(ctx.store, tid, (f.get("tags") or "").split())
+        return toast(ctx, "type saved")
+
+    async def type_delete_field(ctx: Ctx) -> Response:
+        ops.delete_field_def(ctx.store, ctx.int_param("did"))
+        return toast(ctx, "field deleted")
+
+    async def type_delete(ctx: Ctx) -> Response:
+        ops.delete_type(ctx.store, ctx.int_param("id"), reassign=True)
+        return toast(ctx, "type deleted (its nodes now use the parent type)")
+
+    # -- undo --
+    async def history(ctx: Ctx) -> Response:
+        items = list(reversed(ctx.store.undo_history()))
+        return panel(ctx, "/history", "history.html", items=items)
+
+    async def undo(ctx: Ctx) -> Response:
+        label = ctx.store.undo()
+        return toast(ctx, f"undid: {label}" if label else "nothing to undo", changed=bool(label))
+
+    async def redo(ctx: Ctx) -> Response:
+        label = ctx.store.redo()
+        return toast(ctx, f"redid: {label}" if label else "nothing to redo", changed=bool(label))
+
+    return [
+        get("/", index), get("/welcome", welcome), get("/tree", tree), get("/poll", poll),
+        post("/toggle/{id}", toggle), post("/expand-all", expand_all),
+        post("/collapse-all", collapse_all), post("/select/{id}", select),
+        post("/select-clear", select_clear), post("/select-query", select_query),
+        post("/reveal/{id}", reveal),
+        get("/node/{id}", node_get), post("/node/new", node_new),
+        post("/node/{id}/rename", node_rename), post("/node/{id}/notes", node_notes),
+        post("/node/{id}/tags", node_tags), post("/node/{id}/type", node_type),
+        post("/node/{id}/field/{did}", field_set), post("/node/{id}/field/{did}/toggle", field_toggle),
+        post("/node/{id}/field/{did}/clear", field_clear),
+        post("/node/{id}/field/{did}/delete", field_delete),
+        post("/node/{id}/field/{did}/promote", field_promote),
+        post("/node/{id}/field-add", field_add), post("/node/{id}/move/{how}", node_move),
+        post("/node/{id}/clone", node_clone), post("/node/{id}/delete", node_delete),
+        post("/nodes/delete", nodes_delete), post("/nodes/move", nodes_move),
+        get("/pick", pick), get("/search", search),
+        get("/trash", trash), post("/trash/{id}/restore", trash_restore),
+        post("/trash/{id}/purge", trash_purge), post("/trash/empty", trash_empty),
+        get("/tags", tags), get("/types", types), post("/types", type_new),
+        post("/types/{id}/field", type_field), post("/types/{id}/style", type_style),
+        post("/types/{id}/field/{did}/delete", type_delete_field),
+        post("/types/{id}/delete", type_delete),
+        get("/history", history), post("/undo", undo), post("/redo", redo),
+    ]
+
+
+def create_app(store: Store, *, default_currency: str = "AUD") -> Starlette:
+    state = WebState(store, default_currency)
+    routes: list = [*build_routes(state), Mount("/static", StaticFiles(directory=STATIC), name="static")]
+    app = Starlette(routes=routes, middleware=[Middleware(GZipMiddleware, minimum_size=1000)])
+    app.state.tn = state
+    return app

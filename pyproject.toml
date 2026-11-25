@@ -5,11 +5,16 @@ description = "Keyboard-driven hierarchical tree node editor (Textual TUI, SQLit
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "jinja2>=3.1.6",
+    "python-multipart>=0.0.34",
+    "starlette>=1.10.0",
     "textual>=8.2.8",
+    "uvicorn>=0.54.0",
 ]
 
 [project.scripts]
 treenode = "treenode.cli:main"
+treenode-web = "treenode.web.cli:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -24,5 +29,7 @@ addopts = "-q"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28.1",
+    "playwright>=1.65.2",
     "pytest>=9.2.0",
 ]

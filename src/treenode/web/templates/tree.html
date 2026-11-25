@@ -1,0 +1,28 @@
+{% if selected %}
+<div class="bg-neutral-900 rounded p-2 mb-2 flex flex-col gap-1 text-sm">
+  <div class="flex gap-2 items-center">
+    <span class="font-bold">{{ selected }} selected</span>
+    <button class="btn btn-xs btn-error" hx-post="/nodes/delete" hx-target="#toast" hx-confirm="Move {{ selected }} node(s) to trash?">Delete</button>
+    <button class="btn btn-xs btn-ghost" hx-post="/select-clear" hx-target="#toast">Clear</button>
+  </div>
+  <input type="search" name="q" class="input input-xs input-bordered bg-black" placeholder="Move selected under… (type a name)"
+         hx-get="/pick" hx-trigger="input changed delay:200ms" hx-target="#pick-results" autocomplete="off">
+  <div id="pick-results"></div>
+</div>
+{% endif %}
+{% if total == 0 %}<p class="opacity-60 p-2 text-sm">Empty — add a node below.</p>{% endif %}
+<ul class="text-sm">
+{% for r in rows %}
+  <li class="tn-row flex items-center gap-1 rounded px-1 {% if r.current %}bg-primary/30{% elif r.selected %}bg-secondary/25{% endif %}"
+      style="padding-left: {{ r.depth * indent + 0.25 }}rem" id="row-{{ r.id }}">
+    {% if r.has_kids %}
+      <button class="w-4 shrink-0 opacity-70" hx-post="/toggle/{{ r.id }}" hx-target="#toast" aria-label="toggle">{{ '▾' if r.open else '▸' }}</button>
+    {% else %}<span class="w-4 shrink-0"></span>{% endif %}
+    <input type="checkbox" class="checkbox checkbox-xs shrink-0" {{ 'checked' if r.selected }} hx-post="/select/{{ r.id }}" hx-target="#toast" aria-label="select">
+    <a class="cursor-pointer hover:underline truncate" hx-get="/node/{{ r.id }}" hx-target="#panel" hx-swap="outerHTML"
+       {% if r.color %}style="color: {{ r.color }}"{% endif %}>{% if r.icon %}{{ r.icon }} {% endif %}{{ r.name }}</a>
+    {% for t in r.tags %}<span class="badge badge-ghost badge-xs shrink-0">#{{ t }}</span>{% endfor %}
+  </li>
+{% endfor %}
+</ul>
+{% if shown < total %}<p class="text-xs opacity-60 p-2">Showing {{ shown }} of {{ total }} visible rows — collapse branches or search.</p>{% endif %}

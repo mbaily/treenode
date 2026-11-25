@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en" data-theme="black">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} — treenode</title>
+  <!-- vendored: daisyui 4.12.14, tailwind play 3.4.16, htmx 2.0.4 (MIT) — works offline -->
+  <link href="/static/daisyui.min.css" rel="stylesheet">
+  <script src="/static/tailwind.js"></script>
+  <script src="/static/htmx.min.js"></script>
+  <style>
+    html, body { background: #000; }
+    .tn-pane { height: calc(100vh - 4rem); overflow-y: auto; }
+    .tn-row:hover { background: rgba(255,255,255,0.06); }
+    .htmx-request.tn-busy { opacity: .5; }
+  </style>
+</head>
+<body class="min-h-screen bg-black text-base-content">
+  <div class="navbar bg-neutral-950 border-b border-neutral-800 gap-2 px-3 min-h-0 h-14">
+    <span class="font-bold text-lg">treenode</span>
+    <span class="text-sm opacity-60">{{ title }}{% if readonly %} · read-only{% endif %}</span>
+    <div class="flex-1 relative">
+      <input id="search" type="search" name="q" placeholder="Search names…  (start with ? for a query: ?#tag type:Task amount>5)"
+             class="input input-sm input-bordered w-full bg-black"
+             hx-get="/search" hx-trigger="input changed delay:200ms, search" hx-target="#search-results"
+             autocomplete="off">
+      <div id="search-results" class="absolute z-20 w-full"></div>
+    </div>
+    <button class="btn btn-sm btn-ghost" hx-post="/undo" hx-target="#toast" title="Undo your last action">↶ Undo</button>
+    <button class="btn btn-sm btn-ghost" hx-post="/redo" hx-target="#toast" title="Redo">↷ Redo</button>
+    <button class="btn btn-sm btn-ghost" hx-get="/trash" hx-target="#panel" hx-swap="outerHTML">Trash</button>
+    <button class="btn btn-sm btn-ghost" hx-get="/tags" hx-target="#panel" hx-swap="outerHTML">Tags</button>
+    <button class="btn btn-sm btn-ghost" hx-get="/types" hx-target="#panel" hx-swap="outerHTML">Types</button>
+    <button class="btn btn-sm btn-ghost" hx-get="/history" hx-target="#panel" hx-swap="outerHTML">History</button>
+  </div>
+
+  <div class="flex">
+    <aside class="w-2/5 max-w-xl border-r border-neutral-800 tn-pane p-2 flex flex-col gap-2">
+      <div class="flex gap-1 flex-wrap items-center text-xs">
+        <button class="btn btn-xs btn-ghost" hx-post="/expand-all" hx-target="#toast">Expand all</button>
+        <button class="btn btn-xs btn-ghost" hx-post="/collapse-all" hx-target="#toast">Collapse all</button>
+        <form class="flex gap-1" hx-post="/select-query" hx-target="#toast">
+          <input name="q" class="input input-xs input-bordered bg-black w-40" placeholder="select by query">
+        </form>
+      </div>
+      <div id="tree" hx-get="/tree" hx-trigger="load, changed from:body, current from:body" hx-swap="innerHTML"></div>
+      <form class="flex gap-1 mt-auto" hx-post="/node/new" hx-target="#toast" hx-on::after-request="this.reset()">
+        <input name="name" required class="input input-sm input-bordered bg-black flex-1" placeholder="New top-level node">
+        <button class="btn btn-sm btn-primary">Add</button>
+      </form>
+    </aside>
+    <main class="flex-1 tn-pane p-4">
+      <div id="panel" hx-get="{{ panel_url }}" hx-trigger="load" hx-swap="outerHTML"></div>
+    </main>
+  </div>
+
+  <div id="toast" class="toast toast-end z-50"></div>
+  {% include "poll.html" %}
+  <script>
+    // toasts disappear after a few seconds
+    document.body.addEventListener("htmx:afterSwap", (e) => {
+      if (e.detail.target.id === "toast") {
+        const t = e.detail.target;
+        clearTimeout(t._timer);
+        t._timer = setTimeout(() => { t.innerHTML = ""; }, 3500);
+      }
+    });
+    // Unsaved typing in the panel is protected from live refreshes: a form you
+    // type in is "dirty" until submitted; then the panel catches up.
+    document.body.addEventListener("input", (e) => {
+      const f = e.target.closest("form");
+      if (f && f.closest("#panel")) f.dataset.dirty = "1";
+    });
+    document.body.addEventListener("htmx:afterRequest", (e) => {
+      const elt = e.detail.elt;
+      const f = elt && elt.closest ? elt.closest("form") : null;
+      if (f && f.dataset.dirty) {
+        delete f.dataset.dirty;
+        if (!document.querySelector("#panel form[data-dirty]")) htmx.trigger(document.body, "changed");
+      }
+    });
+    // close search results after choosing one
+    document.body.addEventListener("click", (e) => {
+      if (!e.target.closest("#search-results") && !e.target.closest("#search")) {
+        document.getElementById("search-results").innerHTML = "";
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,131 @@
+{% set nid = node.id %}
+<div class="flex flex-col gap-4 max-w-4xl">
+  <div class="text-sm breadcrumbs py-0">
+    <ul>
+      {% for p in path %}<li><a hx-get="/node/{{ p.id }}" hx-target="#panel" hx-swap="outerHTML">{{ p.name }}</a></li>{% endfor %}
+      <li class="font-bold">{{ node.name }}</li>
+    </ul>
+  </div>
+
+  <form class="flex gap-2" hx-post="/node/{{ nid }}/rename" hx-target="#toast">
+    <input name="name" value="{{ node.name }}" class="input input-bordered bg-black flex-1 text-lg font-bold" aria-label="name">
+    <button class="btn btn-primary">Rename</button>
+  </form>
+
+  <div class="flex flex-wrap gap-2 items-center">
+    <form hx-post="/node/{{ nid }}/type" hx-target="#toast" hx-trigger="change">
+      <select name="type_id" class="select select-sm select-bordered bg-black" aria-label="type">
+        {% for t in types %}<option value="{{ t.id }}" {{ 'selected' if t.id == node.type_id }}>{{ t.label }}</option>{% endfor %}
+      </select>
+    </form>
+    <div class="join">
+      <button class="btn btn-sm join-item" hx-post="/node/{{ nid }}/move/up" hx-target="#toast" title="Move up">↑</button>
+      <button class="btn btn-sm join-item" hx-post="/node/{{ nid }}/move/down" hx-target="#toast" title="Move down">↓</button>
+      <button class="btn btn-sm join-item" hx-post="/node/{{ nid }}/move/outdent" hx-target="#toast" title="Outdent">⇤</button>
+      <button class="btn btn-sm join-item" hx-post="/node/{{ nid }}/move/indent" hx-target="#toast" title="Indent">⇥</button>
+    </div>
+    <button class="btn btn-sm" hx-post="/node/{{ nid }}/clone" hx-target="#toast">Clone</button>
+    <button class="btn btn-sm btn-error btn-outline" hx-post="/node/{{ nid }}/delete" hx-target="#toast" hx-confirm="Move '{{ node.name }}' and everything below it to trash?">Delete</button>
+    <span class="text-xs opacity-50 ml-auto">created {{ node.created_at|local }} · modified {{ node.modified_at|local }}</span>
+  </div>
+
+  <div class="flex flex-col gap-1">
+    <div class="flex flex-wrap gap-1">
+      {% for tag, src in tags %}<span class="badge {{ 'badge-primary' if 'manual' in src else 'badge-ghost' }}" title="{{ src|sort|join(', ') }}">#{{ tag }}</span>{% endfor %}
+    </div>
+    <form class="flex gap-2" hx-post="/node/{{ nid }}/tags" hx-target="#toast">
+      <input name="tags" value="{{ manual }}" class="input input-sm input-bordered bg-black flex-1" placeholder="manual tags, e.g. #home #errand" aria-label="tags">
+      <button class="btn btn-sm">Save tags</button>
+    </form>
+  </div>
+
+  <form class="flex flex-col gap-2" hx-post="/node/{{ nid }}/notes" hx-target="#toast">
+    <textarea name="notes" rows="6" class="textarea textarea-bordered bg-black font-mono text-sm" placeholder="Notes (#hashtags are picked up)" aria-label="notes">{{ node.notes }}</textarea>
+    <button class="btn btn-sm self-start">Save notes</button>
+  </form>
+
+  <div>
+    <h3 class="font-bold mb-2">Fields</h3>
+    <table class="table table-sm">
+      <tbody>
+      {% for f in fields %}
+        <tr>
+          <td class="w-48 align-top">
+            <div class="font-semibold">{{ f.d.name }}{% if f.d.required %} <span class="text-error">*</span>{% endif %}</div>
+            <div class="text-xs opacity-50">{{ f.kind }} · {{ f.source }}</div>
+          </td>
+          <td>
+            {% if f.kind == 'boolean' %}
+              <input type="checkbox" class="toggle toggle-sm" {{ 'checked' if f.value }} hx-post="/node/{{ nid }}/field/{{ f.d.id }}/toggle" hx-target="#toast" aria-label="{{ f.d.name }}">
+            {% else %}
+            <form class="flex gap-1 items-start" hx-post="/node/{{ nid }}/field/{{ f.d.id }}" hx-target="#toast">
+              {% if f.kind == 'enum' and f.d.enum_values %}
+                <select name="value" class="select select-sm select-bordered bg-black" aria-label="{{ f.d.name }}">
+                  <option value="">—</option>
+                  {% for v in f.d.enum_values %}<option {{ 'selected' if f.raw == v }}>{{ v }}</option>{% endfor %}
+                </select>
+              {% elif f.kind == 'text' %}
+                <textarea name="value" rows="3" class="textarea textarea-sm textarea-bordered bg-black flex-1 font-mono" aria-label="{{ f.d.name }}">{{ f.raw }}</textarea>
+              {% else %}
+                <input name="value" type="{{ f.input }}" {% if f.input == 'number' %}step="{{ f.step }}"{% endif %} value="{{ f.raw }}"
+                       class="input input-sm input-bordered bg-black flex-1" aria-label="{{ f.d.name }}"
+                       placeholder="{{ 'amount [CODE]' if f.kind == 'currency' else ('path, name or #id' if f.kind == 'node_link' else '') }}">
+              {% endif %}
+              <button class="btn btn-sm">Save</button>
+            </form>
+            {% endif %}
+            <div class="text-xs mt-1 flex gap-2">
+              {% if f.missing %}<span class="text-error">required</span>{% endif %}
+              {% if f.link_live %}<a class="link" hx-post="/reveal/{{ f.value }}" hx-target="#panel" hx-swap="outerHTML">→ {{ f.shown }}</a>{% endif %}
+              {% if f.kind == 'url' and f.has %}<a class="link" href="{{ f.raw }}" target="_blank" rel="noopener noreferrer">open ↗</a>{% endif %}
+              {% if f.has and not f.d.required %}<a class="link opacity-60" hx-post="/node/{{ nid }}/field/{{ f.d.id }}/clear" hx-target="#toast">clear</a>{% endif %}
+              {% if f.d.is_adhoc %}
+                <a class="link opacity-60" hx-post="/node/{{ nid }}/field/{{ f.d.id }}/promote" hx-target="#toast" title="Make this a field of the node's type">promote to type</a>
+                <a class="link text-error opacity-70" hx-post="/node/{{ nid }}/field/{{ f.d.id }}/delete" hx-target="#toast" hx-confirm="Delete field '{{ f.d.name }}'?">delete field</a>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+      {% else %}
+        <tr><td class="opacity-50">No fields.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <form class="flex flex-wrap gap-1 mt-2 items-center" hx-post="/node/{{ nid }}/field-add" hx-target="#toast">
+      <input name="name" required class="input input-sm input-bordered bg-black w-36" placeholder="new field name">
+      <select name="kind" class="select select-sm select-bordered bg-black">
+        {% for k in kinds %}<option>{{ k }}</option>{% endfor %}
+      </select>
+      <input name="value" class="input input-sm input-bordered bg-black w-40" placeholder="value (optional)">
+      <input name="enum_values" class="input input-sm input-bordered bg-black w-40" placeholder="enum: a, b, c">
+      <button class="btn btn-sm">Add field</button>
+    </form>
+  </div>
+
+  {% if rollups %}
+  <div>
+    <h3 class="font-bold mb-1">Rollups (over descendants)</h3>
+    <ul class="text-sm">{% for r in rollups %}<li><span class="opacity-60">{{ r.func }}({{ r.field }})</span> {{ r.format() }} <span class="opacity-50">[{{ r.count }} values]</span></li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+    <form class="flex gap-1" hx-post="/node/new" hx-target="#toast" hx-on::after-request="this.reset()">
+      <input type="hidden" name="ref" value="{{ nid }}"><input type="hidden" name="where" value="child">
+      <input name="name" required class="input input-sm input-bordered bg-black flex-1" placeholder="New child">
+      <button class="btn btn-sm">Add child</button>
+    </form>
+    <form class="flex gap-1" hx-post="/node/new" hx-target="#toast" hx-on::after-request="this.reset()">
+      <input type="hidden" name="ref" value="{{ nid }}"><input type="hidden" name="where" value="after">
+      <input name="name" required class="input input-sm input-bordered bg-black flex-1" placeholder="New sibling below">
+      <button class="btn btn-sm">Add sibling</button>
+    </form>
+  </div>
+
+  {% if children %}
+  <div>
+    <h3 class="font-bold mb-1">Children</h3>
+    <ul class="text-sm">{% for c in children %}<li><a class="link" hx-get="/node/{{ c.id }}" hx-target="#panel" hx-swap="outerHTML">{{ c.name }}</a></li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+</div>

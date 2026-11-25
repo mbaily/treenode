@@ -1,0 +1,108 @@
+"""Three processes on one file at once: the real TUI (in a pty), the real
+treenode-web server, and HTTP requests from a 'browser'."""
+
+import os
+import pty
+import select
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+
+import httpx
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="needs a pty")
+HX = {"HX-Request": "true"}
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Tui:
+    def __init__(self, db, env):
+        self.master, slave = pty.openpty()
+        self.proc = subprocess.Popen([sys.executable, "-m", "treenode.cli", str(db)], stdin=slave,
+                                     stdout=slave, stderr=slave, env=env, close_fds=True)
+        os.close(slave)
+        self.out = bytearray()
+        self.pump(2.5)
+
+    def pump(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if select.select([self.master], [], [], 0.05)[0]:
+                try:
+                    self.out.extend(os.read(self.master, 65536))
+                except OSError:
+                    return
+
+    def keys(self, *ks, wait=0.4):
+        for k in ks:
+            os.write(self.master, k.encode())
+            self.pump(wait)
+
+    def quit(self):
+        self.keys("ZZ")
+        deadline = time.time() + 15
+        while self.proc.poll() is None and time.time() < deadline:
+            self.pump(0.2)
+        if self.proc.poll() is None:
+            self.proc.kill()
+        os.close(self.master)
+        return self.proc.wait()
+
+
+def test_tui_web_and_browser_together(tmp_path):
+    db = tmp_path / "together.db"
+    env = os.environ | {"TERM": "xterm-256color", "XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+    tui = Tui(db, env)                          # creates the file
+    tui.keys("o", "Hello from TUI\r")
+
+    port = free_port()
+    web = subprocess.Popen([sys.executable, "-m", "treenode.web.cli", str(db), "--port", str(port)],
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(100):
+            try:
+                httpx.get(base + "/", timeout=1)
+                break
+            except httpx.TransportError:
+                time.sleep(0.1)
+        with httpx.Client(base_url=base, timeout=10) as browser:
+            assert "Hello from TUI" in browser.get("/tree").text   # TUI's edit visible
+            r = browser.post("/node/new", data={"name": "Hello from web"}, headers=HX)
+            assert r.status_code == 200 and "alert-success" in r.text, r.text
+
+            tui.pump(1.8)                        # TUI polls once a second
+            tui.keys("G", "dd")                  # last row is now the web's node
+            tui.keys("o", "TUI again\r")
+            assert "TUI again" in browser.get("/tree").text
+            assert "Hello from web" not in browser.get("/tree").text   # deleted by the TUI
+
+            # each side undoes only its own work
+            r = browser.post("/undo", headers=HX)
+            assert "nothing to undo" not in r.text or "another session" in r.text
+            tui.keys("u")                        # TUI undoes "TUI again"
+            tree = browser.get("/tree").text
+            assert "TUI again" not in tree and "Hello from TUI" in tree
+    finally:
+        web.terminate()
+        web.wait(timeout=10)
+    assert tui.quit() == 0
+
+    c = sqlite3.connect(db)
+    live = [r[0] for r in c.execute("SELECT name FROM node WHERE deleted_at IS NULL ORDER BY id")]
+    assert live == ["Hello from TUI"]
+    sessions = {r[0] for r in c.execute("SELECT DISTINCT session FROM undo_group")}
+    assert "tui" in sessions and any(s.startswith("web:") for s in sessions)
+    from treenode.core.check import check
+    from treenode.core.store import Store
+    s = Store.open(db)
+    assert [i for i in check(s) if i.kind != "missing_required"] == []
+    s.close()

@@ -1,0 +1,20 @@
+<div class="flex flex-col gap-3 max-w-4xl">
+  <div class="flex items-center gap-2">
+    <h2 class="text-xl font-bold">Trash</h2>
+    {% if items %}<button class="btn btn-sm btn-error btn-outline ml-auto" hx-post="/trash/empty" hx-target="#toast" hx-confirm="Permanently delete everything in the trash?">Empty trash</button>{% endif %}
+  </div>
+  <table class="table table-sm">
+    <tbody>
+    {% for it in items %}
+      <tr>
+        <td><span class="opacity-50">[{{ it.batch }}]</span> <b>{{ it.name }}</b>{% if it.below %} <span class="opacity-50">(+{{ it.below }} below)</span>{% endif %}</td>
+        <td class="opacity-60 text-xs">from {{ it.where }}<br>{{ it.when|local }}</td>
+        <td class="text-right">
+          <button class="btn btn-xs" hx-post="/trash/{{ it.id }}/restore" hx-target="#toast">Restore</button>
+          <button class="btn btn-xs btn-error btn-outline" hx-post="/trash/{{ it.id }}/purge" hx-target="#toast" hx-confirm="Permanently delete '{{ it.name }}'?">Purge</button>
+        </td>
+      </tr>
+    {% else %}<tr><td class="opacity-50">The trash is empty.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</div>

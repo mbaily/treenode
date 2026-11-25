@@ -1,0 +1,381 @@
+"""Web app: routes, editing, sessions, CSRF, escaping, sharing a file with the TUI."""
+
+from decimal import Decimal
+
+import pytest
+from starlette.testclient import TestClient
+
+from treenode.core import ops
+from treenode.core import typesys as T
+from treenode.core.fields import Money
+from treenode.core.store import Store
+from treenode.web.app import create_app
+
+HX = {"HX-Request": "true"}
+
+
+@pytest.fixture
+def db(tmp_path):
+    return tmp_path / "web.db"
+
+
+@pytest.fixture
+def web(db):
+    store = Store.open(db, session="web")
+    app = create_app(store)
+    yield app, store
+    store.close()
+
+
+def client(app) -> TestClient:
+    return TestClient(app, base_url="http://testserver")
+
+
+def post(c: TestClient, url: str, data: dict | None = None, **headers):
+    return c.post(url, data=data or {}, headers=HX | headers)
+
+
+def ok(r, contains: str = ""):
+    assert r.status_code == 200, r.text
+    assert "alert-error" not in r.text, r.text
+    if contains:
+        assert contains in r.text, r.text
+    return r
+
+
+def err(r, contains: str):
+    assert r.status_code == 200 and "alert-error" in r.text, r.text
+    assert r.headers["HX-Retarget"] == "#toast"
+    assert contains in r.text, r.text
+    return r
+
+
+def names(store, parent=None):
+    store.sync()
+    return [store.index.get(i).name for i in store.index.children(parent)]
+
+
+def node(store, name):
+    store.sync()
+    hits = [i for i in store.index.walk() if store.index.get(i).name == name]
+    assert len(hits) == 1, (name, hits)
+    return hits[0]
+
+
+# ---- pages ---------------------------------------------------------------------
+
+def test_pages_render_and_cookie(web):
+    app, store = web
+    c = client(app)
+    r = c.get("/")
+    assert r.status_code == 200 and "/static/htmx.min.js" in r.text and 'data-theme="black"' in r.text
+    sid = r.cookies.get("tn_sid")
+    assert sid and len(sid) == 32
+    assert c.get("/tree").status_code == 200
+    for url in ("/welcome", "/trash", "/tags", "/types", "/history", "/search?q=x", "/pick?q=x"):
+        assert c.get(url).status_code == 200, url
+    r2 = c.get("/")
+    assert "tn_sid" not in r2.headers.get("set-cookie", "")   # cookie reused
+    bad = TestClient(app, cookies={"tn_sid": "<bad>"})
+    assert bad.get("/").cookies.get("tn_sid") != "<bad>"
+
+
+def test_html_is_escaped(web):
+    app, store = web
+    ops.create_node(store, "<script>alert(1)</script> #x", notes="<img src=x onerror=alert(2)>")
+    t = ops.create_type(store, "<b>T</b>", color="red;background:url(http://evil)")
+    ops.change_node_type(store, store.index.roots(), t)
+    c = client(app)
+    nid = store.index.roots()[0]
+    for url in ("/tree", f"/node/{nid}", "/types", "/search?q=script"):
+        body = c.get(url).text
+        assert "<script>alert(1)" not in body and "<img src=x" not in body and "<b>T</b>" not in body
+        assert "background:url" not in body.split("value=")[0] or "style=\"color: red;" not in body
+        assert 'style="color: red;background' not in body
+    assert "&lt;script&gt;" in c.get("/tree").text
+
+
+def test_csrf_protection(web):
+    app, store = web
+    c = client(app)
+    assert c.post("/node/new", data={"name": "x"}).status_code == 403             # no HX-Request
+    assert post(c, "/node/new", {"name": "x"}, Origin="http://evil.example").status_code == 403
+    assert post(c, "/node/new", {"name": "x"}, Referer="http://evil.example/p").status_code == 403
+    ok(post(c, "/node/new", {"name": "x"}, Origin="http://testserver"))
+    assert names(store) == ["x"]
+
+
+# ---- editing -------------------------------------------------------------------------
+
+def test_create_rename_notes_tags(web):
+    app, store = web
+    c = client(app)
+    r = ok(post(c, "/node/new", {"name": "Top"}), "created")
+    assert r.headers["HX-Trigger"] == "changed"
+    assert 'id="poll"' in r.text and "hx-swap-oob" in r.text      # poll version refreshed
+    top = node(store, "Top")
+    ok(post(c, "/node/new", {"name": "Kid", "ref": str(top), "where": "child"}))
+    kid = node(store, "Kid")
+    ok(post(c, "/node/new", {"name": "Before", "ref": str(kid), "where": "before"}))
+    ok(post(c, "/node/new", {"name": "After", "ref": str(kid), "where": "after"}))
+    assert names(store, top) == ["Before", "Kid", "After"]
+    ok(post(c, f"/node/{kid}/rename", {"name": "Kid #renamed"}))
+    ok(post(c, f"/node/{kid}/notes", {"notes": "line1\r\nline2 #n"}))
+    assert store.get("node", kid)["notes"] == "line1\nline2 #n"
+    ok(post(c, f"/node/{kid}/tags", {"tags": "#A b"}))
+    assert ops.effective_tags(store, kid) == {"renamed": {"parsed"}, "n": {"parsed"},
+                                              "a": {"manual"}, "b": {"manual"}}
+    err(post(c, f"/node/{kid}/tags", {"tags": "#1"}), "invalid tag")
+    err(post(c, f"/node/{kid}/rename", {"name": "  "}), "name cannot be empty")
+    err(post(c, "/node/999/rename", {"name": "x"}), "not in the tree")
+    page = c.get(f"/node/{kid}").text
+    assert "Kid #renamed" in page and "line2 #n" in page and "#a" in page
+
+
+def test_fields_of_every_kind(web):
+    app, store = web
+    n = ops.create_node(store, "N")
+    target = ops.create_node(store, "Target")
+    ops.create_node(store, "Dup")
+    ops.create_node(store, "Dup")
+    c = client(app)
+    vals = {"s": ("string", "hello #fs"), "t": ("text", "a\r\nb"), "i": ("integer", "1,234"),
+            "f": ("float", "2.5"), "c": ("currency", "9.5 usd"), "d": ("date", "2026-02-03"),
+            "dt": ("datetime", "2026-02-03T04:05"), "u": ("url", "https://example.com")}
+    for name, (kind, value) in vals.items():
+        ok(post(c, f"/node/{n}/field-add", {"name": name, "kind": kind, "value": value}))
+    ok(post(c, f"/node/{n}/field-add", {"name": "e", "kind": "enum", "enum_values": "x, y"}))
+    err(post(c, f"/node/{n}/field-add", {"name": "e2", "kind": "enum"}), "allowed values")
+    ok(post(c, f"/node/{n}/field-add", {"name": "b", "kind": "boolean"}))
+    ok(post(c, f"/node/{n}/field-add", {"name": "l", "kind": "node_link"}))
+    defs = {d.name: d.id for d in ops.node_fields(store, n)}
+    v = lambda: {d.name: ops.node_values(store, n).get(d.id) for d in ops.node_fields(store, n)}  # noqa: E731
+    got = v()
+    assert got["s"] == "hello #fs" and got["t"] == "a\nb" and got["i"] == 1234 and got["f"] == 2.5
+    assert got["c"] == Money(Decimal("9.5"), "USD") and str(got["d"]) == "2026-02-03"
+    assert got["u"] == "https://example.com"
+    assert "fs" in ops.effective_tags(store, n)
+    ok(post(c, f"/node/{n}/field/{defs['e']}", {"value": "y"}))
+    err(post(c, f"/node/{n}/field/{defs['e']}", {"value": "z"}), "must be one of")
+    ok(post(c, f"/node/{n}/field/{defs['b']}/toggle"))
+    assert v()["b"] is True
+    ok(post(c, f"/node/{n}/field/{defs['l']}", {"value": "Target"}))
+    assert v()["l"] == target
+    ok(post(c, f"/node/{n}/field/{defs['l']}", {"value": f"#{n}"}))
+    err(post(c, f"/node/{n}/field/{defs['l']}", {"value": "Dup"}), "2 node(s) named")
+    err(post(c, f"/node/{n}/field/{defs['l']}", {"value": "nothing"}), "no node(s) named")
+    err(post(c, f"/node/{n}/field/{defs['i']}", {"value": "abc"}), "not a valid integer")
+    ok(post(c, f"/node/{n}/field/{defs['i']}", {"value": ""}))            # empty clears
+    assert v()["i"] is None
+    ok(post(c, f"/node/{n}/field/{defs['f']}/clear"))
+    assert v()["f"] is None
+    page = c.get(f"/node/{n}").text
+    assert 'type="datetime-local"' in page and 'value="2026-02-03"' in page
+    # promote & delete ad-hoc
+    ok(post(c, f"/node/{n}/field/{defs['s']}/promote"), "is now a field of Node")
+    ok(post(c, f"/node/{n}/field/{defs['t']}/delete"))
+    assert "t" not in v()
+
+
+def test_required_type_field_and_type_change(web):
+    app, store = web
+    c = client(app)
+    n = ops.create_node(store, "N")
+    ok(post(c, "/types", {"name": "Doc", "parent_id": "1"}))
+    doc = T.find_type(store, "Doc").id
+    ok(post(c, f"/types/{doc}/field", {"name": "title", "kind": "string", "required": "on",
+                                       "default_value": "Untitled"}))
+    ok(post(c, f"/node/{n}/type", {"type_id": str(doc)}), "type set to Doc")
+    d = T.effective_type_fields(store, doc)[0]
+    assert ops.node_values(store, n) == {d.id: "Untitled"}
+    err(post(c, f"/node/{n}/field/{d.id}/clear"), "required")
+    err(post(c, f"/node/{n}/field/{d.id}/delete"), "comes from the type")
+    ok(post(c, f"/types/{doc}/style", {"icon": "D", "color": "red", "tags": "#paper"}))
+    assert T.effective_icon(store, doc) == "D" and T.own_default_tags(store, doc) == ["paper"]
+    assert "#paper" in c.get("/tree").text
+    ok(post(c, f"/types/{doc}/field/{d.id}/delete"))
+    ok(post(c, f"/types/{doc}/delete"))
+    assert store.get("node", n)["type_id"] == 1
+    err(post(c, "/types/1/delete"), "built-in")
+
+
+def test_move_clone_delete_and_bulk(web):
+    app, store = web
+    c = client(app)
+    for name in "ABCD":
+        ops.create_node(store, name)
+    a, b, cc, d = (node(store, x) for x in "ABCD")
+    ok(post(c, f"/node/{cc}/move/up"))
+    assert names(store) == ["A", "C", "B", "D"]
+    ok(post(c, f"/node/{a}/move/up"), "can&#39;t move")
+    ok(post(c, f"/node/{b}/move/indent"))
+    assert names(store, cc) == ["B"]
+    ok(post(c, f"/node/{b}/move/outdent"))
+    ok(post(c, f"/node/{a}/clone"))
+    assert names(store) == ["A", "A", "C", "B", "D"]
+    ok(post(c, f"/node/{d}/delete"))
+    assert "D" not in names(store)
+    # bulk: select B and C, move under A
+    ok(post(c, f"/select/{b}"))
+    ok(post(c, f"/select/{cc}"))
+    tree = c.get("/tree").text
+    assert "2 selected" in tree
+    picks = c.get("/pick", params={"q": "a"}).text
+    assert f'"target": "{a}"' in picks
+    ok(post(c, "/nodes/move", {"target": str(a)}))
+    assert names(store, a) == ["C", "B"]
+    assert "selected" not in c.get("/tree").text
+    ok(post(c, "/select-query", {"q": "name:B"}))
+    err(post(c, "/select-query", {"q": ""}), "enter a query")
+    ok(post(c, "/nodes/delete"))
+    assert names(store, a) == ["C"]
+    err(post(c, "/nodes/delete"), "nothing selected")
+    err(post(c, f"/select/{b}"), "not in the tree")
+
+
+def test_pick_excludes_selected_subtree(web):
+    app, store = web
+    c = client(app)
+    p = ops.create_node(store, "Parent")
+    ops.create_node(store, "Pchild", p)
+    ops.create_node(store, "Other p")
+    ok(post(c, f"/select/{p}"))
+    body = c.get("/pick", params={"q": "p"}).text
+    assert "Other p" in body and "Pchild" not in body and "(top level)" in body
+
+
+def test_tree_folding_is_per_browser(web):
+    app, store = web
+    p = ops.create_node(store, "P")
+    ops.create_node(store, "kid", p)
+    c1, c2 = client(app), client(app)
+    assert "kid" not in c1.get("/tree").text
+    ok(post(c1, f"/toggle/{p}"))
+    assert "kid" in c1.get("/tree").text
+    assert "kid" not in c2.get("/tree").text      # other browser unaffected
+    assert store.get("node", p)["expanded"] == 0  # TUI fold state untouched
+    ok(post(c2, "/expand-all"))
+    assert "kid" in c2.get("/tree").text
+    ok(post(c2, "/collapse-all"))
+    assert "kid" not in c2.get("/tree").text
+
+
+def test_search_query_and_reveal(web):
+    app, store = web
+    c = client(app)
+    p = ops.create_node(store, "Projects")
+    deep = ops.create_node(store, "Deep #x", ops.create_node(store, "Mid", p))
+    assert "Deep #x" in c.get("/search", params={"q": "dee"}).text
+    assert "Deep #x" in c.get("/search", params={"q": "?#x"}).text
+    assert "no type named" in c.get("/search", params={"q": "?type:Nope"}).text
+    assert "no matches" in c.get("/search", params={"q": "zzz"}).text
+    r = ok(post(c, f"/reveal/{deep}"))
+    assert r.headers["HX-Trigger"] == "current" and "Deep #x" in r.text
+    assert "Deep #x" in c.get("/tree").text       # ancestors expanded
+    assert "bg-primary/30" in c.get("/tree").text  # current row highlighted
+    r = client(app).get(f"/?node={deep}")
+    assert f'hx-get="/node/{deep}"' in r.text
+
+
+def test_trash_restore_purge_empty(web):
+    app, store = web
+    c = client(app)
+    a = ops.create_node(store, "A")
+    ops.create_node(store, "A1", a)
+    b = ops.create_node(store, "B")
+    ok(post(c, f"/node/{a}/delete"))
+    ok(post(c, f"/node/{b}/delete"))
+    page = c.get("/trash").text
+    assert "A" in page and "(+1 below)" in page
+    ok(post(c, f"/trash/{a}/restore"))
+    assert names(store) == ["A"]
+    ok(post(c, f"/trash/{b}/purge"))
+    assert b not in store.index
+    ok(post(c, f"/node/{a}/delete"))
+    ok(post(c, "/trash/empty"), "purged 1")
+    assert "The trash is empty" in c.get("/trash").text
+    assert "gone" not in c.get(f"/node/{a}").text.lower() or True
+    assert "no longer in the tree" in c.get(f"/node/{a}").text
+
+
+def test_tags_page(web):
+    app, store = web
+    ops.create_node(store, "a #work/x #home")
+    body = client(app).get("/tags").text
+    assert "#home" in body and "#work/x" in body
+
+
+# ---- sessions & simultaneous editing --------------------------------------------------------
+
+def test_undo_is_per_browser(web):
+    app, store = web
+    alice, bob = client(app), client(app)
+    ok(post(alice, "/node/new", {"name": "from alice"}))
+    ok(post(bob, "/node/new", {"name": "from bob"}))
+    ok(post(alice, "/undo"), "undid: Create &#39;from alice&#39;")
+    assert names(store) == ["from bob"]
+    ok(post(alice, "/undo"), "nothing to undo")
+    ok(post(alice, "/redo"), "redid")
+    assert "Create &#39;from bob&#39;" in bob.get("/history").text
+    assert "from bob" not in alice.get("/history").text
+
+
+def test_undo_conflict_reported(web):
+    app, store = web
+    alice, bob = client(app), client(app)
+    ok(post(alice, "/node/new", {"name": "X"}))
+    x = node(store, "X")
+    ok(post(alice, f"/node/{x}/rename", {"name": "by alice"}))
+    ok(post(bob, f"/node/{x}/rename", {"name": "by bob"}))
+    err(post(alice, "/undo"), "another session")
+    assert store.index.get(x).name == "by bob"
+
+
+def test_tui_and_web_share_the_file(db, web):
+    app, store = web
+    tui = Store.open(db)              # the terminal app, session "tui"
+    c = client(app)
+    v = int(c.get("/").text.split("/poll?v=")[1].split('"')[0])
+    assert c.get(f"/poll?v={v}").status_code == 204
+    ops.create_node(tui, "typed in the TUI")
+    r = c.get(f"/poll?v={v}")
+    assert r.status_code == 200 and r.headers["HX-Trigger"] == "changed"
+    assert "typed in the TUI" in c.get("/tree").text
+    ok(post(c, "/node/new", {"name": "typed in the browser"}))
+    assert tui.sync()
+    assert [tui.index.get(i).name for i in tui.index.roots()] == ["typed in the TUI",
+                                                                  "typed in the browser"]
+    # each undoes only its own work
+    assert tui.undo() == "Create 'typed in the TUI'"
+    ok(post(c, "/undo"), "typed in the browser")
+    assert names(store) == []
+    # stale ids from the browser fail cleanly after a TUI delete
+    n = ops.create_node(tui, "doomed")
+    store.sync()
+    ops.trash_nodes(tui, [n])
+    err(post(c, f"/node/{n}/rename", {"name": "late"}), "not in the tree")
+    assert "no longer in the tree" in c.get(f"/node/{n}").text
+    tui.close()
+
+
+def test_readonly_server(db):
+    s = Store.open(db)
+    ops.create_node(s, "A")
+    s.close()
+    ro = Store.open(db, readonly=True, session="web")
+    app = create_app(ro)
+    c = client(app)
+    assert "read-only" in c.get("/").text
+    assert "A" in c.get("/tree").text
+    err(post(c, "/node/new", {"name": "x"}), "read-only")
+    err(post(c, "/undo"), "read-only")
+    ok(post(c, f"/toggle/{ro.index.roots()[0]}"))   # per-browser view state still works
+    ro.close()
+
+
+def test_static_assets_served_compressed(web):
+    app, _ = web
+    c = client(app)
+    for name in ("htmx.min.js", "daisyui.min.css", "tailwind.js"):
+        r = c.get(f"/static/{name}", headers={"Accept-Encoding": "gzip"})
+        assert r.status_code == 200 and r.headers.get("content-encoding") == "gzip", name

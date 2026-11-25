@@ -133,7 +133,7 @@ def _create_node(tx: Tx, name: str, parent_id: int | None, position: int | None,
 def rename_node(store: Store, node_id: int, name: str) -> None:
     with store.action(f"Rename to {name!r}") as tx:
         _check_name(name)
-        _node(tx, node_id)
+        _require_live(tx, node_id)
         if tx.update("node", node_id, {"name": name}):
             _touch(tx, node_id)
             _recompute_parsed_tags(tx, node_id)
@@ -141,7 +141,7 @@ def rename_node(store: Store, node_id: int, name: str) -> None:
 
 def set_notes(store: Store, node_id: int, notes: str) -> None:
     with store.action("Edit notes") as tx:
-        _node(tx, node_id)
+        _require_live(tx, node_id)
         if tx.update("node", node_id, {"notes": notes}):
             _touch(tx, node_id)
             _recompute_parsed_tags(tx, node_id)
@@ -455,7 +455,7 @@ def add_manual_tags(store: Store, ids: Iterable[int], tags: Iterable[str]) -> No
     ids, norm = list(ids), [normalize_tag(t) for t in tags]
     with store.action(f"Tag {' '.join('#' + t for t in norm)}") as tx:
         for nid in ids:
-            _node(tx, nid)
+            _require_live(tx, nid)
             for t in norm:
                 pk = {"node_id": nid, "tag": t, "source": "manual"}
                 if tx.get("node_tag", pk) is None:
@@ -545,7 +545,7 @@ def set_field_value(store: Store, node_id: int, def_id: int, value: Any,
                     *, default_currency: str = DEFAULT_CURRENCY) -> None:
     """Set a value; `value` may be user text (parsed) or an already-parsed value."""
     with store.action("Set field") as tx:
-        _node(tx, node_id)
+        _require_live(tx, node_id)
         d = _find_def(node_fields(tx, node_id), def_id)
         if isinstance(value, str):
             value = F.parse(d.kind, value, default_currency=default_currency)
@@ -560,6 +560,7 @@ def set_field_value(store: Store, node_id: int, def_id: int, value: Any,
 
 def clear_field_value(store: Store, node_id: int, def_id: int) -> None:
     with store.action("Clear field") as tx:
+        _require_live(tx, node_id)
         d = _find_def(node_fields(tx, node_id), def_id)
         if d.required:
             raise ValidationError(f"{d.name} is required")
@@ -622,7 +623,7 @@ def _add_field_def(tx: Tx, owner_kind: str, owner_id: int, name: str, kind: Kind
         T.get_type(tx, owner_id)
         taken = _type_names_in_scope(tx, owner_id)
     elif owner_kind == "node":
-        _node(tx, owner_id)
+        _require_live(tx, owner_id)
         taken = {d.name.casefold() for d in node_fields(tx, owner_id)}
     else:
         raise ValueError(owner_kind)
@@ -929,7 +930,7 @@ def change_node_type(store: Store, ids: Iterable[int], type_id: int) -> None:
     with store.action(f"Change type of {_plural(len(ids), 'node')}") as tx:
         T.get_type(tx, type_id)
         for nid in ids:
-            _node(tx, nid)
+            _require_live(tx, nid)
             if tx.update("node", nid, {"type_id": type_id}):
                 _touch(tx, nid)
                 _reconcile_fields(tx, nid)

@@ -8,8 +8,14 @@ one self-contained SQLite file. See [SPEC.md](SPEC.md) for the full design.
 ./run.sh                                    # opens ./treenode.db (created if missing)
 ./run.sh path/to/file.db [--readonly]
 uv run treenode path/to/file.db             # same, without the wrapper
-uv run pytest                               # ~270 tests, a few minutes
+./run_web.sh notes.db [--port 8000]         # web UI on http://127.0.0.1:8000/
+uv run pytest                               # ~330 tests, about 5 minutes
 ```
+
+The terminal app and the web app can have the **same file open at the same
+time** — as can several terminals and browsers. Each sees the others' edits
+within a second or two, and undo only undoes your own actions (it is refused,
+with a message, if someone else has changed the same thing since).
 
 ## Features
 
@@ -29,6 +35,15 @@ uv run pytest                               # ~270 tests, a few minutes
 - Trash with restore/purge, tag browser with rename/merge, integrity check & repair,
   automatic backup on start
 
+## Web UI
+
+`treenode-web FILE.db` (or `./run_web.sh`) serves a browser UI built with htmx
+and DaisyUI (pure black theme; assets are bundled, so it works offline): a tree
+with per-browser folding and selection, a details panel for name, type, tags,
+notes and every field kind, bulk move/delete, search and queries, trash, tags,
+types and your own undo history. It listens on 127.0.0.1 by default and has no
+login — don't expose it to a network you don't trust.
+
 ## Keys (tree)
 
 Press `F1` in any screen for its keys, or `:` for the command palette.
@@ -44,6 +59,7 @@ Keys are rebindable in `~/.config/treenode/config.json`:
 src/treenode/
   core/   store (undo log), index, ops, fields, types, tags, query, rollup, check
   db/     schema & connection          io/  importers/exporters
-  ui/     app, keymap, widgets, screens/
+  ui/     app, keymap, widgets, screens/      (terminal UI)
+  web/    app, cli, templates/, static/       (web UI)
 ```
 `core` never imports `ui`; every mutation goes through `core/ops.py` so it is undoable.

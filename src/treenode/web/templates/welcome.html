@@ -1,0 +1,11 @@
+<div class="flex flex-col gap-3 max-w-3xl">
+  <h2 class="text-2xl font-bold">treenode</h2>
+  <p>{{ count }} node(s). Click a node in the tree to see and edit it.</p>
+  <ul class="list-disc pl-6 flex flex-col gap-1 opacity-80">
+    <li>▸ / ▾ expand and collapse; the checkbox selects nodes for bulk move and delete.</li>
+    <li>Search by name above, or start with <code class="kbd kbd-sm">?</code> for a query such as <code class="kbd kbd-sm">?#tag type:Task -#done</code>.</li>
+    <li>Undo only undoes <em>your</em> actions. Edits from the terminal app and other browsers appear automatically.</li>
+    <li>Link to a node with <code class="kbd kbd-sm">/?node=ID</code>.</li>
+  </ul>
+  {% if readonly %}<div class="alert alert-warning">This database is open read-only.</div>{% endif %}
+</div>

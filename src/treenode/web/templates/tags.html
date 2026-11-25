@@ -1,0 +1,11 @@
+<div class="flex flex-col gap-2 max-w-3xl">
+  <h2 class="text-xl font-bold">Tags</h2>
+  <ul class="text-sm">
+  {% for it in items %}
+    <li style="padding-left: {{ it.depth * 1.25 }}rem">
+      <a class="link" hx-get="/search?q=%3F%23{{ it.tag|urlencode }}" hx-target="#search-results">#{{ it.tag }}</a>
+      <span class="opacity-50">{{ it.count }}</span>
+    </li>
+  {% else %}<li class="opacity-50">No tags yet.</li>{% endfor %}
+  </ul>
+</div>
