@@ -478,7 +478,16 @@ Rules: `core` never imports `ui`; all mutations go through `ops` so undo is guar
 - Multi-parent / graph structures.
 - Concurrent multi-process editing of one file.
 
-## 20. Open points (decide during implementation unless the user objects)
+## 20. Implementation decisions (v1)
+
+- **One writer per file**: the editing process holds SQLite's exclusive lock for the session; a second instance (or a `--readonly` reader while a writer is open) exits with "open in another treenode". The startup backup is taken through the open connection.
+- Rename, add and other text entry happen on the bottom prompt line (vim command-line style) rather than inline in the row.
+- Tree rows show manual and type tags; parsed tags are already visible in the name.
+- `:` then Enter on an empty line does nothing.
+- Imports tolerate a UTF-8 byte-order mark; trees up to 20k levels deep import/export.
+- Float fields reject NaN/infinity; currency amounts are limited to < 1e30 and exponent forms are normalised.
+
+## 21. Open points (decide during implementation unless the user objects)
 
 - Default type for new nodes is always `Node`; consider "same type as sibling" later.
 - Exact Textual theme list exposed via `:theme`.
