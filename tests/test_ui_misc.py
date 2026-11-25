@@ -235,3 +235,18 @@ def test_undo_survives_app_restart(tmp_path):
     s2 = Store.open(p)
     run_ui(s2, second)
     s2.close()
+
+
+def test_hoist_ends_visual_mode(store):
+    a = ops.create_node(store, "A")
+    for n in "xyz":
+        ops.create_node(store, n, a)
+    ops.create_node(store, "B")
+
+    async def s(ui):
+        await ui.press("V", "g", "h")
+        assert ui.screen.visual_anchor is None
+        before = set(ui.app.selection)
+        await ui.press("j", "j")
+        assert ui.app.selection == before
+    run_ui(store, s)

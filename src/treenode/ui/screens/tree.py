@@ -229,6 +229,7 @@ class TreeScreen(BaseScreen):
         cid = self.require_cursor()
         if not self.store.index.has_children(cid):
             raise ValidationError("node has no children to hoist into")
+        self.visual_anchor = None  # row indices change with the root
         self.tree.root = cid
         self.refresh_tree()
         self.tree.move_cursor(0)
@@ -238,6 +239,7 @@ class TreeScreen(BaseScreen):
         if root is None:
             self.flash("not hoisted")
             return
+        self.visual_anchor = None
         self.tree.root = self.store.index.get(root).parent_id
         self.refresh_tree(keep=root)
 
