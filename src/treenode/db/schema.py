@@ -40,6 +40,8 @@ CREATE TABLE type (
     builtin   INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE INDEX type_parent_pos ON type(parent_id, position);
+
 CREATE TABLE type_default_tag (
     type_id INTEGER NOT NULL REFERENCES type(id),
     tag     TEXT NOT NULL,

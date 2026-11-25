@@ -121,3 +121,12 @@ def test_deep_tree_clone():
     (c,) = ops.clone_nodes(s, s.index.roots(), None)
     assert len(s.index.descendants(c)) == 2999
     assert [s.index.get(i).name for i in s.index.descendants(c)[:3]] == ["d1", "d2", "d3"]
+
+
+def test_flat_import_is_linear():
+    import time
+    s = Store.memory()
+    t = time.perf_counter()
+    import_text(s, "txt", "\n".join(f"row {i}" for i in range(20000)))
+    assert time.perf_counter() - t < 15   # was ~4 minutes when quadratic
+    assert [s.index.get(i).position for i in s.index.roots()] == list(range(20000))

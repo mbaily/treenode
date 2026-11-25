@@ -47,6 +47,17 @@ def _detach(tx: Tx, table: str, row_id: int) -> tuple[int | None, int]:
 
 def _attach(tx: Tx, table: str, row_id: int, parent_id: int | None, index: int | None) -> int:
     """Insert a detached row into parent's sibling list at index (None = end)."""
+    if index is None:
+        # fast path (bulk imports): appending shifts nobody, so only count
+        # Live siblings have contiguous positions 0..n-1 (detached rows and
+        # trashed roots use -1), so MAX+1 is the count — and MAX on the
+        # (parent_id, position) index is O(log n).
+        where = "parent_id IS NULL" if parent_id is None else "parent_id = ?"
+        args = () if parent_id is None else (parent_id,)
+        top = tx.scalar(f"SELECT MAX(position) FROM {table} WHERE {where}", args)
+        n = 0 if top is None or top < 0 else top + 1
+        tx.update(table, row_id, {"parent_id": parent_id, "position": n})
+        return n
     sibs = [s for s in _sibling_ids(tx, table, parent_id) if s != row_id]
     if index is None or index > len(sibs):
         index = len(sibs)
