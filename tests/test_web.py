@@ -376,7 +376,7 @@ def test_readonly_server(db):
 def test_static_assets_served_compressed(web):
     app, _ = web
     c = client(app)
-    for name in ("htmx.min.js", "daisyui.min.css", "tailwind.js"):
+    for name in ("htmx.min.js", "daisyui.min.css", "app.css"):
         r = c.get(f"/static/{name}", headers={"Accept-Encoding": "gzip"})
         assert r.status_code == 200 and r.headers.get("content-encoding") == "gzip", name
 

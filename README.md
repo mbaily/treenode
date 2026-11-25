@@ -102,3 +102,6 @@ src/treenode/
   web/    app, cli, templates/, static/       (web UI)
 ```
 `core` never imports `ui`; every mutation goes through `core/ops.py` so it is undoable.
+
+Web styling: DaisyUI + `web/static/app.css`, prebuilt Tailwind utilities. After
+changing classes in `web/templates/`, regenerate it with `uv run python tools/build_css.py`.

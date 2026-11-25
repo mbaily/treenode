@@ -396,11 +396,16 @@ def build_routes(state: WebState) -> list[Route]:
         return toast(ctx, "collapsed all")
 
     async def select(ctx: Ctx) -> Response:
+        """Tick/untick: only the selection bars change (no full redraw, which
+        made the page jump); the row highlight is toggled in the browser."""
         nid = ctx.int_param("id")
         if not ctx.store.index.is_live(nid):
             raise NotFoundError("node is not in the tree")
         ctx.ws.selection ^= {nid}
-        return toast(ctx, "", changed=True)
+        bars = render("selbars.html", selected=len(ctx.ws.selection), only=only_selected(ctx),
+                      types=type_options(ctx.store) if ctx.ws.selection else [])
+        return HTMLResponse(f'<div id="sel-zone" hx-swap-oob="true">{bars}</div>',
+                            headers={"HX-Retarget": "#toast", "HX-Reswap": "none"})
 
     async def select_clear(ctx: Ctx) -> Response:
         ctx.ws.selection.clear()

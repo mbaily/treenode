@@ -372,3 +372,33 @@ def test_no_horizontal_scroll(page):
         assert overflow <= 0, (width, overflow)
         pg.click("#selection-bar button:has-text('Clear')")
         pg.wait_for_selector("#quick-add", state="detached")
+
+
+def test_ticking_boxes_does_not_redraw_or_move_the_tree(page):
+    pg, store, tui, base = page
+    with store.action("many"):
+        for i in range(80):
+            ops.create_node(store, f"row {i:02}")
+    pg.set_viewport_size({"width": 1100, "height": 600})
+    pg.reload()
+    pg.wait_for_selector("#tree a:has-text('row 79')")
+    pg.evaluate("() => window.scrollTo(0, 900)")
+    pg.wait_for_load_state("networkidle")
+    full_reloads = []
+    pg.on("request", lambda r: full_reloads.append(r.url) if r.url.endswith("/home") else None)
+    a, b = nid(store, "row 46"), nid(store, "row 44")       # both on screen
+    pg.evaluate(f"() => {{ window.tnMark = document.querySelector('#row-{b}'); }}")
+    before = {
+        "y": pg.eval_on_selector(f"#row-{b}", "e => e.getBoundingClientRect().top"),
+        "scroll": pg.evaluate("() => window.scrollY"),
+    }
+    for target, expect in ((a, "1 selected"), (b, "2 selected"), (a, "1 selected")):
+        pg.click(f"#row-{target} input[aria-label=select]")
+        pg.wait_for_selector(f"#selection-bar:has-text('{expect}')")
+        assert pg.evaluate(f"() => window.tnMark === document.querySelector('#row-{b}')")  # not redrawn
+        assert pg.eval_on_selector(f"#row-{b}", "e => e.getBoundingClientRect().top") == before["y"]
+        assert pg.evaluate("() => window.scrollY") == before["scroll"]
+    assert "bg-secondary/25" in pg.get_attribute(f"#row-{b}", "class")         # highlight kept
+    assert "bg-secondary/25" not in (pg.get_attribute(f"#row-{a}", "class") or "")
+    assert pg.query_selector("#quick-add") is not None                         # exactly one selected
+    assert full_reloads == []
