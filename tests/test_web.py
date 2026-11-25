@@ -403,7 +403,7 @@ def test_add_child_under_single_selection(web):
     assert "add child under selected" not in c.get("/tree").text
     ok(post(c, f"/select/{a}"))
     tree = c.get("/tree").text
-    assert "Add child under ‘A’" in tree
+    assert 'Add child under <b class="opacity-100">A</b>' in tree
     ok(post(c, "/selection/add-child", {"name": "kid 1"}), "under &#39;A&#39;")
     ok(post(c, "/selection/add-child", {"name": "kid 2"}))
     assert names(store, a) == ["kid 1", "kid 2"]

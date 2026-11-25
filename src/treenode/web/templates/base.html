@@ -53,6 +53,15 @@
         t._timer = setTimeout(() => { t.innerHTML = ""; }, 3500);
       }
     });
+    // after a quick-add, keep typing: the refreshed pane gets the cursor back
+    // htmx:load fires once new content is wired up — focusing earlier would let
+    // a fast Enter submit the bare form natively.
+    document.body.addEventListener("htmx:load", (e) => {
+      const old = window.tnQuickAddOld;
+      const root = e.detail.elt;
+      const inp = root && root.querySelector ? root.querySelector("#quick-add input[name=name]") : null;
+      if (old && inp && inp !== old) { window.tnQuickAddOld = null; inp.focus({preventScroll: true}); }
+    });
     // back on the tree: bring the node you came from into view
     document.body.addEventListener("htmx:afterSettle", () => {
       const cur = document.querySelector("#tree .tn-current");

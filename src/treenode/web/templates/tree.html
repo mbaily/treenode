@@ -1,3 +1,15 @@
+{% if only %}
+{# Quick add: pinned under the toolbar while exactly one node is selected. #}
+<div id="quick-add" class="sticky top-14 z-20 -mx-3 px-3 py-2 mb-2 bg-neutral-950/95 backdrop-blur border-b border-neutral-800">
+  <form class="flex gap-2 items-center max-w-3xl" hx-post="selection/add-child" hx-target="#toast"
+        hx-on::after-request="if (event.detail.successful) { this.reset(); window.tnQuickAddOld = this.querySelector('input[name=name]'); }">
+    <span class="text-sm opacity-70 whitespace-nowrap">Add child under <b class="opacity-100">{{ only.name }}</b></span>
+    <input name="name" required class="input input-sm input-bordered bg-black flex-1" placeholder="name, then Enter"
+           aria-label="add child under selected" autocomplete="off">
+    <button class="btn btn-sm btn-primary">Add</button>
+  </form>
+</div>
+{% endif %}
 {% if selected %}
 {# Floats at the bottom of the screen so it is reachable wherever you have scrolled. #}
 <div id="selection-bar" class="fixed bottom-0 inset-x-0 z-40 border-t border-neutral-700 bg-neutral-950/95 backdrop-blur">
@@ -21,13 +33,8 @@
         </select>
         <button class="btn btn-xs">Set type</button>
       </form>
-      {% if only %}
-      <form class="flex gap-1 flex-1 min-w-[14rem]" hx-post="selection/add-child" hx-target="#toast" hx-on::after-request="if (event.detail.successful) this.reset()">
-        <input name="name" required class="input input-xs input-bordered bg-black flex-1" placeholder="Add child under ‘{{ only.name }}’" aria-label="add child under selected">
-        <button class="btn btn-xs btn-primary">Add child</button>
-      </form>
-      {% else %}
-      <div class="text-xs opacity-60 flex-1">Select just one node to add a child under it.</div>
+      {% if not only %}
+      <div class="text-xs opacity-60 flex-1">Select just one node to add children under it quickly.</div>
       {% endif %}
     </div>
   </div>

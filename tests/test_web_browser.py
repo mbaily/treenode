@@ -283,6 +283,7 @@ def test_add_child_under_one_selected(page):
     assert pg.input_value("input[aria-label='add child under selected']") == ""
     pg.click(f"#row-{nid(store, 'Projects')} input[aria-label=select]")
     pg.wait_for_selector("#tree:has-text('Select just one node')")
+    assert pg.query_selector("#quick-add") is None
     assert pg.query_selector("input[aria-label='add child under selected']") is None
 
 
@@ -336,7 +337,24 @@ def test_selection_bar_reachable_when_scrolled(page):
     assert row["y"] + row["height"] <= box["y"] + 1
     # use it without scrolling: add a child under the one selected node
     pg.wait_for_load_state("networkidle")
-    pg.fill("#selection-bar input[aria-label='add child under selected']", "added from the bar")
-    pg.press("#selection-bar input[aria-label='add child under selected']", "Enter")
-    wait_tree(pg, "added from the bar")
-    assert names(store, last) == ["added from the bar"]
+    qa = pg.query_selector("#quick-add").bounding_box()
+    assert 40 <= qa["y"] <= 120                                       # pinned under the toolbar
+    pg.fill("#quick-add input[name=name]", "added from the top")
+    pg.press("#quick-add input[name=name]", "Enter")
+    wait_tree(pg, "added from the top")
+    assert names(store, last) == ["added from the top"]
+
+
+def test_quick_add_keeps_focus_for_several_children(page):
+    pg, store, tui, base = page
+    inbox = nid(store, "Inbox")
+    pg.click(f"#row-{inbox} input[aria-label=select]")
+    pg.wait_for_selector("#quick-add:has-text('Inbox')")
+    pg.wait_for_load_state("networkidle")
+    pg.click("#quick-add input[name=name]")
+    for name in ("one", "two", "three"):
+        pg.keyboard.type(name)
+        pg.keyboard.press("Enter")
+        wait_tree(pg, name)
+        pg.wait_for_function("() => document.activeElement && document.activeElement.closest('#quick-add')")
+    assert names(store, inbox) == ["one", "two", "three"]
