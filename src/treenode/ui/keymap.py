@@ -134,7 +134,7 @@ TREE_KEYS: dict[str, list[str]] = {
     "hoist": ["g h"],
     "unhoist": ["g u"],
     "set_mark": ["m <letter>"],
-    "jump_mark": ["' <letter>"],
+    "jump_mark": ["' <letter>", "` <letter>"],
     "jump_back": ["ctrl+o"],
     "jump_forward": ["tab"],
     "type_tree": ["g t"],

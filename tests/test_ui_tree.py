@@ -453,3 +453,24 @@ def test_unknown_key_and_prefix_reset(store):
         await ui.press("d", "j")   # 'd j' not bound: j still moves
         assert ui.cursor_name == "A2"
     run_ui(store, s)
+
+
+def test_vim_marks_set_jump_and_persist(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.goto("A2a")
+        await ui.press("m", "a")
+        await ui.goto("C")
+        await ui.press("m", "b")
+        await ui.press("z", "M", "g", "g")      # fold everything: A2a hidden
+        await ui.press("apostrophe", "a")
+        assert ui.cursor_name == "A2a"          # revealed
+        await ui.press("grave_accent", "b")
+        assert ui.cursor_name == "C"
+        await ui.goto("B")
+        await ui.press("m", "a")                # re-setting a mark moves it
+        await ui.press("g", "g", "apostrophe", "a")
+        assert ui.cursor_name == "B"
+    run_ui(store, s)
+    assert [r["letter"] for r in store.read("SELECT letter FROM bookmark ORDER BY letter")] == ["a", "b"]
