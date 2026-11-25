@@ -1,0 +1,100 @@
+NODE TYPES, INHERITANCE AND TODO LISTS — current state (commit 5c68767)
+=====================================================================
+
+1. Is there a type tree?
+-----------------------
+Yes. Every database has its own tree of node types, separate from the
+tree of nodes.
+
+  * The root type is "Node". It is built in and cannot be renamed or deleted.
+    Every node has exactly one type; new nodes are "Node" unless something
+    below says otherwise.
+  * Terminal app: press  g t  (or  :types ) to open the type tree.
+      o / O / a   add a type (sibling below / above / child)
+      i           rename        e / Enter   edit the type
+      dd          delete        J K > < M   reorder / move in the type tree
+      s           show the nodes of that type          q   back
+  * Web app: the Types icon (four squares) in the toolbar.
+
+2. What a type holds
+--------------------
+  * Fields: name + kind (string, text, integer, float, currency, boolean,
+    checkbox, date, datetime, enum, url, node_link), with options
+    (required, default, min/max, regex, enum values, rollup).
+  * Icon and colour (shown in the trees), default tags.
+  * "New children are" (new): the type that new child nodes get.
+
+3. What inheritance means here (important)
+------------------------------------------
+Inheritance runs between TYPES in the type tree, never between parent and
+child NODES in the node tree.
+
+  * A type has its own fields plus all fields of its ancestor types.
+    Example: type "Task" with field "completed"; subtype "Urgent task"
+    under it also has "completed" (and can add more fields, or tighten
+    options such as making it required — an "override").
+  * "New children are" and icon/colour are also inherited by subtypes
+    unless a subtype sets its own.
+  * A node does NOT inherit fields from its parent node. Fields added to one
+    node only ("ad-hoc" fields) stay on that node.
+  * A node's fields come only from its own type (+ that type's ancestors)
+    and its own ad-hoc fields.
+
+4. The checkbox field kind
+--------------------------
+  * Stored like yes/no (checked / unchecked; no value = unchecked).
+  * Every checkbox field a node has is shown just LEFT of the node's name in
+    the trees:
+      - web: a green box you can click to check/uncheck;
+      - terminal: shown as ☐ / ☑ (toggle it on the node's details screen:
+        e, move to the field, Enter). A one-key toggle in the tree (c) is
+        NOT built yet.
+  * Usable in queries:  ?completed=true   ?completed=false
+    and with the "count" rollup.
+
+5. How to make a todo list (works now)
+--------------------------------------
+Set up once per database:
+
+  a) Create a type "Todo" (child of "Node").
+  b) Give "Todo" a field  completed  of kind  checkbox.
+  c) Create a type "Todo list" (child of "Node").
+  d) On "Todo list", set  New children are = Todo.
+
+     Web:      Types icon -> "New type name": Todo -> Create type
+               In the Todo card: field name "completed", kind "checkbox", Add field
+               Create type "Todo list"; in its card choose
+               "New children are: Todo"
+     Terminal: g t, a (add child type) "Todo", e, a (add field) "completed",
+               pick "checkbox"; q; o "Todo list"; e; on "Children are"
+               press Enter and pick "Todo"; q, q.
+
+Then for each list:
+
+  e) Create the list's top node and give it type "Todo list"
+     (web: on its page, the type dropdown; terminal: T on the node).
+  f) Add items under it — they automatically become "Todo" items with an
+     unchecked "completed" box:
+       web:      open the list node -> "Add child"; or tick only the list
+                 node's selection box -> "Add child under ‘…’"
+       terminal: cursor on the list, a (add child)
+       also:     pasting indented text under the list (terminal: g p).
+  g) Check items off by clicking the box (web) or via details (terminal).
+
+The list node itself has no checkbox (it is a "Todo list", not a "Todo").
+
+6. What does NOT happen (current limits)
+----------------------------------------
+  * Moving or pasting EXISTING nodes (cut/paste, "Move selected under…")
+    under a list does not change their type. Change it with T (terminal,
+    works on a selection) or the type dropdown (web).
+  * Changing the list node's type later does not retype items already
+    under it.
+  * Sub-items of a todo item are plain "Node" unless "Todo" itself is given
+    a "New children are" setting (e.g. Todo -> Todo for nested sub-tasks).
+  * Choosing a type explicitly (terminal  :new Type , JSON imports with type
+    names) always wins over "New children are".
+  * No one-key checkbox toggle in the terminal tree yet (planned:  c ).
+  * No "% done" summary on the list node yet; a "count" rollup on
+    "completed" counts items that have a value, not only checked ones.
+    Query  ?under:"My list" completed=false  lists what is still open.
