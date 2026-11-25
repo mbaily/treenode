@@ -11,6 +11,7 @@
   <script src="static/htmx.min.js"></script>
   <style>
     html, body { background: #000; }
+    html { overflow-anchor: none; }  /* the browser's guesses made redraws jump */
     .tn-row:hover { background: rgba(255,255,255,0.06); }
     .tn-icon { width: 1.25rem; height: 1.25rem; }
   </style>
@@ -62,11 +63,30 @@
       const inp = root && root.querySelector ? root.querySelector("#quick-add input[name=name]") : null;
       if (old && inp && inp !== old) { window.tnQuickAddOld = null; inp.focus({preventScroll: true}); }
     });
+    // A redraw of the same view (live refresh, or after an action) keeps the
+    // exact scroll position.
+    document.body.addEventListener("htmx:beforeSwap", (e) => {
+      const cfg = e.detail.requestConfig;
+      if (cfg && cfg.target && cfg.target.id === "panel" && cfg.elt && cfg.elt.id === "panel") {
+        window.tnKeepScroll = window.scrollY;
+      }
+    });
+    document.body.addEventListener("htmx:afterSwap", () => {
+      if (window.tnKeepScroll !== undefined) {
+        window.scrollTo(0, window.tnKeepScroll);
+        window.tnKeepScroll = undefined;
+      }
+    });
     // back on the tree: bring the node you came from into view
     // (only when you navigate here — never on live refreshes, which made it jump)
     document.body.addEventListener("htmx:afterSettle", (e) => {
       const cfg = e.detail.requestConfig;
-      if (!cfg || !cfg.elt || cfg.elt.id === "panel" || !document.querySelector("#tree")) return;
+      // only a navigation into the main pane: a GET aimed at #panel, issued by a
+      // link/button (a live refresh is issued by #panel itself). Ticking boxes,
+      // toggles and other actions must never scroll the page.
+      const tgt = cfg && cfg.target;
+      if (!cfg || cfg.verb !== "get" || !tgt || tgt.id !== "panel" || !cfg.elt || cfg.elt.id === "panel"
+          || !document.querySelector("#tree")) return;
       const cur = document.querySelector("#tree .tn-current");
       if (cur) {
         const r = cur.getBoundingClientRect();

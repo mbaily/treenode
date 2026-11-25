@@ -402,3 +402,33 @@ def test_ticking_boxes_does_not_redraw_or_move_the_tree(page):
     assert "bg-secondary/25" not in (pg.get_attribute(f"#row-{a}", "class") or "")
     assert pg.query_selector("#quick-add") is not None                         # exactly one selected
     assert full_reloads == []
+
+
+def test_ticking_boxes_never_scrolls_to_the_last_opened_node(page):
+    pg, store, tui, base = page
+    with store.action("many"):
+        for i in range(80):
+            ops.create_node(store, f"row {i:02}")
+    pg.set_viewport_size({"width": 1100, "height": 600})
+    pg.reload()
+    pg.wait_for_selector("#tree a:has-text('row 79')")
+    open_node(pg, store, "row 05")                       # becomes the "current" node
+    to_tree(pg)
+    pg.wait_for_selector("#tree .tn-current")
+    pg.evaluate("() => window.scrollTo(0, 1000)")      # current node is now far off screen
+    pg.wait_for_load_state("networkidle")
+    y0 = pg.evaluate("() => window.scrollY")
+    for n in ("row 60", "row 62", "row 64", "row 62"):
+        pg.click(f"#row-{nid(store, n)} input[aria-label=select]")
+        pg.wait_for_load_state("networkidle")
+        assert pg.evaluate("() => window.scrollY") == y0, n
+    pg.click("#selection-bar button:has-text('Clear')")   # a full refresh: still no jump
+    pg.wait_for_selector("#selection-bar", state="detached")
+    pg.wait_for_load_state("networkidle")
+    assert abs(pg.evaluate("() => window.scrollY") - y0) < 2
+    # navigating back to the tree still brings the current node into view
+    open_node(pg, store, "row 70")
+    pg.evaluate("() => window.scrollTo(0, 0)")
+    to_tree(pg)
+    pg.wait_for_function("() => { const r = document.querySelector('#tree .tn-current').getBoundingClientRect();"
+                         " return r.top > 0 && r.bottom < window.innerHeight; }")
