@@ -318,12 +318,21 @@ def purge_nodes(store: Store, ids: Iterable[int]) -> None:
     """Hard-delete trashed roots and their subtrees (undoable)."""
     ids = list(ids)
     with store.action(f"Purge {_plural(len(ids), 'node')}") as tx:
+        doomed: list[int] = []
         for r in ids:
             row = _node(tx, r)
             if row["deleted_at"] is None:
                 raise ValidationError("only trashed nodes can be purged")
-            for nid in reversed([r, *tx.index.descendants(r)]):
-                _hard_delete(tx, nid)
+            doomed.extend(reversed([r, *tx.index.descendants(r)]))
+        gone = {str(n) for n in doomed}
+        # links pointing at purged nodes are cleared (one scan, not one per node)
+        for v in tx.read(
+                "SELECT fv.* FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
+                "WHERE fd.kind = 'node_link'"):
+            if v["value_text"] in gone and tx.get("field_value", v) is not None:
+                tx.delete("field_value", v)
+        for nid in doomed:
+            _hard_delete(tx, nid)
 
 
 def empty_trash(store: Store) -> int:
@@ -340,11 +349,6 @@ def _hard_delete(tx: Tx, nid: int) -> None:
         tx.delete("field_value", v)
     for d in tx.read("SELECT id FROM field_def WHERE owner_kind = 'node' AND owner_id = ?", (nid,)):
         tx.delete("field_def", d["id"])
-    # links pointing at this node are cleared
-    for v in tx.read(
-            "SELECT fv.* FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
-            "WHERE fd.kind = 'node_link' AND fv.value_text = ?", (str(nid),)):
-        tx.delete("field_value", v)
     for b in tx.read("SELECT id FROM bookmark WHERE node_id = ?", (nid,)):
         tx.delete("bookmark", b["id"])
     tx.delete("node", nid)
