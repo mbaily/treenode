@@ -20,6 +20,7 @@ class Kind(StrEnum):
     FLOAT = "float"
     CURRENCY = "currency"
     BOOLEAN = "boolean"
+    CHECKBOX = "checkbox"   # a yes/no shown as a box beside the node's name in trees
     DATE = "date"
     DATETIME = "datetime"
     ENUM = "enum"
@@ -28,6 +29,7 @@ class Kind(StrEnum):
 
 
 TAG_PARSED_KINDS = {Kind.STRING, Kind.TEXT, Kind.URL}
+YES_NO_KINDS = {Kind.BOOLEAN, Kind.CHECKBOX}
 NUMERIC_KINDS = {Kind.INTEGER, Kind.FLOAT, Kind.CURRENCY}
 LENGTH_KINDS = {Kind.STRING, Kind.TEXT, Kind.URL, Kind.ENUM}
 ROLLUPS = {"none", "sum", "count", "avg", "min", "max"}
@@ -120,7 +122,7 @@ def _parse(kind: Kind, text: str, default_currency: str) -> Any:
             return v
         case Kind.CURRENCY:
             return _parse_money(text, default_currency)
-        case Kind.BOOLEAN:
+        case Kind.BOOLEAN | Kind.CHECKBOX:
             t = text.strip().lower()
             if t in _TRUE:
                 return True
@@ -176,7 +178,7 @@ def to_storage(kind: Kind | str, value: Any) -> tuple[str, float | None, str | N
             return repr(float(value)), float(value), None
         case Kind.CURRENCY:
             return str(value.amount), float(value.amount), value.code
-        case Kind.BOOLEAN:
+        case Kind.BOOLEAN | Kind.CHECKBOX:
             return ("true" if value else "false"), (1.0 if value else 0.0), None
         case Kind.DATE:
             return value.isoformat(), float(value.toordinal()), None
@@ -210,6 +212,8 @@ def format_value(kind: Kind | str, value: Any, *, date_format: str = "%Y-%m-%d",
     match kind:
         case Kind.BOOLEAN:
             return "yes" if value else "no"
+        case Kind.CHECKBOX:
+            return "☑" if value else "☐"
         case Kind.DATE:
             return value.strftime(date_format)
         case Kind.DATETIME:

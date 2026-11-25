@@ -56,7 +56,7 @@
             <div class="text-xs opacity-50">{{ f.kind }} · {{ f.source }}</div>
           </td>
           <td>
-            {% if f.kind == 'boolean' %}
+            {% if f.kind in ('boolean', 'checkbox') %}
               <input type="checkbox" class="toggle toggle-sm" {{ 'checked' if f.value }} hx-post="node/{{ nid }}/field/{{ f.d.id }}/toggle" hx-target="#toast" aria-label="{{ f.d.name }}">
             {% else %}
             <form class="flex gap-1 items-start" hx-post="node/{{ nid }}/field/{{ f.d.id }}" hx-target="#toast">

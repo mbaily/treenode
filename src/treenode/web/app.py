@@ -220,6 +220,7 @@ def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
     styles: dict[int, tuple[str | None, str | None, set[str]]] = {}
     rows: list[dict] = []
     total = 0
+    cb_cache: dict = {}
     stack = [(c, 0) for c in reversed(idx.children(None))]
     while stack:
         nid, depth = stack.pop()
@@ -238,6 +239,7 @@ def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
             rows.append({"id": nid, "depth": depth, "name": e.name, "has_kids": has_kids,
                          "open": open_, "icon": icon, "color": color,
                          "tags": sorted(manual | ttags), "selected": nid in ws.selection,
+                         "checks": [(d.id, d.name, on) for d, on in ops.checkbox_states(store, nid, cb_cache)],
                          "current": nid == ws.current})
         if open_:
             stack.extend((c, depth + 1) for c in reversed(idx.children(nid)))
@@ -525,7 +527,7 @@ def build_routes(state: WebState) -> list[Route]:
     async def field_toggle(ctx: Ctx) -> Response:
         nid, did = ctx.int_param("id"), ctx.int_param("did")
         d = _field_def(ctx, nid, did)
-        if d.kind is not Kind.BOOLEAN:
+        if d.kind not in F.YES_NO_KINDS:
             raise ValidationError("not a yes/no field")
         cur = ops.node_values(ctx.store, nid).get(did)
         ops.set_field_value(ctx.store, nid, did, not bool(cur))

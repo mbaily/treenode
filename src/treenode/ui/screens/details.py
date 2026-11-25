@@ -193,7 +193,7 @@ class DetailsScreen(BaseScreen):
     async def edit_value(self, d: FieldDef, current: Any) -> None:
         store = self.store
         nid = self.node_id
-        if d.kind is Kind.BOOLEAN:
+        if d.kind in F.YES_NO_KINDS:
             ops.set_field_value(store, nid, d.id, not bool(current))
         elif d.kind is Kind.ENUM and d.enum_values:
             items = [PickItem(v, v) for v in d.enum_values]

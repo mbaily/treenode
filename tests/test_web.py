@@ -379,3 +379,17 @@ def test_static_assets_served_compressed(web):
     for name in ("htmx.min.js", "daisyui.min.css", "tailwind.js"):
         r = c.get(f"/static/{name}", headers={"Accept-Encoding": "gzip"})
         assert r.status_code == 200 and r.headers.get("content-encoding") == "gzip", name
+
+
+def test_checkbox_fields_in_tree(web):
+    app, store = web
+    t = ops.create_type(store, "Task")
+    d = ops.add_field_def(store, "type", t, "completed", "checkbox")
+    n = ops.create_node(store, "do it", type_id=t)
+    c = client(app)
+    tree = c.get("/tree").text
+    row = tree[tree.index(f'id="row-{n}"'):]
+    assert row.index('aria-label="select"') < row.index('aria-label="completed"') < row.index("do it")
+    ok(post(c, f"/node/{n}/field/{d}/toggle"))
+    assert ops.checkbox_states(store, n)[0][1] is True
+    assert "checked" in c.get("/tree").text.split('aria-label="completed"')[0].rsplit("<input", 1)[1]

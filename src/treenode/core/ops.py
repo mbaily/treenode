@@ -1084,3 +1084,56 @@ def shift_nodes(store: Store, ids: Iterable[int], delta: int) -> bool:
             _attach(tx, "node", r, row["parent_id"], j)
             moved = True
     return moved
+
+
+# =============================================================================
+# Checkbox fields (shown beside node names in trees)
+# =============================================================================
+
+def checkbox_states(db: Store | Tx, node_id: int,
+                    type_cache: dict[int, list[FieldDef]] | None = None) -> list[tuple[FieldDef, bool]]:
+    """The node's checkbox fields in field order, with checked state (no
+    value = unchecked). Pass a dict as type_cache when rendering many rows."""
+    row = db.read_one("SELECT type_id FROM node WHERE id = ?", (node_id,))
+    if row is None:
+        return []
+    tid = row["type_id"]
+    if type_cache is not None and tid in type_cache:
+        tdefs = type_cache[tid]
+    else:
+        tdefs = [d for d in T.effective_type_fields(db, tid) if d.kind is Kind.CHECKBOX]
+        if type_cache is not None:
+            type_cache[tid] = tdefs
+    adhoc = [FieldDef.from_row(r) for r in db.read(
+        "SELECT * FROM field_def WHERE owner_kind = 'node' AND owner_id = ? AND kind = 'checkbox' "
+        "ORDER BY position", (node_id,))]
+    defs = tdefs + adhoc
+    if not defs:
+        return []
+    checked = {r["field_def_id"] for r in db.read(
+        f"SELECT field_def_id FROM field_value WHERE node_id = ? AND value_text = 'true' "
+        f"AND field_def_id IN ({','.join('?' * len(defs))})", (node_id, *[d.id for d in defs]))}
+    return [(d, d.id in checked) for d in defs]
+
+
+def toggle_checkbox(store: Store, ids: Iterable[int], name: str) -> bool:
+    """Toggle the checkbox field `name` on the given nodes (those that have
+    it) as one undo step: if any is unchecked all become checked, otherwise
+    all become unchecked. Returns the new state."""
+    ids = list(ids)
+    key = name.casefold()
+    with store.action(f"Toggle {name}") as tx:
+        targets: list[tuple[int, FieldDef, bool]] = []
+        for nid in ids:
+            _require_live(tx, nid)
+            for d, on in checkbox_states(tx, nid):
+                if d.name.casefold() == key:
+                    targets.append((nid, d, on))
+        if not targets:
+            raise ValidationError(f"no checkbox field named {name!r} here")
+        new = not all(on for _, _, on in targets)
+        for nid, d, on in targets:
+            if on != new:
+                _write_value(tx, nid, d, new)
+                _touch(tx, nid)
+        return new

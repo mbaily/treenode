@@ -46,6 +46,7 @@ class NodeSource:
         self.store = store
         self.config = config
         self.types = TypeStyles(store)
+        self.checkbox_cache: dict = {}
         self._session: dict[int, bool] = {}   # fold state when read-only
 
     def children(self, item_id: int | None) -> list[int]:
@@ -62,6 +63,7 @@ class NodeSource:
 
     def expanded_ids(self) -> set[int]:
         self.types.clear()
+        self.checkbox_cache.clear()
         ids = {r["id"] for r in self.store.read("SELECT id FROM node WHERE expanded = 1")}
         for i, e in self._session.items():
             (ids.add if e else ids.discard)(i)
@@ -78,6 +80,8 @@ class NodeSource:
         e = store.index.get(item_id)
         icon, style, type_tags = self.types.get(e.type_id)
         t = Text()
+        for _, on in ops.checkbox_states(store, item_id, self.checkbox_cache):
+            t.append("☑ " if on else "☐ ", style="bold green" if on else "")
         if icon:
             t.append(icon + " ", style=style)
         t.append(e.name, style=style)
