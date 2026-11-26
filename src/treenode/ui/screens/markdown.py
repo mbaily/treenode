@@ -254,9 +254,12 @@ class MarkdownScreen(BaseScreen):
         self.flash(f"unresolved link: {fresh.link.raw}", error=True)
 
     def open_markdown_link(self, href: str) -> None:
-        if "://" in href or href.startswith("mailto:"):
-            self.tapp.open_url(href)
-            self.flash(f"opening {href}")
+        from urllib.parse import urlsplit
+
+        scheme = urlsplit(href.strip()).scheme.lower()
+        if scheme in ("http", "https", "mailto", "ftp"):
+            self.tapp.open_url(href.strip())
+            self.flash(f"opening {href.strip()}")
         else:
             self.flash(f"unsupported link: {href}", error=True)
 

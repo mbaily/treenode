@@ -99,6 +99,8 @@ class HelpScreen(ListScreen):
     def _show_match(self, text: str, start: int, *, step: int = 1,
                     skip_current: bool = False) -> None:
         count = self.lst.row_count()
+        if not count:
+            return
         needle = text.casefold()
         first = 1 if skip_current else 0
         for offset in range(first, first + count):
@@ -469,6 +471,10 @@ class SearchResultsScreen(ListScreen):
             if idx.is_live(nid):
                 parent = idx.get(nid).parent_id
                 t.append(f"   {idx.path(parent) if parent is not None else '(top level)'}", style="dim")
+            elif idx.is_in_inactive_branch(nid):
+                from treenode.core import versioning as _V
+                bname = _V.inactive_branch_label(self.store, nid) or "inactive"
+                t.append(f"   (in branch '{bname}')", style="dim italic")
             else:
                 t.append("   (in trash)", style="dim italic")
             out.append((nid, t))

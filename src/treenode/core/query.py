@@ -107,7 +107,7 @@ def run_query(store: Store, text: str, root: int | None = None) -> list[int]:
     given), unless the query contains is:trashed (then trashed nodes only)."""
     terms = parse_query(text)
     idx = store.index
-    trashed = any(t.kind == "is" for t in terms)
+    trashed = any(t.kind == "is" and not t.negate for t in terms)
     if trashed:
         universe = [i for i in idx.entries if idx.is_trashed(i)]
         universe.sort()

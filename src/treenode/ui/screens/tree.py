@@ -411,7 +411,8 @@ class TreeScreen(BaseScreen):
     async def do_edit_notes(self) -> None:
         cid = self.require_cursor()
         row = self.store.get("node", cid)
-        assert row is not None
+        if row is None:
+            raise NotFoundError("node not found")
         new = await self.tapp.edit_text(row["notes"])
         if new is not None and new != row["notes"]:
             ops.set_notes(self.store, cid, new)
@@ -960,9 +961,14 @@ class TreeScreen(BaseScreen):
         self.app.push_screen(CheckScreen(remaining))
 
     def cmd_backup(self, args: list[str], rest: str) -> None:
+        import sqlite3
+
         if self.store.path is None:
             raise ValidationError("in-memory database")
-        dest = backup(self.store.path, max(1, self.tapp.config["backup"]["keep"]), self.store.conn)
+        try:
+            dest = backup(self.store.path, max(1, self.tapp.config["backup"]["keep"]), self.store.conn)
+        except (OSError, sqlite3.Error) as e:
+            raise ValidationError(str(e)) from e
         self.flash(f"backed up to {dest}")
 
     def cmd_expand(self, args: list[str], rest: str) -> None:

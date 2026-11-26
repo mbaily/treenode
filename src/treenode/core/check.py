@@ -102,16 +102,14 @@ def _run(store: Store, tx: Tx | None) -> list[Issue]:
     for v in db.read("SELECT node_id, field_def_id FROM field_value"):
         d = defs.get(v["field_def_id"])
         nid = v["node_id"]
-        if d is None or v["field_def_id"] in dead_defs:
+        if nid not in nodes or d is None or v["field_def_id"] in dead_defs:
             stray.add(nid)
             continue
         if d["owner_kind"] == "node":
             if d["owner_id"] != nid:
                 stray.add(nid)
             continue
-        tid = nodes[nid]["type_id"] if nid in nodes else None
-        if tid is None:
-            continue
+        tid = nodes[nid]["type_id"]
         if tid not in chain_cache:
             chain_cache[tid] = {x.id for x in T.effective_type_fields(db, tid)}
         if v["field_def_id"] not in chain_cache[tid]:
@@ -121,6 +119,10 @@ def _run(store: Store, tx: Tx | None) -> list[Issue]:
             sorted(stray))
         if tx:
             for nid in sorted(stray):
+                if nid not in nodes:
+                    for v in tx.read("SELECT * FROM field_value WHERE node_id = ?", (nid,)):
+                        tx.delete("field_value", v)
+                    continue
                 for v in tx.read("SELECT fv.* FROM field_value fv LEFT JOIN field_def fd "
                                  "ON fd.id = fv.field_def_id WHERE fv.node_id = ? AND "
                                  "(fd.id IS NULL OR (fd.owner_kind = 'node' AND fd.owner_id != ?))",
@@ -134,9 +136,15 @@ def _run(store: Store, tx: Tx | None) -> list[Issue]:
             if tx.get("field_def", i) is not None:
                 tx.delete("field_def", i)
 
+    def _valid_link_target(raw: str) -> bool:
+        try:
+            return int(raw) in nodes
+        except (TypeError, ValueError):
+            return False
+
     links = [v for v in db.read(
         "SELECT fv.* FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
-        "WHERE fd.kind = 'node_link'") if int(v["value_text"]) not in nodes]
+        "WHERE fd.kind = 'node_link'") if not _valid_link_target(v["value_text"])]
     if links:
         add("broken_link", f"{len(links)} link field(s) pointing at missing nodes",
             sorted({v["node_id"] for v in links}))

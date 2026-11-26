@@ -137,11 +137,14 @@ class TreenodeApp(App[None]):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
-            cmd = [*shlex.split(self.config.editor), path]
             try:
+                parts = shlex.split(self.config.editor)
+                if not parts:
+                    raise ValueError("empty editor command")
+                cmd = [*parts, path]
                 with self.suspend():
                     rc = subprocess.call(cmd)
-            except Exception as e:  # SuspendNotSupported, FileNotFoundError...
+            except Exception as e:  # SuspendNotSupported, FileNotFoundError, ValueError...
                 raise ValidationError(f"could not run editor {self.config.editor!r}: {e}") from e
             if rc != 0:
                 raise ValidationError(f"editor exited with status {rc}; changes discarded")

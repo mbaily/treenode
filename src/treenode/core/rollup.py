@@ -19,7 +19,7 @@ class Rollup:
         if v is None:
             return "—"
         if isinstance(v, dict):
-            return " + ".join(f"{amt:,} {code}" for code, amt in sorted(v.items()))
+            return " + ".join(f"{amt:,} {code}".strip() for code, amt in sorted(v.items()))
         if isinstance(v, Decimal):
             return f"{v.normalize():,f}" if v == v.to_integral() else f"{v:,}"
         return str(v)
@@ -44,6 +44,8 @@ def rollups(store: Store, node_id: int) -> list[Rollup]:
         names = store.read(
             f"SELECT DISTINCT name FROM field_def WHERE id IN ({','.join('?' * len(def_ids))})",
             def_ids)
+        if not names:
+            continue
         # values of every def sharing this name are aggregated together
         rows = store.read(
             "SELECT fv.node_id, fv.value_text, fv.currency_code, fd.kind "
@@ -55,20 +57,20 @@ def rollups(store: Store, node_id: int) -> list[Rollup]:
 
 
 def _aggregate(name: str, func: str, rows: list[dict]) -> Rollup:
-    count = len(rows)
     if func == "count":
+        count = len(rows)
         return Rollup(name, func, count, count)
     nums = [r for r in rows if r["kind"] in (Kind.INTEGER, Kind.FLOAT, Kind.CURRENCY)]
     if not nums:
-        return Rollup(name, func, None, count)
+        return Rollup(name, func, None, 0)
     groups: dict[str, list[Decimal]] = {}
     for r in nums:
         code = r["currency_code"] if r["kind"] == Kind.CURRENCY else ""
         groups.setdefault(code or "", []).append(Decimal(r["value_text"]))
     agg = {code: _apply(func, vals) for code, vals in groups.items()}
     if set(agg) == {""}:
-        return Rollup(name, func, agg[""], count)
-    return Rollup(name, func, agg, count)
+        return Rollup(name, func, agg[""], len(nums))
+    return Rollup(name, func, agg, len(nums))
 
 
 def _apply(func: str, vals: list[Decimal]) -> Decimal:

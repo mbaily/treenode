@@ -320,3 +320,137 @@ def test_tui_open_url_blocks_dangerous_schemes():
     tscr.do_open_url()
     assert opened == ["https://example.com"]
     s.close()
+
+
+# ---------------------------------------------------------------------------
+# Pass #3 hardening: query, rollups, check/repair, markdown links, editor
+# ---------------------------------------------------------------------------
+
+def test_query_negated_is_trashed():
+    from treenode.core.query import run_query
+
+    s = Store.open(":memory:")
+    a = ops.create_node(s, "Alive")
+    b = ops.create_node(s, "Deleted")
+    ops.trash_nodes(s, [b])
+
+    assert run_query(s, "is:trashed") == [b]
+    assert run_query(s, "-is:trashed") == [a]
+    s.close()
+
+
+def test_rollup_ignores_non_numeric_siblings_and_formats_mixed_currencies():
+    from treenode.core.rollup import rollups
+
+    s = Store.open(":memory:")
+    root = ops.create_node(s, "Project")
+    c1 = ops.create_node(s, "Sub1", root)
+    c2 = ops.create_node(s, "Sub2", root)
+    c3 = ops.create_node(s, "Sub3", root)
+    d_num = ops.add_field_def(s, "node", c1, "Cost", Kind.INTEGER, rollup="sum")
+    d_cur = ops.add_field_def(s, "node", c2, "Cost", Kind.CURRENCY, rollup="sum")
+    d_str = ops.add_field_def(s, "node", c3, "Cost", Kind.STRING)
+    ops.set_field_value(s, c1, d_num, "10")
+    ops.set_field_value(s, c2, d_cur, "20 AUD")
+    ops.set_field_value(s, c3, d_str, "free")
+
+    ru = rollups(s, root)
+    assert len(ru) == 1
+    assert ru[0].count == 2  # only numeric values counted, not the string field
+    assert "  " not in ru[0].format()
+    assert ru[0].format() == "10 + 20 AUD"
+
+    # When only string values exist for a rolled-up numeric name, count is 0
+    ops.clear_field_value(s, c1, d_num)
+    ops.clear_field_value(s, c2, d_cur)
+    ru2 = rollups(s, root)
+    assert ru2[0].count == 0
+    assert ru2[0].value is None
+    s.close()
+
+
+def test_check_and_repair_handle_orphan_field_values_and_corrupt_node_links():
+    from treenode.core.check import check, repair
+
+    s = Store.open(":memory:")
+    nid = ops.create_node(s, "Host")
+    did = ops.add_field_def(s, "node", nid, "Ref", Kind.NODE_LINK)
+    # Inject corrupt non-integer node_link and orphan field_value (bypassing FK temporarily)
+    s.conn.execute("PRAGMA foreign_keys = OFF")
+    s.conn.execute(
+        "INSERT INTO field_value (node_id, field_def_id, value_text) VALUES (?, ?, ?)",
+        (nid, did, "not-an-id"),
+    )
+    s.conn.execute(
+        "INSERT INTO field_value (node_id, field_def_id, value_text) VALUES (?, ?, ?)",
+        (99999, did, "1"),
+    )
+    s.conn.execute("PRAGMA foreign_keys = ON")
+
+    issues = check(s)
+    kinds = {i.kind for i in issues}
+    assert "broken_link" in kinds
+    assert "field_value_stray" in kinds
+
+    repair(s)
+    assert check(s) == []
+    s.close()
+
+
+def test_markdown_open_link_blocks_unsafe_schemes():
+    from treenode.ui.screens.markdown import MarkdownScreen
+
+    opened: list[str] = []
+    flashed: list[tuple[str, bool]] = []
+
+    class _DummyApp:
+        def open_url(self, u: str) -> None:
+            opened.append(u)
+
+    class _TestableMd(MarkdownScreen):
+        @property
+        def tapp(self):
+            return _DummyApp()
+
+        def flash(self, message: str, error: bool = False) -> None:
+            flashed.append((message, error))
+
+    scr = _TestableMd(1)
+    scr.open_markdown_link("file:///etc/passwd")
+    scr.open_markdown_link("javascript://alert(1)")
+    assert opened == []
+    assert all(err for _, err in flashed)
+
+    scr.open_markdown_link("https://example.com")
+    scr.open_markdown_link("mailto:test@example.com")
+    assert opened == ["https://example.com", "mailto:test@example.com"]
+
+
+def test_app_edit_text_bad_editor_command_raises_validation_error():
+    import asyncio
+    from treenode.config import Config, DEFAULTS
+    from treenode.ui.app import TreenodeApp
+
+    s = Store.open(":memory:")
+    cfg = Config(DEFAULTS | {"editor": "vim 'unclosed quote"})
+    app = TreenodeApp(s, cfg)
+    with pytest.raises(ValidationError, match="could not run editor"):
+        asyncio.run(app.edit_text("hello"))
+    s.close()
+
+
+def test_help_screen_search_on_empty_list_does_not_divide_by_zero():
+    from treenode.ui.screens.lists import HelpScreen
+
+    class _EmptyLst:
+        cursor = 0
+        def row_count(self) -> int:
+            return 0
+
+    class _TestableHelp(HelpScreen):
+        @property
+        def lst(self):
+            return _EmptyLst()
+
+    scr = _TestableHelp(None)
+    scr._show_match("anything", 0)  # must not raise ZeroDivisionError

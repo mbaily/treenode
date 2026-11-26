@@ -212,8 +212,9 @@
     });
     // close search results after choosing one
     document.body.addEventListener("click", (e) => {
-      if (!e.target.closest("#search-results") && !e.target.closest("#search")) {
-        document.getElementById("search-results").innerHTML = "";
+      if (e.target && e.target.closest && !e.target.closest("#search-results") && !e.target.closest("#search")) {
+        const sr = document.getElementById("search-results");
+        if (sr) sr.innerHTML = "";
       }
       const mv = e.target.closest && e.target.closest("[data-field-move-toggle]");
       if (mv) {
@@ -1234,7 +1235,7 @@
           await postJson("col/delete", {index: curC});
           wrap.focus({preventScroll: true});
         } else if (act === "more-rows") {
-          state.rows += 10;
+          state.rows = Math.min(10000, state.rows + 10);
           rebuildTable();
           wrap.focus({preventScroll: true});
         } else if (act === "more-cols") {
