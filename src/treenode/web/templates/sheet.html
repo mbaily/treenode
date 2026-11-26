@@ -16,6 +16,10 @@
     <div class="flex flex-wrap items-center gap-1">
       <span class="text-xs opacity-60 mr-2" data-sheet-summary>{{ sheet.summary }}</span>
       {% if not readonly %}
+      <div class="join tn-fs-only">
+        <button type="button" class="btn btn-xs join-item" hx-post="undo" hx-target="#toast" title="Undo (Ctrl+Z)">↶ Undo</button>
+        <button type="button" class="btn btn-xs join-item" hx-post="redo" hx-target="#toast" title="Redo (Ctrl+Y)">↷ Redo</button>
+      </div>
       <div class="join">
         <button type="button" class="btn btn-xs join-item" data-sheet-act="row-ins" title="Insert row below active cell">+ Row</button>
         <button type="button" class="btn btn-xs join-item" data-sheet-act="row-del" title="Delete active row">− Row</button>
@@ -29,6 +33,7 @@
       <button type="button" class="btn btn-xs btn-ghost" data-sheet-act="import-toggle">Import CSV</button>
       {% endif %}
       <a class="btn btn-xs btn-ghost" href="node/{{ nid }}/sheet/{{ did }}/csv" download>Export CSV</a>
+      <button type="button" class="btn btn-xs btn-ghost" data-sheet-act="fullscreen" aria-pressed="false" title="Toggle full screen (Esc to exit)">⛶ Full screen</button>
       <a class="btn btn-xs btn-outline" hx-get="node/{{ nid }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">← Details</a>
     </div>
   </div>

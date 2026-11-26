@@ -443,9 +443,40 @@ def test_browser_spreadsheet_full_workflow_and_tui_sync(tmp_path):
             pg.click("button[data-sheet-act='import-apply']")
             pg.wait_for_function("() => document.querySelector(\"td[data-coord='B4']\").textContent === '7'")
 
+            # 11b. Full-screen mode: expands grid to viewport, persists across HTMX Undo/Redo,
+            #      exits on Escape, and cleans up body scroll lock on navigation
+            normal_wrap = pg.locator("[data-sheet-wrap]").bounding_box()
+            pg.click("button[data-sheet-act='fullscreen']")
+            pg.wait_for_selector("body.tn-sheet-fullscreen")
+            fs_wrap = pg.locator("[data-sheet-wrap]").bounding_box()
+            assert fs_wrap["width"] > normal_wrap["width"] + 50
+            assert fs_wrap["height"] > normal_wrap["height"] + 20
+            assert pg.get_attribute("button[data-sheet-act='fullscreen']", "aria-pressed") == "true"
+
+            # Full-screen persists across Undo / Redo live refresh (including after HTMX settle!)
+            pg.click("#tn-sheet-app button:has-text('Undo')")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='F3']\").textContent === '34'")
+            pg.wait_for_timeout(100)
+            assert pg.evaluate("() => document.body.classList.contains('tn-sheet-fullscreen')") is True
+            pg.click("#tn-sheet-app button:has-text('Redo')")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='B4']\").textContent === '7'")
+            pg.wait_for_timeout(100)
+            assert pg.evaluate("() => document.body.classList.contains('tn-sheet-fullscreen')") is True
+
+            # Escape on grid exits full-screen mode
+            pg.click("td[data-coord='A1']")
+            pg.keyboard.press("Escape")
+            assert pg.evaluate("() => document.body.classList.contains('tn-sheet-fullscreen')") is False
+            assert pg.get_attribute("button[data-sheet-act='fullscreen']", "aria-pressed") == "false"
+
+            # Navigating away while in full-screen cleans up body full-screen class
+            pg.click("button[data-sheet-act='fullscreen']")
+            pg.wait_for_selector("body.tn-sheet-fullscreen")
+
             # 12. Back to Details shows evaluated preview table, Tree shows ⊞ quick button
             pg.click("a:has-text('← Details')")
             pg.wait_for_selector(".tn-sheet-preview")
+            assert pg.evaluate("() => document.body.classList.contains('tn-sheet-fullscreen')") is False
             assert "Sum" in pg.inner_text(".tn-sheet-preview")
 
             # 13. Move spreadsheet field to another node via Web Details UI!
