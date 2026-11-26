@@ -454,3 +454,204 @@ def test_help_screen_search_on_empty_list_does_not_divide_by_zero():
 
     scr = _TestableHelp(None)
     scr._show_match("anything", 0)  # must not raise ZeroDivisionError
+
+
+# ---------------------------------------------------------------------------
+# Pass #4 hardening: Web async session lock, XSS escaping, readonly, WAL concurrency
+# ---------------------------------------------------------------------------
+
+def test_web_concurrent_sessions_isolate_undo_attribution():
+    """Two concurrent POSTs from different browser sessions must never interleave
+    `store.session` across `await ctx.form()` and misattribute undo history."""
+    import asyncio
+    from urllib.parse import urlencode
+
+    s = Store.open(":memory:", session="web")
+    a = ops.create_node(s, "NodeA")
+    b = ops.create_node(s, "NodeB")
+    s.clear_undo()
+    app = create_app(s)
+
+    async def send_post(path: str, sid: str, form_data: dict[str, str], delay: float) -> int:
+        body = urlencode(form_data).encode()
+        sent = False
+
+        async def receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                if delay:
+                    await asyncio.sleep(delay)
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        status_holder: list[int] = []
+
+        async def send(msg):
+            if msg["type"] == "http.response.start":
+                status_holder.append(msg["status"])
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"hx-request", b"true"),
+                (b"content-type", b"application/x-www-form-urlencoded"),
+                (b"cookie", f"tn_sid={sid}".encode()),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        await app(scope, receive, send)
+        return status_holder[0]
+
+    async def run_both():
+        return await asyncio.gather(
+            send_post(f"/node/{a}/rename", "aaaa1111", {"name": "NodeA_renamed"}, 0.02),
+            send_post(f"/node/{b}/rename", "bbbb2222", {"name": "NodeB_renamed"}, 0.0),
+        )
+
+    statuses = asyncio.run(run_both())
+    assert statuses == [200, 200]
+    assert s.session == "web"
+    with s.as_session("web:aaaa1111"):
+        assert len(s.undo_history()) == 1
+    with s.as_session("web:bbbb2222"):
+        assert len(s.undo_history()) == 1
+    assert s.read("SELECT id FROM undo_group WHERE session = 'web'") == []
+    assert db_check(s) == []
+    s.close()
+
+
+def test_web_xss_escaping_and_readonly_enforcement(tmp_path: Path):
+    from treenode.core import versioning as V
+    from treenode.core.sheet import Sheet
+
+    xss = "</script><img src=x onerror=alert(1)>\"'"
+    s = Store.open(":memory:")
+    tid = ops.create_type(s, "T_" + xss)
+    fd_str = ops.add_field_def(s, "type", tid, "F_" + xss, Kind.STRING)
+    fd_sh = ops.add_field_def(s, "type", tid, "S_" + xss, Kind.SPREADSHEET)
+    nid = ops.create_node(s, "N_" + xss, type_id=tid, notes="Notes " + xss)
+    ops.set_field_value(s, nid, fd_str, "Val_" + xss)
+    ops.update_sheet(s, nid, fd_sh, Sheet.empty().set_cell(0, 0, xss))
+    b_alt = V.create_branch(s, nid, "B_" + xss, switch=True)
+    ops.rename_node(s, nid, "N2_" + xss)
+    ns = V.create_node_snapshot(s, nid, "NS_" + xss)
+    dbs = V.create_db_snapshot(s, "DBS_" + xss)
+
+    client = TestClient(create_app(s), raise_server_exceptions=False)
+    for url in (
+        "/tree", f"/node/{nid}", f"/node/{nid}/sheet/{fd_sh}",
+        f"/node/{nid}/branch/{b_alt}/diff", f"/node/{nid}/snapshot/{ns}/diff",
+        "/snapshots", f"/snapshots/{dbs}/diff", "/types", "/history",
+    ):
+        r = client.get(url, headers=HX)
+        assert r.status_code == 200
+        assert "<img src=x onerror=alert(1)>" not in r.text
+        if "/sheet/" in url:
+            assert r.text.count("</script>") == 1
+        else:
+            assert "</script>" not in r.text
+    s.close()
+
+    # Readonly enforcement
+    dbp = tmp_path / "ro.db"
+    sw = Store.open(dbp)
+    rn = ops.create_node(sw, "Root")
+    rf = ops.add_field_def(sw, "node", rn, "Sh", Kind.SPREADSHEET)
+    rb = V.create_branch(sw, rn, "alt", switch=False)
+    rns = V.create_node_snapshot(sw, rn, "s1")
+    rdbs = V.create_db_snapshot(sw, "db1")
+    sw.close()
+
+    sr = Store.open(dbp, readonly=True)
+    rc = TestClient(create_app(sr), raise_server_exceptions=False)
+    for url, data in (
+        ("/node/new", {"name": "X"}),
+        (f"/node/{rn}/rename", {"name": "Y"}),
+        (f"/node/{rn}/branch", {"name": "b2"}),
+        (f"/node/{rn}/branch/{rb}/switch", {}),
+        (f"/node/{rn}/snapshot/{rns}/restore", {"mode": "inplace"}),
+        (f"/snapshots/{rdbs}/restore", {}),
+        (f"/node/{rn}/sheet/{rf}/cell", {"row": "0", "col": "0", "raw": "1"}),
+        ("/undo", {}),
+    ):
+        r = rc.post(url, data=data, headers=HX)
+        assert r.status_code in (200, 400)
+        assert "read-only" in r.text.lower() or "alert-error" in r.text
+    sr.close()
+
+
+def test_two_session_wal_concurrency_invariants(tmp_path: Path):
+    import random
+    from treenode.core import typesys as T
+    from treenode.core import versioning as V
+    from treenode.core.index import NodeIndex
+    from treenode.errors import TreenodeError
+
+    db = tmp_path / "shared.db"
+    rng = random.Random(7)
+    sa = Store.open(db, session="tui")
+    sb = Store.open(db, session="web:1")
+    c = 0
+    for _ in range(100):
+        s = rng.choice([sa, sb])
+        if rng.random() < 0.5:
+            s.sync()
+        live = list(s.index.walk())
+        op = "create" if len(live) < 3 else rng.choice([
+            "create", "rename", "move", "trash", "restore", "branch_create",
+            "branch_switch", "snap_create", "snap_restore", "undo", "redo",
+        ])
+        try:
+            c += 1
+            if op == "create":
+                ops.create_node(s, f"N{c}", rng.choice([None, *live]) if live else None)
+            elif op == "rename" and live:
+                ops.rename_node(s, rng.choice(live), f"R{c} #t{c % 3}")
+            elif op == "move" and len(live) >= 2:
+                src = rng.choice(live)
+                bad = {src, *s.index.descendants(src)}
+                ops.move_nodes(s, [src], rng.choice([None, *[x for x in live if x not in bad]]))
+            elif op == "trash" and len(live) > 2:
+                ops.trash_nodes(s, [rng.choice(live)])
+            elif op == "restore":
+                tr = ops.trash_items(s)
+                if tr:
+                    ops.restore_nodes(s, [rng.choice(tr)["id"]])
+            elif op == "branch_create" and live:
+                V.create_branch(s, rng.choice(live), f"b{c}", switch=True)
+            elif op == "branch_switch":
+                brs = [b for b in s.read("SELECT id, node_id FROM node_branch WHERE is_active = 0")
+                       if s.index.is_live(b["node_id"])]
+                if brs:
+                    b = rng.choice(brs)
+                    V.switch_branch(s, b["node_id"], b["id"])
+            elif op == "snap_create" and live:
+                V.create_node_snapshot(s, rng.choice(live), f"sn{c}")
+            elif op == "snap_restore":
+                sns = [x for x in s.read("SELECT id, node_id FROM node_snapshot")
+                       if s.index.is_live(x["node_id"])]
+                if sns:
+                    V.restore_node_snapshot(s, rng.choice(sns)["id"], mode="inplace")
+            elif op == "undo":
+                s.undo()
+            elif op == "redo":
+                s.redo()
+        except TreenodeError:
+            pass
+        sa.sync()
+        sb.sync()
+        for st in (sa, sb):
+            assert [i for i in db_check(st) if i.kind != "broken_wikilink"] == []
+            assert list(st.index.walk()) == list(NodeIndex(st.conn).walk())
+    sa.close()
+    sb.close()

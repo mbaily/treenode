@@ -10,6 +10,7 @@ the tree and panel re-fetch themselves on `changed`. A poll element checks
 for edits made by other sessions every few seconds.
 """
 
+import asyncio
 import html
 import json
 import re
@@ -73,6 +74,7 @@ class WebState:
         self.default_currency = default_currency
         self.generation = 1 if store is not None else 0
         self.sessions: dict[str, WebSession] = {}
+        self.lock = asyncio.Lock()
 
     def session(self, sid: str) -> WebSession:
         ws = self.sessions.get(sid)
@@ -309,25 +311,26 @@ def endpoint(state: WebState, fn: Handler, *, mutating: bool = False) -> Callabl
             # preflight cross-site) and the origin must be this host
             if request.headers.get("hx-request") != "true" or not same_origin(request):
                 return HTMLResponse("forbidden", status_code=403)
-        ws = state.session(sid)
-        store = state.store
-        ctx = Ctx(request, state, ws)
-        if store is None:
-            if getattr(fn, "no_db_ok", False):
-                response = await fn(ctx)
-            else:
-                response = toast(ctx, "No database is open — run: treenode-ctl add PATH",
-                                 error=True, changed=False)
-        else:
-            store.sync()
-            try:
-                with store.as_session("web:" + sid):
+        async with state.lock:
+            ws = state.session(sid)
+            store = state.store
+            ctx = Ctx(request, state, ws)
+            if store is None:
+                if getattr(fn, "no_db_ok", False):
                     response = await fn(ctx)
-            except TreenodeError as e:
-                if "application/json" in request.headers.get("accept", ""):
-                    response = JSONResponse({"ok": False, "error": str(e)}, status_code=400)
                 else:
-                    response = toast(ctx, str(e), error=True)
+                    response = toast(ctx, "No database is open — run: treenode-ctl add PATH",
+                                     error=True, changed=False)
+            else:
+                store.sync()
+                try:
+                    with store.as_session("web:" + sid):
+                        response = await fn(ctx)
+                except TreenodeError as e:
+                    if "application/json" in request.headers.get("accept", ""):
+                        response = JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+                    else:
+                        response = toast(ctx, str(e), error=True)
         if new_cookie:
             response.set_cookie(COOKIE, sid, max_age=10 * 365 * 24 * 3600, httponly=True,
                                 samesite="strict", path=url_prefix(request) + "/")
