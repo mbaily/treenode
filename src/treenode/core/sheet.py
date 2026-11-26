@@ -23,6 +23,7 @@ from treenode.errors import ValidationError
 FORMAT_VERSION = 1
 MAX_ROWS = 10_000
 MAX_COLS = 702  # A..ZZ
+MAX_CELL_STRING = 10_000
 DEFAULT_COL_WIDTH = 12
 MIN_COL_WIDTH = 4
 MAX_COL_WIDTH = 60
@@ -278,16 +279,16 @@ def parse_literal(raw: str) -> Decimal | bool | str | None:
     if _PCT_RE.match(s):
         try:
             d = Decimal(s[:-1].replace(",", "")) / Decimal(100)
-            if d.is_finite():
+            if d.is_finite() and d.adjusted() < 100:
                 return d
-        except InvalidOperation:
+        except (InvalidOperation, ArithmeticError):
             pass
     if _NUM_RE.match(s):
         try:
             d = Decimal(s.replace(",", ""))
-            if d.is_finite() and abs(d) < Decimal("1e100"):
+            if d.is_finite() and d.adjusted() < 100:
                 return d
-        except InvalidOperation:
+        except (InvalidOperation, ArithmeticError):
             pass
     return raw
 
@@ -298,11 +299,14 @@ def format_decimal(d: Decimal) -> str:
         return str(ERR_NUM)
     if d == 0:
         return "0"
-    # Round long fractional parts (e.g. 1/3) to 10 decimal places for display.
-    exp = d.as_tuple().exponent
-    if isinstance(exp, int) and exp < -10:
-        d = d.quantize(Decimal("0.0000000001"), rounding=ROUND_HALF_UP)
-    d = d.normalize()
+    try:
+        # Round long fractional parts (e.g. 1/3) to 10 decimal places for display.
+        exp = d.as_tuple().exponent
+        if isinstance(exp, int) and exp < -10:
+            d = d.quantize(Decimal("0.0000000001"), rounding=ROUND_HALF_UP)
+        d = d.normalize()
+    except (InvalidOperation, ArithmeticError):
+        return str(ERR_NUM)
     sign, digits, exp = d.as_tuple()
     assert isinstance(exp, int)
     if abs(d) >= Decimal("1e15") or (d != 0 and abs(d) < Decimal("1e-9")):
@@ -819,6 +823,8 @@ class _Evaluator:
                 else:
                     try:
                         val = self._eval_node(ast)
+                        if isinstance(val, Decimal) and (not val.is_finite() or val.adjusted() >= 100):
+                            val = ERR_NUM
                     except RecursionError:
                         val = ERR_ERROR
                     except (InvalidOperation, ArithmeticError, OverflowError, ValueError):
@@ -897,6 +903,8 @@ class _Evaluator:
 
     def _eval_node(self, node: Any) -> Any:
         if isinstance(node, NumLit):
+            if not node.value.is_finite() or node.value.adjusted() >= 100:
+                return ERR_NUM
             return node.value
         if isinstance(node, StrLit):
             return node.value
@@ -940,6 +948,8 @@ class _Evaluator:
                 return ls
             if isinstance(rs, CellError):
                 return rs
+            if len(ls) + len(rs) > MAX_CELL_STRING:
+                return ERR_VALUE
             return ls + rs
         if op in ("=", "==", "<>", "!=", "<", "<=", ">", ">="):
             c = _compare_values(lv, rv)
@@ -989,7 +999,7 @@ class _Evaluator:
                     res = Decimal(str(f))
             else:
                 return ERR_ERROR
-            if not res.is_finite() or abs(res) >= Decimal("1e100"):
+            if not res.is_finite() or res.adjusted() >= 100:
                 return ERR_NUM
             return res
         except (InvalidOperation, ArithmeticError, OverflowError, ValueError):
@@ -1330,10 +1340,15 @@ class _Evaluator:
         if name in ("CONCAT", "CONCATENATE"):
             vals = self._iter_arg_values(args, skip_empty_ranges=True)
             parts: list[str] = []
+            total_len = 0
             for v in vals:
                 if isinstance(v, CellError):
                     return v
-                parts.append(format_cell_value(v))
+                s = format_cell_value(v)
+                total_len += len(s)
+                if total_len > MAX_CELL_STRING:
+                    return ERR_VALUE
+                parts.append(s)
             return "".join(parts)
 
         return ERR_NAME
