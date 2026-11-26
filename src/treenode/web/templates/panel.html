@@ -1,1 +1,1 @@
-<div id="panel" hx-get="{{ url }}" hx-trigger="changed[!document.querySelector('#panel form[data-dirty]')] from:body" hx-swap="outerHTML" hx-disinherit="*">{{ inner }}</div>
+<div id="panel" hx-get="{{ url }}" hx-trigger="changed[!document.querySelector('#panel form[data-dirty], #panel [data-sheet-dirty]')] from:body" hx-swap="outerHTML" hx-disinherit="*">{{ inner }}</div>

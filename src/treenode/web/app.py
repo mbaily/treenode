@@ -1268,16 +1268,18 @@ def build_routes(state: WebState) -> list[Route]:
 
     async def types(ctx: Ctx) -> Response:
         store = ctx.store
+        idx = store.index
+        counts: dict[int, int] = {}
+        for nid in idx.walk():
+            tid_n = idx.get(nid).type_id
+            counts[tid_n] = counts.get(tid_n, 0) + 1
         rows = []
         stack = [(t.id, 0) for t in reversed(T.child_types(store, None))]
         while stack:
             tid, depth = stack.pop()
             t = T.get_type(store, tid)
             own = [d for d in T.own_field_defs(store, "type", tid) if d.overrides_def_id is None]
-            n = store.scalar(
-                "SELECT COUNT(*) FROM node WHERE type_id = ? AND deleted_at IS NULL AND branch_id IS NULL",
-                (tid,),
-            )
+            n = counts.get(tid, 0)
             rows.append({"t": t, "depth": depth, "fields": own, "count": n,
                          "icon": T.effective_icon(store, tid),
                          "color": safe_color(T.effective_color(store, tid)),

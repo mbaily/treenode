@@ -655,3 +655,30 @@ def test_two_session_wal_concurrency_invariants(tmp_path: Path):
             assert list(st.index.walk()) == list(NodeIndex(st.conn).walk())
     sa.close()
     sb.close()
+
+
+def test_type_node_counts_exclude_descendants_of_trashed_nodes():
+    from treenode.ui.sources import TypeSource
+
+    s = Store.open(":memory:")
+    tid = ops.create_type(s, "Task")
+    parent = ops.create_node(s, "Folder")
+    ops.create_node(s, "TaskInFolder", parent, type_id=tid)
+    ops.create_node(s, "LiveTask", type_id=tid)
+
+    # Trash Folder -> TaskInFolder is a descendant of a trashed node (its own deleted_at is NULL)
+    ops.trash_nodes(s, [parent])
+
+    # TUI TypeSource must count only 1 live Task
+    ts = TypeSource(s)
+    assert "(1)" in ts.label(tid).plain
+
+    # Web /types page must also count only 1 live Task
+    client = TestClient(create_app(s))
+    r = client.get("/types", headers=HX)
+    assert r.status_code == 200
+    assert "Task" in r.text
+    # Ensure Task card shows 1 node(s), not 2 node(s)
+    task_section = r.text.split('<span class="font-bold">Task</span>', 1)[1][:120]
+    assert "1 node(s)" in task_section
+    s.close()

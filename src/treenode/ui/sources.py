@@ -158,9 +158,7 @@ class TypeSource:
         tags = T.own_default_tags(self.store, item_id)
         if tags:
             out.append("  " + " ".join("#" + x for x in tags), style="dim italic")
-        n = self.store.scalar(
-            "SELECT COUNT(*) FROM node WHERE type_id = ? AND deleted_at IS NULL AND branch_id IS NULL",
-            (item_id,),
-        )
+        idx = self.store.index
+        n = sum(1 for nid in idx.walk() if idx.get(nid).type_id == item_id)
         out.append(f"  ({n})", style="dim")
         return out
