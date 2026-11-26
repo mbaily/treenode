@@ -90,3 +90,17 @@ def test_fuzzy_score_prefers_tight_matches():
     assert a is not None and b is not None and a > b
     assert fuzzy_score("p/i", "Projects/Invoices") is not None
     assert fuzzy_score("", "anything") is not None
+
+
+def test_fuzzy_score_prefers_contiguous_basename_over_scattered_match():
+    # Ancestor 'pencil case' contains c/e/l earlier, but 'cel' should align with
+    # 'Celco' in the basename and easily beat a scattered match across words.
+    good = fuzzy_score("cel", "Belongings/Red tube pencil case/Blue Celco knife")
+    scattered = fuzzy_score(
+        "cel",
+        "Todos/Todos 2026-11-26/Non-prestored list of locations (only user data) for list_svelte5",
+    )
+    ancestor_only = fuzzy_score("cel", "Belongings/Red tube pencil case/Pilot Petit")
+    assert good is not None and scattered is not None and ancestor_only is not None
+    assert good > scattered
+    assert good > ancestor_only
