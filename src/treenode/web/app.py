@@ -39,6 +39,7 @@ from treenode.core import typesys as T
 from treenode.core import versioning as V
 from treenode.core import wikilinks
 from treenode.core.fields import Kind
+from treenode.core.fuzzy import fuzzy_search_nodes
 from treenode.core.query import QueryError, resolve_node_ref, run_query
 from treenode.core.rollup import rollups
 from treenode.core.sheet import MAX_COLS, MAX_ROWS, Sheet, format_coord, index_to_col, parse_coord
@@ -811,15 +812,10 @@ def build_routes(state: WebState) -> list[Route]:
     async def field_move_pick(ctx: Ctx) -> Response:
         nid, did = ctx.int_param("id"), ctx.int_param("did")
         _field_def(ctx, nid, did)
-        q = (ctx.request.query_params.get("q") or "").strip().casefold()
+        q = (ctx.request.query_params.get("q") or "").strip()
         idx = ctx.store.index
-        hits = []
-        if q:
-            for i in idx.walk():
-                if i != nid and q in idx.get(i).name.casefold():
-                    hits.append({"id": i, "name": idx.get(i).name, "path": idx.path(i)})
-                    if len(hits) >= 20:
-                        break
+        ids = fuzzy_search_nodes(idx, q, exclude={nid})[:20] if q else []
+        hits = [{"id": i, "name": idx.get(i).name, "path": idx.path(i)} for i in ids]
         return HTMLResponse(render("pick_field_move.html", hits=hits, q=q, nid=nid, did=did))
 
     async def field_move(ctx: Ctx) -> Response:
@@ -1207,19 +1203,14 @@ def build_routes(state: WebState) -> list[Route]:
         return toast(ctx, f"moved {len(moved)} node(s)")
 
     async def pick(ctx: Ctx) -> Response:
-        q = (ctx.request.query_params.get("q") or "").strip().casefold()
+        q = (ctx.request.query_params.get("q") or "").strip()
         idx = ctx.store.index
         roots = idx.topmost(sorted(ctx.ws.selection)) if ctx.ws.selection else []
         exclude = set(roots)
         for r in roots:
             exclude.update(idx.descendants(r))
-        hits = []
-        if q:
-            for i in idx.walk():
-                if i not in exclude and q in idx.get(i).name.casefold():
-                    hits.append({"id": i, "name": idx.get(i).name, "path": idx.path(i)})
-                    if len(hits) >= 30:
-                        break
+        ids = fuzzy_search_nodes(idx, q, exclude=exclude)[:30] if q else []
+        hits = [{"id": i, "name": idx.get(i).name, "path": idx.path(i)} for i in ids]
         return HTMLResponse(render("pick.html", hits=hits, q=q))
 
     async def search(ctx: Ctx) -> Response:
@@ -1233,7 +1224,7 @@ def build_routes(state: WebState) -> list[Route]:
             except QueryError as e:
                 error = str(e)
         elif q:
-            ids = idx.search(q)
+            ids = fuzzy_search_nodes(idx, q)
         hits = [{"id": i, "name": idx.get(i).name, "path": idx.path(i)} for i in ids[:MAX_RESULTS]]
         return HTMLResponse(render("search.html", hits=hits, total=len(ids), q=q, error=error))
 

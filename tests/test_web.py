@@ -266,6 +266,7 @@ def test_search_query_and_reveal(web):
     p = ops.create_node(store, "Projects")
     deep = ops.create_node(store, "Deep #x", ops.create_node(store, "Mid", p))
     assert "Deep #x" in c.get("/search", params={"q": "dee"}).text
+    assert "Deep #x" in c.get("/search", params={"q": "prj dep"}).text   # fuzzy path match
     assert "Deep #x" in c.get("/search", params={"q": "?#x"}).text
     assert "no type named" in c.get("/search", params={"q": "?type:Nope"}).text
     assert "no matches" in c.get("/search", params={"q": "zzz"}).text

@@ -73,7 +73,7 @@
     <button class="btn btn-sm btn-ghost normal-case font-normal opacity-80 px-2 max-w-[12rem] sm:max-w-xs" hx-get="home" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true"
             title="Back to the tree" aria-label="Tree"><span class="truncate">{{ title }}{% if readonly %} · read-only{% endif %}</span></button>
     <div class="flex-1 relative">
-      <input id="search" type="search" name="q" placeholder="Search names…  (start with ? for a query: ?#tag type:Task amount>5)"
+      <input id="search" type="search" name="q" placeholder="Fuzzy search names/paths…  (start with ? for a query: ?#tag type:Task amount>5)"
              class="input input-sm input-bordered w-full bg-black"
              hx-get="search" hx-trigger="input changed delay:200ms, search" hx-target="#search-results"
              autocomplete="off" aria-label="search">
