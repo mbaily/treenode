@@ -209,6 +209,18 @@
       if (!e.target.closest("#search-results") && !e.target.closest("#search")) {
         document.getElementById("search-results").innerHTML = "";
       }
+      const mv = e.target.closest && e.target.closest("[data-field-move-toggle]");
+      if (mv) {
+        e.preventDefault();
+        const box = document.getElementById("field-move-box-" + mv.dataset.fieldMoveToggle);
+        if (box) {
+          box.classList.toggle("hidden");
+          if (!box.classList.contains("hidden")) {
+            const inp = box.querySelector("input");
+            if (inp) inp.focus();
+          }
+        }
+      }
     });
 
     // ---- Interactive Spreadsheet Controller ----

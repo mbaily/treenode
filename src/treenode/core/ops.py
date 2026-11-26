@@ -755,6 +755,63 @@ def promote_field(store: Store, adhoc_def_id: int, type_id: int | None = None) -
         return _add_field_def(tx, "type", target, a.name, a.kind, DEFAULT_CURRENCY, opts)
 
 
+def move_field_to_node(store: Store, src_node_id: int, def_id: int, dst_node_id: int) -> int:
+    """Move a field (and its value) from `src_node_id` to `dst_node_id` as one
+    undoable step. Ad-hoc fields are removed from the source node; type fields
+    move their value (leaving the type definition intact). Returns the target
+    node's field def id."""
+    with store.action("Move field") as tx:
+        _require_live(tx, src_node_id)
+        _require_live(tx, dst_node_id)
+        if src_node_id == dst_node_id:
+            raise ValidationError("source and target node are the same")
+        d = _find_def(node_fields(tx, src_node_id), def_id)
+        val_pk = {"node_id": src_node_id, "field_def_id": d.id}
+        val_row = tx.get("field_value", val_pk)
+        if not d.is_adhoc:
+            if val_row is None:
+                raise ValidationError(f"{d.name!r} has no value to move")
+            if d.required:
+                raise ValidationError(f"{d.name!r} is required on this node")
+
+        dst_defs = {x.name.casefold(): x for x in node_fields(tx, dst_node_id)}
+        existing = dst_defs.get(d.name.casefold())
+        if existing is not None:
+            if existing.kind is not d.kind:
+                raise NameConflictError(
+                    f"target node already has a {existing.kind.value} field named {existing.name!r}"
+                )
+            if val_row is not None and tx.get("field_value", {"node_id": dst_node_id, "field_def_id": existing.id}) is not None:
+                raise NameConflictError(f"target node already has a value for {existing.name!r}")
+            dst_def = existing
+        else:
+            opts = {k: getattr(d, k) for k in F.OPTION_KEYS}
+            if not d.is_adhoc:
+                opts["required"] = False
+            pos = len(T.own_field_defs(tx, "node", dst_node_id))
+            new_did = tx.insert("field_def", {
+                "owner_kind": "node", "owner_id": dst_node_id, "name": d.name,
+                "kind": d.kind.value, "position": pos, **T.def_options_row(opts),
+            })
+            dst_def = _get_def(tx, new_did)
+
+        if val_row is not None:
+            parsed = F.from_storage(d.kind, val_row["value_text"], val_row["currency_code"])
+            F.validate(dst_def, parsed)
+            _write_value(tx, dst_node_id, dst_def, parsed)
+            tx.delete("field_value", val_pk)
+
+        if d.is_adhoc:
+            tx.delete("field_def", d.id)
+
+        _touch(tx, src_node_id)
+        _touch(tx, dst_node_id)
+        if d.kind in F.TAG_PARSED_KINDS:
+            _recompute_parsed_tags(tx, src_node_id)
+            _recompute_parsed_tags(tx, dst_node_id)
+        return dst_def.id
+
+
 # ---- reconciliation ------------------------------------------------------------
 
 def _unique_adhoc_name(base: str, taken: set[str]) -> str:

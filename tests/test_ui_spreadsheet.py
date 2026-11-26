@@ -536,3 +536,35 @@ def test_tui_wide_unicode_alignment_and_clipboard_range_tile(store):
         assert sh.get_raw(3, 1) == "7"
 
     run_ui(store, s)
+
+
+def test_tui_details_move_spreadsheet_field_to_other_node(store):
+    src = ops.create_node(store, "Origin")
+    dst = ops.create_node(store, "Destination")
+    did = ops.add_field_def(store, "node", src, "Plan", Kind.SPREADSHEET)
+    sh = Sheet.empty().set_cell(0, 0, "42").set_cell(0, 1, "=A1+8")
+    ops.update_sheet(store, src, did, sh)
+
+    async def s(ui):
+        await ui.press("e")
+        assert ui.screen_name == "DetailsScreen"
+        idx = next(i for i, r in enumerate(ui.screen.rows) if r.field and r.field.name == "Plan")
+        ui.screen.lst.move_cursor(idx)
+        await ui.settle()
+
+        # Press 'M' -> pick Destination -> field moves with full data!
+        await ui.press("M")
+        assert ui.screen_name == "PickerScreen"
+        await ui.enter_text("Destination")
+        assert ui.screen_name == "DetailsScreen"
+        assert ops.spreadsheet_fields(ui.store, src) == []
+        dst_fields = ops.spreadsheet_fields(ui.store, dst)
+        assert len(dst_fields) == 1
+        assert ops.node_values(ui.store, dst)[dst_fields[0].id] == sh
+
+        # Undo in DetailsScreen brings it back
+        await ui.press("u")
+        assert len(ops.spreadsheet_fields(ui.store, src)) == 1
+        assert ops.spreadsheet_fields(ui.store, dst) == []
+
+    run_ui(store, s)

@@ -771,6 +771,32 @@ def build_routes(state: WebState) -> list[Route]:
         tname = T.get_type(ctx.store, ops.get_field_def(ctx.store, new).owner_id).name
         return toast(ctx, f"{d.name!r} is now a field of {tname}")
 
+    async def field_move_pick(ctx: Ctx) -> Response:
+        nid, did = ctx.int_param("id"), ctx.int_param("did")
+        _field_def(ctx, nid, did)
+        q = (ctx.request.query_params.get("q") or "").strip().casefold()
+        idx = ctx.store.index
+        hits = []
+        if q:
+            for i in idx.walk():
+                if i != nid and q in idx.get(i).name.casefold():
+                    hits.append({"id": i, "name": idx.get(i).name, "path": idx.path(i)})
+                    if len(hits) >= 20:
+                        break
+        return HTMLResponse(render("pick_field_move.html", hits=hits, q=q, nid=nid, did=did))
+
+    async def field_move(ctx: Ctx) -> Response:
+        nid, did = ctx.int_param("id"), ctx.int_param("did")
+        d = _field_def(ctx, nid, did)
+        f = await ctx.form()
+        raw_target = (f.get("target") or "").strip()
+        if not raw_target.isdigit():
+            raise ValidationError("choose a target node")
+        dst = int(raw_target)
+        ops.move_field_to_node(ctx.store, nid, did, dst)
+        dst_name = ctx.store.index.get(dst).name
+        return toast(ctx, f"moved {d.name!r} to {dst_name}")
+
     async def field_add(ctx: Ctx) -> Response:
         nid = ctx.int_param("id")
         f = await ctx.form()
@@ -1275,6 +1301,8 @@ def build_routes(state: WebState) -> list[Route]:
         post("/node/{id}/field/{did}/clear", field_clear),
         post("/node/{id}/field/{did}/delete", field_delete),
         post("/node/{id}/field/{did}/promote", field_promote),
+        get("/node/{id}/field/{did}/pick", field_move_pick),
+        post("/node/{id}/field/{did}/move", field_move),
         post("/node/{id}/field-add", field_add),
         get("/node/{id}/sheet/{did}", sheet_get),
         post("/node/{id}/sheet/{did}/cell", sheet_cell),

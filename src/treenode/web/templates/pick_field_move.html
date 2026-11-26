@@ -1,0 +1,16 @@
+{% if hits %}
+<ul class="bg-neutral-900 border border-neutral-700 rounded p-1 mt-1 text-xs max-h-48 overflow-y-auto">
+  {% for h in hits %}
+  <li>
+    <form hx-post="node/{{ nid }}/field/{{ did }}/move" hx-target="#toast"
+          hx-on::before-request="const b = this.closest('[id^=field-move-box-]'); if (b) b.querySelectorAll('form[data-dirty]').forEach(f => delete f.dataset.dirty);">
+      <input type="hidden" name="target" value="{{ h.id }}">
+      <button class="w-full text-left px-2 py-1 hover:bg-neutral-800 rounded">
+        <span class="font-semibold">{{ h.name }}</span>
+        <span class="opacity-50 ml-1">{{ h.path }}</span>
+      </button>
+    </form>
+  </li>
+  {% endfor %}
+</ul>
+{% elif q %}<p class="text-xs opacity-50 mt-1">No matching nodes.</p>{% endif %}

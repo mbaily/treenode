@@ -577,6 +577,66 @@ def test_adversarial_formulas_never_crash():
     assert ev["A9"].value in (ERR_NUM,) or ev["A9"].is_number
 
 
+def test_move_field_to_node_adhoc_type_conflicts_and_undo(store: Store):
+    from treenode.errors import NameConflictError
+
+    src = ops.create_node(store, "Source")
+    dst = ops.create_node(store, "Target")
+    did = ops.add_field_def(store, "node", src, "Budget", Kind.SPREADSHEET)
+    sh = Sheet.empty().set_cell(0, 0, "10").set_cell(0, 1, "=A1*5")
+    ops.update_sheet(store, src, did, sh)
+
+    # Move ad-hoc spreadsheet field from Source -> Target
+    new_did = ops.move_field_to_node(store, src, did, dst)
+    assert ops.spreadsheet_fields(store, src) == []
+    assert [d.id for d in ops.spreadsheet_fields(store, dst)] == [new_did]
+    assert ops.node_values(store, dst)[new_did] == sh
+    assert checkmod.check(store) == []
+
+    # Undo & redo cleanly restore and re-move
+    assert store.undo() == "Move field"
+    assert [d.id for d in ops.spreadsheet_fields(store, src)] == [did]
+    assert ops.node_values(store, src)[did] == sh
+    assert ops.spreadsheet_fields(store, dst) == []
+    assert checkmod.check(store) == []
+    assert store.redo() == "Move field"
+    assert ops.node_values(store, dst)[new_did] == sh
+
+    # Moving to self raises ValidationError
+    with pytest.raises(ValidationError):
+        ops.move_field_to_node(store, dst, new_did, dst)
+
+    # Conflict when target already has a field with the same name and a value (or different kind)
+    d_str = ops.add_field_def(store, "node", src, "Budget", Kind.STRING)
+    with pytest.raises(NameConflictError):
+        ops.move_field_to_node(store, dst, new_did, src)
+    ops.delete_field_def(store, d_str)
+
+    # Moving into a matching empty type field on destination populates it and removes ad-hoc def
+    t = ops.create_type(store, "WithBudget")
+    t_did = ops.add_field_def(store, "type", t, "Budget", Kind.SPREADSHEET)
+    typed = ops.create_node(store, "TypedNode", type_id=t)
+    landed = ops.move_field_to_node(store, dst, new_did, typed)
+    assert landed == t_did
+    assert ops.spreadsheet_fields(store, dst) == []
+    assert ops.node_values(store, typed)[t_did] == sh
+
+    # Moving a type field's value out moves the value to an ad-hoc field on destination
+    moved_back = ops.move_field_to_node(store, typed, t_did, src)
+    assert t_did not in ops.node_values(store, typed)
+    assert ops.node_values(store, src)[moved_back] == sh
+    assert checkmod.check(store) == []
+
+    # Moving a string field with hashtags recomputes parsed tags on both nodes
+    d_tag = ops.add_field_def(store, "node", src, "Label", Kind.STRING)
+    ops.set_field_value(store, src, d_tag, "hello #movedtag")
+    assert "movedtag" in ops.effective_tags(store, src)
+    ops.move_field_to_node(store, src, d_tag, dst)
+    assert "movedtag" not in ops.effective_tags(store, src)
+    assert "movedtag" in ops.effective_tags(store, dst)
+    assert checkmod.check(store) == []
+
+
 def test_readonly_store_blocks_sheet_updates(tmp_path):
     db = tmp_path / "ro.db"
     s = Store.open(db)

@@ -192,6 +192,7 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "autofit_col": "auto-fit current column width",
     "import_csv": "import CSV file into sheet",
     "export_csv": "export sheet to CSV file",
+    "move_field": "move field to another node",
     "change_type": "change type",
     "edit_tags": "edit manual tags", "toggle_select": "toggle selection",
     "visual": "visual (range) select", "select_subtree": "select subtree",

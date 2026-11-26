@@ -124,16 +124,30 @@
               <button class="btn btn-sm">Save</button>
             </form>
             {% endif %}
-            <div class="text-xs mt-1 flex gap-2">
+            <div class="text-xs mt-1 flex flex-wrap gap-2">
               {% if f.missing %}<span class="text-error">required</span>{% endif %}
               {% if f.link_live %}<a class="link" hx-post="reveal/{{ f.value }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">→ {{ f.shown }}</a>{% endif %}
               {% if f.kind == 'url' and f.has %}<a class="link" href="{{ f.raw }}" target="_blank" rel="noopener noreferrer">open ↗</a>{% endif %}
               {% if f.has and not f.d.required %}<a class="link opacity-60" hx-post="node/{{ nid }}/field/{{ f.d.id }}/clear" hx-target="#toast">clear</a>{% endif %}
+              {% if (f.d.is_adhoc or (f.has and not f.d.required)) and not readonly %}
+                <a class="link opacity-60" href="#" data-field-move-toggle="{{ f.d.id }}" title="Move this field to another node">move to node</a>
+              {% endif %}
               {% if f.d.is_adhoc %}
                 <a class="link opacity-60" hx-post="node/{{ nid }}/field/{{ f.d.id }}/promote" hx-target="#toast" title="Make this a field of the node's type">promote to type</a>
                 <a class="link text-error opacity-70" hx-post="node/{{ nid }}/field/{{ f.d.id }}/delete" hx-target="#toast" hx-confirm="Delete field '{{ f.d.name }}'?">delete field</a>
               {% endif %}
             </div>
+            {% if (f.d.is_adhoc or (f.has and not f.d.required)) and not readonly %}
+            <div class="hidden mt-1" id="field-move-box-{{ f.d.id }}">
+              <form onsubmit="return false" class="flex gap-1 items-center">
+                <input type="search" name="q" class="input input-xs input-bordered bg-black w-56"
+                       placeholder="Move '{{ f.d.name }}' to node…" aria-label="Move {{ f.d.name }} to node"
+                       hx-get="node/{{ nid }}/field/{{ f.d.id }}/pick" hx-trigger="input changed delay:200ms"
+                       hx-target="#field-move-hits-{{ f.d.id }}" hx-swap="innerHTML" autocomplete="off">
+              </form>
+              <div id="field-move-hits-{{ f.d.id }}"></div>
+            </div>
+            {% endif %}
           </td>
         </tr>
       {% else %}

@@ -30,6 +30,7 @@ DETAIL_KEYS = LIST_KEYS | {
     "delete_field": ["D"],
     "field_def": ["f"],
     "promote": ["P"],
+    "move_field": ["M"],
     "follow_link": ["g d"],
     "open_url": ["g x"],
     "change_type": ["T"],
@@ -113,7 +114,7 @@ class DetailsScreen(BaseScreen):
         for extra in more[:20]:
             add(Row("notes", Text(" " * LABEL_W + extra, style="italic")))
         add(Row("blank", Text("")))
-        add(Row("header", Text("Fields  (a: add ad-hoc · enter: edit · f: definition · D: delete ad-hoc)",
+        add(Row("header", Text("Fields  (a: add ad-hoc · enter: edit · f: definition · M: move · D: delete ad-hoc)",
                                style="bold underline")))
         vals = ops.node_values(store, self.node_id)
         missing = {d.id for d in ops.missing_required(store, self.node_id)}
@@ -366,6 +367,22 @@ class DetailsScreen(BaseScreen):
         self.reload()
         self._select_field(did)
         self.flash(f"{row.field.name!r} is now a field of {T.get_type(self.store, target).name}")
+
+    async def do_move_field(self) -> None:
+        row = self.row
+        if row is None or row.field is None:
+            return
+        items = node_items(self.store, exclude={self.node_id})
+        if not items:
+            raise ValidationError("no other node to move this field to")
+        dst = await self.app.push_screen_wait(
+            PickerScreen(f"Move {row.field.name!r} to node…", items)
+        )
+        if dst is None:
+            return
+        ops.move_field_to_node(self.store, self.node_id, row.field.id, dst)
+        self.reload()
+        self.flash(f"moved {row.field.name!r} to {self.store.index.get(dst).name} (u to undo)")
 
     def do_follow_link(self) -> None:
         row = self.row

@@ -422,6 +422,24 @@ def test_browser_spreadsheet_full_workflow_and_tui_sync(tmp_path):
             pg.click("a:has-text('← Details')")
             pg.wait_for_selector(".tn-sheet-preview")
             assert "Sum" in pg.inner_text(".tn-sheet-preview")
+
+            # 13. Move spreadsheet field to another node via Web Details UI!
+            dst_id = ops.create_node(tui_store, "ArchiveDest")
+            pg.click(f"[data-field-move-toggle='{did}']")
+            pg.fill(f"#field-move-box-{did} input[type=search]", "ArchiveDest")
+            pg.wait_for_selector(f"#field-move-hits-{did} button:has-text('ArchiveDest')")
+            pg.click(f"#field-move-hits-{did} button:has-text('ArchiveDest')")
+            pg.wait_for_selector(".tn-sheet-preview", state="detached")
+            tui_store.sync()
+            assert ops.spreadsheet_fields(tui_store, nid) == []
+            moved_fields = ops.spreadsheet_fields(tui_store, dst_id)
+            assert len(moved_fields) == 1
+            assert ops.node_values(tui_store, dst_id)[moved_fields[0].id].evaluate()["B4"].display == "7"
+
+            # Undo moves it back!
+            pg.click("[aria-label='Undo']")
+            pg.wait_for_selector(".tn-sheet-preview")
+
             pg.click("button[aria-label='Tree']")
             pg.wait_for_selector("#tree a[aria-label='Open spreadsheet Expenses']")
 
