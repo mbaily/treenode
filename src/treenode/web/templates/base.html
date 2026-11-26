@@ -47,6 +47,8 @@
     .tn-sheet-cell { min-width: 6.5rem; max-width: 22rem; overflow: hidden; text-overflow: ellipsis; cursor: cell; background: #000; position: relative; }
     .tn-sheet-cell.tn-cell-sel { background: rgba(58, 110, 165, 0.30); }
     .tn-sheet-cell.tn-cell-active { outline: 2px solid #ffa62b; outline-offset: -2px; background: rgba(255, 166, 43, 0.14); z-index: 1; }
+    .tn-sheet-cell.tn-cell-point-range { background: rgba(56, 189, 248, 0.14); box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45); }
+    .tn-sheet-cell.tn-cell-point { outline: 2px dashed #38bdf8; outline-offset: -2px; background: rgba(56, 189, 248, 0.22); z-index: 2; }
     .tn-sheet-cell.tn-cell-editing { padding: 0; }
     .tn-sheet-inline { width: 100%; height: 100%; min-width: 6.5rem; background: #111; color: #fff; border: 0; outline: none; padding: 0.2rem 0.5rem; font: inherit; }
     .tn-cell-num { color: #93c5fd; }
@@ -243,6 +245,222 @@
       let editing = false;
       let inlineInput = null;
       let yank = window.tnSheetYank || null;
+
+      // Formula Point / Reference-Pick mode state
+      let pointMode = false;
+      let pointR = 0, pointC = 0;
+      let pointAnchor = null;
+      let pointSpan = null; // {start, end}
+      let pointAbsMode = 0;
+      let pointPre = null;  // {val, pos}
+      let pointDragging = false;
+      let pointInput = null; // active input element (inlineInput or formulaInput)
+
+      function formatRefPart(r, c, absMode) {
+        const m = ((absMode % 4) + 4) % 4;
+        const ac = (m === 1 || m === 3) ? "$" : "";
+        const ar = (m === 1 || m === 2) ? "$" : "";
+        return ac + colName(c) + ar + (r + 1);
+      }
+      function formatPointRef(r1, c1, anch, absMode) {
+        if (!anch || (anch.r === r1 && anch.c === c1)) {
+          return formatRefPart(r1, c1, absMode);
+        }
+        const loR = Math.min(r1, anch.r), hiR = Math.max(r1, anch.r);
+        const loC = Math.min(c1, anch.c), hiC = Math.max(c1, anch.c);
+        return formatRefPart(loR, loC, absMode) + ":" + formatRefPart(hiR, hiC, absMode);
+      }
+      function inStringAt(txt, pos) {
+        let inStr = false;
+        const lim = Math.min(pos, txt.length);
+        for (let i = 0; i < lim; i++) {
+          if (txt[i] === '"') {
+            if (inStr && i + 1 < lim && txt[i + 1] === '"') { i++; continue; }
+            inStr = !inStr;
+          }
+        }
+        return inStr;
+      }
+      function formulaExpectsRef(txt, pos) {
+        if (!txt || !txt.startsWith("=") || pos <= 0) return false;
+        if (inStringAt(txt, pos)) return false;
+        const before = txt.slice(0, pos).trimEnd();
+        if (!before) return false;
+        return "=(,+-*/^&<>:".includes(before[before.length - 1]);
+      }
+      function closeUnmatchedParens(txt) {
+        if (!txt || !txt.startsWith("=")) return txt;
+        let depth = 0, inStr = false;
+        for (let i = 1; i < txt.length; i++) {
+          const ch = txt[i];
+          if (ch === '"') {
+            if (inStr && i + 1 < txt.length && txt[i + 1] === '"') { i++; continue; }
+            inStr = !inStr;
+          } else if (!inStr) {
+            if (ch === "(") depth++;
+            else if (ch === ")") depth = Math.max(0, depth - 1);
+          }
+        }
+        return depth > 0 ? txt + ")".repeat(depth) : txt;
+      }
+      function cycleRefAtCursor(txt, pos) {
+        if (!txt || !txt.startsWith("=") || pos < 1) return null;
+        const re = /(\$?[A-Za-z]{1,2}\$?[1-9][0-9]*)(?::(\$?[A-Za-z]{1,2}\$?[1-9][0-9]*))?/g;
+        let m;
+        while ((m = re.exec(txt)) !== null) {
+          const start = m.index, end = start + m[0].length;
+          if (start >= 1 && start <= pos && pos <= end && !inStringAt(txt, start)) {
+            const parseOne = (s) => {
+              const p = /^(\$?)([A-Za-z]{1,2})(\$?)([1-9][0-9]*)$/.exec(s);
+              if (!p) return null;
+              return {ac: !!p[1], col: p[2].toUpperCase(), ar: !!p[3], row: p[4]};
+            };
+            const a = parseOne(m[1]);
+            if (!a) continue;
+            let mode = 1;
+            if (a.ac && a.ar) mode = 2;
+            else if (!a.ac && a.ar) mode = 3;
+            else if (a.ac && !a.ar) mode = 0;
+            const fmt = (x) => ((mode === 1 || mode === 3) ? "$" : "") + x.col + ((mode === 1 || mode === 2) ? "$" : "") + x.row;
+            let rep = fmt(a);
+            if (m[2]) {
+              const b = parseOne(m[2]);
+              if (b) rep += ":" + fmt(b);
+            }
+            return {val: txt.slice(0, start) + rep + txt.slice(end), pos: start + rep.length};
+          }
+        }
+        return null;
+      }
+      function syncFormulaInputs(srcInp, val, pos) {
+        srcInp.value = val;
+        if (pos !== undefined) srcInp.setSelectionRange(pos, pos);
+        if (srcInp === inlineInput) formulaInput.value = val;
+        else if (inlineInput) inlineInput.value = val;
+      }
+      function clearPointVisuals() {
+        table.querySelectorAll(".tn-cell-point, .tn-cell-point-range").forEach((el) => {
+          el.classList.remove("tn-cell-point", "tn-cell-point-range");
+        });
+      }
+      function updatePointVisuals() {
+        clearPointVisuals();
+        if (!pointMode) return;
+        const anch = pointAnchor || {r: pointR, c: pointC};
+        const loR = Math.min(pointR, anch.r), hiR = Math.max(pointR, anch.r);
+        const loC = Math.min(pointC, anch.c), hiC = Math.max(pointC, anch.c);
+        for (let r = loR; r <= hiR; r++) {
+          for (let c = loC; c <= hiC; c++) {
+            const td = cellEl(r, c);
+            if (td) td.classList.add("tn-cell-point-range");
+          }
+        }
+        const curTd = cellEl(pointR, pointC);
+        if (curTd) {
+          curTd.classList.add("tn-cell-point");
+          curTd.scrollIntoView({block: "nearest", inline: "nearest"});
+        }
+      }
+      function applyPointRef() {
+        if (!pointMode || !pointInput || !pointSpan) return;
+        const ref = formatPointRef(pointR, pointC, pointAnchor, pointAbsMode);
+        const cur = pointInput.value;
+        const nextVal = cur.slice(0, pointSpan.start) + ref + cur.slice(pointSpan.end);
+        const newEnd = pointSpan.start + ref.length;
+        pointSpan = {start: pointSpan.start, end: newEnd};
+        syncFormulaInputs(pointInput, nextVal, newEnd);
+        updatePointVisuals();
+        statsEl.textContent = `Picking ${ref} — drag or Shift+Arrows for range · F4 for $ · Enter to commit`;
+      }
+      function enterPoint(inp, r, c, keepAnchor) {
+        pointInput = inp;
+        pointPre = {val: inp.value, pos: inp.selectionStart ?? inp.value.length};
+        pointR = Math.max(0, Math.min(state.rows - 1, r));
+        pointC = Math.max(0, Math.min(state.cols - 1, c));
+        pointAnchor = keepAnchor ? {r: pointR, c: pointC} : null;
+        pointAbsMode = 0;
+        const pos = inp.selectionStart ?? inp.value.length;
+        pointSpan = {start: pos, end: pos};
+        pointMode = true;
+        applyPointRef();
+      }
+      function exitPoint(restore) {
+        if (!pointMode) return;
+        const inp = pointInput;
+        const pre = pointPre;
+        pointMode = false;
+        pointDragging = false;
+        pointAnchor = null;
+        pointSpan = null;
+        pointInput = null;
+        pointPre = null;
+        clearPointVisuals();
+        if (restore && inp && pre) {
+          syncFormulaInputs(inp, pre.val, pre.pos);
+        }
+      }
+      function activeFormulaInput() {
+        if (editing && inlineInput && inlineInput.value.startsWith("=")) return inlineInput;
+        if (document.activeElement === formulaInput && formulaInput.value.startsWith("=")) return formulaInput;
+        return null;
+      }
+      function handleFormulaPointKeydown(inp, ev) {
+        const val = inp.value;
+        if (!val.startsWith("=")) return false;
+        const pos = inp.selectionStart ?? val.length;
+        if (ev.key === "F4") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (pointMode && pointInput === inp) {
+            pointAbsMode = (pointAbsMode + 1) % 4;
+            applyPointRef();
+          } else {
+            const res = cycleRefAtCursor(val, pos);
+            if (res) syncFormulaInputs(inp, res.val, res.pos);
+          }
+          return true;
+        }
+        const arrowMap = {ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1]};
+        if (ev.key in arrowMap) {
+          const [dr, dc] = arrowMap[ev.key];
+          if (pointMode && pointInput === inp) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (ev.shiftKey) {
+              if (!pointAnchor) pointAnchor = {r: pointR, c: pointC};
+            } else {
+              pointAnchor = null;
+            }
+            pointR = Math.max(0, Math.min(state.rows - 1, pointR + dr));
+            pointC = Math.max(0, Math.min(state.cols - 1, pointC + dc));
+            applyPointRef();
+            return true;
+          }
+          if (formulaExpectsRef(val, pos)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            enterPoint(inp, curR + dr, curC + dc, false);
+            return true;
+          }
+          return false;
+        }
+        if (pointMode && pointInput === inp) {
+          if (ev.key === "Escape") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            exitPoint(true);
+            return true;
+          }
+          if (ev.key === "Shift" || ev.key === "Control" || ev.key === "Meta" || ev.key === "Alt") {
+            return false;
+          }
+          if (ev.key !== "Enter" && ev.key !== "Tab") {
+            // Typing ), ,, +, -, *, / or any edit key accepts the picked ref and continues typing
+            exitPoint(false);
+          }
+        }
+        return false;
+      }
 
       function colName(c) {
         let n = c + 1, s = "";
@@ -477,6 +695,7 @@
           formulaInput.value = inp.value;
         });
         inp.addEventListener("keydown", async (ev) => {
+          if (handleFormulaPointKeydown(inp, ev)) return;
           if (ev.key === "Enter") {
             ev.preventDefault();
             ev.stopPropagation();
@@ -492,9 +711,9 @@
           }
         });
         inp.addEventListener("blur", () => {
-          // Commit if focus left to somewhere outside the formula bar
+          // Commit if focus left to somewhere outside the formula bar (and not while point-picking)
           setTimeout(() => {
-            if (editing && document.activeElement !== formulaInput && document.activeElement !== inlineInput) {
+            if (editing && !pointDragging && document.activeElement !== formulaInput && document.activeElement !== inlineInput) {
               finishEdit(true, 0, 0, true);
             }
           }, 10);
@@ -503,7 +722,9 @@
 
       async function finishEdit(commit, dR, dC, keepFocus) {
         if (!editing) return;
-        const val = inlineInput ? inlineInput.value : formulaInput.value;
+        exitPoint(false);
+        let val = inlineInput ? inlineInput.value : formulaInput.value;
+        if (commit) val = closeUnmatchedParens(val);
         const r = curR, c = curC;
         editing = false;
         inlineInput = null;
@@ -522,6 +743,43 @@
 
       // Click & double-click on grid (cells + row/col headers)
       table.addEventListener("mousedown", (e) => {
+        const td = e.target.closest("td.tn-sheet-cell");
+        if (td) {
+          if (editing && inlineInput && e.target === inlineInput) return;
+          const r = parseInt(td.dataset.r, 10);
+          const c = parseInt(td.dataset.c, 10);
+          const fInp = activeFormulaInput();
+          if (fInp) {
+            const pos = fInp.selectionStart ?? fInp.value.length;
+            if (pointMode || formulaExpectsRef(fInp.value, pos)) {
+              e.preventDefault(); // keep focus in formula input!
+              if (e.shiftKey && pointMode && pointInput === fInp) {
+                if (!pointAnchor) pointAnchor = {r: pointR, c: pointC};
+                pointR = r; pointC = c;
+                applyPointRef();
+              } else if (pointMode && pointInput === fInp) {
+                pointAnchor = {r, c};
+                pointR = r; pointC = c;
+                pointDragging = true;
+                applyPointRef();
+              } else {
+                enterPoint(fInp, r, c, true);
+                pointDragging = true;
+              }
+              return;
+            }
+          }
+          if (editing) {
+            finishEdit(true, 0, 0, true).then(() => {
+              moveTo(r, c, e.shiftKey);
+              wrap.focus({preventScroll: true});
+            });
+            return;
+          }
+          moveTo(r, c, e.shiftKey);
+          wrap.focus({preventScroll: true});
+          return;
+        }
         const colHdr = e.target.closest("th.tn-sheet-colhdr");
         if (colHdr) {
           const c = parseInt(colHdr.dataset.col, 10);
@@ -538,20 +796,23 @@
           wrap.focus({preventScroll: true});
           return;
         }
+      });
+
+      table.addEventListener("mouseover", (e) => {
+        if (!pointDragging || !pointMode) return;
         const td = e.target.closest("td.tn-sheet-cell");
         if (!td) return;
-        if (editing && inlineInput && e.target === inlineInput) return;
         const r = parseInt(td.dataset.r, 10);
         const c = parseInt(td.dataset.c, 10);
-        if (editing) {
-          finishEdit(true, 0, 0, true).then(() => {
-            moveTo(r, c, e.shiftKey);
-            wrap.focus({preventScroll: true});
-          });
-          return;
+        if (r !== pointR || c !== pointC) {
+          pointR = r;
+          pointC = c;
+          applyPointRef();
         }
-        moveTo(r, c, e.shiftKey);
-        wrap.focus({preventScroll: true});
+      });
+
+      document.addEventListener("mouseup", () => {
+        if (pointDragging) pointDragging = false;
       });
 
       table.addEventListener("dblclick", (e) => {
@@ -653,18 +914,49 @@
 
       // Formula bar direct editing
       formulaInput.addEventListener("focus", () => { if (!readonly) setDirty(true); });
-      formulaInput.addEventListener("blur", () => { if (!editing) setDirty(false); });
+      formulaInput.addEventListener("blur", () => {
+        if (!editing && !pointDragging) {
+          exitPoint(false);
+          setDirty(false);
+        }
+      });
+      formulaInput.addEventListener("input", () => {
+        if (editing && inlineInput) inlineInput.value = formulaInput.value;
+      });
       formulaInput.addEventListener("keydown", async (e) => {
         if (readonly) return;
+        if (handleFormulaPointKeydown(formulaInput, e)) return;
         if (e.key === "Enter") {
           e.preventDefault();
+          exitPoint(false);
+          if (editing) {
+            await finishEdit(true, 1, 0);
+            return;
+          }
           setDirty(false);
-          const val = formulaInput.value;
+          const val = closeUnmatchedParens(formulaInput.value);
           await postJson("cell", {row: curR, col: curC, raw: val});
           moveTo(curR + 1, curC, false);
           wrap.focus({preventScroll: true});
+        } else if (e.key === "Tab") {
+          e.preventDefault();
+          exitPoint(false);
+          if (editing) {
+            await finishEdit(true, 0, e.shiftKey ? -1 : 1);
+            return;
+          }
+          setDirty(false);
+          const val = closeUnmatchedParens(formulaInput.value);
+          await postJson("cell", {row: curR, col: curC, raw: val});
+          moveTo(curR, curC + (e.shiftKey ? -1 : 1), false);
+          wrap.focus({preventScroll: true});
         } else if (e.key === "Escape") {
           e.preventDefault();
+          exitPoint(false);
+          if (editing) {
+            await finishEdit(false, 0, 0);
+            return;
+          }
           setDirty(false);
           formulaInput.value = state.cells[coordOf(curR, curC)] || "";
           wrap.focus({preventScroll: true});
@@ -684,8 +976,9 @@
             await finishEdit(true, 0, 0, false);
             return;
           }
+          exitPoint(false);
           setDirty(false);
-          await postJson("cell", {row: curR, col: curC, raw: formulaInput.value});
+          await postJson("cell", {row: curR, col: curC, raw: closeUnmatchedParens(formulaInput.value)});
           wrap.focus({preventScroll: true});
         } else if (act === "row-ins") {
           await postJson("row/insert", {index: curR + 1});

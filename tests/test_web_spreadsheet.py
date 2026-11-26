@@ -293,13 +293,63 @@ def test_browser_spreadsheet_full_workflow_and_tui_sync(tmp_path):
             pg.click("th.tn-sheet-colhdr[data-col='3']")
             assert pg.inner_text("[data-sheet-addr]").startswith("D")
 
-            # 10. Import CSV via UI box
+            # 10. Formula Point mode: click-drag range, Shift+Click, keyboard arrows, F4, Escape, auto-close ')'
+            pg.click("button[data-sheet-act='import-toggle']")
+            pg.fill("[data-sheet-import-text]", "10,2\n20,3\n30,4\n")
+            pg.click("button[data-sheet-act='import-apply']")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='A3']\").textContent === '30'")
+
+            # 10a. Mouse click-drag range picking in inline edit + auto-close ')'
+            pg.click("td[data-coord='A4']")
+            pg.keyboard.type("=SUM(")
+            pg.wait_for_selector("input.tn-sheet-inline")
+            a1_box = pg.locator("td[data-coord='A1']").bounding_box()
+            a3_box = pg.locator("td[data-coord='A3']").bounding_box()
+            pg.mouse.move(a1_box["x"] + a1_box["width"] / 2, a1_box["y"] + a1_box["height"] / 2)
+            pg.mouse.down()
+            pg.mouse.move(a3_box["x"] + a3_box["width"] / 2, a3_box["y"] + a3_box["height"] / 2)
+            pg.mouse.up()
+            assert pg.input_value("input.tn-sheet-inline") == "=SUM(A1:A3"
+            assert pg.locator("td.tn-cell-point").count() == 1
+            assert pg.locator("td.tn-cell-point-range").count() == 3
+            pg.keyboard.press("F4")
+            assert pg.input_value("input.tn-sheet-inline") == "=SUM($A$1:$A$3"
+            pg.keyboard.press("Enter")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='A4']\").textContent === '60'")
+
+            # 10b. Keyboard arrow + Shift+Arrow picking + operator '+' + Escape undo pick in B4
+            pg.click("td[data-coord='B4']")
+            pg.keyboard.type("=")
+            pg.keyboard.press("ArrowUp")           # picks B3
+            assert pg.input_value("input.tn-sheet-inline") == "=B3"
+            pg.keyboard.press("Shift+ArrowUp")     # extends to B2:B3 -> then '+' accepts? Let's test single + single
+            pg.keyboard.press("ArrowUp")           # unshifted collapses to B1 (wait: B2 -> B1)
+            pg.keyboard.press("Escape")            # restores '='
+            assert pg.input_value("input.tn-sheet-inline") == "="
+            pg.keyboard.press("ArrowUp")           # B3 (4)
+            pg.keyboard.type("+")                  # accepts B3, appends '+'
+            pg.keyboard.press("ArrowLeft")         # A4 (60)
+            assert pg.input_value("input.tn-sheet-inline") == "=B3+A4"
+            pg.keyboard.press("Enter")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='B4']\").textContent === '64'")
+
+            # 10c. Picking from the top formula bar via click + Shift+Click
+            pg.click("td[data-coord='C1']")
+            pg.click("input[aria-label='formula']")
+            pg.fill("input[aria-label='formula']", "=SUM(")
+            pg.click("td[data-coord='B1']")
+            pg.click("td[data-coord='B3']", modifiers=["Shift"])
+            assert pg.input_value("input[aria-label='formula']") == "=SUM(B1:B3"
+            pg.press("input[aria-label='formula']", "Enter")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='C1']\").textContent === '9'")
+
+            # 11. Import CSV via UI box
             pg.click("button[data-sheet-act='import-toggle']")
             pg.fill("[data-sheet-import-text]", "Item,Val\nX,3\nY,4\nSum,=SUM(B2:B3)")
             pg.click("button[data-sheet-act='import-apply']")
             pg.wait_for_function("() => document.querySelector(\"td[data-coord='B4']\").textContent === '7'")
 
-            # 11. Back to Details shows evaluated preview table, Tree shows ⊞ quick button
+            # 12. Back to Details shows evaluated preview table, Tree shows ⊞ quick button
             pg.click("a:has-text('← Details')")
             pg.wait_for_selector(".tn-sheet-preview")
             assert "Sum" in pg.inner_text(".tn-sheet-preview")

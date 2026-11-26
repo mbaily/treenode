@@ -82,6 +82,131 @@ def format_coord(row: int, col: int) -> str:
     return f"{index_to_col(col)}{row + 1}"
 
 
+def format_point_ref(r1: int, c1: int, r2: int | None = None, c2: int | None = None,
+                     abs_mode: int = 0) -> str:
+    """Format a pointed cell or range with absolute anchor mode:
+    0 = A1, 1 = $A$1, 2 = A$1, 3 = $A1."""
+    mode = abs_mode % 4
+    abs_col = mode in (1, 3)
+    abs_row = mode in (1, 2)
+    if r2 is None or c2 is None or (r1 == r2 and c1 == c2):
+        return CellRef(r1, c1, abs_row=abs_row, abs_col=abs_col).format()
+    lo_r, hi_r = sorted((r1, r2))
+    lo_c, hi_c = sorted((c1, c2))
+    a = CellRef(lo_r, lo_c, abs_row=abs_row, abs_col=abs_col).format()
+    b = CellRef(hi_r, hi_c, abs_row=abs_row, abs_col=abs_col).format()
+    return f"{a}:{b}"
+
+
+def _in_string_at(text: str, pos: int) -> bool:
+    in_str = False
+    i = 0
+    limit = min(pos, len(text))
+    while i < limit:
+        if text[i] == '"':
+            if in_str and i + 1 < limit and text[i + 1] == '"':
+                i += 2
+                continue
+            in_str = not in_str
+        i += 1
+    return in_str
+
+
+_REF_TRIGGER_CHARS = frozenset("=(,+-*/^&<>:")
+
+
+def formula_expects_ref(text: str, cursor: int) -> bool:
+    """True when `text` is a formula and `cursor` sits right after an operator,
+    '=', '(', ',', or ':' (outside string literals) where a cell ref is expected."""
+    if not text.startswith("=") or cursor <= 0:
+        return False
+    if _in_string_at(text, cursor):
+        return False
+    before = text[:cursor].rstrip()
+    if not before:
+        return False
+    return before[-1] in _REF_TRIGGER_CHARS
+
+
+def close_unmatched_parens(text: str) -> str:
+    """For formulas, append ')' for any unmatched '(' outside string literals."""
+    if not text.startswith("="):
+        return text
+    depth = 0
+    in_str = False
+    i = 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            if in_str and i + 1 < n and text[i + 1] == '"':
+                i += 2
+                continue
+            in_str = not in_str
+        elif not in_str:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+        i += 1
+    return text + (")" * depth) if depth > 0 else text
+
+
+def _next_abs_mode(ref: CellRef) -> int:
+    if not ref.abs_col and not ref.abs_row:
+        return 1  # $A$1
+    if ref.abs_col and ref.abs_row:
+        return 2  # A$1
+    if not ref.abs_col and ref.abs_row:
+        return 3  # $A1
+    return 0      # A1
+
+
+def cycle_ref_at_cursor(text: str, cursor: int) -> tuple[str, int] | None:
+    """Cycle `$` anchors on the cell ref or range touching `cursor` in a formula.
+    Returns (new_text, new_cursor) or None if cursor is not on a ref."""
+    if not text.startswith("=") or cursor < 1:
+        return None
+    body = text[1:]
+    try:
+        tokens = tokenize_formula(body)
+    except ValidationError:
+        return None
+    rel = cursor - 1
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.kind == "REF":
+            ref1 = parse_ref(tok.text)
+            assert ref1 is not None
+            if (i + 2 < len(tokens)
+                    and tokens[i + 1].kind == "COLON"
+                    and tokens[i + 2].kind == "REF"):
+                ref2 = parse_ref(tokens[i + 2].text)
+                assert ref2 is not None
+                span_start, span_end = tok.start, tokens[i + 2].end
+                if span_start <= rel <= span_end:
+                    mode = _next_abs_mode(ref1)
+                    abs_col = mode in (1, 3)
+                    abs_row = mode in (1, 2)
+                    rep = (CellRef(ref1.row, ref1.col, abs_row=abs_row, abs_col=abs_col).format()
+                           + ":"
+                           + CellRef(ref2.row, ref2.col, abs_row=abs_row, abs_col=abs_col).format())
+                    new_text = "=" + body[:span_start] + rep + body[span_end:]
+                    return new_text, 1 + span_start + len(rep)
+                i += 3
+                continue
+            if tok.start <= rel <= tok.end:
+                mode = _next_abs_mode(ref1)
+                abs_col = mode in (1, 3)
+                abs_row = mode in (1, 2)
+                rep = CellRef(ref1.row, ref1.col, abs_row=abs_row, abs_col=abs_col).format()
+                new_text = "=" + body[:tok.start] + rep + body[tok.end:]
+                return new_text, 1 + tok.start + len(rep)
+        i += 1
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class CellRef:
     row: int

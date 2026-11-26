@@ -20,8 +20,12 @@ from treenode.core.sheet import (
     ERR_REF,
     ERR_VALUE,
     Sheet,
+    close_unmatched_parens,
     col_to_index,
+    cycle_ref_at_cursor,
     format_coord,
+    format_point_ref,
+    formula_expects_ref,
     index_to_col,
     parse_coord,
     shift_formula,
@@ -458,6 +462,47 @@ def test_type_inheritance_promote_trash_and_reconciliation(store: Store):
     ops.restore_nodes(store, [n1])
     assert ops.node_values(store, n1)[d_type] == sh
     assert checkmod.check(store) == []
+
+
+def test_formula_point_helpers():
+    # formula_expects_ref
+    assert formula_expects_ref("=", 1) is True
+    assert formula_expects_ref("=SUM(", 5) is True
+    assert formula_expects_ref("=SUM(A1, ", 9) is True
+    assert formula_expects_ref("=A1 + ", 6) is True
+    assert formula_expects_ref("=SUM", 4) is False
+    assert formula_expects_ref("=A1", 3) is False
+    assert formula_expects_ref('="SUM(', 6) is False   # inside string
+    assert formula_expects_ref("plain(", 6) is False   # not a formula
+
+    # close_unmatched_parens
+    assert close_unmatched_parens("=SUM(A1:A5") == "=SUM(A1:A5)"
+    assert close_unmatched_parens("=IF(A1>0, SUM(B1:B3") == "=IF(A1>0, SUM(B1:B3))"
+    assert close_unmatched_parens('="hello (world"') == '="hello (world"'
+    assert close_unmatched_parens("plain (text") == "plain (text"
+
+    # format_point_ref
+    assert format_point_ref(0, 0, abs_mode=0) == "A1"
+    assert format_point_ref(0, 0, abs_mode=1) == "$A$1"
+    assert format_point_ref(0, 0, abs_mode=2) == "A$1"
+    assert format_point_ref(0, 0, abs_mode=3) == "$A1"
+    assert format_point_ref(4, 1, 1, 0, abs_mode=0) == "A2:B5"
+    assert format_point_ref(4, 1, 1, 0, abs_mode=1) == "$A$2:$B$5"
+
+    # cycle_ref_at_cursor (single ref and range)
+    t, p = "=A1+B2", 3
+    t, p = cycle_ref_at_cursor(t, p)
+    assert (t, p) == ("=$A$1+B2", 5)
+    t, p = cycle_ref_at_cursor(t, p)
+    assert (t, p) == ("=A$1+B2", 4)
+    t, p = cycle_ref_at_cursor(t, p)
+    assert (t, p) == ("=$A1+B2", 4)
+    t, p = cycle_ref_at_cursor(t, p)
+    assert (t, p) == ("=A1+B2", 3)
+
+    t2, p2 = cycle_ref_at_cursor("=SUM(A1:B3)", 10)
+    assert t2 == "=SUM($A$1:$B$3)" and p2 == 14
+    assert cycle_ref_at_cursor('="A1"', 4) is None
 
 
 def test_readonly_store_blocks_sheet_updates(tmp_path):

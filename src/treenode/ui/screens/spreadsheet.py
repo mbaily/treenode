@@ -28,7 +28,11 @@ from treenode.core.sheet import (
     MIN_COL_WIDTH,
     CellEval,
     Sheet,
+    close_unmatched_parens,
+    cycle_ref_at_cursor,
     format_coord,
+    format_point_ref,
+    formula_expects_ref,
     index_to_col,
     parse_coord,
 )
@@ -76,8 +80,21 @@ SPREADSHEET_KEYS: dict[str, list[str]] = {
 }
 
 _DIRECT_ENTRY_CHARS = frozenset("0123456789.-'")
+_POINT_CONTINUE_CHARS = frozenset("),+-*/^&=<>:%")
 MIN_DISPLAY_ROWS = 30
 MIN_DISPLAY_COLS = 12
+
+
+class _FormulaInput(Input):
+    """Formula bar input that hands control/point keys directly to SpreadsheetScreen."""
+
+    async def _on_key(self, event: events.Key) -> None:
+        scr = self.screen
+        if isinstance(scr, SpreadsheetScreen) and scr._handle_formula_input_key(event):
+            event.stop()
+            event.prevent_default()
+            return
+        await super()._on_key(event)
 
 
 class FormulaBar(Horizontal):
@@ -116,7 +133,7 @@ class FormulaBar(Horizontal):
     def compose(self) -> ComposeResult:
         yield Label("A1", id="cell-addr")
         yield Static("", id="formula-view")
-        inp = Input(id="formula-input", select_on_focus=False)
+        inp = _FormulaInput(id="formula-input", select_on_focus=False)
         inp.display = False
         yield inp
 
@@ -134,6 +151,8 @@ class SheetGrid(Widget, can_focus=True):
     SheetGrid > .sheet--header-active { background: $primary 40%; color: $accent; text-style: bold; }
     SheetGrid > .sheet--cursor { background: $accent 45%; color: #ffffff; text-style: bold; }
     SheetGrid > .sheet--selected { background: $secondary 35%; }
+    SheetGrid > .sheet--point { background: #0e4f5c; color: #ffffff; text-style: bold underline; }
+    SheetGrid > .sheet--point-range { background: #083344; color: #7dd3fc; }
     SheetGrid > .sheet--sep { color: #333333; }
     SheetGrid > .sheet--number { color: #93c5fd; }
     SheetGrid > .sheet--formula { color: #4EBF71; }
@@ -141,7 +160,8 @@ class SheetGrid(Widget, can_focus=True):
     """
     COMPONENT_CLASSES = {
         "sheet--header", "sheet--header-active", "sheet--cursor",
-        "sheet--selected", "sheet--sep", "sheet--number", "sheet--formula", "sheet--error",
+        "sheet--selected", "sheet--point", "sheet--point-range",
+        "sheet--sep", "sheet--number", "sheet--formula", "sheet--error",
     }
 
     def __init__(self, *, id: str | None = None):
@@ -155,9 +175,12 @@ class SheetGrid(Widget, can_focus=True):
         self.num_rows = MIN_DISPLAY_ROWS
         self.num_cols = MIN_DISPLAY_COLS
         self.anchor: tuple[int, int] | None = None
+        self.point_cursor: tuple[int, int] | None = None
+        self.point_range: tuple[int, int, int, int] | None = None
         self.on_cursor_changed = None
         self.on_cell_activate = None
         self.on_before_click = None
+        self.on_cell_click = None
 
     def set_sheet(self, sheet: Sheet) -> None:
         self.sheet = sheet
@@ -203,19 +226,33 @@ class SheetGrid(Widget, can_focus=True):
     def move_by(self, drow: int, dcol: int) -> None:
         self.move_to(self.cur_row + drow, self.cur_col + dcol)
 
+    def set_point_highlight(self, cursor: tuple[int, int] | None,
+                            rng: tuple[int, int, int, int] | None) -> None:
+        self.point_cursor = cursor
+        self.point_range = rng
+        if cursor is not None:
+            pr, pc = cursor
+            if pr >= self.num_rows - 2:
+                self.num_rows = min(MAX_ROWS, pr + 10)
+            if pc >= self.num_cols - 1:
+                self.num_cols = min(MAX_COLS, pc + 6)
+        self._ensure_visible()
+        self.refresh()
+
     def _ensure_visible(self) -> None:
+        target_r, target_c = self.point_cursor if self.point_cursor is not None else (self.cur_row, self.cur_col)
         h = self.data_height
-        if self.cur_row < self.scroll_row:
-            self.scroll_row = self.cur_row
-        elif self.cur_row >= self.scroll_row + h:
-            self.scroll_row = self.cur_row - h + 1
+        if target_r < self.scroll_row:
+            self.scroll_row = target_r
+        elif target_r >= self.scroll_row + h:
+            self.scroll_row = target_r - h + 1
         avail = max(1, (self.size.width or 80) - self.gutter_width - 1)
-        if self.cur_col < self.scroll_col:
-            self.scroll_col = self.cur_col
+        if target_c < self.scroll_col:
+            self.scroll_col = target_c
         else:
-            # Advance scroll_col until cur_col fits inside avail
-            while self.scroll_col < self.cur_col:
-                used = sum(self.sheet.col_width(c) + 1 for c in range(self.scroll_col, self.cur_col + 1))
+            # Advance scroll_col until target_c fits inside avail
+            while self.scroll_col < target_c:
+                used = sum(self.sheet.col_width(c) + 1 for c in range(self.scroll_col, target_c + 1))
                 if used <= avail:
                     break
                 self.scroll_col += 1
@@ -225,27 +262,33 @@ class SheetGrid(Widget, can_focus=True):
         self.refresh()
 
     def on_click(self, event: events.Click) -> None:
+        gw = self.gutter_width + 1  # gutter + separator
+        # Resolve clicked cell first so formula point-click can intercept before blurring edit
+        clicked_col = None
+        if event.x >= gw:
+            x = gw
+            c = self.scroll_col
+            while c < self.num_cols and x < self.size.width:
+                w = self.sheet.col_width(c)
+                if x <= event.x < x + w + 1:
+                    clicked_col = c
+                    break
+                x += w + 1
+                c += 1
+        if event.y >= 1 and clicked_col is not None:
+            r = self.scroll_row + event.y - 1
+            if 0 <= r < MAX_ROWS and self.on_cell_click is not None:
+                if self.on_cell_click(r, clicked_col, event.shift):
+                    return
         if self.on_before_click is not None:
             self.on_before_click()
         self.focus()
-        gw = self.gutter_width + 1  # gutter + separator
         if event.x < gw:
             if event.y >= 1:
                 r = self.scroll_row + event.y - 1
                 if 0 <= r < MAX_ROWS:
                     self.move_to(r, self.cur_col)
             return
-        # Find clicked column
-        x = gw
-        clicked_col = None
-        c = self.scroll_col
-        while c < self.num_cols and x < self.size.width:
-            w = self.sheet.col_width(c)
-            if x <= event.x < x + w + 1:
-                clicked_col = c
-                break
-            x += w + 1
-            c += 1
         if clicked_col is None:
             return
         if event.y == 0:
@@ -283,6 +326,8 @@ class SheetGrid(Widget, can_focus=True):
         hdr_act = self.get_component_rich_style("sheet--header-active")
         cur_style = self.get_component_rich_style("sheet--cursor")
         sel_style = self.get_component_rich_style("sheet--selected")
+        pt_style = self.get_component_rich_style("sheet--point")
+        pt_rng_style = self.get_component_rich_style("sheet--point-range")
         sep_style = self.get_component_rich_style("sheet--sep")
         num_style = self.get_component_rich_style("sheet--number")
         f_style = self.get_component_rich_style("sheet--formula")
@@ -291,6 +336,8 @@ class SheetGrid(Widget, can_focus=True):
         gw = self.gutter_width
         sr1, sc1, sr2, sc2 = self.selection_bounds()
         has_sel = self.anchor is not None
+        pr = self.point_range
+        pc_cur = self.point_cursor
 
         segs: list[Segment] = []
         used_w = 0
@@ -304,7 +351,11 @@ class SheetGrid(Widget, can_focus=True):
             while c < self.num_cols and used_w < width:
                 w = self.sheet.col_width(c)
                 label = index_to_col(c).center(w)
-                active = (c == self.cur_col) or (has_sel and sc1 <= c <= sc2)
+                active = (
+                    (c == self.cur_col)
+                    or (has_sel and sc1 <= c <= sc2)
+                    or (pr is not None and pr[1] <= c <= pr[3])
+                )
                 st = hdr_act if active else hdr_style
                 segs.append(Segment(label, st))
                 segs.append(Segment("│", sep_style + hdr_style))
@@ -317,7 +368,11 @@ class SheetGrid(Widget, can_focus=True):
             return Strip.blank(width, base)
 
         # Row number gutter
-        row_active = (r == self.cur_row) or (has_sel and sr1 <= r <= sr2)
+        row_active = (
+            (r == self.cur_row)
+            or (has_sel and sr1 <= r <= sr2)
+            or (pr is not None and pr[0] <= r <= pr[2])
+        )
         gst = hdr_act if row_active else hdr_style
         segs.append(Segment(f"{r + 1:>{gw - 1}} ", gst))
         segs.append(Segment("│", sep_style))
@@ -330,6 +385,8 @@ class SheetGrid(Widget, can_focus=True):
             ce = self.evaluated.get(coord)
             is_cur = (r == self.cur_row and c == self.cur_col)
             in_sel = has_sel and sr1 <= r <= sr2 and sc1 <= c <= sc2
+            in_pt = pr is not None and pr[0] <= r <= pr[2] and pr[1] <= c <= pr[3]
+            is_pt_cur = pc_cur is not None and (r, c) == pc_cur
 
             if ce is None:
                 body = " " * w
@@ -349,6 +406,10 @@ class SheetGrid(Widget, can_focus=True):
                 cell_st = cell_st + sel_style
             if is_cur:
                 cell_st = cell_st + cur_style
+            if in_pt:
+                cell_st = cell_st + pt_rng_style
+            if is_pt_cur:
+                cell_st = cell_st + pt_style
 
             segs.append(Segment(body, cell_st))
             segs.append(Segment("│", sep_style))
@@ -367,7 +428,16 @@ class SpreadsheetScreen(BaseScreen):
         self.node_id = node_id
         self.field_def_id = field_def_id
         self.editing = False
+        self.pointing = False
         self._edit_coord: tuple[int, int] | None = None
+        self._point_row = 0
+        self._point_col = 0
+        self._point_anchor: tuple[int, int] | None = None
+        self._point_v_mode = False
+        self._point_span: tuple[int, int] | None = None
+        self._point_abs_mode = 0
+        self._point_pre_text = ""
+        self._point_pre_cursor = 0
         self._yank_block: tuple[tuple[int, int], list[list[str]]] | None = None
 
     def compose_body(self) -> ComposeResult:
@@ -387,7 +457,7 @@ class SpreadsheetScreen(BaseScreen):
         return self.query_one("#formula-input", Input)
 
     def focus_main(self) -> None:
-        if self.editing:
+        if self.editing and not self.pointing:
             self.formula_input.focus()
         else:
             self.grid.focus()
@@ -415,9 +485,31 @@ class SpreadsheetScreen(BaseScreen):
         super().on_mount()
         self.grid.on_cursor_changed = self._refresh_bars
         self.grid.on_before_click = self._commit_if_editing
+        self.grid.on_cell_click = self._on_grid_cell_click
         self.grid.on_cell_activate = lambda: self.invoke(self._begin_edit)
         self.reload()
         self.grid.focus()
+
+    def _on_grid_cell_click(self, row: int, col: int, shift: bool) -> bool:
+        """When editing a formula in a ref position, clicking a cell picks it."""
+        if not self.editing:
+            return False
+        inp = self.formula_input
+        if not inp.value.startswith("="):
+            return False
+        if self.pointing:
+            if shift:
+                if self._point_anchor is None:
+                    self._point_anchor = (self._point_row, self._point_col)
+            else:
+                self._point_anchor = None
+            self._point_row, self._point_col = row, col
+            self._update_point_ref()
+            return True
+        if formula_expects_ref(inp.value, inp.cursor_position):
+            self._enter_point(target=(row, col))
+            return True
+        return False
 
     def _commit_if_editing(self) -> None:
         if self.editing:
@@ -470,8 +562,16 @@ class SpreadsheetScreen(BaseScreen):
     def info_text(self) -> str:
         parts: list[str] = []
         g = self.grid
-        if self.editing:
-            parts.append("-- EDIT --")
+        if self.pointing:
+            ref = format_point_ref(
+                self._point_row, self._point_col,
+                self._point_anchor[0] if self._point_anchor else None,
+                self._point_anchor[1] if self._point_anchor else None,
+                self._point_abs_mode,
+            )
+            parts.append(f"-- POINT {ref} (v/Shift+Arrows: range · F4: $ · Enter: commit) --")
+        elif self.editing:
+            parts.append("-- EDIT (Up/Down or Ctrl+p: pick ref · F4: $) --")
         elif g.anchor is not None:
             r1, c1, r2, c2 = g.selection_bounds()
             stats = g.sheet.selection_stats(g.evaluated, r1, c1, r2, c2)
@@ -512,8 +612,11 @@ class SpreadsheetScreen(BaseScreen):
     def _end_edit(self, *, commit: bool, move: tuple[int, int] | None = None) -> None:
         if not self.editing:
             return
+        self._exit_point(restore=False, refocus_input=False)
         coord = self._edit_coord
         raw = self.formula_input.value
+        if commit:
+            raw = close_unmatched_parens(raw)
         self.editing = False
         self._edit_coord = None
         self.formula_input.display = False
@@ -535,6 +638,115 @@ class SpreadsheetScreen(BaseScreen):
     def _commit_edit(self, drow: int = 0, dcol: int = 0) -> None:
         self._end_edit(commit=True, move=(drow, dcol) if (drow or dcol) else None)
 
+    # ---- formula Point / reference-pick mode --------------------------------
+
+    def _enter_point(self, *, drow: int = 0, dcol: int = 0,
+                     target: tuple[int, int] | None = None) -> None:
+        if not self.editing:
+            return
+        inp = self.formula_input
+        if not inp.value.startswith("="):
+            return
+        self._point_pre_text = inp.value
+        self._point_pre_cursor = inp.cursor_position
+        base_r, base_c = self._edit_coord or (self.grid.cur_row, self.grid.cur_col)
+        if target is not None:
+            pr, pc = target
+        else:
+            pr = max(0, min(MAX_ROWS - 1, base_r + drow))
+            pc = max(0, min(MAX_COLS - 1, base_c + dcol))
+        self._point_row = pr
+        self._point_col = pc
+        self._point_anchor = None
+        self._point_v_mode = False
+        self._point_abs_mode = 0
+        pos = inp.cursor_position
+        self._point_span = (pos, pos)
+        self.pointing = True
+        self._update_point_ref()
+        self.grid.focus()
+
+    def _update_point_ref(self) -> None:
+        if not self.pointing or self._point_span is None:
+            return
+        inp = self.formula_input
+        start, end = self._point_span
+        ar, ac = self._point_anchor if self._point_anchor is not None else (self._point_row, self._point_col)
+        ref = format_point_ref(
+            self._point_row, self._point_col,
+            ar if self._point_anchor is not None else None,
+            ac if self._point_anchor is not None else None,
+            self._point_abs_mode,
+        )
+        inp.value = inp.value[:start] + ref + inp.value[end:]
+        new_end = start + len(ref)
+        self._point_span = (start, new_end)
+        inp.cursor_position = new_end
+        lo_r, hi_r = sorted((ar, self._point_row))
+        lo_c, hi_c = sorted((ac, self._point_col))
+        self.grid.set_point_highlight((self._point_row, self._point_col), (lo_r, lo_c, hi_r, hi_c))
+        self.update_info()
+
+    def _exit_point(self, *, restore: bool, refocus_input: bool = True) -> None:
+        if not self.pointing:
+            return
+        self.pointing = False
+        self._point_anchor = None
+        self._point_v_mode = False
+        self._point_span = None
+        self.grid.set_point_highlight(None, None)
+        if restore:
+            inp = self.formula_input
+            inp.value = self._point_pre_text
+            inp.cursor_position = self._point_pre_cursor
+        if refocus_input and self.editing:
+            self.formula_input.focus()
+        self.update_info()
+
+    def _point_move(self, drow: int, dcol: int, *, extend: bool = False) -> None:
+        if extend:
+            if self._point_anchor is None:
+                self._point_anchor = (self._point_row, self._point_col)
+        elif not self._point_v_mode:
+            self._point_anchor = None
+        self._point_row = max(0, min(MAX_ROWS - 1, self._point_row + drow))
+        self._point_col = max(0, min(MAX_COLS - 1, self._point_col + dcol))
+        self._update_point_ref()
+
+    def _handle_formula_input_key(self, event: events.Key) -> bool:
+        """Intercept control/point keys directly on _FormulaInput before Input handles them."""
+        if not self.editing:
+            return False
+        k = event.key
+        if k == "escape":
+            self._end_edit(commit=False)
+            return True
+        if k == "enter":
+            self.invoke(self._commit_edit, 1, 0)
+            return True
+        if k == "tab":
+            self.invoke(self._commit_edit, 0, 1)
+            return True
+        if k == "shift+tab":
+            self.invoke(self._commit_edit, 0, -1)
+            return True
+        inp = self.formula_input
+        if not inp.value.startswith("="):
+            return False
+        if k == "ctrl+p":
+            self._enter_point(drow=0, dcol=0)
+            return True
+        if k in ("up", "down", "shift+up", "shift+down") and formula_expects_ref(inp.value, inp.cursor_position):
+            dr = -1 if "up" in k else 1
+            self._enter_point(drow=dr, dcol=0)
+            return True
+        if k == "f4":
+            cycled = cycle_ref_at_cursor(inp.value, inp.cursor_position)
+            if cycled is not None:
+                inp.value, inp.cursor_position = cycled
+            return True
+        return False
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "formula-input" and self.editing:
             event.stop()
@@ -543,27 +755,76 @@ class SpreadsheetScreen(BaseScreen):
         super().on_input_submitted(event)
 
     async def on_key(self, event: events.Key) -> None:
-        if self.editing:
-            if event.key == "escape":
-                event.stop()
-                event.prevent_default()
-                self._end_edit(commit=False)
+        if self.pointing:
+            event.stop()
+            event.prevent_default()
+            k = event.key
+            tok = key_token(event)
+            if k == "escape":
+                self._exit_point(restore=True, refocus_input=True)
                 return
-            if event.key == "enter":
-                event.stop()
-                event.prevent_default()
+            if k == "enter":
                 self.invoke(self._commit_edit, 1, 0)
                 return
-            if event.key == "tab":
-                event.stop()
-                event.prevent_default()
+            if k == "tab":
                 self.invoke(self._commit_edit, 0, 1)
                 return
-            if event.key == "shift+tab":
-                event.stop()
-                event.prevent_default()
+            if k == "shift+tab":
                 self.invoke(self._commit_edit, 0, -1)
                 return
+            if k == "ctrl+p":
+                self._exit_point(restore=False, refocus_input=True)
+                return
+            if k == "f4":
+                self._point_abs_mode = (self._point_abs_mode + 1) % 4
+                self._update_point_ref()
+                return
+            if tok == "v":
+                if self._point_v_mode:
+                    self._point_v_mode = False
+                    self._point_anchor = None
+                else:
+                    self._point_v_mode = True
+                    self._point_anchor = (self._point_row, self._point_col)
+                self._update_point_ref()
+                return
+            if k in ("up", "k"):
+                self._point_move(-1, 0)
+                return
+            if k in ("down", "j"):
+                self._point_move(1, 0)
+                return
+            if k in ("left", "h"):
+                self._point_move(0, -1)
+                return
+            if k in ("right", "l"):
+                self._point_move(0, 1)
+                return
+            if k == "shift+up":
+                self._point_move(-1, 0, extend=True)
+                return
+            if k == "shift+down":
+                self._point_move(1, 0, extend=True)
+                return
+            if k == "shift+left":
+                self._point_move(0, -1, extend=True)
+                return
+            if k == "shift+right":
+                self._point_move(0, 1, extend=True)
+                return
+            if tok in _POINT_CONTINUE_CHARS or (event.is_printable and event.character):
+                ch = event.character or tok
+                self._exit_point(restore=False, refocus_input=True)
+                inp = self.formula_input
+                pos = inp.cursor_position
+                inp.value = inp.value[:pos] + ch + inp.value[pos:]
+                inp.cursor_position = pos + len(ch)
+                return
+            return
+        if self.editing:
+            if self._handle_formula_input_key(event):
+                event.stop()
+                event.prevent_default()
             return
         if self.prompting or self._confirm_future is not None:
             await super().on_key(event)

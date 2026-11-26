@@ -330,3 +330,81 @@ def test_wide_tall_scrolling_and_readonly_tui(tmp_path):
         run_ui(ro, scenario)
     finally:
         ro.close()
+
+
+def test_tui_formula_point_mode_range_f4_operators_and_escape(store):
+    n = ops.create_node(store, "PointCalc")
+    did = ops.add_field_def(store, "node", n, "Sheet", Kind.SPREADSHEET)
+    seed = (Sheet.empty()
+            .set_cell(0, 0, "10")
+            .set_cell(1, 0, "20")
+            .set_cell(2, 0, "30")
+            .set_cell(0, 1, "5"))
+    ops.update_sheet(store, n, did, seed)
+
+    async def s(ui):
+        await ui.press("S")
+        scr = ui.screen
+
+        # 1. Move to A4 (row 3, col 0), type '=SUM(', press Up (auto-enters Point at A3),
+        #    Shift+Up twice -> A1:A3, F4 -> $A$1:$A$3, Enter auto-closes ')' and commits!
+        await ui.press("j", "j", "j")
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (3, 0)
+        await ui.press("equals_sign")
+        await ui.type("SUM(")
+        await ui.press("up")
+        assert scr.pointing is True
+        assert scr.formula_input.value == "=SUM(A3"
+        assert scr.grid.point_cursor == (2, 0)
+
+        await ui.press("shift+up", "shift+up")
+        assert scr.formula_input.value == "=SUM(A1:A3"
+        assert scr.grid.point_range == (0, 0, 2, 0)
+
+        await ui.press("f4")
+        assert scr.formula_input.value == "=SUM($A$1:$A$3"
+        await ui.press("enter")
+        assert scr.editing is False and scr.pointing is False
+        sh = ops.node_values(ui.store, n)[did]
+        assert sh.get_raw(3, 0) == "=SUM($A$1:$A$3)"
+        assert sh.evaluate()["A4"].display == "60"
+
+        # 2. Fluid multi-ref formula via Ctrl+p + vim hjkl + '+' operator + Escape restore
+        await ui.press("g", "g", "l", "j")  # B2 (row 1, col 1)
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (1, 1)
+        await ui.press("equals_sign")
+        await ui.press("ctrl+p", "h")  # point at A2
+        assert scr.pointing is True
+        assert scr.formula_input.value == "=A2"
+
+        # Typing '+' accepts A2, appends '+', returns to formula typing
+        await ui.press("plus")
+        assert scr.pointing is False and scr.editing is True
+        assert scr.formula_input.value == "=A2+"
+
+        # Press Up (points at B1), then Escape cancels just that pick -> back to '=A2+'
+        await ui.press("up")
+        assert scr.pointing is True and scr.formula_input.value == "=A2+B1"
+        await ui.press("escape")
+        assert scr.pointing is False and scr.editing is True
+        assert scr.formula_input.value == "=A2+"
+
+        # Now pick B1 via Ctrl+p + k, press Enter -> commits '=A2+B1' (=25)
+        await ui.press("ctrl+p", "k", "enter")
+        assert scr.editing is False
+        sh = ops.node_values(ui.store, n)[did]
+        assert sh.get_raw(1, 1) == "=A2+B1"
+        assert sh.evaluate()["B2"].display == "25"
+
+        # 3. Vim 'v' range anchoring inside Point mode (B3 = '=SUM(A1:A2)')
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (2, 1)  # Enter moved down to B3
+        await ui.press("equals_sign")
+        await ui.type("SUM(")
+        await ui.press("ctrl+p", "h", "k", "v", "k")  # B3 -> A3 -> A2 (anchor) -> A1:A2
+        assert scr.formula_input.value == "=SUM(A1:A2"
+        await ui.press("enter")
+        sh = ops.node_values(ui.store, n)[did]
+        assert sh.get_raw(2, 1) == "=SUM(A1:A2)"
+        assert sh.evaluate()["B3"].display == "30"
+
+    run_ui(store, s)
