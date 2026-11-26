@@ -77,7 +77,7 @@
              class="input input-sm input-bordered w-full bg-black"
              hx-get="search" hx-trigger="input changed delay:200ms, search" hx-target="#search-results"
              autocomplete="off" aria-label="search">
-      <div id="search-results" class="absolute z-20 w-full"></div>
+      <div id="search-results" class="absolute top-full left-0 z-50 w-full"></div>
     </div>
     <button class="btn btn-sm btn-ghost btn-square" hx-post="undo" hx-target="#toast" title="Undo your last action" aria-label="Undo">{{ icon.undo() }}</button>
     <button class="btn btn-sm btn-ghost btn-square" hx-post="redo" hx-target="#toast" title="Redo" aria-label="Redo">{{ icon.redo() }}</button>
