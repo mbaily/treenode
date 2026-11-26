@@ -97,6 +97,10 @@ class PickerScreen(BaseScreen):
         hint = "  ·  ctrl+f: toggle fuzzy" if self.allow_fuzzy else ""
         self.set_title(f"{self.title_text}   [{mode}]{hint}  ·  enter: choose  ·  esc: cancel")
 
+    @property
+    def text_input_active(self) -> bool:
+        return True
+
     def focus_main(self) -> None:
         self.query_one("#filter", Input).focus()
 
@@ -161,7 +165,6 @@ class PickerScreen(BaseScreen):
 
     async def on_key(self, event: events.Key) -> None:
         if self.prompting or self._confirm_future is not None:
-            await super().on_key(event)
             return
         lst = self.results
         handled = True

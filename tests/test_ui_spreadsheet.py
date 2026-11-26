@@ -568,3 +568,77 @@ def test_tui_details_move_spreadsheet_field_to_other_node(store):
         assert ops.spreadsheet_fields(ui.store, dst) == []
 
     run_ui(store, s)
+
+
+def test_tui_arrow_commit_on_direct_entry_and_caret_in_edit_mode(store):
+    n = ops.create_node(store, "Arrows")
+    did = ops.add_field_def(store, "node", n, "Sheet", Kind.SPREADSHEET)
+
+    async def s(ui):
+        await ui.press("S")
+        scr = ui.screen
+
+        # Direct numeric entry: type '12' then Down -> commits A1='12' and moves to A2!
+        await ui.type("12")
+        await ui.press("down")
+        assert scr.editing is False
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (1, 0)
+        assert ops.node_values(ui.store, n)[did].get_raw(0, 0) == "12"
+
+        # Direct entry in A2: type '34' then Right -> commits A2='34' and moves to B2!
+        await ui.type("34")
+        await ui.press("right")
+        assert scr.editing is False
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (1, 1)
+        assert ops.node_values(ui.store, n)[did].get_raw(1, 0) == "34"
+
+        # Direct entry in B2: type '56' then Up -> commits B2='56' and moves to B1!
+        await ui.type("56")
+        await ui.press("up")
+        assert scr.editing is False
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (0, 1)
+        assert ops.node_values(ui.store, n)[did].get_raw(1, 1) == "56"
+
+        # Explicit edit ('i') in A1 ('12'): Left/Right/Backspace/Home/End edit text (do NOT commit/move grid)!
+        await ui.press("h", "i")
+        assert scr.editing is True
+        await ui.press("left")
+        assert scr.editing is True
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (0, 0)
+        await ui.type("9")
+        await ui.press("right", "backspace")  # '192' -> '19'
+        assert scr.editing is True
+        await ui.press("home")
+        await ui.type("7")  # '719'
+        await ui.press("end")
+        await ui.type("0")  # '7190'
+        await ui.press("down")  # Up/Down still commits and moves down!
+        assert scr.editing is False
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (1, 0)
+        assert ops.node_values(ui.store, n)[did].get_raw(0, 0) == "7190"
+
+        # F2 mid-direct-entry switches off direct-entry so Left moves caret instead of committing
+        await ui.press("j")  # A3
+        await ui.type("45")
+        await ui.press("f2", "left")
+        assert scr.editing is True
+        await ui.type("8")  # '485'
+        await ui.press("right")  # still caret movement, not commit
+        assert scr.editing is True
+        await ui.press("up")  # commits A3='485' and moves up to A2
+        assert scr.editing is False
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (1, 0)
+        assert ops.node_values(ui.store, n)[did].get_raw(2, 0) == "485"
+
+        # Formula Point mode still takes priority over Up/Down commit!
+        await ui.press("l", "l")  # C2
+        await ui.press("=")
+        await ui.type("SUM(")
+        await ui.press("up")
+        assert scr.editing is True
+        assert scr.pointing is True
+        await ui.press("enter")
+        assert scr.editing is False
+        assert ops.node_values(ui.store, n)[did].get_raw(1, 2) == "=SUM(C1)"
+
+    run_ui(store, s)

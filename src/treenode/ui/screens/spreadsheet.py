@@ -437,6 +437,7 @@ class SpreadsheetScreen(BaseScreen):
         self.field_def_id = field_def_id
         self.editing = False
         self.pointing = False
+        self._direct_entry = False
         self._edit_coord: tuple[int, int] | None = None
         self._point_row = 0
         self._point_col = 0
@@ -464,6 +465,10 @@ class SpreadsheetScreen(BaseScreen):
     @property
     def formula_input(self) -> Input:
         return self.query_one("#formula-input", Input)
+
+    @property
+    def text_input_active(self) -> bool:
+        return self.editing or self.pointing
 
     def focus_main(self) -> None:
         if self.editing and not self.pointing:
@@ -601,12 +606,13 @@ class SpreadsheetScreen(BaseScreen):
 
     # ---- inline formula-bar editing -----------------------------------------
 
-    def _begin_edit(self, initial: str | None = None) -> None:
+    def _begin_edit(self, initial: str | None = None, *, direct: bool = False) -> None:
         if self.store.readonly:
             raise ValidationError("database is read-only")
         g = self.grid
         g.anchor = None
         self.editing = True
+        self._direct_entry = direct
         self._edit_coord = (g.cur_row, g.cur_col)
         val = g.sheet.get_raw(g.cur_row, g.cur_col) if initial is None else initial
         inp = self.formula_input
@@ -627,6 +633,7 @@ class SpreadsheetScreen(BaseScreen):
         if commit:
             raw = close_unmatched_parens(raw)
         self.editing = False
+        self._direct_entry = False
         self._edit_coord = None
         self.formula_input.display = False
         self.query_one("#formula-view", Static).display = True
@@ -745,20 +752,37 @@ class SpreadsheetScreen(BaseScreen):
             self.invoke(self._commit_edit, 0, -1)
             return True
         inp = self.formula_input
-        if not inp.value.startswith("="):
-            return False
-        if k == "ctrl+p":
-            self._enter_point(drow=0, dcol=0)
+        is_formula = inp.value.startswith("=")
+        if is_formula:
+            if k == "ctrl+p":
+                self._enter_point(drow=0, dcol=0)
+                return True
+            if k in ("up", "down", "shift+up", "shift+down") and formula_expects_ref(inp.value, inp.cursor_position):
+                dr = -1 if "up" in k else 1
+                self._enter_point(drow=dr, dcol=0)
+                return True
+            if k == "f4":
+                cycled = cycle_ref_at_cursor(inp.value, inp.cursor_position)
+                if cycled is not None:
+                    inp.value, inp.cursor_position = cycled
+                return True
+        if k == "f2":
+            # Toggle direct-entry mode off so Left/Right move the text caret
+            self._direct_entry = False
             return True
-        if k in ("up", "down", "shift+up", "shift+down") and formula_expects_ref(inp.value, inp.cursor_position):
-            dr = -1 if "up" in k else 1
-            self._enter_point(drow=dr, dcol=0)
+        if k == "up":
+            self.invoke(self._commit_edit, -1, 0)
             return True
-        if k == "f4":
-            cycled = cycle_ref_at_cursor(inp.value, inp.cursor_position)
-            if cycled is not None:
-                inp.value, inp.cursor_position = cycled
+        if k == "down":
+            self.invoke(self._commit_edit, 1, 0)
             return True
+        if self._direct_entry and not is_formula:
+            if k == "left":
+                self.invoke(self._commit_edit, 0, -1)
+                return True
+            if k == "right":
+                self.invoke(self._commit_edit, 0, 1)
+                return True
         return False
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -885,15 +909,16 @@ class SpreadsheetScreen(BaseScreen):
                 event.prevent_default()
             return
         if self.prompting or self._confirm_future is not None:
-            await super().on_key(event)
             return
         tok = key_token(event)
         if not self._pending and tok in _DIRECT_ENTRY_CHARS:
             event.stop()
             event.prevent_default()
-            self.invoke(self._begin_edit, tok)
+            self.invoke(self._begin_direct_edit, tok)
             return
-        await super().on_key(event)
+
+    def _begin_direct_edit(self, initial: str) -> None:
+        self._begin_edit(initial, direct=True)
 
     # ---- navigation actions -------------------------------------------------
 

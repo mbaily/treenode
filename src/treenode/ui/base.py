@@ -151,6 +151,11 @@ class BaseScreen(Screen[Any]):
     def prompting(self) -> bool:
         return self._prompt_future is not None
 
+    @property
+    def text_input_active(self) -> bool:
+        """True when a screen-owned Input (other than PromptBar) owns keystrokes."""
+        return False
+
     async def on_key(self, event: events.Key) -> None:
         if self._confirm_future is not None:
             event.stop()
@@ -163,6 +168,8 @@ class BaseScreen(Screen[Any]):
                 event.stop()
                 event.prevent_default()
                 self._finish_prompt(None)
+            return
+        if self.text_input_active:
             return
         tok = key_token(event)
         self._pending.append(tok)

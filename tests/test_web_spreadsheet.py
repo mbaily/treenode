@@ -240,17 +240,32 @@ def test_browser_spreadsheet_full_workflow_and_tui_sync(tmp_path):
             pg.wait_for_selector("#tn-sheet-app")
             assert f"/node/{nid}/sheet/" in pg.url
 
-            # 3. Direct typing into A1 -> Enter moves to A2 -> type into A2 -> formula in A3
+            # 3. Direct typing into A1 -> ArrowDown commits and moves to A2;
+            #    direct typing into B1 -> ArrowLeft commits and moves back to A1;
+            #    explicit Enter edit -> ArrowLeft moves caret inside text!
             pg.click("td[data-coord='A1']")
             pg.keyboard.type("15")
-            pg.keyboard.press("Enter")
+            pg.keyboard.press("ArrowDown")
             pg.wait_for_function("() => document.querySelector(\"td[data-coord='A1']\").textContent === '15'")
+            assert pg.inner_text("[data-sheet-addr]") == "A2"
 
             pg.keyboard.type("25")
-            pg.keyboard.press("Enter")
+            pg.keyboard.press("ArrowRight")
             pg.wait_for_function("() => document.querySelector(\"td[data-coord='A2']\").textContent === '25'")
+            assert pg.inner_text("[data-sheet-addr]") == "B2"
 
-            # Edit A3 via formula bar
+            # Explicit edit on A1 (Enter) lets ArrowLeft move caret without committing
+            pg.click("td[data-coord='A1']")
+            pg.keyboard.press("Enter")
+            pg.keyboard.press("ArrowLeft")
+            pg.keyboard.type("0")
+            pg.keyboard.press("Backspace")  # back to 15
+            pg.keyboard.press("ArrowDown")  # ArrowDown commits and moves to A2
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='A1']\").textContent === '15'")
+            assert pg.inner_text("[data-sheet-addr]") == "A2"
+
+            # Move to A3 and edit via formula bar
+            pg.click("td[data-coord='A3']")
             pg.fill("input[aria-label='formula']", "=SUM(A1:A2)")
             pg.press("input[aria-label='formula']", "Enter")
             pg.wait_for_function("() => document.querySelector(\"td[data-coord='A3']\").textContent === '40'")
