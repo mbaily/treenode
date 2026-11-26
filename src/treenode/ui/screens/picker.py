@@ -146,7 +146,10 @@ class PickerScreen(BaseScreen):
 
     def compose_body(self) -> ComposeResult:
         yield Input(self.initial, placeholder=self.placeholder or "type to filter", id="filter")
-        yield RowList(id="results", empty_text="(no matches)")
+        lst = RowList(id="results", empty_text="(no matches)")
+        lst.can_focus = False
+        lst.on_row_clicked = self.on_pick_click
+        yield lst
 
     def on_mount(self) -> None:
         super().on_mount()
@@ -225,6 +228,9 @@ class PickerScreen(BaseScreen):
         if self.shown and 0 <= lst.cursor < len(self.shown):
             self.dismiss(self.shown[lst.cursor].value)
 
+    def on_pick_click(self, index: int) -> None:
+        self.choose()
+
     async def on_key(self, event: events.Key) -> None:
         if self.prompting or self._confirm_future is not None:
             return
@@ -239,6 +245,8 @@ class PickerScreen(BaseScreen):
                 lst.move_by(lst.page_height)
             case "pageup":
                 lst.move_by(-lst.page_height)
+            case "enter":
+                self.choose()
             case "escape":
                 self.dismiss(None)
             case "ctrl+f" if self.allow_fuzzy:
@@ -337,6 +345,12 @@ class CommandPalette(PickerScreen):
             self.dismiss((self.shown[lst.cursor].value + " " + rest).strip())
         elif text:
             self.dismiss(text)
+
+    def on_pick_click(self, index: int) -> None:
+        if self.shown and 0 <= index < len(self.shown):
+            text = self.query_one("#filter", Input).value.strip()
+            rest = text.split(" ", 1)[1] if " " in text else ""
+            self.dismiss((self.shown[index].value + " " + rest).strip())
 
     def on_tab(self) -> None:
         lst = self.results

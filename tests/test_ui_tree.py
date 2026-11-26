@@ -332,6 +332,31 @@ def test_picker_toggle_fuzzy_and_navigation(store):
     run_ui(store, s)
 
 
+def test_fuzzy_finder_mouse_click_and_enter(store):
+    seed(store)
+
+    async def s(ui):
+        # Clicking a match in #results immediately chooses and jumps to it
+        await ui.press("ctrl+p")
+        await ui.type("a2")
+        target = ui.screen.shown[1].name
+        await ui.pilot.click("#results", offset=(2, 1))
+        await ui.pilot.pause()
+        assert ui.screen_name == "TreeScreen"
+        assert ui.cursor_name == target
+
+        # Clicking empty space in #results must not steal focus or break Enter
+        await ui.press("ctrl+p")
+        await ui.type("a2a")
+        await ui.pilot.click("#results", offset=(2, 10))
+        await ui.pilot.pause()
+        assert ui.screen_name == "PickerScreen"
+        await ui.press("enter")
+        assert ui.screen_name == "TreeScreen"
+        assert ui.cursor_name == "A2a"
+    run_ui(store, s)
+
+
 def test_hoist_unhoist(store):
     seed(store)
 

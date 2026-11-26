@@ -37,6 +37,7 @@ class RowList(ScrollView, can_focus=True):
         self.empty_text = empty_text
         self.show_marks = False
         self.on_cursor_moved: Callable[[], None] | None = None
+        self.on_row_clicked: Callable[[int], None] | None = None
 
     # ---- data ---------------------------------------------------------------
 
@@ -99,6 +100,8 @@ class RowList(ScrollView, can_focus=True):
         idx = event.y + round(self.scroll_offset.y)
         if 0 <= idx < self.row_count():
             self.move_cursor(idx)
+            if self.on_row_clicked is not None:
+                self.on_row_clicked(idx)
 
     # ---- rendering ------------------------------------------------------------
 
