@@ -18,6 +18,7 @@ from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Input, Label, Static
 
+from treenode import clipboard
 from treenode.core import ops
 from treenode.core.fields import Kind
 from treenode.core.sheet import (
@@ -34,6 +35,7 @@ from treenode.core.sheet import (
     format_point_ref,
     formula_expects_ref,
     index_to_col,
+    parse_clipboard_block,
     parse_coord,
 )
 from treenode.errors import ValidationError
@@ -62,6 +64,7 @@ SPREADSHEET_KEYS: dict[str, list[str]] = {
     "visual": ["v"],
     "yank": ["y"],
     "paste": ["p"],
+    "paste_clipboard": ["g p"],
     "insert_row_below": ["o"],
     "insert_row_above": ["O"],
     "insert_col_right": ["a"],
@@ -945,6 +948,29 @@ class SpreadsheetScreen(BaseScreen):
         new_sheet = g.sheet.paste_block(g.cur_row, g.cur_col, block, src_origin=src_origin)
         dest = format_coord(g.cur_row, g.cur_col)
         self._save(new_sheet, f"Paste at {dest}", f"pasted at {dest}")
+
+    def _paste_external_text(self, text: str) -> None:
+        block = parse_clipboard_block(text)
+        if not block:
+            raise ValidationError("clipboard is empty")
+        g = self.grid
+        g.anchor = None
+        new_sheet = g.sheet.paste_block(g.cur_row, g.cur_col, block)
+        dest = format_coord(g.cur_row, g.cur_col)
+        rows = len(block)
+        cols = max((len(r) for r in block), default=0)
+        self._save(new_sheet, f"Paste clipboard at {dest}", f"pasted {rows}×{cols} at {dest}")
+
+    def do_paste_clipboard(self) -> None:
+        self._paste_external_text(clipboard.paste())
+
+    def on_paste(self, event: events.Paste) -> None:
+        """Terminal bracketed paste (works over SSH): paste TSV/lines into grid in Normal mode."""
+        if self.editing or self.pointing or self.prompting or self._confirm_future is not None:
+            return
+        event.stop()
+        event.prevent_default()
+        self.invoke(self._paste_external_text, event.text)
 
     # ---- structural row/column actions --------------------------------------
 

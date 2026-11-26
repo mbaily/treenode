@@ -843,23 +843,18 @@
             block.push(rowRaw);
             tsv.push(rowDisp.join("\t"));
           }
-          yank = {srcRow: r1, srcCol: c1, block};
+          const tsvStr = tsv.join("\n");
+          yank = {srcRow: r1, srcCol: c1, block, tsv: tsvStr};
           window.tnSheetYank = yank;
           if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(tsv.join("\n")).catch(() => {});
+            navigator.clipboard.writeText(tsvStr).catch(() => {});
           }
           showToast(`copied ${coordOf(r1, c1)}${(r1 !== r2 || c1 !== c2) ? ":" + coordOf(r2, c2) : ""}`);
           return;
         }
         if (mod && e.key.toLowerCase() === "v" && !readonly) {
-          if (yank) {
-            e.preventDefault();
-            await postJson("paste", {
-              row: curR, col: curC, block: yank.block,
-              src_row: yank.srcRow, src_col: yank.srcCol,
-            });
-            wrap.focus({preventScroll: true});
-          }
+          // Let native paste event fire so external clipboard content always wins
+          // over a stale in-sheet yank; if clipboard is empty, paste handler falls back to yank.
           return;
         }
         if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
@@ -900,14 +895,49 @@
         }
       });
 
-      // Paste external TSV when clipboard paste event fires on wrap
+      // Parse TSV (with quoted-field support for Excel/Sheets) or newline-separated lines
+      function parseClipboardBlock(text) {
+        const norm = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n$/, "");
+        if (!norm) return [];
+        if (!norm.includes("\t")) return norm.split("\n").map((l) => [l]);
+        const rows = [];
+        let row = [], cell = "", inQ = false;
+        for (let i = 0; i < norm.length; i++) {
+          const ch = norm[i];
+          if (inQ) {
+            if (ch === '"' && norm[i + 1] === '"') { cell += '"'; i++; }
+            else if (ch === '"') { inQ = false; }
+            else { cell += ch; }
+          } else {
+            if (ch === '"' && cell === "") { inQ = true; }
+            else if (ch === "\t") { row.push(cell); cell = ""; }
+            else if (ch === "\n") { row.push(cell); rows.push(row); row = []; cell = ""; }
+            else { cell += ch; }
+          }
+        }
+        row.push(cell);
+        rows.push(row);
+        return rows;
+      }
+
+      // Paste clipboard: external clipboard text wins over a stale in-sheet yank;
+      // matching in-sheet copy (or empty clipboard when writeText was blocked) uses
+      // yank so relative formulas shift.
       wrap.addEventListener("paste", async (e) => {
         if (editing || readonly) return;
-        const txt = (e.clipboardData || window.clipboardData).getData("text");
-        if (!txt) return;
+        const txt = (e.clipboardData || window.clipboardData).getData("text") || "";
+        const norm = txt.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n$/, "");
         e.preventDefault();
-        const lines = txt.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
-        const block = lines.map((l) => l.split("\t"));
+        if (yank && (norm === "" || norm === yank.tsv)) {
+          await postJson("paste", {
+            row: curR, col: curC, block: yank.block,
+            src_row: yank.srcRow, src_col: yank.srcCol,
+          });
+          wrap.focus({preventScroll: true});
+          return;
+        }
+        const block = parseClipboardBlock(txt);
+        if (!block.length) return;
         await postJson("paste", {row: curR, col: curC, block});
         wrap.focus({preventScroll: true});
       });

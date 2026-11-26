@@ -1,6 +1,9 @@
 """TUI tests for SpreadsheetScreen, tree/details shortcuts, cell editing,
 formulas, range copy/paste, row/col ops, CSV I/O, undo/redo, and sync."""
 
+from textual import events
+
+from treenode import clipboard
 from treenode.core import ops
 from treenode.core.fields import Kind
 from treenode.core.sheet import Sheet
@@ -406,5 +409,51 @@ def test_tui_formula_point_mode_range_f4_operators_and_escape(store):
         sh = ops.node_values(ui.store, n)[did]
         assert sh.get_raw(2, 1) == "=SUM(A1:A2)"
         assert sh.evaluate()["B3"].display == "30"
+
+    run_ui(store, s)
+
+
+def test_tui_bracketed_paste_and_gp_clipboard(store, monkeypatch):
+    n = ops.create_node(store, "PasteTest")
+    did = ops.add_field_def(store, "node", n, "Sheet", Kind.SPREADSHEET)
+    monkeypatch.setattr(clipboard, "paste", lambda: "A\tB\n10\t20\nTotal\t=SUM(A2:B2)\n")
+
+    async def s(ui):
+        await ui.press("S")
+        scr = ui.screen
+
+        # 1. Local clipboard paste via 'g p' at A1
+        await ui.press("g", "p")
+        sh = ops.node_values(ui.store, n)[did]
+        ev = sh.evaluate()
+        assert ev["A1"].display == "A"
+        assert ev["B2"].display == "20"
+        assert ev["B3"].display == "30"
+
+        # 2. Terminal bracketed paste (over SSH) in Normal mode at D1
+        await ui.press("g", "g", "l", "l", "l")  # D1
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (0, 3)
+        scr.grid.post_message(events.Paste("X\tY\n3\t4\nSum\t=D2+E2\n"))
+        await ui.settle()
+        sh = ops.node_values(ui.store, n)[did]
+        ev = sh.evaluate()
+        assert ev["D1"].display == "X"
+        assert ev["E2"].display == "4"
+        assert ev["E3"].display == "7"
+
+        # Undo reverts the bracketed paste as a single action
+        await ui.press("u")
+        sh = ops.node_values(ui.store, n)[did]
+        assert sh.get_raw(0, 3) == ""
+        assert sh.get_raw(2, 4) == ""
+
+        # 3. Bracketed paste while editing a single cell pastes into formula bar, NOT grid!
+        await ui.press("g", "g", "i")  # edit A1 ('A')
+        assert scr.editing is True
+        scr.formula_input.post_message(events.Paste("123"))
+        await ui.settle()
+        await ui.press("enter")
+        sh = ops.node_values(ui.store, n)[did]
+        assert sh.get_raw(0, 0) == "A123"
 
     run_ui(store, s)

@@ -27,6 +27,7 @@ from treenode.core.sheet import (
     format_point_ref,
     formula_expects_ref,
     index_to_col,
+    parse_clipboard_block,
     parse_coord,
     shift_formula,
 )
@@ -503,6 +504,22 @@ def test_formula_point_helpers():
     t2, p2 = cycle_ref_at_cursor("=SUM(A1:B3)", 10)
     assert t2 == "=SUM($A$1:$B$3)" and p2 == 14
     assert cycle_ref_at_cursor('="A1"', 4) is None
+
+
+def test_parse_clipboard_block():
+    assert parse_clipboard_block("") == []
+    assert parse_clipboard_block("\n") == []
+    assert parse_clipboard_block("42") == [["42"]]
+    assert parse_clipboard_block("a\nb\nc\n") == [["a"], ["b"], ["c"]]
+    assert parse_clipboard_block("Item\tCost\r\nHost\t12.50\r\n") == [
+        ["Item", "Cost"],
+        ["Host", "12.50"],
+    ]
+    # Quoted multiline TSV cell (from Google Sheets / Excel)
+    assert parse_clipboard_block('"line1\nline2"\t99\nplain\t1\n') == [
+        ["line1\nline2", "99"],
+        ["plain", "1"],
+    ]
 
 
 def test_readonly_store_blocks_sheet_updates(tmp_path):

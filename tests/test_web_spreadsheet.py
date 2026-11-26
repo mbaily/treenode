@@ -343,6 +343,19 @@ def test_browser_spreadsheet_full_workflow_and_tui_sync(tmp_path):
             pg.press("input[aria-label='formula']", "Enter")
             pg.wait_for_function("() => document.querySelector(\"td[data-coord='C1']\").textContent === '9'")
 
+            # 10d. External clipboard paste wins even after an earlier in-sheet Ctrl+C!
+            pg.click("td[data-coord='D1']")
+            pg.evaluate("""() => {
+                const wrap = document.querySelector('[data-sheet-wrap]');
+                const dt = new DataTransfer();
+                dt.setData('text/plain', 'ExtA\\tExtB\\n5\\t6');
+                wrap.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true}));
+            }""")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='E2']\").textContent === '6'")
+            assert pg.inner_text("td[data-coord='D1']") == "ExtA"
+            assert pg.inner_text("td[data-coord='E1']") == "ExtB"
+            assert pg.inner_text("td[data-coord='D2']") == "5"
+
             # 11. Import CSV via UI box
             pg.click("button[data-sheet-act='import-toggle']")
             pg.fill("[data-sheet-import-text]", "Item,Val\nX,3\nY,4\nSum,=SUM(B2:B3)")

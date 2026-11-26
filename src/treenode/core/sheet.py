@@ -1711,3 +1711,16 @@ class Sheet:
                 if val != "":
                     cells[format_coord(r, c)] = val
         return cls(cells, {})
+
+
+def parse_clipboard_block(text: str) -> list[list[str]]:
+    """Parse pasted clipboard text (TSV from spreadsheets, or plain lines)
+    into a 2D block of cell strings."""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    if norm.endswith("\n"):
+        norm = norm[:-1]
+    if not norm:
+        return []
+    if "\t" in norm:
+        return list(csv.reader(io.StringIO(norm), delimiter="\t"))
+    return [[line] for line in norm.split("\n")]
