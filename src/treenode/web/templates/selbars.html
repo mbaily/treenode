@@ -1,4 +1,5 @@
 {# The bars for selected nodes; swapped on their own when a box is ticked. #}
+{% import "icons.html" as icon %}
 {% if only %}
 {# Quick add: pinned under the toolbar while exactly one node is selected. #}
 <div id="quick-add" class="fixed top-14 inset-x-0 z-20 bg-black/95 backdrop-blur border-b border-neutral-800">
@@ -7,7 +8,6 @@
         hx-on::after-request="if (event.detail.successful) { this.reset(); window.tnQuickAddOld = this.querySelector('input[name=name]'); }">
     <input name="name" required class="input input-sm input-bordered bg-black flex-1 min-w-0" placeholder="child of {{ only.name }}"
            aria-label="add child under selected" autocomplete="off">
-    {% import "icons.html" as icon %}
     <button class="btn btn-sm btn-primary btn-square" title="Add child" aria-label="Add child">{{ icon.plus() }}</button>
   </form>
 </div>
@@ -21,6 +21,12 @@
       <div id="pick-results" class="max-h-60 overflow-y-auto"></div>
       <div class="flex flex-wrap gap-2 items-center">
         <span class="font-bold whitespace-nowrap">{{ selected }} selected</span>
+        <div class="join">
+          <button type="button" id="selection-move-up" class="btn btn-xs btn-square join-item"
+                  hx-post="selection/shift/up" hx-target="#toast" title="Move selected up" aria-label="Move selected up">{{ icon.arrow_up() }}</button>
+          <button type="button" id="selection-move-down" class="btn btn-xs btn-square join-item"
+                  hx-post="selection/shift/down" hx-target="#toast" title="Move selected down" aria-label="Move selected down">{{ icon.arrow_down() }}</button>
+        </div>
         <button class="btn btn-xs btn-ghost" hx-post="select-clear" hx-target="#toast">Clear</button>
         <button class="btn btn-xs btn-error btn-outline" hx-post="nodes/delete" hx-target="#toast" hx-confirm="Move {{ selected }} node(s) to trash?">Delete</button>
         <input type="search" name="q" class="input input-xs input-bordered bg-black flex-1 min-w-[12rem]" placeholder="Move selected under… (type a name)"

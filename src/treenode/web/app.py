@@ -704,6 +704,16 @@ def build_routes(state: WebState) -> list[Route]:
         ctx.ws.selection.clear()
         return toast(ctx, f"moved {len(ids)} node(s) to trash")
 
+    async def selection_shift(ctx: Ctx) -> Response:
+        direction = ctx.request.path_params["direction"]
+        if direction not in ("up", "down"):
+            raise NotFoundError(direction)
+        if not ctx.ws.selection:
+            raise ValidationError("nothing selected")
+        if not ops.shift_nodes(ctx.store, ctx.ws.selection, -1 if direction == "up" else 1):
+            return toast(ctx, "can't move further", changed=False)
+        return toast(ctx, f"moved {direction}")
+
     async def nodes_move(ctx: Ctx) -> Response:
         f = await ctx.form()
         ids = sorted(ctx.ws.selection)
@@ -869,6 +879,7 @@ def build_routes(state: WebState) -> list[Route]:
         post("/node/{id}/clone", node_clone), post("/node/{id}/delete", node_delete),
         post("/nodes/delete", nodes_delete), post("/nodes/field-add", nodes_field_add),
         post("/nodes/field-delete", nodes_field_delete), post("/nodes/type", nodes_type), post("/selection/add-child", selection_add_child), post("/nodes/move", nodes_move),
+        post("/selection/shift/{direction}", selection_shift),
         get("/pick", pick), get("/search", search),
         get("/trash", trash), post("/trash/{id}/restore", trash_restore),
         post("/trash/{id}/purge", trash_purge), post("/trash/empty", trash_empty),

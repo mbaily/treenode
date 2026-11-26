@@ -345,6 +345,38 @@ def test_selection_bar_reachable_when_scrolled(page):
     assert names(store, last) == ["added from the top"]
 
 
+def test_selection_bar_moves_siblings(page):
+    pg, store, tui, base = page
+    projects = nid(store, "Projects")
+    gamma = ops.create_node(store, "Gamma", projects)
+    pg.click(f"#row-{projects} button[aria-label=toggle]")
+    wait_tree(pg, "Gamma")
+    up = pg.get_by_role("button", name="Move selected up")
+    down = pg.get_by_role("button", name="Move selected down")
+    rows = pg.locator("#tree li > a")
+
+    pg.click(f"#row-{nid(store, 'Beta')} input[aria-label=select]")
+    for arrow in (up, down):
+        playwright.expect(arrow).to_have_text("")
+        playwright.expect(arrow.locator("svg")).to_be_visible()
+    up.click()
+    playwright.expect(rows).to_have_text(["Projects", "Beta", "Alpha", "Gamma", "Inbox"])
+
+    pg.click(f"#row-{gamma} input[aria-label=select]")
+    playwright.expect(pg.get_by_text("2 selected", exact=True)).to_be_visible()
+    up.click()
+    playwright.expect(rows).to_have_text(["Projects", "Beta", "Gamma", "Alpha", "Inbox"])
+    up.click()
+    toast_has(pg, "can't move further")
+
+    down.click()
+    playwright.expect(rows).to_have_text(["Projects", "Alpha", "Beta", "Gamma", "Inbox"])
+    playwright.expect(pg.get_by_text("2 selected", exact=True)).to_be_visible()
+    pg.get_by_role("button", name="Undo").click()
+    playwright.expect(rows).to_have_text(["Projects", "Beta", "Gamma", "Alpha", "Inbox"])
+    assert names(store, projects) == ["Beta", "Gamma", "Alpha"]
+
+
 def test_quick_add_keeps_focus_for_several_children(page):
     pg, store, tui, base = page
     inbox = nid(store, "Inbox")
