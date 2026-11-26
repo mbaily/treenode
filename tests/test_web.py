@@ -390,7 +390,8 @@ def test_checkbox_fields_in_tree(web):
     tree = c.get("/tree").text
     row = tree[tree.index(f'id="row-{n}"'):]
     assert row.index('aria-label="select"') < row.index('aria-label="completed"') < row.index("do it")
-    ok(post(c, f"/node/{n}/field/{d}/toggle"))
+    r = ok(post(c, f"/node/{n}/field/{d}/toggle"))
+    assert "alert-success" not in r.text
     assert ops.checkbox_states(store, n)[0][1] is True
     assert "checked" in c.get("/tree").text.split('aria-label="completed"')[0].rsplit("<input", 1)[1]
 

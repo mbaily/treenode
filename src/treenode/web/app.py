@@ -786,7 +786,7 @@ def build_routes(state: WebState) -> list[Route]:
             raise ValidationError("not a yes/no field")
         cur = ops.node_values(ctx.store, nid).get(did)
         ops.set_field_value(ctx.store, nid, did, not bool(cur))
-        return toast(ctx, f"{d.name}: {'no' if cur else 'yes'}")
+        return toast(ctx, "")
 
     async def field_clear(ctx: Ctx) -> Response:
         nid, did = ctx.int_param("id"), ctx.int_param("did")
