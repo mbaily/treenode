@@ -237,14 +237,22 @@ class Ctx:
         f = await self.request.form()
         out: dict[str, Any] = {}
         for k, v in f.multi_items():
-            out.setdefault(k, []).append(v)
-        return {k: v[0] if len(v) == 1 else v for k, v in out.items()}
+            if isinstance(v, str):
+                out[k] = v
+        return out
 
     def int_param(self, name: str) -> int:
         try:
             return int(self.request.path_params[name])
         except (KeyError, ValueError):
             raise NotFoundError(f"bad {name}") from None
+
+
+def _parse_int(raw: Any, label: str = "value") -> int:
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise ValidationError(f"invalid {label}") from None
 
 
 _PREFIX_RE = re.compile(r"^(/[A-Za-z0-9._~-]+)*$")
@@ -337,6 +345,14 @@ _SAFE_COLOR = __import__("re").compile(r"^#?[A-Za-z0-9]{1,30}$")
 def safe_color(c: str | None) -> str | None:
     """Type colours go into a style attribute: allow names and hex only."""
     return c if c and _SAFE_COLOR.match(c) else None
+
+
+def safe_url(u: str | None) -> str | None:
+    """Only allow safe URL schemes in rendered <a href> links."""
+    if not u:
+        return None
+    s = u.strip()
+    return s if urlsplit(s).scheme.lower() in ("http", "https", "mailto", "ftp") else None
 
 
 def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
@@ -470,6 +486,7 @@ def field_rows(store: Store, nid: int) -> list[dict]:
                     "step": "1" if d.kind is Kind.INTEGER else "any",
                     "missing": d.id in missing, "source": source,
                     "sheet_preview": sheet_preview,
+                    "safe_url": safe_url(raw) if has and d.kind is Kind.URL else None,
                     "link_live": has and d.kind is Kind.NODE_LINK and store.index.is_live(v)})
     return out
 
@@ -677,7 +694,7 @@ def build_routes(state: WebState) -> list[Route]:
         ref = f.get("ref") or ""
         if not ref:
             return None, None
-        rid = int(ref)
+        rid = _parse_int(ref, "reference node")
         idx = ctx.store.index
         if not idx.is_live(rid):
             raise NotFoundError("node is not in the tree")
@@ -690,7 +707,7 @@ def build_routes(state: WebState) -> list[Route]:
         f = await ctx.form()
         name = (f.get("name") or "").strip()
         parent, pos = _parent_pos(ctx, f)
-        tid = int(f["type_id"]) if f.get("type_id") else None  # None: parent's child type
+        tid = _parse_int(f["type_id"], "type") if f.get("type_id") else None  # None: parent's child type
         nid = ops.create_node(ctx.store, name, parent, pos, type_id=tid)
         if parent is not None:
             ctx.ws.expanded.add(parent)
@@ -722,7 +739,7 @@ def build_routes(state: WebState) -> list[Route]:
 
     async def node_type(ctx: Ctx) -> Response:
         f = await ctx.form()
-        tid = int(f.get("type_id") or 0)
+        tid = _parse_int(f.get("type_id") or 0, "type")
         ops.change_node_type(ctx.store, [ctx.int_param("id")], tid)
         return toast(ctx, f"type set to {T.get_type(ctx.store, tid).name}")
 
@@ -1078,9 +1095,9 @@ def build_routes(state: WebState) -> list[Route]:
 
     async def node_clone(ctx: Ctx) -> Response:
         nid = ctx.int_param("id")
-        e = ctx.store.index.get(nid) if nid in ctx.store.index else None
-        if e is None:
+        if not ctx.store.index.is_live(nid):
             raise NotFoundError("node not found")
+        e = ctx.store.index.get(nid)
         (new,) = ops.clone_nodes(ctx.store, [nid], e.parent_id, e.position + 1)
         ctx.ws.current = new
         return toast(ctx, "cloned")
@@ -1118,7 +1135,7 @@ def build_routes(state: WebState) -> list[Route]:
             raise ValidationError("nothing selected")
         if not f.get("type_id"):
             raise ValidationError("choose a type")
-        tid = int(f["type_id"])
+        tid = _parse_int(f["type_id"], "type")
         ops.change_node_type(ctx.store, ids, tid)
         return toast(ctx, f"{len(ids)} node(s) are now {T.get_type(ctx.store, tid).name}")
 
@@ -1179,7 +1196,7 @@ def build_routes(state: WebState) -> list[Route]:
         if not ids:
             raise ValidationError("nothing selected")
         target = f.get("target") or ""
-        parent = int(target) if target else None
+        parent = _parse_int(target, "target node") if target else None
         moved = ops.move_nodes(ctx.store, ids, parent)
         if parent is not None:
             ctx.ws.expanded.add(parent)
@@ -1268,7 +1285,7 @@ def build_routes(state: WebState) -> list[Route]:
 
     async def type_new(ctx: Ctx) -> Response:
         f = await ctx.form()
-        parent = int(f.get("parent_id") or 1)
+        parent = _parse_int(f.get("parent_id") or 1, "parent type")
         ops.create_type(ctx.store, f.get("name") or "", parent)
         return toast(ctx, f"created type {f.get('name')!r}")
 
@@ -1299,7 +1316,7 @@ def build_routes(state: WebState) -> list[Route]:
     async def type_child(ctx: Ctx) -> Response:
         f = await ctx.form()
         tid = ctx.int_param("id")
-        child = int(f["child_type_id"]) if f.get("child_type_id") else None
+        child = _parse_int(f["child_type_id"], "child type") if f.get("child_type_id") else None
         ops.set_type_child_type(ctx.store, tid, child)
         what = T.get_type(ctx.store, child).name if child else "inherited / Node"
         return toast(ctx, f"new children of {T.get_type(ctx.store, tid).name}: {what}")

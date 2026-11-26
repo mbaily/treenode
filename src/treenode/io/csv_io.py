@@ -114,11 +114,14 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
                 continue
             d = defs.get(c.casefold())
             if d is None:
-                did = ops._add_field_def(tx, "node", nid, c, F.Kind.STRING, ops.DEFAULT_CURRENCY, {})
+                kind = F.Kind.TEXT if "\n" in raw else F.Kind.STRING
+                did = ops._add_field_def(tx, "node", nid, c, kind, ops.DEFAULT_CURRENCY, {})
                 d = ops._get_def(tx, did)
             try:
                 value = F.parse(d.kind, raw)
                 F.validate(d, value)
+                if d.kind is F.Kind.NODE_LINK and value not in tx.index:
+                    raise ValidationError(f"no node #{value}")
             except ValidationError as e:
                 raise ValidationError(f"CSV line {lineno}, column {c!r}: {e}") from e
             ops._write_value(tx, nid, d, value)

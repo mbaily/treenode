@@ -599,8 +599,17 @@ def _type_names_in_scope(tx: Tx, type_id: int) -> set[str]:
     return names
 
 
+def _parse_kind(kind: Kind | str) -> Kind:
+    if isinstance(kind, Kind):
+        return kind
+    try:
+        return Kind(kind)
+    except ValueError as e:
+        raise ValidationError(f"invalid field kind: {kind!r}") from e
+
+
 def _prepare_def(kind: Kind | str, opts: dict, default_currency: str) -> tuple[Kind, dict]:
-    kind = Kind(kind)
+    kind = _parse_kind(kind)
     F.check_options(kind, opts)
     if opts.get("default_value") is not None:
         probe = FieldDef(0, "", 0, "default", kind, 0, False, None,
@@ -657,7 +666,7 @@ def update_field_def(store: Store, def_id: int, *, name: str | None = None,
         d = _get_def(tx, def_id)
         if d.overrides_def_id is not None:
             raise ValidationError("edit overrides with set_field_override")
-        new_kind = Kind(kind) if kind is not None else d.kind
+        new_kind = _parse_kind(kind) if kind is not None else d.kind
         merged = {k: getattr(d, k) for k in F.OPTION_KEYS} | opts
         new_kind, merged = _prepare_def(new_kind, merged, default_currency)
         changes: dict[str, Any] = T.def_options_row(merged) | {"kind": new_kind.value}

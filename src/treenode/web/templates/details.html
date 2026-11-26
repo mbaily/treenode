@@ -127,7 +127,7 @@
             <div class="text-xs mt-1 flex flex-wrap gap-2">
               {% if f.missing %}<span class="text-error">required</span>{% endif %}
               {% if f.link_live %}<a class="link" hx-post="reveal/{{ f.value }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">→ {{ f.shown }}</a>{% endif %}
-              {% if f.kind == 'url' and f.has %}<a class="link" href="{{ f.raw }}" target="_blank" rel="noopener noreferrer">open ↗</a>{% endif %}
+              {% if f.safe_url %}<a class="link" href="{{ f.safe_url }}" target="_blank" rel="noopener noreferrer">open ↗</a>{% endif %}
               {% if f.has and not f.d.required %}<a class="link opacity-60" hx-post="node/{{ nid }}/field/{{ f.d.id }}/clear" hx-target="#toast">clear</a>{% endif %}
               {% if (f.d.is_adhoc or (f.has and not f.d.required)) and not readonly %}
                 <a class="link opacity-60" href="#" data-field-move-toggle="{{ f.d.id }}" title="Move this field to another node">move to node</a>

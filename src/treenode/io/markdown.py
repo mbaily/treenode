@@ -32,7 +32,7 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
         line = raw.rstrip()
         h = _HEADING.match(line)
         b = None if h else _BULLET.match(line)
-        if h or (b and b.group(2).strip()):
+        if (h and h.group(2).strip()) or (b and b.group(2).strip()):
             key = (0, len(h.group(1))) if h else (1, len(b.group(1)))  # type: ignore[union-attr]
             name = (h.group(2) if h else b.group(2)).strip()  # type: ignore[union-attr]
             while stack and stack[-1] >= key:

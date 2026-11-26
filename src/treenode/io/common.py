@@ -35,6 +35,7 @@ def type_name(store: Store, type_id: int) -> str:
 def resolve_type(tx: Tx, name: str | None, cache: dict[str, int]) -> int | None:
     """Type id by name (case-insensitive); missing types are created under Node.
     No name: None, i.e. the parent's "new children are" type decides."""
+    name = (name or "").strip()
     if not name:
         return None
     key = name.casefold()

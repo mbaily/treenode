@@ -133,7 +133,10 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
     new_ids: list[int] = []
 
     def put_value(nid: int, f: dict) -> None:
-        src_kind = F.Kind(f["kind"])
+        try:
+            src_kind = F.Kind(f["kind"])
+        except (KeyError, ValueError) as e:
+            raise ValidationError(f"invalid field kind: {f.get('kind')!r}") from e
         defs = {d.name.casefold(): d for d in ops.node_fields(tx, nid)}
         d = None if f.get("adhoc") else defs.get(f["name"].casefold())
         if d is None or (src_kind is F.Kind.NODE_LINK) != (d.kind is F.Kind.NODE_LINK):
@@ -178,7 +181,10 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
     for n in doc.get("nodes", []):
         new_ids.append(make(n, parent_id))
     for nid, d, ref in links:
-        target = ref_map.get(int(ref))
+        try:
+            target = ref_map.get(int(ref))
+        except (TypeError, ValueError):
+            target = None
         if target is not None:
             ops._write_value(tx, nid, d, target)
 

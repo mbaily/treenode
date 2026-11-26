@@ -26,7 +26,7 @@ from treenode.core import ops
 from treenode.core.fields import Kind
 from treenode.core.store import Store
 from treenode.core.tags import normalize_tag
-from treenode.errors import ValidationError
+from treenode.errors import NotFoundError, ValidationError
 
 MARK = "@@@ "
 EDITABLE_KINDS = (Kind.STRING, Kind.TEXT, Kind.URL)
@@ -54,7 +54,8 @@ def editable_fields(store: Store, node_id: int) -> list[F.FieldDef]:
 
 def render(store: Store, node_id: int, error: str | None = None) -> str:
     node = store.get("node", node_id)
-    assert node is not None
+    if node is None:
+        raise NotFoundError(f"node {node_id} not found")
     tags = [r["tag"] for r in store.read(
         "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual' ORDER BY tag",
         (node_id,))]
@@ -106,8 +107,8 @@ def parse(text: str) -> NodeDoc:
         else:
             sections[-1][1].append(line)
     seen_notes = False
-    for head, body_lines in sections:
-        if body_lines and body_lines[-1] == "" and head != sections[-1][0]:
+    for idx, (head, body_lines) in enumerate(sections):
+        if body_lines and body_lines[-1] == "" and idx < len(sections) - 1:
             body_lines = body_lines[:-1]   # blank separator before next marker
         body = "\n".join(body_lines).rstrip("\n")
         if head == "notes":
@@ -140,7 +141,8 @@ def apply(store: Store, node_id: int, doc: NodeDoc) -> bool:
     changed = False
     with store.action("Edit in editor"):
         node = store.get("node", node_id)
-        assert node is not None
+        if node is None:
+            raise NotFoundError(f"node {node_id} not found")
         if doc.name != node["name"]:
             ops.rename_node(store, node_id, doc.name)
             changed = True

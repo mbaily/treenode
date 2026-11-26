@@ -254,7 +254,10 @@ def convert(value: Any, from_kind: Kind | str, to_kind: Kind | str, *,
 
 def _bound(kind: Kind, text: str) -> Any:
     if kind in NUMERIC_KINDS:
-        return Decimal(text)
+        d = Decimal(text)
+        if not d.is_finite():
+            raise ValueError(f"non-finite bound: {text!r}")
+        return d
     if kind is Kind.DATE:
         return date.fromisoformat(text)
     if kind is Kind.DATETIME:
@@ -293,12 +296,15 @@ def validate(defn: FieldDef, value: Any) -> None:
 
 def check_options(kind: Kind, opts: dict, *, default_currency: str = "AUD") -> None:
     """Validate the option values of a field def before storing them."""
+    bounds: dict[str, Any] = {}
     for key in ("min_value", "max_value"):
         if opts.get(key) is not None:
             try:
-                _bound(kind, opts[key])
+                bounds[key] = _bound(kind, opts[key])
             except (ValueError, InvalidOperation) as e:
                 raise ValidationError(f"invalid {key}: {opts[key]!r}") from e
+    if "min_value" in bounds and "max_value" in bounds and bounds["min_value"] > bounds["max_value"]:
+        raise ValidationError("min_value cannot exceed max_value")
     if opts.get("regex") is not None:
         try:
             re.compile(opts["regex"])

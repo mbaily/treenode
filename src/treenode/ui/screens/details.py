@@ -417,11 +417,17 @@ class DetailsScreen(BaseScreen):
         self.tapp.goto_node(row.value)
 
     def do_open_url(self) -> None:
+        from urllib.parse import urlsplit
+
         row = self.row
         if row is None or row.field is None or row.field.kind is not Kind.URL or not row.value:
             raise ValidationError("not a url field with a value")
-        self.tapp.open_url(row.value)
-        self.flash(f"opening {row.value}")
+        url = row.value.strip()
+        scheme = urlsplit(url).scheme.lower()
+        if scheme not in ("http", "https", "mailto", "ftp"):
+            raise ValidationError(f"refusing to open unsupported URL scheme {scheme!r}")
+        self.tapp.open_url(url)
+        self.flash(f"opening {url}")
 
     def do_branches(self) -> None:
         from treenode.ui.screens.versioning import NodeBranchesScreen

@@ -53,6 +53,7 @@ class MountEntry:
         d: dict[str, Any] = {"name": self.name, "path": str(self.path), "readonly": self.readonly,
                              "url": f"{prefix}/{self.name}/"}
         if self.store is not None:
+            self.store.sync()
             d["nodes"] = len(list(self.store.index.walk()))
         else:
             d["error"] = self.error
@@ -168,8 +169,11 @@ class Registry:
         if self.mounts_file is None or not self.mounts_file.exists():
             return problems
         try:
-            items = json.loads(self.mounts_file.read_text())["mounts"]
-        except (ValueError, KeyError, OSError) as e:
+            data = json.loads(self.mounts_file.read_text())
+            items = data["mounts"] if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                raise TypeError("'mounts' must be a list")
+        except (ValueError, KeyError, TypeError, OSError) as e:
             return [f"could not read {self.mounts_file}: {e}"]
         for it in items:
             try:
@@ -220,9 +224,9 @@ class Server:
             await self.top(scope, receive, send)  # lifespan
             return
         path = scope["path"]
-        rp = scope.get("root_path", "")
-        if rp and path.startswith(rp + "/"):
-            path = path[len(rp):]  # uvicorn includes --root-path in path
+        rp = scope.get("root_path", "").rstrip("/")
+        if rp and (path == rp or path.startswith(rp + "/")):
+            path = path[len(rp):] or "/"  # uvicorn includes --root-path in path
         seg, slash, rest = path.lstrip("/").partition("/")
         prefix = self.public_prefix(scope)
         base = dict(scope, root_path="", tn_prefix=prefix)

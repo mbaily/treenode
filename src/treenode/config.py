@@ -57,8 +57,18 @@ def _merge(defaults: dict, user: dict, prefix: str, warnings: list[str]) -> dict
                 out[key] = _merge(d, val, f"{prefix}{key}.", warnings)
             else:
                 warnings.append(f"config {prefix}{key} should be an object")
-        elif d is None or isinstance(val, type(d)) and not (isinstance(val, bool) and not isinstance(d, bool)):
-            out[key] = val
+        elif d is None:
+            if val is None or isinstance(val, str):
+                out[key] = val
+            else:
+                warnings.append(f"config {prefix}{key} should be a string or null; using default")
+        elif isinstance(val, type(d)) and not (isinstance(val, bool) and not isinstance(d, bool)):
+            if isinstance(d, int) and not isinstance(d, bool) and val < 0:
+                warnings.append(f"config {prefix}{key} cannot be negative; using default")
+            elif isinstance(d, list) and not all(isinstance(x, str) for x in val):
+                warnings.append(f"config {prefix}{key} must be a list of strings; using default")
+            else:
+                out[key] = val
         else:
             warnings.append(f"config {prefix}{key} has wrong type; using default")
     return out
