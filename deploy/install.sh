@@ -1,30 +1,13 @@
 #!/usr/bin/env bash
-# Install the treenode web service and its Caddy route on this machine.
-# Run from the repo as mbaily:  sudo deploy/install.sh   (re-runnable)
+# Install the treenode web service (deployed to /opt/treenode_tui) and its Caddy
+# route on this machine. Run from the repo as mbaily:  sudo deploy/install.sh
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(dirname "$here")"
 [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
 user="${SUDO_USER:-mbaily}"
 
-home="$(getent passwd "$user" | cut -d: -f6)"
-uv_bin="$(command -v uv || true)"
-for cand in "$home/.local/bin/uv" "$home/.cargo/bin/uv" /usr/local/bin/uv; do
-    [[ -z "$uv_bin" && -x "$cand" ]] && uv_bin="$cand"
-done
-[[ -n "$uv_bin" ]] || { echo "cannot find uv for $user" >&2; exit 1; }
-
-echo "== Python environment"
-sudo -u "$user" -H bash -c "cd '$repo' && '$uv_bin' sync --quiet"
-
-echo "== treenode-ctl on $user's PATH (~/.local/bin)"
-sudo -u "$user" -H bash -c "mkdir -p ~/.local/bin && ln -sf '$repo/.venv/bin/treenode-ctl' ~/.local/bin/treenode-ctl"
-
-echo "== systemd unit"
-install -m 0644 "$here/treenode-web.service" /etc/systemd/system/treenode-web.service
-systemctl daemon-reload
-systemctl enable --now treenode-web
-systemctl restart treenode-web
+"$repo/deploy.sh"
 
 echo "== Caddy login users (/etc/caddy/treenode-users)"
 if [[ ! -s /etc/caddy/treenode-users && ! -t 0 ]]; then

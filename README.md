@@ -66,12 +66,16 @@ database was removed reloads to the list.
 
 ### Running as a service behind Caddy (`/treenode_web`)
 
-`deploy/` has a systemd unit (runs as mbaily on 127.0.0.1:3109), a Caddy
-snippet (login via `basic_auth`, `/admin` not published, prefix stripped with
-`X-Forwarded-Prefix`) and an installer:
+`deploy/` has a systemd unit (runs out of `/opt/treenode_tui` as `mbaily` on
+127.0.0.1:3109), a Caddy snippet (login via `basic_auth`, `/admin` not
+published, prefix stripped with `X-Forwarded-Prefix`), and an installer.
+`./deploy.sh` syncs the repo to `/opt/treenode_tui`, refreshes its production
+`.venv`, updates `~/.local/bin/{treenode,treenode-ctl}` symlinks, and restarts
+the service:
 
 ```
-sudo deploy/install.sh        # uv sync, unit, login user, Caddy route, reload
+sudo deploy/install.sh        # first-time install: deploys to /opt/treenode_tui, Caddy login & route
+./deploy.sh                   # redeploy updates from git repo -> /opt/treenode_tui and restart
 # Data lives in /encrypted/web_apps_data/treenode_tui/ (e.g. my_lists.db), which
 # the gmktec_green_backup daily app-data archive covers automatically (ZFS
 # snapshot, so live SQLite + WAL are captured consistently). Move a database
