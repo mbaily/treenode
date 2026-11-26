@@ -38,6 +38,7 @@ class RowList(ScrollView, can_focus=True):
         self.show_marks = False
         self.on_cursor_moved: Callable[[], None] | None = None
         self.on_row_clicked: Callable[[int], None] | None = None
+        self.on_row_activated: Callable[[int], None] | None = None
 
     # ---- data ---------------------------------------------------------------
 
@@ -102,6 +103,8 @@ class RowList(ScrollView, can_focus=True):
             self.move_cursor(idx)
             if self.on_row_clicked is not None:
                 self.on_row_clicked(idx)
+            elif event.chain >= 2 and self.on_row_activated is not None:
+                self.on_row_activated(idx)
 
     # ---- rendering ------------------------------------------------------------
 

@@ -102,7 +102,18 @@ class BaseScreen(Screen[Any]):
     def on_mount(self) -> None:
         self.keymap = Keymap.build(self.KEYMAP, self.SCREEN_NAME,
                                    self.tapp.config["keybindings"])
+        lst = self.main_list()
+        if lst is not None and lst.on_row_clicked is None and lst.on_row_activated is None:
+            lst.on_row_activated = self._on_list_double_click
         self.update_info()
+
+    def _on_list_double_click(self, _index: int) -> None:
+        if self.prompting or self._confirm_future is not None:
+            return
+        m = self.keymap.lookup(["enter"])
+        if isinstance(m, Match):
+            self.status.set("")
+            self.run_key_action(m.action, m.arg)
 
     def on_external_change(self) -> None:
         """Another session changed the file: redraw from the database."""
@@ -168,6 +179,12 @@ class BaseScreen(Screen[Any]):
                 event.stop()
                 event.prevent_default()
                 self._finish_prompt(None)
+            elif event.key == "enter":
+                inp = self.query_one("#prompt-input", Input)
+                if self.focused is not inp:
+                    event.stop()
+                    event.prevent_default()
+                    self._finish_prompt(inp.value)
             return
         if self.text_input_active:
             return
@@ -255,6 +272,13 @@ class BaseScreen(Screen[Any]):
         fut: asyncio.Future[str | None] = loop.create_future()
         self._prompt_future = fut
         bar.add_class("-active")
+        # Prevent clicking lists/trees/grids while prompting from stealing focus
+        # away from #prompt-input and breaking typing / Enter.
+        suppressed = []
+        for w in self.walk_children():
+            if w is not inp and w.can_focus:
+                w.can_focus = False
+                suppressed.append(w)
         inp.focus()
         self._prompt_on_change = on_change
         try:
@@ -262,6 +286,8 @@ class BaseScreen(Screen[Any]):
         finally:
             self._prompt_on_change = None
             bar.remove_class("-active")
+            for w in suppressed:
+                w.can_focus = True
             self.focus_main()
 
     def _finish_prompt(self, value: str | None) -> None:

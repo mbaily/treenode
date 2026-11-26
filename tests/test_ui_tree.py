@@ -357,6 +357,33 @@ def test_fuzzy_finder_mouse_click_and_enter(store):
     run_ui(store, s)
 
 
+def test_prompt_bar_keeps_focus_on_list_click_and_double_click_opens(store):
+    seed(store)
+    b_id = next(i for i in store.index.walk() if store.index.get(i).name == "B")
+    ops.set_bookmark(store, b_id, letter="b", name="JumpB")
+
+    async def s(ui):
+        # Open PromptBar ('o' add sibling), click the tree list, keep typing + Enter
+        await ui.press("o")
+        await ui.type("New")
+        await ui.pilot.click("#tree", offset=(2, 0))
+        await ui.pilot.pause()
+        await ui.type("Node")
+        await ui.press("enter")
+        assert ui.cursor_name == "NewNode"
+
+        # Double-clicking a bookmark row activates it and jumps to that node
+        await ui.press(":")
+        await ui.type("bookmarks")
+        await ui.press("enter")
+        assert ui.screen_name == "BookmarksScreen"
+        await ui.pilot.click("#list", offset=(2, 0), times=2)
+        await ui.pilot.pause()
+        assert ui.screen_name == "TreeScreen"
+        assert ui.cursor_name == "B"
+    run_ui(store, s)
+
+
 def test_hoist_unhoist(store):
     seed(store)
 
