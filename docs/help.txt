@@ -21,6 +21,8 @@ Keys for this screen (tree)
   i, enter              rename
   e                     details screen
   c                     toggle checkbox on current node
+  S                     open spreadsheet on current node
+  v                     view notes as Markdown
   E                     edit notes in $EDITOR
   ctrl+g                edit name, tags, notes & text fields in $EDITOR
   T                     change type
@@ -54,6 +56,9 @@ Keys for this screen (tree)
   ctrl+o                jump back
   tab                   jump forward
   g t                   type tree
+  g b                   node branches (switch/create/diff/promote)
+  g s                   node snapshots (take/diff/restore)
+  g S                   whole-database snapshots
   u                     undo
   ctrl+r                redo
   f1                    help
@@ -73,6 +78,13 @@ Commands (press : )
   :select QUERY                               add query matches to selection
   :select! QUERY                              replace selection with query matches
   :field add NAME KIND [VALUE] | delete NAME  add/delete a custom field on the selection (or cursor node)
+  :sheet                                      open (or add) a spreadsheet on the cursor node
+  :branch [NAME]                              open branches (or create & switch to NAME) on cursor node
+  :branches                                   open branches for cursor node
+  :snapshot [LABEL]                           take a snapshot of the cursor node & subtree
+  :snapshots                                  open snapshots for cursor node
+  :dbsnapshot [LABEL]                         take a whole-database snapshot
+  :dbsnapshots                                open whole-database snapshots
   :sort name|type|created|modified|FIELD [desc]sort children of cursor node
   :clone shallow                              clone cursor/selection without children (as siblings)
   :yank path|name                             copy path or name of cursor node
