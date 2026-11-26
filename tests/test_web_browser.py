@@ -464,3 +464,24 @@ def test_ticking_boxes_never_scrolls_to_the_last_opened_node(page):
     to_tree(pg)
     pg.wait_for_function("() => { const r = document.querySelector('#tree .tn-current').getBoundingClientRect();"
                          " return r.top > 0 && r.bottom < window.innerHeight; }")
+
+
+def test_markdown_notes_preview_and_edit_toggle(page):
+    pg, store, tui, base = page
+    n = ops.create_node(tui, "Doc", notes="# Hello\n\n**world**")
+    pg.reload()
+    pg.wait_for_selector(f"#row-{n}")
+    open_node(pg, store, "Doc")
+    # Rendered Markdown preview is visible; edit textarea is hidden
+    pg.wait_for_selector("[data-notes-preview] h1:has-text('Hello')")
+    assert pg.is_visible("[data-notes-preview]")
+    assert not pg.is_visible("#panel textarea[aria-label=notes]")
+    # Toggle to Edit, update, and save -> refreshed panel shows new rendered Markdown
+    pg.click("[data-notes-toggle]")
+    assert pg.is_visible("#panel textarea[aria-label=notes]")
+    pg.fill("#panel textarea[aria-label=notes]", "## Updated\n\n- bullet")
+    pg.click("#panel button:has-text('Save notes')")
+    toast_has(pg, "notes saved")
+    pg.wait_for_selector("[data-notes-preview] h2:has-text('Updated')")
+    assert pg.is_visible("[data-notes-preview]")
+    assert not pg.is_visible("#panel textarea[aria-label=notes]")

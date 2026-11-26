@@ -485,3 +485,32 @@ def test_bulk_add_and_delete_custom_fields(web):
     assert [d.name for d in ops.node_fields(store, a)] == ["done", "price"]
     ok(post(c, "/select-clear"))
     err(post(c, "/nodes/field-delete", {"name": "done"}), "nothing selected")
+
+
+def test_notes_markdown_rendering_and_xss_safety(web):
+    app, store = web
+    c = client(app)
+    empty_id = ops.create_node(store, "Empty")
+    md_id = ops.create_node(
+        store,
+        "Formatted",
+        notes="# Title\n\n**bold** and [ok](https://example.com) and [bad](javascript:alert(1))\n\n- one\n- two",
+    )
+    # Empty notes defaults directly to edit form (no preview box)
+    empty_html = c.get(f"/node/{empty_id}", headers=HX).text
+    assert "data-notes-preview" not in empty_html
+    assert "data-notes-form" in empty_html
+    assert 'class="flex flex-col gap-2 hidden" data-notes-form' not in empty_html
+
+    # Non-empty notes renders Markdown preview and hides edit form until toggled
+    md_html = c.get(f"/node/{md_id}", headers=HX).text
+    assert "data-notes-preview" in md_html
+    assert "<h1>Title</h1>" in md_html
+    assert "<strong>bold</strong>" in md_html
+    assert "<li>one</li>" in md_html
+    assert 'href="https://example.com"' in md_html
+    assert 'rel="noopener noreferrer"' in md_html
+    preview = md_html.split("data-notes-form")[0]
+    assert 'href="javascript:' not in preview
+    assert "[bad](javascript:alert(1))" in preview
+    assert 'class="flex flex-col gap-2 hidden" data-notes-form' in md_html

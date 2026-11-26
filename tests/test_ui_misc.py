@@ -121,6 +121,54 @@ def test_help_incremental_search_and_repeat(store):
     run_ui(store, s)
 
 
+def test_help_write_to_file(store, tmp_path):
+    dest = tmp_path / "help.txt"
+    missing = tmp_path / "no_such_dir" / "help.txt"
+
+    async def s(ui):
+        await ui.press("f1")
+        assert ui.screen_name == "HelpScreen"
+
+        # Escape cancels without writing
+        await ui.press("w")
+        await ui.type(str(dest))
+        await ui.press("escape")
+        assert not dest.exists()
+
+        # Write help to a new file
+        await ui.press("w")
+        await ui.enter_text(str(dest))
+        assert f"wrote help to {dest}" == ui.status
+        assert ui.screen_name == "HelpScreen"
+        text = dest.read_text(encoding="utf-8")
+        assert "Keys for this screen (tree)" in text
+        assert "Commands (press : )" in text
+        assert ":help" in text
+        assert text.endswith("\n")
+
+        # Existing file asks before overwriting: 'n' preserves original
+        dest.write_text("keep me", encoding="utf-8")
+        await ui.press("w")
+        await ui.enter_text(str(dest))
+        assert f"Overwrite {dest}?" in ui.status
+        await ui.press("n")
+        assert dest.read_text(encoding="utf-8") == "keep me"
+
+        # Confirming 'y' overwrites
+        await ui.press("w")
+        await ui.enter_text(str(dest))
+        await ui.press("y")
+        assert f"wrote help to {dest}" == ui.status
+        assert "Keys for this screen (tree)" in dest.read_text(encoding="utf-8")
+
+        # Bad path shows error in status bar instead of crashing
+        await ui.press("w")
+        await ui.enter_text(str(missing))
+        assert ui.status
+        assert not missing.exists()
+    run_ui(store, s)
+
+
 def test_datetime_field_round_trip(store):
     n = ops.create_node(store, "N")
     ops.add_field_def(store, "node", n, "at", "datetime")

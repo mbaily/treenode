@@ -1,0 +1,91 @@
+Keys for this screen (tree)
+  j, down               cursor down
+  k, up                 cursor up
+  h, left               collapse / go to parent
+  l, right              expand / first child
+  g g, home             top
+  G, end                bottom
+  ctrl+d                half page down
+  ctrl+u                half page up
+  pagedown, ctrl+f      page down
+  pageup, ctrl+b        page up
+  /                     search names forward
+  ?                     search names backward
+  n                     next match
+  N                     previous match
+  ctrl+p                fuzzy find by path
+  :                     command palette
+  o                     add sibling below
+  O                     add sibling above
+  a                     add child
+  i, enter              rename
+  e                     details screen
+  c                     toggle checkbox on current node
+  E                     edit notes in $EDITOR
+  ctrl+g                edit name, tags, notes & text fields in $EDITOR
+  T                     change type
+  #                     edit manual tags
+  space                 toggle selection
+  V                     visual (range) select
+  *                     select subtree
+  g a                   select all visible
+  g i                   invert selection
+  escape                end visual / clear selection
+  d d                   delete to trash
+  x                     cut (for move)
+  y                     yank (copy; also to clipboard)
+  p                     paste as children
+  P                     paste as siblings below
+  g p                   paste clipboard text as nodes
+  M                     move to (picker)
+  J                     move down among siblings
+  K                     move up among siblings
+  >                     indent
+  <                     outdent
+  z a                   toggle fold
+  z o                   open fold
+  z c                   close fold
+  z R                   open all folds
+  z M                   close all folds
+  g h                   hoist (zoom into) node
+  g u                   un-hoist one level
+  m <letter>            set bookmark letter
+  ' <letter>, ` <letter>jump to bookmark letter
+  ctrl+o                jump back
+  tab                   jump forward
+  g t                   type tree
+  u                     undo
+  ctrl+r                redo
+  f1                    help
+  Z Z                   quit
+
+Commands (press : )
+  :q                                          quit
+  :new TYPE                                   add a child node of the given type
+  :type NAME                                  change type of selection/cursor
+  :types                                      type tree
+  :tags                                       tag browser
+  :trash                                      trash
+  :bookmarks                                  bookmarks
+  :bookmark NAME                              bookmark cursor node with a name
+  :searches                                   saved searches
+  :search QUERY | save NAME QUERY             run a query / save it
+  :select QUERY                               add query matches to selection
+  :select! QUERY                              replace selection with query matches
+  :field add NAME KIND [VALUE] | delete NAME  add/delete a custom field on the selection (or cursor node)
+  :sort name|type|created|modified|FIELD [desc]sort children of cursor node
+  :clone shallow                              clone cursor/selection without children (as siblings)
+  :yank path|name                             copy path or name of cursor node
+  :hoist                                      hoist cursor node
+  :unhoist                                    remove all hoisting
+  :undo clear                                 clear undo history
+  :undolist                                   undo history
+  :import FMT PATH [--top]                    import file under cursor node (json|opml|md|csv|txt)
+  :export FMT PATH [--subtree]                export whole tree or cursor/selection subtrees
+  :check [--repair]                           integrity check
+  :backup                                     back up the database file now
+  :expand                                     open all folds under cursor
+  :collapse                                   close all folds under cursor
+  :help                                       key help
+
+Rebind keys in /home/mbaily/.config/treenode/config.json under "keybindings", e.g. {"tree.delete": ["d d", "delete"]}

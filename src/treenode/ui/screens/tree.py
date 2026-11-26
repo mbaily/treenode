@@ -360,6 +360,11 @@ class TreeScreen(BaseScreen):
         state = "checked" if checked else "unchecked"
         self.after_change(cid, f"{field.name}: {state}")
 
+    def do_view_notes(self) -> None:
+        from treenode.ui.screens.markdown import MarkdownScreen
+        cid = self.require_cursor()
+        self.app.push_screen(MarkdownScreen(cid))
+
     async def do_edit_notes(self) -> None:
         cid = self.require_cursor()
         row = self.store.get("node", cid)

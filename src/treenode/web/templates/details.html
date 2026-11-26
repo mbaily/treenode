@@ -40,10 +40,27 @@
     </form>
   </div>
 
-  <form class="flex flex-col gap-2" hx-post="node/{{ nid }}/notes" hx-target="#toast">
-    <textarea name="notes" rows="6" class="textarea textarea-bordered bg-black font-mono text-sm" placeholder="Notes (#hashtags are picked up)" aria-label="notes">{{ node.notes }}</textarea>
-    <button class="btn btn-sm self-start">Save notes</button>
-  </form>
+  {% set has_notes = node.notes|trim != '' %}
+  <div class="flex flex-col gap-2" data-notes-box>
+    <div class="flex items-center justify-between">
+      <h3 class="font-bold">Notes</h3>
+      {% if has_notes %}
+        <button type="button" class="btn btn-xs btn-ghost" data-notes-toggle>Edit</button>
+      {% endif %}
+    </div>
+    {% if has_notes %}
+      <div class="tn-md border border-neutral-800 rounded p-3 bg-neutral-950 text-sm" data-notes-preview>{{ node.notes|markdown }}</div>
+    {% endif %}
+    <form class="flex flex-col gap-2 {{ 'hidden' if has_notes }}" data-notes-form hx-post="node/{{ nid }}/notes" hx-target="#toast">
+      <textarea name="notes" rows="6" class="textarea textarea-bordered bg-black font-mono text-sm" placeholder="Notes (Markdown supported; #hashtags are picked up)" aria-label="notes">{{ node.notes }}</textarea>
+      <div class="flex gap-2">
+        <button class="btn btn-sm self-start">Save notes</button>
+        {% if has_notes %}
+          <button type="button" class="btn btn-sm btn-ghost" data-notes-toggle>Preview</button>
+        {% endif %}
+      </div>
+    </form>
+  </div>
 
   <div>
     <h3 class="font-bold mb-2">Fields</h3>

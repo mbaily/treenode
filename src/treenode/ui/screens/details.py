@@ -21,6 +21,7 @@ from treenode.ui.widgets import RowList
 
 DETAIL_KEYS = LIST_KEYS | {
     "edit": ["enter", "i"],
+    "view_notes": ["v"],
     "edit_notes": ["E"],
     "edit_in_editor": ["ctrl+g"],
     "add_field": ["a"],
@@ -228,6 +229,14 @@ class DetailsScreen(BaseScreen):
                                     default_currency=self.tapp.config["default_currency"])
         self.reload()
         self._select_field(d.id)
+
+    def do_view_notes(self) -> None:
+        from treenode.ui.screens.markdown import MarkdownScreen
+        row = self.row
+        if row is not None and row.kind == "field" and row.field is not None and row.field.kind is Kind.TEXT:
+            self.app.push_screen(MarkdownScreen(self.node_id, field_def_id=row.field.id))
+            return
+        self.app.push_screen(MarkdownScreen(self.node_id))
 
     async def do_edit_notes(self) -> None:
         node = self.store.get("node", self.node_id)

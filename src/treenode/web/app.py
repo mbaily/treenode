@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
+from markdown_it import MarkdownIt
 from markupsafe import Markup
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -94,6 +95,31 @@ def _local(ts: str | None) -> str:
 
 
 env.filters["local"] = _local
+
+_MD = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
+_orig_link_open = _MD.renderer.rules.get("link_open")
+
+
+def _render_link_open(tokens, idx, options, env_dict):
+    href = tokens[idx].attrGet("href") or ""
+    if href.startswith(("http://", "https://")):
+        tokens[idx].attrSet("target", "_blank")
+        tokens[idx].attrSet("rel", "noopener noreferrer")
+    if _orig_link_open is not None:
+        return _orig_link_open(tokens, idx, options, env_dict)
+    return _MD.renderer.renderToken(tokens, idx, options, env_dict)
+
+
+_MD.renderer.rules["link_open"] = _render_link_open
+
+
+def _markdown(text: str | None) -> Markup:
+    if not text:
+        return Markup("")
+    return Markup(_MD.render(text))
+
+
+env.filters["markdown"] = _markdown
 
 
 def render(name: str, **ctx: Any) -> str:

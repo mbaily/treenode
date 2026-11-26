@@ -2,6 +2,7 @@
 results, undo history, check results."""
 
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from rich.text import Text
@@ -80,9 +81,15 @@ UNDO_KEYS = {"undo": ["u"], "redo": ["ctrl+r"]}
 
 
 class HelpScreen(ListScreen):
-    KEYMAP = LIST_KEYS | {"search_help": ["/"], "search_next": ["n"], "search_prev": ["N"]}
+    KEYMAP = LIST_KEYS | {
+        "search_help": ["/"],
+        "search_next": ["n"],
+        "search_prev": ["N"],
+        "write_help": ["w"],
+    }
+    SCREEN_NAME = "help"
     TITLE_TEXT = "Help"
-    HELP = "(/: search · n/N: next/previous match · q: back)"
+    HELP = "(/: search · n/N: next/previous match · w: write to file · q: back)"
 
     def __init__(self, for_screen: BaseScreen | None = None):
         super().__init__()
@@ -129,6 +136,23 @@ class HelpScreen(ListScreen):
 
     def do_search_prev(self) -> None:
         self._repeat_search(-1)
+
+    def plain_text(self) -> str:
+        lines = [self.lst.get_row(i).plain.rstrip() for i in range(self.lst.row_count())]
+        return "\n".join(lines) + "\n"
+
+    async def do_write_help(self) -> None:
+        raw = await self.ask("Write help to file:")
+        if raw is None or not raw.strip():
+            return
+        path = Path(raw.strip()).expanduser()
+        if path.is_file() and not await self.confirm(f"Overwrite {path}?"):
+            return
+        try:
+            path.write_text(self.plain_text(), encoding="utf-8")
+        except OSError as e:
+            raise ValidationError(str(e)) from e
+        self.flash(f"wrote help to {path}")
 
     def load(self) -> list[tuple[Any, Text]]:
         out: list[tuple[Any, Text]] = []
