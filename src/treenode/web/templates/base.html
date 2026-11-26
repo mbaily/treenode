@@ -985,13 +985,17 @@
           return;
         }
         if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
+          if (readonly) return;
           e.preventDefault();
+          setDirty(false);
           const btn = document.querySelector("[aria-label=Undo]");
           if (btn) btn.click();
           return;
         }
         if ((mod && e.key.toLowerCase() === "y") || (mod && e.shiftKey && e.key.toLowerCase() === "z")) {
+          if (readonly) return;
           e.preventDefault();
+          setDirty(false);
           const btn = document.querySelector("[aria-label=Redo]");
           if (btn) btn.click();
           return;
@@ -1178,6 +1182,24 @@
           wrap.focus({preventScroll: true});
         }
       });
+
+      // If user clicks Undo/Redo while editing inline, focused in formula bar, or with Import CSV open,
+      // cancel the uncommitted UI state immediately so blur doesn't race to commit a stale edit
+      // and htmx:beforeSwap doesn't block the Undo/Redo refresh.
+      document.addEventListener("mousedown", (e) => {
+        const undoBtn = e.target.closest && e.target.closest("[aria-label='Undo'], [aria-label='Redo'], [data-sheet-undo], [data-sheet-redo]");
+        if (!undoBtn) return;
+        if (editing) {
+          exitPoint(false);
+          editing = false;
+          directEntry = false;
+          inlineInput = null;
+        }
+        if (importBox && !importBox.classList.contains("hidden")) {
+          importBox.classList.add("hidden");
+        }
+        setDirty(false);
+      }, {capture: true, signal: sheetAC.signal});
 
       // Toolbar actions
       app.addEventListener("click", async (e) => {

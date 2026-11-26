@@ -377,10 +377,15 @@ class Store(_Reader):
             self.conn.execute(f"DELETE FROM {_q(table)} WHERE {where}", vals)
             self._index_event(table, "d", row)
 
-    def _replay(self, group_id: int, reverse: bool, undone: int) -> None:
+    def _replay(self, reverse: bool, undone: int) -> str | None:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             self._sync()
+            g = self._last_active() if reverse else self._first_undone()
+            if g is None:
+                self.conn.execute("COMMIT")
+                return None
+            group_id, label = g["id"], g["label"]
             ops = [json.loads(r["op"]) for r in self.read(
                 "SELECT op FROM undo_op WHERE group_id = ? ORDER BY seq", (group_id,))]
             for op in reversed(ops) if reverse else ops:
@@ -397,6 +402,7 @@ class Store(_Reader):
             self.conn.execute("UPDATE undo_group SET undone = ? WHERE id = ?", (undone, group_id))
             self.conn.execute("COMMIT")
             self.version += 1
+            return label
         except sqlite3.IntegrityError:
             # e.g. undoing a creation another session has since attached data to
             self.conn.execute("ROLLBACK")
@@ -428,10 +434,11 @@ class Store(_Reader):
         return out
 
     def _valid_after(self, ops: list[dict]) -> bool:
-        from treenode.core.typesys import effective_type_fields  # no import cycle at load
+        from treenode.core.typesys import effective_type_fields, own_field_defs  # no import cycle at load
 
         nodes: set[int] = set()
         types: set[int] = set()
+        fdefs: set[int] = set()
         for op in ops:
             data = op.get("pk") or op.get("row") or {}
             if op["t"] == "node":
@@ -440,8 +447,33 @@ class Store(_Reader):
                 types.add(data["id"])
             elif op["t"] in ("field_value", "node_tag"):
                 nodes.add(data["node_id"])
-            elif op["t"] == "field_def" and op.get("row", {}).get("owner_kind") == "node":
-                nodes.add(op["row"]["owner_id"])
+            elif op["t"] == "field_def":
+                fdefs.add(data["id"])
+                row = op.get("row")
+                if row is not None:
+                    if row["owner_kind"] == "node":
+                        nodes.add(row["owner_id"])
+                    elif row["owner_kind"] == "type":
+                        types.add(row["owner_id"])
+        for did in fdefs:
+            fd = self.read_one(
+                "SELECT owner_kind, owner_id, overrides_def_id FROM field_def WHERE id = ?", (did,)
+            )
+            if fd is None:
+                continue
+            if fd["owner_kind"] == "node":
+                if self.read_one("SELECT 1 FROM node WHERE id = ?", (fd["owner_id"],)) is None:
+                    return False
+                nodes.add(fd["owner_id"])
+            elif fd["owner_kind"] == "type":
+                if self.read_one("SELECT 1 FROM type WHERE id = ?", (fd["owner_id"],)) is None:
+                    return False
+                types.add(fd["owner_id"])
+            if fd["overrides_def_id"] is not None:
+                if self.read_one("SELECT 1 FROM field_def WHERE id = ?", (fd["overrides_def_id"],)) is None:
+                    return False
+            for r in self.read("SELECT node_id FROM field_value WHERE field_def_id = ?", (did,)):
+                nodes.add(r["node_id"])
         for table, ids in (("node", nodes), ("type", types)):
             for i in ids:
                 row = self.read_one(f"SELECT * FROM {_q(table)} WHERE id = ?", (i,))
@@ -457,6 +489,7 @@ class Store(_Reader):
                     seen.add(p)
                     p = self.scalar(f"SELECT parent_id FROM {_q(table)} WHERE id = ?", (p,))
         # nodes whose inherited fields may have changed with a touched type
+        eff_defs: dict[int, list] = {}
         if types:
             sub = set(types)
             frontier = list(types)
@@ -465,6 +498,13 @@ class Store(_Reader):
                     f"SELECT id FROM type WHERE parent_id IN ({','.join('?' * len(frontier))})",
                     frontier) if r["id"] not in sub]
                 sub.update(frontier)
+            for tid in sub:
+                if self.read_one("SELECT 1 FROM type WHERE id = ?", (tid,)) is None:
+                    continue
+                eff = effective_type_fields(self, tid)
+                eff_defs[tid] = eff
+                if len({d.name.casefold() for d in eff}) != len(eff):
+                    return False
             nodes |= {r["id"] for r in self.read(
                 f"SELECT id FROM node WHERE type_id IN ({','.join('?' * len(sub))})", list(sub))}
         cache: dict[int, set[int]] = {}
@@ -473,16 +513,31 @@ class Store(_Reader):
             if row is None:
                 continue
             tid = row["type_id"]
+            if tid not in eff_defs:
+                eff_defs[tid] = effective_type_fields(self, tid)
             if tid not in cache:
-                cache[tid] = {d.id for d in effective_type_fields(self, tid)}
-            for v in self.read("SELECT fd.id, fd.owner_kind, fd.owner_id FROM field_value fv "
-                               "JOIN field_def fd ON fd.id = fv.field_def_id WHERE fv.node_id = ?",
-                               (nid,)):
+                cache[tid] = {d.id for d in eff_defs[tid]}
+            own = own_field_defs(self, "node", nid)
+            names = [d.name.casefold() for d in eff_defs[tid]] + [d.name.casefold() for d in own]
+            if len(set(names)) != len(names):
+                return False
+            for v in self.read(
+                "SELECT fd.id, fd.kind, fd.owner_kind, fd.owner_id, fv.value_text "
+                "FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
+                "WHERE fv.node_id = ?", (nid,)
+            ):
                 if v["owner_kind"] == "node":
                     if v["owner_id"] != nid:
                         return False
                 elif v["id"] not in cache[tid]:
                     return False
+                if v["kind"] == "node_link":
+                    try:
+                        target_id = int(v["value_text"])
+                    except ValueError:
+                        return False
+                    if self.read_one("SELECT 1 FROM node WHERE id = ?", (target_id,)) is None:
+                        return False
         return True
 
     def _renumber(self, parents: set[tuple[str, int | None]]) -> None:
@@ -509,24 +564,19 @@ class Store(_Reader):
         Raises ConflictError if another session has changed those rows since."""
         if self.readonly:
             raise ReadOnlyError()
-        g = self._last_active()
-        if g is None:
-            return None
-        self._replay(g["id"], reverse=True, undone=1)
-        return g["label"]
+        return self._replay(reverse=True, undone=1)
 
     def redo(self) -> str | None:
         if self.readonly:
             raise ReadOnlyError()
-        g = self._first_undone()
-        if g is None:
-            return None
-        self._replay(g["id"], reverse=False, undone=0)
-        return g["label"]
+        return self._replay(reverse=False, undone=0)
 
     def undo_to(self, group_id: int) -> int:
         """Undo/redo this session's history so that group_id is the last
         applied action. Returns the number of steps taken."""
+        if self.readonly:
+            raise ReadOnlyError()
+        self.sync()
         steps = 0
         g = self.read_one("SELECT id, undone FROM undo_group WHERE id = ? AND session = ?",
                           (group_id, self.session))
@@ -558,7 +608,12 @@ class Store(_Reader):
         if self.readonly:
             raise ReadOnlyError()
         self.conn.execute("BEGIN IMMEDIATE")
-        self.conn.execute("DELETE FROM undo_op WHERE group_id IN "
-                          "(SELECT id FROM undo_group WHERE session = ?)", (self.session,))
-        self.conn.execute("DELETE FROM undo_group WHERE session = ?", (self.session,))
-        self.conn.execute("COMMIT")
+        try:
+            self.conn.execute("DELETE FROM undo_op WHERE group_id IN "
+                              "(SELECT id FROM undo_group WHERE session = ?)", (self.session,))
+            self.conn.execute("DELETE FROM undo_group WHERE session = ?", (self.session,))
+            self.conn.execute("COMMIT")
+            self.version += 1
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise

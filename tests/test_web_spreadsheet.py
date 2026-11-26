@@ -183,6 +183,49 @@ def test_web_sheet_readonly_rejects_edits(tmp_path):
         ro.close()
 
 
+def test_web_undo_noops_and_single_step_type_style(store):
+    n = ops.create_node(store, "UndoWeb")
+    did = ops.add_field_def(store, "node", n, "Sheet", Kind.SPREADSHEET)
+    tid = ops.create_type(store, "Task")
+
+    with TestClient(create_app(store)) as c:
+        # 1. type_style (icon + color + tags) is ONE undo step
+        r_style = c.post(f"/types/{tid}/style", data={"icon": "★", "color": "#ff0000", "tags": "work urgent"}, headers=HX)
+        assert r_style.status_code == 200
+        r = c.post("/undo", headers=HX)
+        assert "Edit type" in r.text
+        t = store.get("type", tid)
+        assert t["icon"] is None and t["color"] is None
+        assert store.read("SELECT tag FROM type_default_tag WHERE type_id = ?", (tid,)) == []
+
+        # 2. No-op spreadsheet POSTs create 0 undo groups and preserve redo
+        c.post(f"/node/{n}/sheet/{did}/cell", json={"row": 0, "col": 0, "raw": "42"}, headers=HX_JSON)
+        c.post(f"/node/{n}/sheet/{did}/cell", json={"row": 0, "col": 1, "raw": "99"}, headers=HX_JSON)
+        c.post("/undo", headers=HX)  # undo B1='99', now redo is available
+        # No-op ops: same value, empty clear, identical paste, empty row/col delete
+        c.post(f"/node/{n}/sheet/{did}/cell", json={"row": 0, "col": 0, "raw": "42"}, headers=HX_JSON)
+        c.post(f"/node/{n}/sheet/{did}/clear-range", json={"r1": 2, "c1": 2, "r2": 3, "c2": 3}, headers=HX_JSON)
+        c.post(f"/node/{n}/sheet/{did}/paste", json={"row": 0, "col": 0, "block": [["42"]]}, headers=HX_JSON)
+        c.post(f"/node/{n}/sheet/{did}/row/delete", json={"index": 5}, headers=HX_JSON)
+        c.post(f"/node/{n}/sheet/{did}/col/delete", json={"index": 5}, headers=HX_JSON)
+        # Redo must still restore B1='99'!
+        r = c.post("/redo", headers=HX)
+        assert "Set B1" in r.text
+        assert ops.node_values(store, n)[did].get_raw(0, 1) == "99"
+
+        # 3. Undoing Add field while viewing sheet shows friendly gone page + Redo restores it
+        c.post(f"/node/{n}/field-add", data={"name": "TempSheet", "kind": "spreadsheet"}, headers=HX)
+        new_did = [d.id for d in ops.spreadsheet_fields(store, n) if d.name == "TempSheet"][0]
+        assert c.get(f"/node/{n}/sheet/{new_did}", headers=HX).status_code == 200
+        c.post("/undo", headers=HX)
+        gone = c.get(f"/node/{n}/sheet/{new_did}", headers=HX)
+        assert "no longer on this node" in gone.text
+        assert "Back to node details" in gone.text
+        c.post("/redo", headers=HX)
+        restored = c.get(f"/node/{n}/sheet/{new_did}", headers=HX)
+        assert "tn-sheet-app" in restored.text
+
+
 # =============================================================================
 # Real Chrome Playwright End-to-End Tests
 # =============================================================================
@@ -468,6 +511,20 @@ def test_browser_spreadsheet_full_workflow_and_tui_sync(tmp_path):
             pg.keyboard.press("Escape")
             assert pg.evaluate("() => document.body.classList.contains('tn-sheet-fullscreen')") is False
             assert pg.get_attribute("button[data-sheet-act='fullscreen']", "aria-pressed") == "false"
+
+            # 11c. Clicking Undo while inline-editing or with Import CSV open does NOT race or block refresh
+            pg.click("td[data-coord='A1']")
+            pg.keyboard.type("9999")  # uncommitted inline edit
+            pg.wait_for_selector("input.tn-sheet-inline")
+            pg.click("[aria-label='Undo']")  # must cancel inline edit, undo CSV import, NOT commit '9999'!
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='F3']\").textContent === '34'")
+            pg.wait_for_timeout(80)
+            assert pg.inner_text("td[data-coord='A1']") != "9999"
+            # Open Import CSV box (sets data-sheet-dirty), click Redo -> must NOT block swap!
+            pg.click("button[data-sheet-act='import-toggle']")
+            pg.wait_for_selector("[data-sheet-import-box]:not(.hidden)")
+            pg.click("[aria-label='Redo']")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='B4']\").textContent === '7'")
 
             # Navigating away while in full-screen cleans up body full-screen class
             pg.click("button[data-sheet-act='fullscreen']")

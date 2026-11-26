@@ -868,7 +868,11 @@ def build_routes(state: WebState) -> list[Route]:
         try:
             _, _, node, d, sheet = _sheet_field(ctx)
         except (NotFoundError, ValidationError):
-            return panel(ctx, f"node/{nid}/sheet/{did}", "gone.html")
+            return panel(
+                ctx, f"node/{nid}/sheet/{did}", "gone.html",
+                message="This spreadsheet field is no longer on this node (deleted, moved, or undone).",
+                back_url=f"node/{nid}", back_label="Back to node details",
+            )
         ctx.ws.current = nid
         idx = store.index
         path = [{"id": a, "name": idx.get(a).name} for a in reversed(idx.ancestors(nid))]
@@ -958,8 +962,10 @@ def build_routes(state: WebState) -> list[Route]:
             dest = f"{format_coord(lo_r, lo_c)}:{format_coord(hi_r, hi_c)}"
         else:
             dest = format_coord(row, col)
-        ops.update_sheet(ctx.store, nid, did, new_sheet, label=f"Paste at {dest}")
-        return _sheet_json(ctx, new_sheet, message=f"pasted at {dest}",
+        if new_sheet != sheet:
+            ops.update_sheet(ctx.store, nid, did, new_sheet, label=f"Paste at {dest}")
+            sheet = new_sheet
+        return _sheet_json(ctx, sheet, message=f"pasted at {dest}",
                            min_rows=min_rows, min_cols=min_cols)
 
     async def sheet_row_op(ctx: Ctx) -> Response:
@@ -979,8 +985,10 @@ def build_routes(state: WebState) -> list[Route]:
             label = f"Delete row {idx + 1}"
         else:
             raise NotFoundError(op)
-        ops.update_sheet(ctx.store, nid, did, new_sheet, label=label)
-        return _sheet_json(ctx, new_sheet, message=label.lower(),
+        if new_sheet != sheet:
+            ops.update_sheet(ctx.store, nid, did, new_sheet, label=label)
+            sheet = new_sheet
+        return _sheet_json(ctx, sheet, message=label.lower(),
                            min_rows=min_rows, min_cols=min_cols)
 
     async def sheet_col_op(ctx: Ctx) -> Response:
@@ -1001,8 +1009,10 @@ def build_routes(state: WebState) -> list[Route]:
             label = f"Delete column {cname}"
         else:
             raise NotFoundError(op)
-        ops.update_sheet(ctx.store, nid, did, new_sheet, label=label)
-        return _sheet_json(ctx, new_sheet, message=label.lower(),
+        if new_sheet != sheet:
+            ops.update_sheet(ctx.store, nid, did, new_sheet, label=label)
+            sheet = new_sheet
+        return _sheet_json(ctx, sheet, message=label.lower(),
                            min_rows=min_rows, min_cols=min_cols)
 
     async def sheet_csv(ctx: Ctx) -> Response:
@@ -1017,12 +1027,14 @@ def build_routes(state: WebState) -> list[Route]:
         )
 
     async def sheet_import_csv(ctx: Ctx) -> Response:
-        nid, did, _, _, _ = _sheet_field(ctx)
+        nid, did, _, _, sheet = _sheet_field(ctx)
         data = await _body_dict(ctx)
         text = str(data.get("csv", ""))
         new_sheet = Sheet.from_csv(text)
-        ops.update_sheet(ctx.store, nid, did, new_sheet, label="Import CSV")
-        return _sheet_json(ctx, new_sheet, message=f"imported {new_sheet.summary()}")
+        if new_sheet != sheet:
+            ops.update_sheet(ctx.store, nid, did, new_sheet, label="Import CSV")
+            sheet = new_sheet
+        return _sheet_json(ctx, sheet, message=f"imported {sheet.summary()}")
 
     async def node_move(ctx: Ctx) -> Response:
         nid = ctx.int_param("id")
@@ -1254,9 +1266,10 @@ def build_routes(state: WebState) -> list[Route]:
     async def type_style(ctx: Ctx) -> Response:
         f = await ctx.form()
         tid = ctx.int_param("id")
-        ops.set_type_style(ctx.store, tid, icon=(f.get("icon") or "").strip() or None,
-                           color=(f.get("color") or "").strip() or None)
-        ops.set_type_default_tags(ctx.store, tid, (f.get("tags") or "").split())
+        with ctx.store.action("Edit type"):
+            ops.set_type_style(ctx.store, tid, icon=(f.get("icon") or "").strip() or None,
+                               color=(f.get("color") or "").strip() or None)
+            ops.set_type_default_tags(ctx.store, tid, (f.get("tags") or "").split())
         return toast(ctx, "type saved")
 
     async def type_child(ctx: Ctx) -> Response:

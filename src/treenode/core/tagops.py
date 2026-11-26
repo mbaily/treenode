@@ -28,6 +28,8 @@ def rename_tag(store: Store, old: str, new: str, include_nested: bool = True) ->
     default tags and occurrences in source text. With include_nested,
     `old/x` becomes `new/x` too. Returns the number of nodes changed."""
     old, new = normalize_tag(old), normalize_tag(new)
+    if old == new:
+        return 0
 
     def mapping(tag: str) -> str | None:
         if tag == old:

@@ -1107,13 +1107,17 @@ class SpreadsheetScreen(BaseScreen):
 
     def do_widen_col(self) -> None:
         c = self.grid.cur_col
-        w = min(MAX_COL_WIDTH, self.grid.sheet.col_width(c) + 2)
-        self._save(self.grid.sheet.set_col_width(c, w), f"Resize column {index_to_col(c)}")
+        cur_w = self.grid.sheet.col_width(c)
+        w = min(MAX_COL_WIDTH, cur_w + 2)
+        if w != cur_w:
+            self._save(self.grid.sheet.set_col_width(c, w), f"Resize column {index_to_col(c)}")
 
     def do_narrow_col(self) -> None:
         c = self.grid.cur_col
-        w = max(MIN_COL_WIDTH, self.grid.sheet.col_width(c) - 2)
-        self._save(self.grid.sheet.set_col_width(c, w), f"Resize column {index_to_col(c)}")
+        cur_w = self.grid.sheet.col_width(c)
+        w = max(MIN_COL_WIDTH, cur_w - 2)
+        if w != cur_w:
+            self._save(self.grid.sheet.set_col_width(c, w), f"Resize column {index_to_col(c)}")
 
     def do_autofit_col(self) -> None:
         c = self.grid.cur_col
@@ -1123,8 +1127,9 @@ class SpreadsheetScreen(BaseScreen):
             if cc == c:
                 best = max(best, cell_len(ce.display.replace("\n", "↵").replace("\t", " ")) + 2)
         w = max(MIN_COL_WIDTH, min(MAX_COL_WIDTH, best))
-        self._save(self.grid.sheet.set_col_width(c, w), f"Auto-fit column {index_to_col(c)}",
-                   f"column {index_to_col(c)} width = {w}")
+        if w != self.grid.sheet.col_width(c):
+            self._save(self.grid.sheet.set_col_width(c, w), f"Auto-fit column {index_to_col(c)}",
+                       f"column {index_to_col(c)} width = {w}")
 
     # ---- CSV import/export --------------------------------------------------
 
@@ -1157,11 +1162,13 @@ class SpreadsheetScreen(BaseScreen):
 
     def do_undo(self) -> None:
         label = self.store.undo()
+        self.grid.anchor = None
         self.flash(f"undid: {label}" if label else "nothing to undo")
         self.reload()
 
     def do_redo(self) -> None:
         label = self.store.redo()
+        self.grid.anchor = None
         self.flash(f"redid: {label}" if label else "nothing to redo")
         self.reload()
 

@@ -566,10 +566,10 @@ def set_field_value(store: Store, node_id: int, def_id: int, value: Any,
         F.validate(d, value)
         if d.kind is Kind.NODE_LINK and value not in tx.index:
             raise ValidationError(f"no node #{value}")
-        _write_value(tx, node_id, d, value)
-        _touch(tx, node_id)
-        if d.kind in F.TAG_PARSED_KINDS:
-            _recompute_parsed_tags(tx, node_id)
+        if _write_value(tx, node_id, d, value):
+            _touch(tx, node_id)
+            if d.kind in F.TAG_PARSED_KINDS:
+                _recompute_parsed_tags(tx, node_id)
 
 
 def clear_field_value(store: Store, node_id: int, def_id: int) -> None:
@@ -586,14 +586,14 @@ def clear_field_value(store: Store, node_id: int, def_id: int) -> None:
                 _recompute_parsed_tags(tx, node_id)
 
 
-def _write_value(tx: Tx, node_id: int, d: FieldDef, value: Any) -> None:
+def _write_value(tx: Tx, node_id: int, d: FieldDef, value: Any) -> bool:
     text, num, code = F.to_storage(d.kind, value)
     pk = {"node_id": node_id, "field_def_id": d.id}
     data = {"value_text": text, "value_num": num, "currency_code": code}
     if tx.get("field_value", pk) is None:
         tx.insert("field_value", pk | data)
-    else:
-        tx.update("field_value", pk, data)
+        return True
+    return tx.update("field_value", pk, data)
 
 
 def _type_names_in_scope(tx: Tx, type_id: int) -> set[str]:
@@ -1260,8 +1260,11 @@ def update_sheet(store: Store, node_id: int, def_id: int, sheet: Any,
         if isinstance(sheet, str):
             sheet = F.parse(d.kind, sheet)
         F.validate(d, sheet)
-        _write_value(tx, node_id, d, sheet)
-        _touch(tx, node_id)
+        pk = {"node_id": node_id, "field_def_id": d.id}
+        if tx.get("field_value", pk) is None and not sheet.cells and not sheet.col_widths:
+            return
+        if _write_value(tx, node_id, d, sheet):
+            _touch(tx, node_id)
 
 
 # =============================================================================

@@ -470,7 +470,13 @@ class FieldDefScreen(BaseScreen):
         if self.store.get("field_def", self.def_id) is None:
             self.dismiss(None)
             return
+        if self.override_type is not None and self.store.get("type", self.override_type) is None:
+            self.dismiss(None)
+            return
         d = self.current()
+        if d.is_adhoc and d.owner_id not in self.store.index:
+            self.dismiss(None)
+            return
         if self.override_type is not None:
             tname = T.get_type(self.store, self.override_type).name
             self.set_title(f"Override of {d.name!r} on {tname}  (enter: edit · dd: reset option)")

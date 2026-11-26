@@ -17,8 +17,8 @@
       <span class="text-xs opacity-60 mr-2" data-sheet-summary>{{ sheet.summary }}</span>
       {% if not readonly %}
       <div class="join tn-fs-only">
-        <button type="button" class="btn btn-xs join-item" hx-post="undo" hx-target="#toast" title="Undo (Ctrl+Z)">↶ Undo</button>
-        <button type="button" class="btn btn-xs join-item" hx-post="redo" hx-target="#toast" title="Redo (Ctrl+Y)">↷ Redo</button>
+        <button type="button" class="btn btn-xs join-item" hx-post="undo" hx-target="#toast" data-sheet-undo title="Undo (Ctrl+Z)">↶ Undo</button>
+        <button type="button" class="btn btn-xs join-item" hx-post="redo" hx-target="#toast" data-sheet-redo title="Redo (Ctrl+Y)">↷ Redo</button>
       </div>
       <div class="join">
         <button type="button" class="btn btn-xs join-item" data-sheet-act="row-ins" title="Insert row below active cell">+ Row</button>

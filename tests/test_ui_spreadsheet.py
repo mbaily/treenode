@@ -642,3 +642,48 @@ def test_tui_arrow_commit_on_direct_entry_and_caret_in_edit_mode(store):
         assert ops.node_values(ui.store, n)[did].get_raw(1, 2) == "=SUM(C1)"
 
     run_ui(store, s)
+
+
+def test_tui_spreadsheet_undo_dismiss_noop_resize_and_visual_clear(store):
+    n = ops.create_node(store, "UndoSheet")
+
+    async def s(ui):
+        # Create spreadsheet via 'S' + 'y', edit A1, test visual clear on undo
+        await ui.press("S", "y")
+        scr = ui.screen
+        await ui.type("99")
+        await ui.press("enter")
+        assert ops.node_values(ui.store, n)[scr.field_def_id].get_raw(0, 0) == "99"
+
+        # Start visual selection, press u -> clears visual anchor and undoes A1
+        await ui.press("v", "j")
+        assert scr.grid.anchor is not None
+        await ui.press("u")
+        assert scr.grid.anchor is None
+        assert scr.field_def_id not in ops.node_values(ui.store, n)
+        assert scr.grid.sheet.get_raw(0, 0) == ""
+        assert ui.store.can_redo()
+
+        # No-op narrow at MIN_COL_WIDTH must NOT wipe redo stack!
+        for _ in range(3):
+            await ui.press("_")  # hit MIN_COL_WIDTH
+        await ui.press("u")
+        assert ui.store.can_redo()
+        hist_len = len(ui.store.undo_history())
+        # Auto-fit twice -> second call is a no-op and must not add an undo group
+        await ui.press("g", "a")
+        after_first = len(ui.store.undo_history())
+        await ui.press("g", "a")
+        assert len(ui.store.undo_history()) == after_first
+        assert after_first <= hist_len + 1
+
+        # Undoing all the way past 'Add field' dismisses SpreadsheetScreen cleanly!
+        while ui.screen is scr:
+            await ui.press("u")
+        assert ui.screen is not scr
+        assert ops.spreadsheet_fields(ui.store, n) == []
+        # Redo on TreeScreen restores the spreadsheet field!
+        await ui.press("ctrl+r")
+        assert len(ops.spreadsheet_fields(ui.store, n)) == 1
+
+    run_ui(store, s)

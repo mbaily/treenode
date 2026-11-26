@@ -125,4 +125,81 @@ def test_two_stores_share_a_file(tmp_path):
     assert not b.sync()
     r = Store.open(p, readonly=True)   # readers alongside writers are fine
     assert len(r.index.roots()) == 1
+    with pytest.raises(ReadOnlyError):
+        r.undo_to(1)
     a.close(); b.close(); r.close()
+
+
+def test_noop_writes_do_not_create_undo_or_wipe_redo(store):
+    from treenode.core.fields import Kind
+    from treenode.core.sheet import Sheet
+    from treenode.core.tagops import rename_tag
+
+    n = ops.create_node(store, "N #tag")
+    s_did = ops.add_field_def(store, "node", n, "Note", Kind.STRING)
+    sh_did = ops.add_field_def(store, "node", n, "Sheet", Kind.SPREADSHEET)
+    ops.set_field_value(store, n, s_did, "hello")
+    ops.update_sheet(store, n, sh_did, Sheet.empty().set_cell(0, 0, "10"), label="Set A1")
+    ops.rename_node(store, n, "N2 #tag")
+    assert store.undo() == "Rename to 'N2 #tag'"
+    assert store.can_redo()
+    hist_before = store.undo_history()
+
+    # No-op set_field_value, no-op update_sheet, no-op rename_tag must NOT add undo or clear redo
+    ops.set_field_value(store, n, s_did, "hello")
+    ops.update_sheet(store, n, sh_did, Sheet.empty().set_cell(0, 0, "10"), label="No-op")
+    assert rename_tag(store, "tag", "tag") == 0
+    assert store.undo_history() == hist_before
+    assert store.can_redo()
+
+    # Empty sheet on unset spreadsheet field must also be a no-op
+    sh2_did = ops.add_field_def(store, "node", n, "Sheet2", Kind.SPREADSHEET)
+    ops.rename_node(store, n, "N3 #tag")
+    store.undo()
+    hist2 = store.undo_history()
+    ops.update_sheet(store, n, sh2_did, Sheet.empty(), label="Empty noop")
+    assert store.undo_history() == hist2
+    assert store.can_redo()
+
+
+def test_concurrent_undo_blocks_duplicate_field_names_and_broken_links(tmp_path):
+    from treenode.core.check import check
+    from treenode.core.fields import Kind
+    from treenode.core.store import ConflictError
+
+    p = tmp_path / "c.db"
+    a = Store.open(p, session="a")
+    b = Store.open(p, session="b")
+    try:
+        n1 = ops.create_node(a, "N1")
+        n2 = ops.create_node(a, "N2")
+        n3 = ops.create_node(a, "N3")
+        d1 = ops.add_field_def(a, "node", n1, "Sheet", Kind.SPREADSHEET)
+        ops.move_field_to_node(a, n1, d1, n2)
+        b.sync()
+        # Session B creates a same-named field on N1 -> A's undo must conflict, not duplicate!
+        ops.add_field_def(b, "node", n1, "Sheet", Kind.STRING)
+        with pytest.raises(ConflictError):
+            a.undo()
+        assert check(a) == []
+        assert len([d for d in ops.node_fields(a, n1) if d.name == "Sheet"]) == 1
+
+        # Undo B's add -> now A's undo succeeds cleanly!
+        assert b.undo()
+        assert a.undo() == "Move field"
+        assert check(a) == []
+
+        # Concurrent broken node_link via update + purge
+        ld = ops.add_field_def(a, "node", n1, "Ref", Kind.NODE_LINK)
+        ops.set_field_value(a, n1, ld, n2)
+        ops.set_field_value(a, n1, ld, n3)
+        b.sync()
+        ops.trash_nodes(b, [n2])
+        ops.purge_nodes(b, [n2])
+        with pytest.raises(ConflictError):
+            a.undo()
+        assert check(a) == []
+        assert ops.node_values(a, n1)[ld] == n3
+    finally:
+        a.close()
+        b.close()

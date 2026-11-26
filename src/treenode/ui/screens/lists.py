@@ -540,10 +540,10 @@ class UndoHistoryScreen(ListScreen):
 # ---- check results -------------------------------------------------------------------------------
 
 class CheckScreen(ListScreen):
-    KEYMAP = LIST_KEYS | {"open": ["enter"], "repair": ["R"]}
+    KEYMAP = LIST_KEYS | UNDO_KEYS | {"open": ["enter"], "repair": ["R"]}
     SCREEN_NAME = "check"
     TITLE_TEXT = "Integrity check"
-    HELP = "(enter: show affected nodes · R: repair all · q: back)"
+    HELP = "(enter: show affected nodes · R: repair all · u/ctrl+r · q: back)"
 
     def __init__(self, issues: list[Issue]):
         super().__init__()
@@ -572,4 +572,18 @@ class CheckScreen(ListScreen):
         repair(self.store)
         self.issues = check(self.store)
         self.flash("repaired" + ("" if not self.issues else f"; {len(self.issues)} issue(s) need manual fixing"))
+        self.reload()
+
+    def do_undo(self) -> None:
+        from treenode.core.check import check
+        label = self.store.undo()
+        self.issues = check(self.store)
+        self.flash(f"undid: {label}" if label else "nothing to undo")
+        self.reload()
+
+    def do_redo(self) -> None:
+        from treenode.core.check import check
+        label = self.store.redo()
+        self.issues = check(self.store)
+        self.flash(f"redid: {label}" if label else "nothing to redo")
         self.reload()
