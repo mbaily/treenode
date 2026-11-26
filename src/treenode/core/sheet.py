@@ -1630,27 +1630,99 @@ class Sheet:
         ]
 
     def paste_block(self, dest_r: int, dest_c: int, block: list[list[str]],
-                    *, src_origin: tuple[int, int] | None = None) -> "Sheet":
+                    *, src_origin: tuple[int, int] | None = None,
+                    dest_end: tuple[int, int] | None = None) -> "Sheet":
         """Paste a 2D block of raw strings at (dest_r, dest_c).
-        If src_origin is provided, formulas are shifted relative to (dest - src)."""
+        If src_origin is provided, formulas are shifted relative to (target - src).
+        If dest_end is provided and covers a range whose dimensions are an exact
+        multiple of `block` (e.g. a 1×1 formula cell pasted into C2:C10, or a
+        1×N row pasted into multiple rows), `block` is tiled across the range
+        with per-tile relative formula shifting."""
+        if not block:
+            return self.copy()
+        bh = len(block)
+        bw = max((len(r) for r in block), default=0)
+        if bw == 0:
+            return self.copy()
+
+        lo_r, lo_c = dest_r, dest_c
+        hi_r, hi_c = dest_r + bh - 1, dest_c + bw - 1
+        if dest_end is not None:
+            lo_r, end_r = sorted((dest_r, dest_end[0]))
+            lo_c, end_c = sorted((dest_c, dest_end[1]))
+            th = end_r - lo_r + 1
+            tw = end_c - lo_c + 1
+            if th % bh == 0 and tw % bw == 0:
+                hi_r, hi_c = end_r, end_c
+            else:
+                hi_r, hi_c = lo_r + bh - 1, lo_c + bw - 1
+
         out = self.copy()
-        drow = dest_r - src_origin[0] if src_origin is not None else 0
-        dcol = dest_c - src_origin[1] if src_origin is not None else 0
-        for ri, row_vals in enumerate(block):
-            tr = dest_r + ri
-            if tr >= MAX_ROWS:
-                break
-            for ci, raw in enumerate(row_vals):
-                tc = dest_c + ci
-                if tc >= MAX_COLS:
-                    break
-                val = shift_formula(raw, drow, dcol) if src_origin is not None else raw
+        for tr in range(lo_r, min(hi_r + 1, MAX_ROWS)):
+            bi = (tr - lo_r) % bh
+            row_vals = block[bi]
+            for tc in range(lo_c, min(hi_c + 1, MAX_COLS)):
+                bj = (tc - lo_c) % bw
+                raw = row_vals[bj] if bj < len(row_vals) else ""
+                if src_origin is not None:
+                    drow = tr - (src_origin[0] + bi)
+                    dcol = tc - (src_origin[1] + bj)
+                    val = shift_formula(raw, drow, dcol)
+                else:
+                    val = raw
                 coord = format_coord(tr, tc)
                 if val == "":
                     out.cells.pop(coord, None)
                 else:
                     out.cells[coord] = val
         return out
+
+    def jump_edge(self, row: int, col: int, drow: int, dcol: int) -> tuple[int, int]:
+        """Excel-style Ctrl+Arrow jump along row or column to the edge of a
+        contiguous block of populated cells (or the next populated cell)."""
+        assert (drow == 0) != (dcol == 0)
+        ur, uc = self.used_bounds()
+        if drow != 0:
+            # Collect populated rows in this column
+            pop = sorted(r for k in self.cells for r, c in (parse_coord(k),) if c == col)
+            pop_set = set(pop)
+            if drow > 0:
+                max_r = max(ur - 1, row)
+                if row in pop_set and (row + 1) in pop_set:
+                    r = row + 1
+                    while (r + 1) in pop_set:
+                        r += 1
+                    return r, col
+                nxt = next((r for r in pop if r > row), None)
+                return (nxt if nxt is not None else max_r), col
+            else:
+                if row in pop_set and (row - 1) in pop_set:
+                    r = row - 1
+                    while (r - 1) in pop_set:
+                        r -= 1
+                    return r, col
+                prev = next((r for r in reversed(pop) if r < row), None)
+                return (prev if prev is not None else 0), col
+        else:
+            pop = sorted(c for k in self.cells for r, c in (parse_coord(k),) if r == row)
+            pop_set = set(pop)
+            if dcol > 0:
+                max_c = max(uc - 1, col)
+                if col in pop_set and (col + 1) in pop_set:
+                    c = col + 1
+                    while (c + 1) in pop_set:
+                        c += 1
+                    return row, c
+                nxt = next((c for c in pop if c > col), None)
+                return row, (nxt if nxt is not None else max_c)
+            else:
+                if col in pop_set and (col - 1) in pop_set:
+                    c = col - 1
+                    while (c - 1) in pop_set:
+                        c -= 1
+                    return row, c
+                prev = next((c for c in reversed(pop) if c < col), None)
+                return row, (prev if prev is not None else 0)
 
     def evaluate(self) -> dict[str, CellEval]:
         """Evaluate every populated cell in the sheet."""

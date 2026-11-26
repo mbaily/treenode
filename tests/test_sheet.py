@@ -522,6 +522,38 @@ def test_parse_clipboard_block():
     ]
 
 
+def test_paste_tiling_and_jump_edge():
+    s = (Sheet.empty()
+         .set_cell(0, 0, "10").set_cell(0, 1, "2").set_cell(0, 2, "=A1*B1")
+         .set_cell(1, 0, "20").set_cell(1, 1, "3")
+         .set_cell(2, 0, "30").set_cell(2, 1, "4")
+         .set_cell(3, 0, "40").set_cell(3, 1, "5"))
+
+    # Tile 1x1 formula cell C1 across C2:C4 -> shifts for every row!
+    block = s.copy_range(0, 2, 0, 2)
+    s2 = s.paste_block(1, 2, block, src_origin=(0, 2), dest_end=(3, 2))
+    ev = s2.evaluate()
+    assert s2.get_raw(1, 2) == "=A2*B2" and ev["C2"].display == "60"
+    assert s2.get_raw(2, 2) == "=A3*B3" and ev["C3"].display == "120"
+    assert s2.get_raw(3, 2) == "=A4*B4" and ev["C4"].display == "200"
+
+    # Non-multiple target range pastes once at top-left without corrupting
+    block2 = s.copy_range(0, 0, 1, 0)  # 2x1
+    s3 = s.paste_block(5, 0, block2, src_origin=(0, 0), dest_end=(7, 0))  # 3x1 (not multiple of 2)
+    assert s3.get_raw(5, 0) == "10" and s3.get_raw(6, 0) == "20" and s3.get_raw(7, 0) == ""
+
+    # jump_edge along contiguous block and across gaps
+    s4 = (Sheet.empty()
+          .set_cell(0, 0, "1").set_cell(1, 0, "2").set_cell(2, 0, "3")
+          .set_cell(6, 0, "7").set_cell(7, 0, "8"))
+    assert s4.jump_edge(0, 0, 1, 0) == (2, 0)   # contiguous block end
+    assert s4.jump_edge(2, 0, 1, 0) == (6, 0)   # jump over gap to next data
+    assert s4.jump_edge(6, 0, 1, 0) == (7, 0)   # end of second block
+    assert s4.jump_edge(7, 0, -1, 0) == (6, 0)  # top of second block
+    assert s4.jump_edge(6, 0, -1, 0) == (2, 0)  # jump back over gap
+    assert s4.jump_edge(2, 0, -1, 0) == (0, 0)  # top of first block
+
+
 def test_readonly_store_blocks_sheet_updates(tmp_path):
     db = tmp_path / "ro.db"
     s = Store.open(db)

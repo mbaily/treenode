@@ -356,6 +356,41 @@ def test_browser_spreadsheet_full_workflow_and_tui_sync(tmp_path):
             assert pg.inner_text("td[data-coord='E1']") == "ExtB"
             assert pg.inner_text("td[data-coord='D2']") == "5"
 
+            # 10e. Normal-mode click-and-drag range selection + tiling formula paste + Ctrl+D Fill Down
+            pg.click("td[data-coord='C1']")
+            pg.keyboard.type("=A1*B1")
+            pg.keyboard.press("Enter")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='C1']\").textContent === '20'")
+            # Copy C1 (=A1*B1), click-drag C2..C3 in Normal mode, paste -> fills C2 (=A2*B2=60) and C3 (=A3*B3=120)!
+            pg.click("td[data-coord='C1']")
+            pg.keyboard.press("Control+c")
+            c2_box = pg.locator("td[data-coord='C2']").bounding_box()
+            c3_box = pg.locator("td[data-coord='C3']").bounding_box()
+            pg.mouse.move(c2_box["x"] + c2_box["width"] / 2, c2_box["y"] + c2_box["height"] / 2)
+            pg.mouse.down()
+            pg.mouse.move(c3_box["x"] + c3_box["width"] / 2, c3_box["y"] + c3_box["height"] / 2)
+            pg.mouse.up()
+            assert pg.inner_text("[data-sheet-addr]") == "C2:C3"
+            pg.keyboard.press("Control+v")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='C3']\").textContent === '120'")
+            assert pg.inner_text("td[data-coord='C2']") == "60"
+            assert pg.inner_text("td[data-coord='C3']") == "120"
+
+            # Ctrl+D Fill Down: put '=A1+B1' in F1, drag F1:F3, press Control+d -> fills F2=23, F3=34
+            pg.click("td[data-coord='F1']")
+            pg.keyboard.type("=A1+B1")
+            pg.keyboard.press("Enter")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='F1']\").textContent === '12'")
+            f1_box = pg.locator("td[data-coord='F1']").bounding_box()
+            f3_box = pg.locator("td[data-coord='F3']").bounding_box()
+            pg.mouse.move(f1_box["x"] + f1_box["width"] / 2, f1_box["y"] + f1_box["height"] / 2)
+            pg.mouse.down()
+            pg.mouse.move(f3_box["x"] + f3_box["width"] / 2, f3_box["y"] + f3_box["height"] / 2)
+            pg.mouse.up()
+            pg.keyboard.press("Control+d")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='F3']\").textContent === '34'")
+            assert pg.inner_text("td[data-coord='F2']") == "23"
+
             # 11. Import CSV via UI box
             pg.click("button[data-sheet-act='import-toggle']")
             pg.fill("[data-sheet-import-text]", "Item,Val\nX,3\nY,4\nSum,=SUM(B2:B3)")

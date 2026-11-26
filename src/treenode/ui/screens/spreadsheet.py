@@ -437,6 +437,7 @@ class SpreadsheetScreen(BaseScreen):
         self._point_col = 0
         self._point_anchor: tuple[int, int] | None = None
         self._point_v_mode = False
+        self._point_pending_g = False
         self._point_span: tuple[int, int] | None = None
         self._point_abs_mode = 0
         self._point_pre_text = ""
@@ -662,6 +663,7 @@ class SpreadsheetScreen(BaseScreen):
         self._point_col = pc
         self._point_anchor = None
         self._point_v_mode = False
+        self._point_pending_g = False
         self._point_abs_mode = 0
         pos = inp.cursor_position
         self._point_span = (pos, pos)
@@ -696,6 +698,7 @@ class SpreadsheetScreen(BaseScreen):
         self.pointing = False
         self._point_anchor = None
         self._point_v_mode = False
+        self._point_pending_g = False
         self._point_span = None
         self.grid.set_point_highlight(None, None)
         if restore:
@@ -706,15 +709,18 @@ class SpreadsheetScreen(BaseScreen):
             self.formula_input.focus()
         self.update_info()
 
-    def _point_move(self, drow: int, dcol: int, *, extend: bool = False) -> None:
+    def _point_jump(self, target_r: int, target_c: int, *, extend: bool = False) -> None:
         if extend:
             if self._point_anchor is None:
                 self._point_anchor = (self._point_row, self._point_col)
         elif not self._point_v_mode:
             self._point_anchor = None
-        self._point_row = max(0, min(MAX_ROWS - 1, self._point_row + drow))
-        self._point_col = max(0, min(MAX_COLS - 1, self._point_col + dcol))
+        self._point_row = max(0, min(MAX_ROWS - 1, target_r))
+        self._point_col = max(0, min(MAX_COLS - 1, target_c))
         self._update_point_ref()
+
+    def _point_move(self, drow: int, dcol: int, *, extend: bool = False) -> None:
+        self._point_jump(self._point_row + drow, self._point_col + dcol, extend=extend)
 
     def _handle_formula_input_key(self, event: events.Key) -> bool:
         """Intercept control/point keys directly on _FormulaInput before Input handles them."""
@@ -813,7 +819,51 @@ class SpreadsheetScreen(BaseScreen):
                 self._point_move(0, -1, extend=True)
                 return
             if k == "shift+right":
+                self._point_pending_g = False
                 self._point_move(0, 1, extend=True)
+                return
+            if k in ("ctrl+up", "ctrl+down", "ctrl+left", "ctrl+right",
+                     "ctrl+shift+up", "ctrl+shift+down", "ctrl+shift+left", "ctrl+shift+right"):
+                self._point_pending_g = False
+                dr = -1 if "up" in k else (1 if "down" in k else 0)
+                dc = -1 if "left" in k else (1 if "right" in k else 0)
+                tr, tc = self.grid.sheet.jump_edge(self._point_row, self._point_col, dr, dc)
+                self._point_jump(tr, tc, extend="shift" in k)
+                return
+            if k == "ctrl+d":
+                self._point_pending_g = False
+                self._point_move(max(1, self.grid.data_height // 2), 0)
+                return
+            if k == "ctrl+u":
+                self._point_pending_g = False
+                self._point_move(-max(1, self.grid.data_height // 2), 0)
+                return
+            if k == "pagedown":
+                self._point_pending_g = False
+                self._point_move(self.grid.data_height, 0)
+                return
+            if k == "pageup":
+                self._point_pending_g = False
+                self._point_move(-self.grid.data_height, 0)
+                return
+            if tok == "g":
+                if self._point_pending_g:
+                    self._point_pending_g = False
+                    self._point_jump(0, self._point_col)
+                else:
+                    self._point_pending_g = True
+                return
+            self._point_pending_g = False
+            if tok == "G":
+                ur, _ = self.grid.sheet.used_bounds()
+                self._point_jump(max(0, ur - 1), self._point_col)
+                return
+            if tok == "^" or k == "home":
+                self._point_jump(self._point_row, 0)
+                return
+            if tok == "$" or k == "end":
+                _, uc = self.grid.sheet.used_bounds()
+                self._point_jump(self._point_row, max(0, uc - 1))
                 return
             if tok in _POINT_CONTINUE_CHARS or (event.is_printable and event.character):
                 ch = event.character or tok
@@ -944,9 +994,15 @@ class SpreadsheetScreen(BaseScreen):
             raise ValidationError("nothing yanked")
         src_origin, block = self._yank_block
         g = self.grid
+        r1, c1, r2, c2 = g.selection_bounds()
+        has_range = g.anchor is not None and (r1 != r2 or c1 != c2)
         g.anchor = None
-        new_sheet = g.sheet.paste_block(g.cur_row, g.cur_col, block, src_origin=src_origin)
-        dest = format_coord(g.cur_row, g.cur_col)
+        if has_range:
+            new_sheet = g.sheet.paste_block(r1, c1, block, src_origin=src_origin, dest_end=(r2, c2))
+            dest = f"{format_coord(r1, c1)}:{format_coord(r2, c2)}"
+        else:
+            new_sheet = g.sheet.paste_block(g.cur_row, g.cur_col, block, src_origin=src_origin)
+            dest = format_coord(g.cur_row, g.cur_col)
         self._save(new_sheet, f"Paste at {dest}", f"pasted at {dest}")
 
     def _paste_external_text(self, text: str) -> None:

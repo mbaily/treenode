@@ -902,10 +902,18 @@ def build_routes(state: WebState) -> list[Route]:
         src_origin = None
         if data.get("src_row") is not None and data.get("src_col") is not None:
             src_origin = (int(data["src_row"]), int(data["src_col"]))
+        dest_end = None
+        if data.get("end_row") is not None and data.get("end_col") is not None:
+            dest_end = (int(data["end_row"]), int(data["end_col"]))
         min_rows = max(16, int(data.get("min_rows", 16) or 16))
         min_cols = max(8, int(data.get("min_cols", 8) or 8))
-        new_sheet = sheet.paste_block(row, col, clean_block, src_origin=src_origin)
-        dest = format_coord(row, col)
+        new_sheet = sheet.paste_block(row, col, clean_block, src_origin=src_origin, dest_end=dest_end)
+        if dest_end is not None and dest_end != (row, col):
+            lo_r, hi_r = sorted((row, dest_end[0]))
+            lo_c, hi_c = sorted((col, dest_end[1]))
+            dest = f"{format_coord(lo_r, lo_c)}:{format_coord(hi_r, hi_c)}"
+        else:
+            dest = format_coord(row, col)
         ops.update_sheet(ctx.store, nid, did, new_sheet, label=f"Paste at {dest}")
         return _sheet_json(ctx, new_sheet, message=f"pasted at {dest}",
                            min_rows=min_rows, min_cols=min_cols)

@@ -457,3 +457,54 @@ def test_tui_bracketed_paste_and_gp_clipboard(store, monkeypatch):
         assert sh.get_raw(0, 0) == "A123"
 
     run_ui(store, s)
+
+
+def test_tui_paste_fill_range_and_point_mode_jumps(store):
+    n = ops.create_node(store, "FillJump")
+    did = ops.add_field_def(store, "node", n, "Sheet", Kind.SPREADSHEET)
+    seed = Sheet.empty()
+    for r in range(20):
+        seed = seed.set_cell(r, 0, str(r + 1)).set_cell(r, 1, "2")
+    seed = seed.set_cell(0, 2, "=A1*B1")
+    ops.update_sheet(store, n, did, seed)
+
+    async def s(ui):
+        await ui.press("S")
+        scr = ui.screen
+
+        # 1. Yank C1 (=A1*B1), visually select C2:C5, press 'p' -> fills C2:C5 with shifted formulas!
+        await ui.press("l", "l")  # C1
+        await ui.press("y")
+        await ui.press("j", "v", "j", "j", "j", "p")  # C2:C5
+        sh = ops.node_values(ui.store, n)[did]
+        ev = sh.evaluate()
+        assert sh.get_raw(1, 2) == "=A2*B2" and ev["C2"].display == "4"
+        assert sh.get_raw(4, 2) == "=A5*B5" and ev["C5"].display == "10"
+
+        # 2. Point-mode jumps: go to A21 (row 20, col 0), type '=SUM(', press Up (A20),
+        #    press 'v' then 'g g' -> selects A1:A20 in one shot! Commit -> 210!
+        await ui.press("G", "circumflex_accent", "j")  # row 20, col 0 (A21)
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (20, 0)
+        await ui.press("equals_sign")
+        await ui.type("SUM(")
+        await ui.press("up")
+        assert scr.formula_input.value == "=SUM(A20"
+        await ui.press("v", "g", "g")
+        assert scr.formula_input.value == "=SUM(A1:A20"
+        await ui.press("enter")
+        sh = ops.node_values(ui.store, n)[did]
+        assert sh.get_raw(20, 0) == "=SUM(A1:A20)"
+        assert sh.evaluate()["A21"].display == "210"
+
+        # 3. Point-mode Ctrl+Shift+Up jump in B21 (=SUM(B1:B20) = 40)
+        await ui.press("k", "l")  # B21 (row 20, col 1)
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (20, 1)
+        await ui.press("equals_sign")
+        await ui.type("SUM(")
+        await ui.press("up", "ctrl+shift+up")
+        assert scr.formula_input.value == "=SUM(B1:B20"
+        await ui.press("enter")
+        sh = ops.node_values(ui.store, n)[did]
+        assert sh.evaluate()["B21"].display == "40"
+
+    run_ui(store, s)

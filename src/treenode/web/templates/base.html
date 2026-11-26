@@ -44,7 +44,7 @@
     .tn-sheet-rowhdr { position: sticky; left: 0; z-index: 1; background: #141414; color: #a3a3a3; font-weight: 600; text-align: right; min-width: 2.75rem; width: 2.75rem; user-select: none; cursor: pointer; }
     .tn-sheet-corner { position: sticky; top: 0; left: 0; z-index: 3; background: #141414; min-width: 2.75rem; width: 2.75rem; }
     .tn-sheet-colhdr.tn-hdr-active, .tn-sheet-rowhdr.tn-hdr-active { background: #1e3a5f; color: #ffa62b; }
-    .tn-sheet-cell { min-width: 6.5rem; max-width: 22rem; overflow: hidden; text-overflow: ellipsis; cursor: cell; background: #000; position: relative; }
+    .tn-sheet-cell { min-width: 6.5rem; max-width: 22rem; overflow: hidden; text-overflow: ellipsis; cursor: cell; background: #000; position: relative; user-select: none; }
     .tn-sheet-cell.tn-cell-sel { background: rgba(58, 110, 165, 0.30); }
     .tn-sheet-cell.tn-cell-active { outline: 2px solid #ffa62b; outline-offset: -2px; background: rgba(255, 166, 43, 0.14); z-index: 1; }
     .tn-sheet-cell.tn-cell-point-range { background: rgba(56, 189, 248, 0.14); box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45); }
@@ -242,6 +242,7 @@
         curC = Math.max(0, Math.min(state.cols - 1, window.tnSheetCursor.c));
       }
       let anchor = null; // {r, c} or null
+      let selDragging = false;
       let editing = false;
       let inlineInput = null;
       let yank = window.tnSheetYank || null;
@@ -404,6 +405,30 @@
         if (document.activeElement === formulaInput && formulaInput.value.startsWith("=")) return formulaInput;
         return null;
       }
+      function jumpEdge(r, c, dr, dc) {
+        const has = (rr, cc) => Object.prototype.hasOwnProperty.call(state.cells, coordOf(rr, cc));
+        if (dr !== 0) {
+          let nr = r + dr;
+          if (has(r, c) && nr >= 0 && nr < state.rows && has(nr, c)) {
+            while (nr + dr >= 0 && nr + dr < state.rows && has(nr + dr, c)) nr += dr;
+            return [nr, c];
+          }
+          while (nr >= 0 && nr < state.rows && !has(nr, c)) nr += dr;
+          if (nr < 0) return [0, c];
+          if (nr >= state.rows) return [state.rows - 1, c];
+          return [nr, c];
+        } else {
+          let nc = c + dc;
+          if (has(r, c) && nc >= 0 && nc < state.cols && has(r, nc)) {
+            while (nc + dc >= 0 && nc + dc < state.cols && has(r, nc + dc)) nc += dc;
+            return [r, nc];
+          }
+          while (nc >= 0 && nc < state.cols && !has(r, nc)) nc += dc;
+          if (nc < 0) return [r, 0];
+          if (nc >= state.cols) return [r, state.cols - 1];
+          return [r, nc];
+        }
+      }
       function handleFormulaPointKeydown(inp, ev) {
         const val = inp.value;
         if (!val.startsWith("=")) return false;
@@ -431,15 +456,25 @@
             } else {
               pointAnchor = null;
             }
-            pointR = Math.max(0, Math.min(state.rows - 1, pointR + dr));
-            pointC = Math.max(0, Math.min(state.cols - 1, pointC + dc));
+            if (ev.ctrlKey || ev.metaKey) {
+              const [jr, jc] = jumpEdge(pointR, pointC, dr, dc);
+              pointR = jr; pointC = jc;
+            } else {
+              pointR = Math.max(0, Math.min(state.rows - 1, pointR + dr));
+              pointC = Math.max(0, Math.min(state.cols - 1, pointC + dc));
+            }
             applyPointRef();
             return true;
           }
           if (formulaExpectsRef(val, pos)) {
             ev.preventDefault();
             ev.stopPropagation();
-            enterPoint(inp, curR + dr, curC + dc, false);
+            if (ev.ctrlKey || ev.metaKey) {
+              const [jr, jc] = jumpEdge(curR, curC, dr, dc);
+              enterPoint(inp, jr, jc, false);
+            } else {
+              enterPoint(inp, curR + dr, curC + dc, false);
+            }
             return true;
           }
           return false;
@@ -776,7 +811,13 @@
             });
             return;
           }
-          moveTo(r, c, e.shiftKey);
+          if (e.button === 0 && !e.shiftKey) {
+            moveTo(r, c, false);
+            anchor = {r, c};
+            selDragging = true;
+          } else {
+            moveTo(r, c, e.shiftKey);
+          }
           wrap.focus({preventScroll: true});
           return;
         }
@@ -799,20 +840,33 @@
       });
 
       table.addEventListener("mouseover", (e) => {
-        if (!pointDragging || !pointMode) return;
         const td = e.target.closest("td.tn-sheet-cell");
         if (!td) return;
         const r = parseInt(td.dataset.r, 10);
         const c = parseInt(td.dataset.c, 10);
-        if (r !== pointR || c !== pointC) {
-          pointR = r;
-          pointC = c;
-          applyPointRef();
+        if (pointDragging && pointMode) {
+          if (r !== pointR || c !== pointC) {
+            pointR = r;
+            pointC = c;
+            applyPointRef();
+          }
+          return;
+        }
+        if (selDragging && !editing) {
+          if (r !== curR || c !== curC) {
+            curR = r;
+            curC = c;
+            updateSelectionUI();
+          }
         }
       });
 
       document.addEventListener("mouseup", () => {
         if (pointDragging) pointDragging = false;
+        if (selDragging) {
+          selDragging = false;
+          if (anchor && anchor.r === curR && anchor.c === curC) anchor = null;
+        }
       });
 
       table.addEventListener("dblclick", (e) => {
@@ -869,10 +923,45 @@
           if (btn) btn.click();
           return;
         }
-        if (e.key === "ArrowUp") { e.preventDefault(); moveTo(curR - 1, curC, e.shiftKey); return; }
-        if (e.key === "ArrowDown") { e.preventDefault(); moveTo(curR + 1, curC, e.shiftKey); return; }
-        if (e.key === "ArrowLeft") { e.preventDefault(); moveTo(curR, curC - 1, e.shiftKey); return; }
-        if (e.key === "ArrowRight") { e.preventDefault(); moveTo(curR, curC + 1, e.shiftKey); return; }
+        if (mod && e.key.toLowerCase() === "d" && !readonly) {
+          // Fill Down across selected rows (copies top row of selection down with formula shifting)
+          const [r1, c1, r2, c2] = selBounds();
+          if (r2 > r1) {
+            e.preventDefault();
+            const topRow = [];
+            for (let c = c1; c <= c2; c++) topRow.push(state.cells[coordOf(r1, c)] || "");
+            await postJson("paste", {
+              row: r1 + 1, col: c1, end_row: r2, end_col: c2,
+              block: [topRow], src_row: r1, src_col: c1,
+            });
+            wrap.focus({preventScroll: true});
+          }
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          if (mod) { const [jr, jc] = jumpEdge(curR, curC, -1, 0); moveTo(jr, jc, e.shiftKey); }
+          else moveTo(curR - 1, curC, e.shiftKey);
+          return;
+        }
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          if (mod) { const [jr, jc] = jumpEdge(curR, curC, 1, 0); moveTo(jr, jc, e.shiftKey); }
+          else moveTo(curR + 1, curC, e.shiftKey);
+          return;
+        }
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          if (mod) { const [jr, jc] = jumpEdge(curR, curC, 0, -1); moveTo(jr, jc, e.shiftKey); }
+          else moveTo(curR, curC - 1, e.shiftKey);
+          return;
+        }
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          if (mod) { const [jr, jc] = jumpEdge(curR, curC, 0, 1); moveTo(jr, jc, e.shiftKey); }
+          else moveTo(curR, curC + 1, e.shiftKey);
+          return;
+        }
         if (e.key === "Tab") { e.preventDefault(); moveTo(curR, curC + (e.shiftKey ? -1 : 1), false); return; }
         if (e.key === "Escape") { anchor = null; updateSelectionUI(); return; }
         if (readonly) return;
@@ -922,23 +1011,25 @@
 
       // Paste clipboard: external clipboard text wins over a stale in-sheet yank;
       // matching in-sheet copy (or empty clipboard when writeText was blocked) uses
-      // yank so relative formulas shift.
+      // yank so relative formulas shift. Pasting into a multi-cell selection tiles
+      // the copied cell/row/col across the selection.
       wrap.addEventListener("paste", async (e) => {
         if (editing || readonly) return;
         const txt = (e.clipboardData || window.clipboardData).getData("text") || "";
         const norm = txt.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n$/, "");
+        const [r1, c1, r2, c2] = selBounds();
         e.preventDefault();
         if (yank && (norm === "" || norm === yank.tsv)) {
           await postJson("paste", {
-            row: curR, col: curC, block: yank.block,
-            src_row: yank.srcRow, src_col: yank.srcCol,
+            row: r1, col: c1, end_row: r2, end_col: c2,
+            block: yank.block, src_row: yank.srcRow, src_col: yank.srcCol,
           });
           wrap.focus({preventScroll: true});
           return;
         }
         const block = parseClipboardBlock(txt);
         if (!block.length) return;
-        await postJson("paste", {row: curR, col: curC, block});
+        await postJson("paste", {row: r1, col: c1, end_row: r2, end_col: c2, block});
         wrap.focus({preventScroll: true});
       });
 
