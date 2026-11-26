@@ -583,3 +583,147 @@ def test_show_in_tree_from_details_expands_and_highlights(web):
     assert f'id="row-{leaf}"' in tree_html
     assert "DeepLeaf" in tree_html
     assert f'tn-current bg-primary/30" id="row-{leaf}"' in tree_html
+
+
+def test_bookmarks_and_saved_searches(web):
+    app, store = web
+    c = client(app)
+    a = ops.create_node(store, "Alpha")
+    b = ops.create_node(store, "Beta")
+    ops.add_manual_tags(store, [a], ["urgent"])
+
+    # Bookmark from node detail page
+    detail = ok(c.get(f"/node/{a}", headers=HX)).text
+    assert f'hx-post="node/{a}/bookmark"' in detail
+    ok(post(c, f"/node/{a}/bookmark"), "bookmarked")
+    ok(post(c, f"/node/{b}/bookmark"), "bookmarked")
+
+    # Detail page now shows remove-bookmark icon
+    detail2 = ok(c.get(f"/node/{a}", headers=HX)).text
+    assert 'aria-label="Remove bookmark"' in detail2
+
+    # Bookmarks page lists both, supports rename, shift, delete
+    bms_html = ok(c.get("/bookmarks", headers=HX)).text
+    assert "Alpha" in bms_html and "Beta" in bms_html
+    rows = store.read("SELECT * FROM bookmark ORDER BY position, id")
+    assert [r["node_id"] for r in rows] == [a, b]
+    ok(post(c, f"/bookmarks/{rows[1]['id']}/shift/up"), "moved bookmark up")
+    rows2 = store.read("SELECT * FROM bookmark ORDER BY position, id")
+    assert [r["node_id"] for r in rows2] == [b, a]
+    ok(post(c, f"/bookmarks/{rows[0]['id']}/rename", {"name": "Pinned Alpha"}), "renamed")
+    assert "Pinned Alpha" in ok(c.get("/bookmarks", headers=HX)).text
+    ok(post(c, f"/bookmarks/{rows[1]['id']}/delete"), "removed")
+    assert len(store.read("SELECT id FROM bookmark")) == 1
+
+    # Search dropdown offers Save search form for ? queries
+    sr = ok(c.get("/search", params={"q": "?#urgent"}, headers=HX)).text
+    assert 'hx-post="searches"' in sr
+    assert 'value="#urgent"' in sr
+
+    # Save, validate bad syntax, select, update, delete saved search
+    err(post(c, "/searches", {"name": "Bad", "query": "is:bogus"}), "unknown is:")
+    ok(post(c, "/searches", {"name": "Urgent", "query": "#urgent"}), "1 match")
+    srow = store.read_one("SELECT * FROM saved_search WHERE name = 'Urgent'")
+    assert srow is not None
+    ok(post(c, f"/searches/{srow['id']}/select"), "selected 1 node")
+    ok(post(c, f"/searches/{srow['id']}/update", {"name": "All Urgent", "query": "#urgent"}), "updated")
+    assert "All Urgent" in ok(c.get("/bookmarks", headers=HX)).text
+    ok(post(c, f"/searches/{srow['id']}/delete"), "deleted")
+    assert store.read("SELECT id FROM saved_search") == []
+
+
+def test_subtree_hoisting(web):
+    app, store = web
+    c = client(app)
+    other = ops.create_node(store, "Outside")
+    proj = ops.create_node(store, "Project")
+    sub = ops.create_node(store, "Subtask", proj)
+    deep = ops.create_node(store, "DeepChild", sub)
+
+    # Hoist into Project: Outside disappears, Subtask appears at root level
+    h = ok(c.get(f"/home?hoist={proj}", headers=HX)).text
+    assert "Zoom out" in h
+    assert f'value="{proj}"' in h  # quick-add creates children under Project
+    assert "Outside" not in h
+    assert f'id="row-{sub}"' in h
+
+    # Scoped expand-all / collapse-all keeps Project hoisted
+    ok(post(c, "/expand-all"))
+    assert f'id="row-{deep}"' in ok(c.get("/home", headers=HX)).text
+    ok(post(c, "/collapse-all"))
+    collapsed = ok(c.get("/home", headers=HX)).text
+    assert f'id="row-{sub}"' in collapsed
+    assert f'id="row-{deep}"' not in collapsed
+
+    # Adding a node with ref=proj adds under Project
+    ok(post(c, "/node/new", {"name": "AddedInHoist", "ref": str(proj)}))
+    assert "AddedInHoist" in names(store, proj)
+
+    # Revealing a node outside the hoisted subtree auto-unhoists
+    rev = ok(c.get(f"/home?reveal={other}", headers=HX)).text
+    assert "Zoom out" not in rev
+    assert f'id="row-{other}"' in rev
+
+    # Hoist then trash hoisted node -> gracefully unhoists
+    ok(c.get(f"/home?hoist={proj}", headers=HX))
+    ops.trash_nodes(store, [proj])
+    after_trash = ok(c.get("/home", headers=HX)).text
+    assert "Zoom out" not in after_trash
+    assert f'id="row-{other}"' in after_trash
+
+
+def test_type_and_field_def_editing(web):
+    app, store = web
+    c = client(app)
+    ok(post(c, "/types", {"name": "Task", "parent_id": "1"}), "created type")
+    ok(post(c, "/types", {"name": "Project", "parent_id": "1"}), "created type")
+    task_t = next(t for t in T.all_types(store) if t.name == "Task")
+    proj_t = next(t for t in T.all_types(store) if t.name == "Project")
+
+    # Rename & move & shift types
+    ok(post(c, f"/types/{task_t.id}/rename", {"name": "WorkItem"}), "renamed type")
+    assert T.get_type(store, task_t.id).name == "WorkItem"
+    ok(post(c, f"/types/{proj_t.id}/shift/up"), "moved type up")
+    ok(post(c, f"/types/{task_t.id}/move", {"parent_id": str(proj_t.id)}), "moved type")
+    assert T.get_type(store, task_t.id).parent_id == proj_t.id
+
+    # Add field on parent type with bounds and rollup
+    ok(post(c, f"/types/{proj_t.id}/field", {
+        "name": "Cost", "kind": "integer", "min_value": "0", "max_value": "1000",
+        "rollup": "sum", "required": "on",
+    }), "added field")
+    cost_def = T.own_field_defs(store, "type", proj_t.id)[0]
+    assert cost_def.rollup == "sum" and cost_def.min_value == "0" and cost_def.required
+
+    # Edit existing type field def (rename, change kind to float, change rollup to avg)
+    ok(post(c, f"/types/{proj_t.id}/field/{cost_def.id}/edit", {
+        "name": "Budget", "kind": "float", "min_value": "1", "max_value": "5000",
+        "rollup": "avg",
+    }), "updated field")
+    updated = ops.get_field_def(store, cost_def.id)
+    assert updated.name == "Budget" and updated.kind.value == "float"
+    assert updated.rollup == "avg" and not updated.required
+
+    # Override inherited field on subtype, then reset override
+    ok(post(c, f"/types/{task_t.id}/override/{cost_def.id}", {
+        "min_value": "10", "max_value": "500", "rollup": "sum", "required": "on",
+    }), "saved override")
+    eff = {d.id: d for d in T.effective_type_fields(store, task_t.id)}[cost_def.id]
+    assert eff.required and eff.min_value == "10" and eff.rollup == "sum"
+    thtml = ok(c.get("/types", headers=HX)).text
+    assert "overridden" in thtml
+    assert '?type:WorkItem' in thtml or 'type%3AWorkItem' in thtml
+
+    ok(post(c, f"/types/{task_t.id}/override/{cost_def.id}", {"reset": "1"}), "reset override")
+    eff2 = {d.id: d for d in T.effective_type_fields(store, task_t.id)}[cost_def.id]
+    assert not eff2.required and eff2.min_value == "1"
+
+    # Edit ad-hoc field def on a node
+    nid = ops.create_node(store, "Solo")
+    ok(post(c, f"/node/{nid}/field-add", {"name": "Score", "kind": "integer", "value": "5"}))
+    ad = [d for d in ops.node_fields(store, nid) if d.is_adhoc][0]
+    ok(post(c, f"/node/{nid}/field/{ad.id}/edit", {
+        "name": "Rating", "kind": "float", "min_value": "0", "max_value": "10", "rollup": "avg",
+    }), "updated field")
+    ad2 = ops.get_field_def(store, ad.id)
+    assert ad2.name == "Rating" and ad2.kind.value == "float" and ad2.rollup == "avg"

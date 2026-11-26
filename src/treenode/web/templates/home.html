@@ -1,4 +1,20 @@
+{% import "icons.html" as icon %}
 <div class="flex flex-col gap-2">
+  {% if hoist %}
+  <div class="flex flex-wrap items-center gap-2 bg-neutral-950 border border-neutral-800 rounded px-2.5 py-1.5 text-sm">
+    <span class="opacity-60">{{ icon.hoist() }}</span>
+    <div class="text-sm breadcrumbs py-0 flex-1 min-w-0">
+      <ul>
+        <li><a hx-get="home?unhoist=1" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home" class="opacity-70">Tree</a></li>
+        {% for p in hoist.path %}
+        <li><a hx-get="home?hoist={{ p.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home">{{ p.name }}</a></li>
+        {% endfor %}
+        <li class="font-bold"><a hx-get="node/{{ hoist.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ hoist.name }}</a></li>
+      </ul>
+    </div>
+    <button class="btn btn-xs btn-ghost" hx-get="home?unhoist=1" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home" title="Return to full tree">Zoom out</button>
+  </div>
+  {% endif %}
   <div class="flex gap-1 flex-wrap items-center text-xs">
     <button class="btn btn-xs btn-ghost" hx-post="expand-all" hx-target="#toast">Expand all</button>
     <button class="btn btn-xs btn-ghost" hx-post="collapse-all" hx-target="#toast">Collapse all</button>
@@ -8,7 +24,10 @@
   </div>
   <div id="tree">{% include "tree.html" %}</div>
   <form class="flex gap-1 mt-2 max-w-xl" hx-post="node/new" hx-target="#toast" hx-on::after-request="this.reset()">
-    <input name="name" required class="input input-sm input-bordered bg-black flex-1" placeholder="New top-level node" aria-label="new top-level node">
+    {% if hoist %}<input type="hidden" name="ref" value="{{ hoist.id }}">{% endif %}
+    <input name="name" required class="input input-sm input-bordered bg-black flex-1"
+           placeholder="{{ 'New child under ' ~ hoist.name if hoist else 'New top-level node' }}"
+           aria-label="{{ 'new child under ' ~ hoist.name if hoist else 'new top-level node' }}">
     <button class="btn btn-sm btn-primary">Add</button>
   </form>
 </div>

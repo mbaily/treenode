@@ -1,11 +1,25 @@
 {% import "icons.html" as icon %}
 {% set nid = node.id %}
 <div class="flex flex-col gap-4 max-w-4xl">
-  <div class="flex items-center gap-2">
+  <div class="flex items-center gap-1">
     <button class="btn btn-sm btn-ghost btn-square shrink-0"
             hx-get="home?reveal={{ nid }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
             title="Show in tree" aria-label="Show in tree">{{ icon.tree() }}</button>
-    <div class="text-sm breadcrumbs py-0">
+    <button class="btn btn-sm btn-ghost btn-square shrink-0"
+            hx-get="home?hoist={{ nid }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
+            title="Zoom into this subtree" aria-label="Zoom into this subtree">{{ icon.hoist() }}</button>
+    {% if not readonly %}
+      {% if bookmark_id %}
+      <button class="btn btn-sm btn-ghost btn-square shrink-0 text-warning"
+              hx-post="bookmarks/{{ bookmark_id }}/delete" hx-target="#toast"
+              title="Remove bookmark" aria-label="Remove bookmark">{{ icon.bookmark_solid() }}</button>
+      {% else %}
+      <button class="btn btn-sm btn-ghost btn-square shrink-0"
+              hx-post="node/{{ nid }}/bookmark" hx-target="#toast"
+              title="Bookmark this node" aria-label="Bookmark this node">{{ icon.bookmark() }}</button>
+      {% endif %}
+    {% endif %}
+    <div class="text-sm breadcrumbs py-0 ml-1">
       <ul>
         <li><a hx-get="home" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" class="opacity-70">Tree</a></li>
         {% for p in path %}<li><a hx-get="node/{{ p.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ p.name }}</a></li>{% endfor %}
@@ -139,10 +153,33 @@
                 <a class="link opacity-60" href="#" data-field-move-toggle="{{ f.d.id }}" title="Move this field to another node">move to node</a>
               {% endif %}
               {% if f.d.is_adhoc %}
+                {% if not readonly %}
+                <a class="link opacity-60" href="#" onclick="event.preventDefault(); document.getElementById('field-edit-box-{{ f.d.id }}').classList.toggle('hidden');" title="Edit field name, kind, or constraints">edit def</a>
+                {% endif %}
                 <a class="link opacity-60" hx-post="node/{{ nid }}/field/{{ f.d.id }}/promote" hx-target="#toast" title="Make this a field of the node's type">promote to type</a>
                 <a class="link text-error opacity-70" hx-post="node/{{ nid }}/field/{{ f.d.id }}/delete" hx-target="#toast" hx-confirm="Delete field '{{ f.d.name }}'?">delete field</a>
               {% endif %}
             </div>
+            {% if f.d.is_adhoc and not readonly %}
+            <div class="hidden mt-2 p-2 border border-neutral-800 rounded bg-neutral-950" id="field-edit-box-{{ f.d.id }}">
+              <form class="flex flex-wrap gap-1 items-center text-xs" hx-post="node/{{ nid }}/field/{{ f.d.id }}/edit" hx-target="#toast">
+                <input name="name" value="{{ f.d.name }}" required class="input input-xs input-bordered bg-black w-32" placeholder="name" aria-label="Field name">
+                <select name="kind" class="select select-xs select-bordered bg-black" aria-label="Field kind">
+                  {% for k in kinds %}<option value="{{ k }}" {{ 'selected' if k == f.kind }}>{{ k }}</option>{% endfor %}
+                </select>
+                <input name="default_value" value="{{ f.d.default_value or '' }}" class="input input-xs input-bordered bg-black w-24" placeholder="default">
+                <input name="min_value" value="{{ f.d.min_value or '' }}" class="input input-xs input-bordered bg-black w-20" placeholder="min">
+                <input name="max_value" value="{{ f.d.max_value or '' }}" class="input input-xs input-bordered bg-black w-20" placeholder="max">
+                <input name="regex" value="{{ f.d.regex or '' }}" class="input input-xs input-bordered bg-black w-28 font-mono" placeholder="regex">
+                <input name="enum_values" value="{{ f.d.enum_values|join(', ') if f.d.enum_values else '' }}" class="input input-xs input-bordered bg-black w-28" placeholder="enum: a, b">
+                <select name="rollup" class="select select-xs select-bordered bg-black" aria-label="Rollup">
+                  {% for r in rollups_list %}<option value="{{ r }}" {{ 'selected' if (f.d.rollup or 'none') == r }}>rollup: {{ r }}</option>{% endfor %}
+                </select>
+                <label class="label cursor-pointer gap-1"><input type="checkbox" name="required" class="checkbox checkbox-xs" {{ 'checked' if f.d.required }}> req</label>
+                <button class="btn btn-xs btn-primary">Save def</button>
+              </form>
+            </div>
+            {% endif %}
             {% if (f.d.is_adhoc or (f.has and not f.d.required)) and not readonly %}
             <div class="hidden mt-1" id="field-move-box-{{ f.d.id }}">
               <form onsubmit="return false" class="flex gap-1 items-center">

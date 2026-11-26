@@ -63,6 +63,10 @@ class WebSession:
     expanded: set[int]
     selection: set[int] = field(default_factory=set)
     current: int | None = None
+    hoist: int | None = None
+
+
+ROLLUP_OPTIONS = ("none", "sum", "count", "avg", "min", "max")
 
 
 class WebState:
@@ -359,18 +363,35 @@ def safe_url(u: str | None) -> str | None:
     return s if urlsplit(s).scheme.lower() in ("http", "https", "mailto", "ftp") else None
 
 
+def hoist_context(ctx: Ctx) -> dict | None:
+    ws, idx = ctx.ws, ctx.store.index
+    if ws.hoist is None:
+        return None
+    if not idx.is_live(ws.hoist):
+        ws.hoist = None
+        return None
+    h = ws.hoist
+    return {
+        "id": h,
+        "name": idx.get(h).name,
+        "path": [{"id": a, "name": idx.get(a).name} for a in reversed(idx.ancestors(h))],
+    }
+
+
 def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
     store, ws = ctx.store, ctx.ws
     idx = store.index
     ws.selection &= {i for i in ws.selection if idx.is_live(i)}
     ws.expanded &= set(idx.entries)
+    if ws.hoist is not None and not idx.is_live(ws.hoist):
+        ws.hoist = None
     styles: dict[int, tuple[str | None, str | None, set[str]]] = {}
     rows: list[dict] = []
     total = 0
     cb_cache: dict = {}
     sh_cache: dict = {}
     active_branches = V.active_non_main_branches(store)
-    stack = [(c, 0) for c in reversed(idx.children(None))]
+    stack = [(c, 0) for c in reversed(idx.children(ws.hoist))]
     while stack:
         nid, depth = stack.pop()
         total += 1
@@ -569,15 +590,28 @@ def build_routes(state: WebState) -> list[Route]:
 
     async def home(ctx: Ctx) -> Response:
         """The main view: the tree."""
-        rev = ctx.request.query_params.get("reveal", "")
+        qp = ctx.request.query_params
+        idx = ctx.store.index
+        if qp.get("unhoist") or qp.get("hoist") == "0":
+            ctx.ws.hoist = None
+        elif (hv := qp.get("hoist", "")).isdigit():
+            hid = int(hv)
+            if idx.is_live(hid):
+                ctx.ws.hoist = hid
+                ctx.ws.expanded.add(hid)
+                ctx.ws.current = hid
+        rev = qp.get("reveal", "")
         if rev.isdigit():
             nid = int(rev)
-            if ctx.store.index.is_live(nid):
+            if idx.is_live(nid):
                 ctx.ws.current = nid
-                ctx.ws.expanded |= set(ctx.store.index.ancestors(nid))
+                ctx.ws.expanded |= set(idx.ancestors(nid))
+                if (ctx.ws.hoist is not None and nid != ctx.ws.hoist
+                        and ctx.ws.hoist not in idx.ancestors(nid)):
+                    ctx.ws.hoist = None
         rows, total = tree_rows(ctx)
         return panel(ctx, "home", "home.html", rows=rows, total=total, shown=len(rows),
-                     indent=1.25, **bars_context(ctx))
+                     indent=1.25, hoist=hoist_context(ctx), **bars_context(ctx))
 
     welcome = home  # old URL
 
@@ -613,11 +647,21 @@ def build_routes(state: WebState) -> list[Route]:
 
     async def expand_all(ctx: Ctx) -> Response:
         idx = ctx.store.index
-        ctx.ws.expanded = {i for i in idx.walk() if idx.has_children(i)}
+        if ctx.ws.hoist is not None and idx.is_live(ctx.ws.hoist):
+            ctx.ws.expanded |= {ctx.ws.hoist} | {
+                i for i in idx.descendants(ctx.ws.hoist) if idx.has_children(i)
+            }
+        else:
+            ctx.ws.expanded = {i for i in idx.walk() if idx.has_children(i)}
         return toast(ctx, "expanded all")
 
     async def collapse_all(ctx: Ctx) -> Response:
-        ctx.ws.expanded = set()
+        idx = ctx.store.index
+        if ctx.ws.hoist is not None and idx.is_live(ctx.ws.hoist):
+            ctx.ws.expanded -= set(idx.descendants(ctx.ws.hoist))
+            ctx.ws.expanded.add(ctx.ws.hoist)
+        else:
+            ctx.ws.expanded = set()
         return toast(ctx, "collapsed all")
 
     async def select(ctx: Ctx) -> Response:
@@ -686,12 +730,16 @@ def build_routes(state: WebState) -> list[Route]:
         brs = V.list_branches(store, nid)
         active_branch = next((b.name for b in brs if b.is_active), V.MAIN_BRANCH)
         nsnaps = V.list_node_snapshots(store, nid)
+        bm = store.read_one(
+            "SELECT id FROM bookmark WHERE node_id = ? ORDER BY position, id LIMIT 1", (nid,)
+        )
         resp = panel(ctx, f"node/{nid}", "details.html", node=node, path=path,
                      tags=sorted(tags.items()), manual=" ".join("#" + t for t in manual),
                      fields=field_rows(store, nid), types=type_options(store),
-                     kinds=[k.value for k in Kind], rollups=ru, children=children,
-                     notes_html=notes_html, backlinks=bls, readonly=store.readonly,
-                     branches=brs, active_branch=active_branch, node_snapshots=nsnaps)
+                     kinds=[k.value for k in Kind], rollups=ru, rollups_list=ROLLUP_OPTIONS,
+                     children=children, notes_html=notes_html, backlinks=bls,
+                     readonly=store.readonly, branches=brs, active_branch=active_branch,
+                     node_snapshots=nsnaps, bookmark_id=bm["id"] if bm else None)
         if moved:  # highlight the new current row in the tree
             resp.headers["HX-Trigger"] = "current"
         return resp
@@ -835,6 +883,36 @@ def build_routes(state: WebState) -> list[Route]:
         ops.move_field_to_node(ctx.store, nid, did, dst)
         dst_name = ctx.store.index.get(dst).name
         return toast(ctx, f"moved {d.name!r} to {dst_name}")
+
+    def _parse_field_opts(f: dict[str, Any], kind: str) -> dict[str, Any]:
+        rl = (f.get("rollup") or "").strip()
+        opts: dict[str, Any] = {
+            "required": bool(f.get("required")),
+            "default_value": (f.get("default_value") or "").strip() or None,
+            "min_value": (f.get("min_value") or "").strip() or None,
+            "max_value": (f.get("max_value") or "").strip() or None,
+            "regex": (f.get("regex") or "").strip() or None,
+            "rollup": rl if rl and rl != "none" else None,
+        }
+        if kind == "enum":
+            vals = [v.strip() for v in (f.get("enum_values") or "").split(",") if v.strip()]
+            opts["enum_values"] = vals or None
+        else:
+            opts["enum_values"] = None
+        return opts
+
+    async def field_edit(ctx: Ctx) -> Response:
+        nid, did = ctx.int_param("id"), ctx.int_param("did")
+        d = _field_def(ctx, nid, did)
+        if not d.is_adhoc:
+            raise ValidationError("this field comes from the type — edit it under Types")
+        f = await ctx.form()
+        kind = (f.get("kind") or d.kind.value).strip()
+        name = (f.get("name") or "").strip()
+        opts = _parse_field_opts(f, kind)
+        ops.update_field_def(ctx.store, did, name=name or d.name, kind=kind,
+                             default_currency=ctx.state.default_currency, **opts)
+        return toast(ctx, f"updated field {name or d.name!r}")
 
     async def field_add(ctx: Ctx) -> Response:
         nid = ctx.int_param("id")
@@ -1232,7 +1310,107 @@ def build_routes(state: WebState) -> list[Route]:
         elif q:
             ids = fuzzy_search_nodes(idx, q)
         hits = [{"id": i, "name": idx.get(i).name, "path": idx.path(i)} for i in ids[:MAX_RESULTS]]
-        return HTMLResponse(render("search.html", hits=hits, total=len(ids), q=q, error=error))
+        query_body = q[1:].strip() if q.startswith("?") else ""
+        return HTMLResponse(render("search.html", hits=hits, total=len(ids), q=q, error=error,
+                                   is_query=q.startswith("?") and bool(query_body),
+                                   query_body=query_body, readonly=ctx.store.readonly))
+
+    # -- bookmarks & saved searches --
+    async def bookmarks_page(ctx: Ctx) -> Response:
+        store = ctx.store
+        idx = store.index
+        bms = []
+        for r in store.read("SELECT * FROM bookmark ORDER BY position, id"):
+            nid = r["node_id"]
+            live = idx.is_live(nid)
+            bms.append({
+                "id": r["id"], "letter": r["letter"], "name": r["name"],
+                "node_id": nid, "live": live,
+                "path": idx.path(nid) if live else "",
+            })
+        searches = [dict(r) for r in store.read("SELECT * FROM saved_search ORDER BY position, id")]
+        return panel(ctx, "bookmarks", "bookmarks.html", bookmarks=bms, searches=searches,
+                     readonly=store.readonly)
+
+    async def node_bookmark(ctx: Ctx) -> Response:
+        nid = ctx.int_param("id")
+        if not ctx.store.index.is_live(nid):
+            raise NotFoundError("node is not in the tree")
+        ops.set_bookmark(ctx.store, nid)
+        return toast(ctx, f"bookmarked {ctx.store.index.get(nid).name!r}")
+
+    async def bookmark_delete(ctx: Ctx) -> Response:
+        bid = ctx.int_param("bid")
+        if ctx.store.get("bookmark", bid) is None:
+            raise NotFoundError("bookmark not found")
+        ops.delete_bookmark(ctx.store, bid)
+        return toast(ctx, "bookmark removed")
+
+    async def bookmark_rename(ctx: Ctx) -> Response:
+        bid = ctx.int_param("bid")
+        if ctx.store.get("bookmark", bid) is None:
+            raise NotFoundError("bookmark not found")
+        f = await ctx.form()
+        ops.rename_bookmark(ctx.store, bid, f.get("name") or "")
+        return toast(ctx, "bookmark renamed")
+
+    async def bookmark_shift(ctx: Ctx) -> Response:
+        bid = ctx.int_param("bid")
+        if ctx.store.get("bookmark", bid) is None:
+            raise NotFoundError("bookmark not found")
+        direction = ctx.request.path_params["direction"]
+        if direction not in ("up", "down"):
+            raise NotFoundError(direction)
+        if not ops.shift_bookmark(ctx.store, bid, -1 if direction == "up" else 1):
+            return toast(ctx, "can't move further", changed=False)
+        return toast(ctx, f"moved bookmark {direction}")
+
+    async def search_save(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        name = (f.get("name") or "").strip()
+        query = (f.get("query") or "").strip()
+        if query.startswith("?"):
+            query = query[1:].strip()
+        if not query:
+            raise ValidationError("query cannot be empty")
+        hits = run_query(ctx.store, query)
+        ops.save_search(ctx.store, name, query)
+        return toast(ctx, f"saved search {name!r} ({len(hits)} match(es))")
+
+    async def search_update(ctx: Ctx) -> Response:
+        sid = ctx.int_param("sid")
+        row = ctx.store.get("saved_search", sid)
+        if row is None:
+            raise NotFoundError("saved search not found")
+        f = await ctx.form()
+        name = (f.get("name") or "").strip()
+        query = (f.get("query") or "").strip()
+        if query.startswith("?"):
+            query = query[1:].strip()
+        if not query:
+            raise ValidationError("query cannot be empty")
+        run_query(ctx.store, query)
+        with ctx.store.action("Edit saved search"):
+            if name and name != row["name"]:
+                ops.rename_search(ctx.store, sid, name)
+            ops.save_search(ctx.store, name or row["name"], query)
+        return toast(ctx, f"updated saved search {name or row['name']!r}")
+
+    async def search_delete(ctx: Ctx) -> Response:
+        sid = ctx.int_param("sid")
+        if ctx.store.get("saved_search", sid) is None:
+            raise NotFoundError("saved search not found")
+        ops.delete_search(ctx.store, sid)
+        return toast(ctx, "saved search deleted")
+
+    async def search_select(ctx: Ctx) -> Response:
+        sid = ctx.int_param("sid")
+        row = ctx.store.get("saved_search", sid)
+        if row is None:
+            raise NotFoundError("saved search not found")
+        ids = run_query(ctx.store, row["query"])
+        ctx.ws.selection |= set(ids)
+        return toast(ctx, f"selected {len(ids)} node(s) from {row['name']!r}")
 
     # -- trash --
     async def trash(ctx: Ctx) -> Response:
@@ -1270,20 +1448,38 @@ def build_routes(state: WebState) -> list[Route]:
         for nid in idx.walk():
             tid_n = idx.get(nid).type_id
             counts[tid_n] = counts.get(tid_n, 0) + 1
+        all_opts = type_options(store)
         rows = []
         stack = [(t.id, 0) for t in reversed(T.child_types(store, None))]
         while stack:
             tid, depth = stack.pop()
             t = T.get_type(store, tid)
-            own = [d for d in T.own_field_defs(store, "type", tid) if d.overrides_def_id is None]
+            own_all = T.own_field_defs(store, "type", tid)
+            own = [d for d in own_all if d.overrides_def_id is None]
+            override_bases = {d.overrides_def_id for d in own_all if d.overrides_def_id is not None}
+            eff_map = {d.id: d for d in T.effective_type_fields(store, tid)}
+            inherited = []
+            if t.parent_id is not None:
+                for base in T.effective_type_fields(store, t.parent_id):
+                    eff = eff_map.get(base.id, base)
+                    inherited.append({
+                        "base": base,
+                        "eff": eff,
+                        "from_type": T.get_type(store, base.owner_id).name,
+                        "overridden": base.id in override_bases,
+                    })
+            subtree_ids = set(T.type_subtree(store, tid))
+            valid_parents = [o for o in all_opts if o["id"] not in subtree_ids]
             n = counts.get(tid, 0)
-            rows.append({"t": t, "depth": depth, "fields": own, "count": n,
+            rows.append({"t": t, "depth": depth, "fields": own, "inherited": inherited,
+                         "valid_parents": valid_parents, "count": n,
                          "icon": T.effective_icon(store, tid),
                          "color": safe_color(T.effective_color(store, tid)),
                          "tags": T.own_default_tags(store, tid)})
             stack.extend((c.id, depth + 1) for c in reversed(T.child_types(store, tid)))
-        return panel(ctx, "types", "types.html", rows=rows, types=type_options(store),
-                     kinds=[k.value for k in Kind])
+        return panel(ctx, "types", "types.html", rows=rows, types=all_opts,
+                     kinds=[k.value for k in Kind], rollups_list=ROLLUP_OPTIONS,
+                     readonly=store.readonly)
 
     async def type_new(ctx: Ctx) -> Response:
         f = await ctx.form()
@@ -1291,20 +1487,69 @@ def build_routes(state: WebState) -> list[Route]:
         ops.create_type(ctx.store, f.get("name") or "", parent)
         return toast(ctx, f"created type {f.get('name')!r}")
 
+    async def type_rename(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        tid = ctx.int_param("id")
+        name = (f.get("name") or "").strip()
+        ops.rename_type(ctx.store, tid, name)
+        return toast(ctx, f"renamed type to {name!r}")
+
+    async def type_move(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        tid = ctx.int_param("id")
+        parent = _parse_int(f.get("parent_id") or 1, "parent type")
+        ops.move_type(ctx.store, tid, parent)
+        return toast(ctx, f"moved type under {T.get_type(ctx.store, parent).name!r}")
+
+    async def type_shift(ctx: Ctx) -> Response:
+        tid = ctx.int_param("id")
+        direction = ctx.request.path_params["direction"]
+        if direction not in ("up", "down"):
+            raise NotFoundError(direction)
+        t = T.get_type(ctx.store, tid)
+        if t.builtin or t.parent_id is None:
+            raise ValidationError("the built-in type cannot be moved")
+        sibs = T.child_types(ctx.store, t.parent_id)
+        ids = [s.id for s in sibs]
+        pos = ids.index(tid)
+        new_pos = pos - 1 if direction == "up" else pos + 1
+        if new_pos < 0 or new_pos >= len(ids):
+            return toast(ctx, "can't move further", changed=False)
+        ops.move_type(ctx.store, tid, t.parent_id, new_pos)
+        return toast(ctx, f"moved type {direction}")
+
     async def type_field(ctx: Ctx) -> Response:
         f = await ctx.form()
         tid = ctx.int_param("id")
-        opts: dict[str, Any] = {}
-        if f.get("required"):
-            opts["required"] = True
-        if (f.get("default_value") or "").strip():
-            opts["default_value"] = f["default_value"].strip()
-        if f.get("kind") == "enum":
-            opts["enum_values"] = [v.strip() for v in (f.get("enum_values") or "").split(",")
-                                   if v.strip()]
-        ops.add_field_def(ctx.store, "type", tid, f.get("name") or "", f.get("kind") or "string",
+        kind = (f.get("kind") or "string").strip()
+        opts = _parse_field_opts(f, kind)
+        ops.add_field_def(ctx.store, "type", tid, f.get("name") or "", kind,
                           default_currency=ctx.state.default_currency, **opts)
         return toast(ctx, f"added field {f.get('name')!r}")
+
+    async def type_edit_field(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        tid, did = ctx.int_param("id"), ctx.int_param("did")
+        d = ops.get_field_def(ctx.store, did)
+        if d.owner_kind != "type" or d.owner_id != tid or d.overrides_def_id is not None:
+            raise NotFoundError("field not found on this type")
+        kind = (f.get("kind") or d.kind.value).strip()
+        name = (f.get("name") or "").strip()
+        opts = _parse_field_opts(f, kind)
+        ops.update_field_def(ctx.store, did, name=name or d.name, kind=kind,
+                             default_currency=ctx.state.default_currency, **opts)
+        return toast(ctx, f"updated field {name or d.name!r}")
+
+    async def type_override_field(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        tid, base_did = ctx.int_param("id"), ctx.int_param("did")
+        base = ops.get_field_def(ctx.store, base_did)
+        if f.get("reset"):
+            ops.set_field_override(ctx.store, tid, base_did)
+            return toast(ctx, f"reset override for {base.name!r}")
+        opts = _parse_field_opts(f, base.kind.value)
+        ops.set_field_override(ctx.store, tid, base_did, **opts)
+        return toast(ctx, f"saved override for {base.name!r}")
 
     async def type_style(ctx: Ctx) -> Response:
         f = await ctx.form()
@@ -1492,6 +1737,7 @@ def build_routes(state: WebState) -> list[Route]:
         post("/node/{id}/field/{did}", field_set), post("/node/{id}/field/{did}/toggle", field_toggle),
         post("/node/{id}/field/{did}/clear", field_clear),
         post("/node/{id}/field/{did}/delete", field_delete),
+        post("/node/{id}/field/{did}/edit", field_edit),
         post("/node/{id}/field/{did}/promote", field_promote),
         get("/node/{id}/field/{did}/pick", field_move_pick),
         post("/node/{id}/field/{did}/move", field_move),
@@ -1512,8 +1758,23 @@ def build_routes(state: WebState) -> list[Route]:
         get("/pick", pick), get("/search", search),
         get("/trash", trash), post("/trash/{id}/restore", trash_restore),
         post("/trash/{id}/purge", trash_purge), post("/trash/empty", trash_empty),
+        post("/node/{id}/bookmark", node_bookmark),
+        get("/bookmarks", bookmarks_page),
+        post("/bookmarks/{bid}/delete", bookmark_delete),
+        post("/bookmarks/{bid}/rename", bookmark_rename),
+        post("/bookmarks/{bid}/shift/{direction}", bookmark_shift),
+        post("/searches", search_save),
+        post("/searches/{sid}/update", search_update),
+        post("/searches/{sid}/delete", search_delete),
+        post("/searches/{sid}/select", search_select),
         get("/tags", tags), get("/types", types), post("/types", type_new),
-        post("/types/{id}/field", type_field), post("/types/{id}/style", type_style),
+        post("/types/{id}/rename", type_rename),
+        post("/types/{id}/move", type_move),
+        post("/types/{id}/shift/{direction}", type_shift),
+        post("/types/{id}/field", type_field),
+        post("/types/{id}/field/{did}/edit", type_edit_field),
+        post("/types/{id}/override/{did}", type_override_field),
+        post("/types/{id}/style", type_style),
         post("/types/{id}/field/{did}/delete", type_delete_field),
         post("/types/{id}/child-type", type_child),
         post("/types/{id}/delete", type_delete),

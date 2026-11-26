@@ -5,34 +5,23 @@ Comparison of the current Web UI (`src/treenode/web/`) against the Textual TUI (
 ---
 
 ## 1. Bookmarks & Saved Searches
-- **Bookmarks** (`m<letter>`, `'<letter>`, `:bookmark NAME`, `:bookmarks`): no UI to create, list, jump to, rename, reorder, or delete bookmarks.
-- **Saved Searches** (`:search save NAME QUERY`, `:searches`): no UI to save queries, run saved searches, edit/rename/delete them, or select their matches.
+- **Quick single-letter bookmark jumps** (`m<letter>`, `'<letter>`): Web has `/bookmarks` (create/rename/reorder/delete bookmarks, jump/show-in-tree/hoist, plus save/run/select/edit/delete saved searches), but no single-key letter jump shortcuts.
 
 ## 2. Tree Navigation & Manipulation
-- **Hoisting / Zooming into a subtree** (`gh` / `gu`, `:hoist`, `:unhoist`): cannot zoom the tree view into a single node and work scoped inside it.
 - **Sorting children** (`:sort name|type|created|modified|FIELD [desc]`): no way to sort a node's children.
 - **Bulk selection helpers**:
   - Select subtree (`*`), select all visible (`ga`), invert selection (`gi`), replace selection with query (`:select!`) — Web only has individual checkboxes, `select by query` (additive), and `Clear`.
   - Bulk **tag** (`#` with `+tag`/`-tag` on multi-selection) — only single-node tag editing exists in Web.
   - Bulk **clone** (deep or shallow `:clone shallow`) — Web only supports deep-cloning a single node from Details.
   - Bulk **indent / outdent** — Web only has bulk shift up/down and move-under picker.
-- **Expand / collapse single subtree** (`:expand`, `:collapse`): Web only has global *Expand all* / *Collapse all*.
+- **Expand / collapse single subtree** (`:expand`, `:collapse`): Web only has *Expand all* / *Collapse all* (scoped to the hoisted subtree when zoomed in).
 - **Row-level indicators & config**:
   - Missing-required-field `!` indicator on tree rows.
   - Configurable inline `row_fields` displayed on tree rows.
 - **Create sibling above** (`O`) or **choose type on creation** (`:new TYPE`) from the tree/details quick-add forms (the backend `POST /node/new` accepts `where=before` and `type_id`, but the HTML forms don't expose them).
 
 ## 3. Types & Field Definitions
-- **Rename a type** (`i` in Type Tree / Type Editor).
-- **Move / reparent / reorder types** (`J`, `K`, `>`, `<`, `M` in Type Tree).
-- **Edit existing field definitions** (`FieldDefScreen`):
-  - Rename a field (`update_field_def(name=...)`)
-  - Change / convert a field's `kind` (`update_field_def(kind=...)`)
-  - Edit options on type or ad-hoc fields: `required`, `default_value`, `min_value`, `max_value`, `regex`, `enum_values`, and **`rollup`** (`sum` / `count` / `avg` / `min` / `max`).
-  - Note: in Web `/types`, you can set `required`, `default_value`, and `enum_values` only when *creating* a new type field, and cannot set `min_value`, `max_value`, `regex`, or `rollup` at all.
-- **Inherited field overrides** (`o` in Type Editor / `set_field_override`): no UI to view inherited fields on a subtype, override their options, or remove an override.
 - **Promote ad-hoc field to an ancestor type** (`P` in Details): Web's *promote to type* always promotes to the node's immediate type without letting you choose an ancestor type in the inheritance chain.
-- **Show nodes of a type** (`s` in Type Tree): no quick button on `/types` to jump to all nodes of that type.
 
 ## 4. Tag Management
 - **Rename / merge tags** (`r` in Tag Browser, `rename_tag`): Web `/tags` only lists tags and clicks through to search; it cannot rename or merge a tag across all nodes and types.

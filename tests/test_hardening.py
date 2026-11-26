@@ -679,6 +679,6 @@ def test_type_node_counts_exclude_descendants_of_trashed_nodes():
     assert r.status_code == 200
     assert "Task" in r.text
     # Ensure Task card shows 1 node(s), not 2 node(s)
-    task_section = r.text.split('<span class="font-bold">Task</span>', 1)[1][:120]
+    task_section = r.text.split('<span class="font-bold">Task</span>', 1)[1][:400]
     assert "1 node(s)" in task_section
     s.close()

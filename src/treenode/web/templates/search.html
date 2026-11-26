@@ -7,5 +7,12 @@
   {% else %}{% if not error %}<li class="disabled"><span>no matches</span></li>{% endif %}{% endfor %}
   </ul>
   {% if total > hits|length %}<div class="text-xs opacity-60 p-2">{{ total }} matches; showing {{ hits|length }}</div>{% endif %}
+  {% if is_query and not error and not readonly %}
+  <form class="flex gap-1 items-center p-2 border-t border-neutral-800" hx-post="searches" hx-target="#toast" hx-on::after-request="if (event.detail.successful) this.reset()">
+    <input type="hidden" name="query" value="{{ query_body }}">
+    <input name="name" required class="input input-xs input-bordered bg-black flex-1" placeholder="Save this query as…" aria-label="Save query name">
+    <button class="btn btn-xs">Save search</button>
+  </form>
+  {% endif %}
 </div>
 {% endif %}

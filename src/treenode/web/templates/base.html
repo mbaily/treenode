@@ -15,6 +15,7 @@
     html { overflow-anchor: none; }  /* the browser's guesses made redraws jump */
     .tn-row:hover { background: rgba(255,255,255,0.06); }
     .tn-icon { width: 1.25rem; height: 1.25rem; }
+    .tn-row .tn-icon { width: 0.95rem; height: 0.95rem; }
     .tn-md > *:first-child { margin-top: 0; }
     .tn-md > *:last-child { margin-bottom: 0; }
     .tn-md h1, .tn-md h2, .tn-md h3, .tn-md h4 { font-weight: 700; margin: 0.75em 0 0.35em; line-height: 1.3; }
@@ -68,6 +69,11 @@
     .tn-search-hit > span { min-width: 0; overflow-wrap: anywhere; }
     .tn-search-results { max-height: min(24rem, calc(100vh - 4rem)); max-height: min(24rem, calc(100dvh - 4rem)); }
     @media (max-width: 640px) { .menu li > a.tn-search-hit { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; } }
+    @media (max-width: 520px) {
+      .navbar { gap: 0.125rem; padding-left: 0.25rem; padding-right: 0.25rem; }
+      .navbar > .btn-square { width: 1.65rem; height: 1.65rem; min-height: 1.65rem; }
+      .navbar > .btn-square .tn-icon { width: 1rem; height: 1rem; }
+    }
   </style>
 </head>
 <body class="min-h-screen bg-black text-base-content">
@@ -76,7 +82,7 @@
     <a class="btn btn-sm btn-ghost btn-square" href="../" title="All databases" aria-label="All databases">{{ icon.databases() }}</a>
     <button class="btn btn-sm btn-ghost normal-case font-normal opacity-80 px-2 max-w-[12rem] sm:max-w-xs" hx-get="home" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true"
             title="Back to the tree" aria-label="Tree"><span class="truncate">{{ title }}{% if readonly %} · read-only{% endif %}</span></button>
-    <div class="flex-1 relative">
+    <div class="flex-1 min-w-0 relative">
       <input id="search" type="search" name="q" placeholder="Fuzzy search names/paths…  (start with ? for a query: ?#tag type:Task amount>5)"
              class="input input-sm input-bordered w-full bg-black"
              hx-get="search" hx-trigger="input changed delay:200ms, search" hx-target="#search-results"
@@ -86,6 +92,7 @@
     <button class="btn btn-sm btn-ghost btn-square" hx-post="undo" hx-target="#toast" title="Undo your last action" aria-label="Undo">{{ icon.undo() }}</button>
     <button class="btn btn-sm btn-ghost btn-square" hx-post="redo" hx-target="#toast" title="Redo" aria-label="Redo">{{ icon.redo() }}</button>
     <button class="btn btn-sm btn-ghost btn-square" hx-get="trash" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" title="Trash" aria-label="Trash">{{ icon.trash() }}</button>
+    <button class="btn btn-sm btn-ghost btn-square" hx-get="bookmarks" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" title="Bookmarks & saved searches" aria-label="Bookmarks">{{ icon.bookmark() }}</button>
     <button class="btn btn-sm btn-ghost btn-square" hx-get="tags" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" title="Tags" aria-label="Tags">{{ icon.tag() }}</button>
     <button class="btn btn-sm btn-ghost btn-square" hx-get="types" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" title="Types" aria-label="Types">{{ icon.types() }}</button>
     <button class="btn btn-sm btn-ghost btn-square" hx-get="snapshots" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" title="Database snapshots" aria-label="Snapshots">{{ icon.snapshots() }}</button>
