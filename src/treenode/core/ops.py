@@ -1170,6 +1170,44 @@ def toggle_checkbox(store: Store, ids: Iterable[int], name: str, *, def_id: int 
 
 
 # =============================================================================
+# Spreadsheet fields
+# =============================================================================
+
+def spreadsheet_fields(db: Store | Tx, node_id: int,
+                       type_cache: dict[int, list[FieldDef]] | None = None) -> list[FieldDef]:
+    """All `Kind.SPREADSHEET` field definitions on `node_id` in field order."""
+    row = db.read_one("SELECT type_id FROM node WHERE id = ?", (node_id,))
+    if row is None:
+        return []
+    tid = row["type_id"]
+    if type_cache is not None and tid in type_cache:
+        tdefs = type_cache[tid]
+    else:
+        tdefs = [d for d in T.effective_type_fields(db, tid) if d.kind is Kind.SPREADSHEET]
+        if type_cache is not None:
+            type_cache[tid] = tdefs
+    adhoc = [FieldDef.from_row(r) for r in db.read(
+        "SELECT * FROM field_def WHERE owner_kind = 'node' AND owner_id = ? AND kind = 'spreadsheet' "
+        "ORDER BY position", (node_id,))]
+    return tdefs + adhoc
+
+
+def update_sheet(store: Store, node_id: int, def_id: int, sheet: Any,
+                 label: str = "Edit spreadsheet") -> None:
+    """Persist a `Sheet` to a `Kind.SPREADSHEET` field with a descriptive undo label."""
+    with store.action(label) as tx:
+        _require_live(tx, node_id)
+        d = _find_def(node_fields(tx, node_id), def_id)
+        if d.kind is not Kind.SPREADSHEET:
+            raise ValidationError(f"{d.name!r} is not a spreadsheet field")
+        if isinstance(sheet, str):
+            sheet = F.parse(d.kind, sheet)
+        F.validate(d, sheet)
+        _write_value(tx, node_id, d, sheet)
+        _touch(tx, node_id)
+
+
+# =============================================================================
 # Bulk custom (ad-hoc) fields on many nodes
 # =============================================================================
 

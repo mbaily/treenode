@@ -21,6 +21,7 @@ from treenode.ui.widgets import RowList
 
 DETAIL_KEYS = LIST_KEYS | {
     "edit": ["enter", "i"],
+    "spreadsheet": ["S"],
     "view_notes": ["v"],
     "edit_notes": ["E"],
     "edit_in_editor": ["ctrl+g"],
@@ -213,6 +214,12 @@ class DetailsScreen(BaseScreen):
             if new is None or new == (current or ""):
                 return
             ops.set_field_value(store, nid, d.id, new)
+        elif d.kind is Kind.SPREADSHEET:
+            from treenode.ui.screens.spreadsheet import SpreadsheetScreen
+            await self.app.push_screen_wait(SpreadsheetScreen(nid, d.id))
+            self.reload()
+            self._select_field(d.id)
+            return
         else:
             default = F.canonical_text(d.kind, current) if current is not None else ""
             if d.kind is Kind.DATETIME and current is not None:
@@ -237,6 +244,35 @@ class DetailsScreen(BaseScreen):
             self.app.push_screen(MarkdownScreen(self.node_id, field_def_id=row.field.id))
             return
         self.app.push_screen(MarkdownScreen(self.node_id))
+
+    async def do_spreadsheet(self) -> None:
+        from treenode.ui.screens.spreadsheet import SpreadsheetScreen
+        row = self.row
+        if row is not None and row.kind == "field" and row.field is not None and row.field.kind is Kind.SPREADSHEET:
+            await self.app.push_screen_wait(SpreadsheetScreen(self.node_id, row.field.id))
+            self.reload()
+            self._select_field(row.field.id)
+            return
+        sheets = ops.spreadsheet_fields(self.store, self.node_id)
+        if not sheets:
+            self.flash("no spreadsheet fields on this node — press a to add one")
+            return
+        if len(sheets) == 1:
+            field = sheets[0]
+        else:
+            vals = ops.node_values(self.store, self.node_id)
+            items = [
+                PickItem(d, d.name, note=vals[d.id].summary() if d.id in vals else "empty sheet")
+                for d in sheets
+            ]
+            field = await self.app.push_screen_wait(
+                PickerScreen("Open spreadsheet", items, allow_fuzzy=False)
+            )
+            if field is None:
+                return
+        await self.app.push_screen_wait(SpreadsheetScreen(self.node_id, field.id))
+        self.reload()
+        self._select_field(field.id)
 
     async def do_edit_notes(self) -> None:
         node = self.store.get("node", self.node_id)

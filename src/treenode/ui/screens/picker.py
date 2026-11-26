@@ -214,6 +214,7 @@ COMMANDS: list[CommandSpec] = [
     CommandSpec("select!", "QUERY", "replace selection with query matches"),
     CommandSpec("field", "add NAME KIND [VALUE] | delete NAME",
                 "add/delete a custom field on the selection (or cursor node)"),
+    CommandSpec("sheet", "", "open (or add) a spreadsheet on the cursor node"),
     CommandSpec("sort", "name|type|created|modified|FIELD [desc]", "sort children of cursor node"),
     CommandSpec("clone", "shallow", "clone cursor/selection without children (as siblings)"),
     CommandSpec("yank", "path|name", "copy path or name of cursor node"),

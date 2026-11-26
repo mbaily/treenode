@@ -1,0 +1,332 @@
+"""TUI tests for SpreadsheetScreen, tree/details shortcuts, cell editing,
+formulas, range copy/paste, row/col ops, CSV I/O, undo/redo, and sync."""
+
+from treenode.core import ops
+from treenode.core.fields import Kind
+from treenode.core.sheet import Sheet
+from treenode.core.store import Store
+from uihelp import run_ui
+
+
+def test_open_from_tree_creates_picks_and_respects_cancel(store):
+    n_none = ops.create_node(store, "EmptyNode")
+    n_one = ops.create_node(store, "OneSheet")
+    d_one = ops.add_field_def(store, "node", n_one, "Budget", Kind.SPREADSHEET)
+    n_two = ops.create_node(store, "TwoSheets")
+    d_a = ops.add_field_def(store, "node", n_two, "Income", Kind.SPREADSHEET)
+    d_b = ops.add_field_def(store, "node", n_two, "Expenses", Kind.SPREADSHEET)
+    # Conflict name: a string field already named 'Sheet'
+    n_conflict = ops.create_node(store, "ConflictNode")
+    ops.add_field_def(store, "node", n_conflict, "Sheet", Kind.STRING)
+
+    async def s(ui):
+        # 0 sheets + cancel 'n' -> stays on TreeScreen
+        await ui.press("S")
+        await ui.press("n")
+        assert ui.screen_name == "TreeScreen"
+        assert ops.spreadsheet_fields(ui.store, n_none) == []
+
+        # 0 sheets + confirm 'y' -> creates 'Sheet' and opens SpreadsheetScreen
+        await ui.press("S")
+        await ui.press("y")
+        assert ui.screen_name == "SpreadsheetScreen"
+        assert len(ops.spreadsheet_fields(ui.store, n_none)) == 1
+        assert ops.spreadsheet_fields(ui.store, n_none)[0].name == "Sheet"
+        await ui.press("q")
+        assert ui.screen_name == "TreeScreen"
+
+        # 1 sheet -> opens directly
+        await ui.goto("OneSheet")
+        await ui.press("S")
+        assert ui.screen_name == "SpreadsheetScreen"
+        assert ui.screen.field_def_id == d_one
+        await ui.press("q")
+
+        # 2 sheets -> opens picker, pick second ('Expenses')
+        await ui.goto("TwoSheets")
+        await ui.press("S")
+        assert ui.screen_name == "PickerScreen"
+        await ui.press("down", "enter")
+        assert ui.screen_name == "SpreadsheetScreen"
+        assert ui.screen.field_def_id == d_b
+        await ui.press("q")
+
+        # Name conflict -> creates 'Sheet 2'
+        await ui.goto("ConflictNode")
+        await ui.press("S")
+        await ui.press("y")
+        assert ui.screen_name == "SpreadsheetScreen"
+        sfields = ops.spreadsheet_fields(ui.store, n_conflict)
+        assert [f.name for f in sfields] == ["Sheet 2"]
+        await ui.press("q")
+
+        # :sheet command opens existing sheet
+        await ui.goto("OneSheet")
+        await ui.cmd("sheet")
+        assert ui.screen_name == "SpreadsheetScreen"
+        assert ui.screen.field_def_id == d_one
+
+    run_ui(store, s)
+
+
+def test_edit_values_formulas_navigation_and_undo(store):
+    n = ops.create_node(store, "Calc")
+    did = ops.add_field_def(store, "node", n, "Sheet", Kind.SPREADSHEET)
+
+    async def s(ui):
+        await ui.press("S")
+        assert ui.screen_name == "SpreadsheetScreen"
+        scr = ui.screen
+
+        # Direct numeric entry in A1 -> Enter commits and moves down to A2
+        await ui.type("1")
+        assert scr.editing is True
+        await ui.type("0")
+        await ui.press("enter")
+        assert scr.editing is False
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (1, 0)
+
+        # Direct numeric entry in A2 -> Tab commits and moves right to B2
+        await ui.type("25")
+        await ui.press("tab")
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (1, 1)
+
+        # Move to A3 and type formula '=SUM(A1:A2)'
+        await ui.press("h", "j")
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (2, 0)
+        await ui.press("equals_sign")
+        assert scr.editing is True
+        await ui.type("SUM(A1:A2)")
+        await ui.press("enter")
+
+        sheet = ops.node_values(ui.store, n)[did]
+        ev = sheet.evaluate()
+        assert ev["A1"].display == "10"
+        assert ev["A2"].display == "25"
+        assert ev["A3"].display == "35"
+
+        # Edit existing cell with 'i' then Escape cancels without saving
+        await ui.press("k")  # back to A3
+        await ui.press("i")
+        assert scr.editing is True
+        await ui.type("+999")
+        await ui.press("escape")
+        assert scr.editing is False
+        assert ops.node_values(ui.store, n)[did].get_raw(2, 0) == "=SUM(A1:A2)"
+
+        # Replace with 'c' in B1
+        await ui.press("g", "g", "l")  # A1 -> B1
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (0, 1)
+        await ui.press("c")
+        await ui.type("Label")
+        await ui.press("enter")
+        assert ops.node_values(ui.store, n)[did].get_raw(0, 1) == "Label"
+
+        # Undo and redo live-reload grid
+        await ui.press("u")
+        assert ops.node_values(ui.store, n)[did].get_raw(0, 1) == ""
+        assert "B1" not in scr.grid.evaluated
+        await ui.press("ctrl+r")
+        assert ops.node_values(ui.store, n)[did].get_raw(0, 1) == "Label"
+        assert scr.grid.evaluated["B1"].display == "Label"
+
+        # Help screen works
+        await ui.press("question_mark")
+        assert ui.screen_name == "HelpScreen"
+        await ui.press("q")
+        assert ui.screen_name == "SpreadsheetScreen"
+
+    run_ui(store, s)
+
+
+def test_visual_range_yank_paste_and_clear(store):
+    n = ops.create_node(store, "Budget")
+    did = ops.add_field_def(store, "node", n, "Q1", Kind.SPREADSHEET)
+    seed = (Sheet.empty()
+            .set_cell(0, 0, "10").set_cell(0, 1, "2").set_cell(0, 2, "=A1*B1")
+            .set_cell(1, 0, "15").set_cell(1, 1, "4"))
+    ops.update_sheet(store, n, did, seed)
+
+    async def s(ui):
+        await ui.press("S")
+        scr = ui.screen
+
+        # Visual selection over A1:B2 shows range stats in info_text
+        await ui.press("v", "j", "l")
+        assert scr.grid.anchor == (0, 0)
+        info = scr.info_text()
+        assert "A1:B2" in info
+        assert "sum=31" in info
+
+        # Escape clears visual selection without closing screen
+        await ui.press("escape")
+        assert ui.screen_name == "SpreadsheetScreen"
+        assert scr.grid.anchor is None
+
+        # Yank C1 (=A1*B1) and paste at C2 -> shifts to =A2*B2 (=60)
+        await ui.press("g", "g", "l", "l")  # C1
+        await ui.press("y")
+        assert ui.copied[-1] == "20"
+        await ui.press("j", "p")
+        sheet = ops.node_values(ui.store, n)[did]
+        assert sheet.get_raw(1, 2) == "=A2*B2"
+        assert sheet.evaluate()["C2"].display == "60"
+
+        # Visual clear A2:C2
+        await ui.press("circumflex_accent", "v", "l", "l", "x")
+        sheet = ops.node_values(ui.store, n)[did]
+        assert sheet.get_raw(1, 0) == ""
+        assert sheet.get_raw(1, 1) == ""
+        assert sheet.get_raw(1, 2) == ""
+
+    run_ui(store, s)
+
+
+def test_row_col_ops_widths_and_csv_io(store, tmp_path):
+    n = ops.create_node(store, "Ops")
+    did = ops.add_field_def(store, "node", n, "Data", Kind.SPREADSHEET)
+    seed = (Sheet.empty()
+            .set_cell(0, 0, "10")
+            .set_cell(1, 0, "20")
+            .set_cell(2, 0, "=SUM(A1:A2)"))
+    ops.update_sheet(store, n, did, seed)
+
+    csv_out = tmp_path / "out.csv"
+    csv_in = tmp_path / "in.csv"
+    csv_in.write_text("Name,Qty\nApples,5\nPears,7\nTotal,=SUM(B2:B3)\n", encoding="utf-8")
+
+    async def s(ui):
+        await ui.press("S")
+        scr = ui.screen
+
+        # Insert row below A1 -> formula shifts to =SUM(A1:A3)
+        await ui.press("o")
+        assert scr.grid.cur_row == 1
+        assert ops.node_values(ui.store, n)[did].get_raw(3, 0) == "=SUM(A1:A3)"
+
+        # Delete that blank row -> formula returns to =SUM(A1:A2)
+        await ui.press("d", "r")
+        assert ops.node_values(ui.store, n)[did].get_raw(2, 0) == "=SUM(A1:A2)"
+
+        # Insert column left of A -> shifts A->B, formula becomes =SUM(B1:B2)
+        await ui.press("g", "g", "A")
+        assert ops.node_values(ui.store, n)[did].get_raw(2, 1) == "=SUM(B1:B2)"
+
+        # Delete column A -> shifts back
+        await ui.press("d", "c")
+        assert ops.node_values(ui.store, n)[did].get_raw(2, 0) == "=SUM(A1:A2)"
+
+        # Widen, narrow, auto-fit column A
+        w0 = scr.grid.sheet.col_width(0)
+        await ui.press("greater_than_sign")
+        assert scr.grid.sheet.col_width(0) == w0 + 2
+        await ui.press("less_than_sign")
+        assert scr.grid.sheet.col_width(0) == w0
+        await ui.press("g", "a")
+        assert scr.grid.sheet.col_width(0) >= 6
+
+        # Export CSV
+        await ui.press("W")
+        await ui.enter_text(str(csv_out))
+        assert csv_out.read_text(encoding="utf-8") == "10\n20\n30\n"
+
+        # Import CSV
+        await ui.press("I")
+        await ui.enter_text(str(csv_in))
+        ev = ops.node_values(ui.store, n)[did].evaluate()
+        assert ev["A2"].display == "Apples"
+        assert ev["B4"].display == "12"
+
+    run_ui(store, s)
+
+
+def test_details_screen_opens_spreadsheet_and_live_sync(tmp_path):
+    db = tmp_path / "sync.db"
+    s1 = Store.open(db)
+    n = ops.create_node(s1, "SyncNode")
+    did = ops.add_field_def(s1, "node", n, "Metrics", Kind.SPREADSHEET)
+    s2 = Store.open(db, session="other")
+
+    async def scenario(ui):
+        # Open via DetailsScreen
+        await ui.press("e")
+        assert ui.screen_name == "DetailsScreen"
+        await ui.press("S")
+        assert ui.screen_name == "SpreadsheetScreen"
+
+        # External session edits A1 -> on_external_change reloads grid
+        ops.update_sheet(s2, n, did, Sheet.empty().set_cell(0, 0, "777"))
+        assert ui.app.check_external_changes() is True
+        await ui.settle()
+        assert ui.screen.grid.evaluated["A1"].display == "777"
+
+        # While editing in formula bar, external change must NOT clobber input
+        await ui.press("l")  # move to B1
+        await ui.press("i")
+        await ui.type("typing")
+        ops.update_sheet(s2, n, did, Sheet.empty().set_cell(0, 0, "888"))
+        ui.app.check_external_changes()
+        await ui.settle()
+        assert ui.screen.editing is True
+        assert ui.screen.formula_input.value == "typing"
+        await ui.press("escape")
+
+        # Return to DetailsScreen -> shows updated summary
+        await ui.press("q")
+        assert ui.screen_name == "DetailsScreen"
+        row_texts = [r.text.plain for r in ui.screen.rows]
+        assert any("1×1 · 1 cell" in t for t in row_texts)
+
+    try:
+        run_ui(s1, scenario)
+    finally:
+        s2.close()
+        s1.close()
+
+
+def test_wide_tall_scrolling_and_readonly_tui(tmp_path):
+    db = tmp_path / "ro_tui.db"
+    s = Store.open(db)
+    n = ops.create_node(s, "BigSheet")
+    did = ops.add_field_def(s, "node", n, "Grid", Kind.SPREADSHEET)
+    sh = (Sheet.empty()
+          .set_cell(0, 0, "Origin")
+          .set_cell(45, 28, "99")
+          .set_cell(45, 29, "=AC46*2"))
+    ops.update_sheet(s, n, did, sh)
+    s.close()
+
+    ro = Store.open(db, readonly=True)
+
+    async def scenario(ui):
+        await ui.press("S")
+        assert ui.screen_name == "SpreadsheetScreen"
+        scr = ui.screen
+
+        # Jump to bottom ('G') and last used col ('$') -> grid scrolls cleanly
+        await ui.press("G")
+        assert scr.grid.cur_row == 45
+        assert scr.grid.scroll_row > 0
+        await ui.press("dollar_sign")
+        assert scr.grid.cur_col == 29
+        assert scr.grid.scroll_col > 0
+        assert scr.grid.evaluated["AD46"].display == "198"
+
+        # Jump back to col A ('^') and A1 ('g g')
+        await ui.press("circumflex_accent")
+        assert scr.grid.cur_col == 0
+        assert scr.grid.scroll_col == 0
+        await ui.press("g", "g")
+        assert (scr.grid.cur_row, scr.grid.cur_col) == (0, 0)
+
+        # Read-only mode refuses edit and flashes error without crashing
+        await ui.press("i")
+        assert scr.editing is False
+        assert "read-only" in ui.status.lower()
+        await ui.press("x")
+        assert "read-only" in ui.status.lower()
+
+    try:
+        run_ui(ro, scenario)
+    finally:
+        ro.close()

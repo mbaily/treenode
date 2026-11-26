@@ -1,0 +1,315 @@
+"""Web UI tests for the spreadsheet feature: Starlette HTTP API (CSRF, undo,
+formulas, row/col ops, CSV, XSS, read-only) + real Chrome Playwright E2E tests
+including simultaneous TUI live-sync."""
+
+import shutil
+import socket
+import threading
+import time
+
+import pytest
+from starlette.testclient import TestClient
+
+from treenode.core import ops
+from treenode.core.fields import Kind
+from treenode.core.sheet import Sheet
+from treenode.core.store import Store
+from treenode.web.app import create_app
+
+HX_JSON = {"HX-Request": "true", "Accept": "application/json"}
+HX = {"HX-Request": "true"}
+
+
+# =============================================================================
+# HTTP API & Template Tests (TestClient)
+# =============================================================================
+
+@pytest.fixture
+def client(tmp_path):
+    db = tmp_path / "web_sheet.db"
+    store = Store.open(db)
+    n = ops.create_node(store, "Finance")
+    did = ops.add_field_def(store, "node", n, "Budget", Kind.SPREADSHEET)
+    ops.update_sheet(
+        store, n, did,
+        Sheet.empty().set_cell(0, 0, "Item").set_cell(0, 1, "Cost")
+        .set_cell(1, 0, "Host").set_cell(1, 1, "12.50")
+        .set_cell(2, 0, "Domain").set_cell(2, 1, "10")
+        .set_cell(3, 0, "Total").set_cell(3, 1, "=SUM(B2:B3)"),
+    )
+    app = create_app(store)
+    with TestClient(app) as c:
+        yield c, store, n, did
+    store.close()
+
+
+def test_web_sheet_get_preview_and_csrf(client):
+    c, store, n, did = client
+
+    # Tree has quick spreadsheet button
+    r = c.get("/home")
+    assert r.status_code == 200
+    assert f"node/{n}/sheet/{did}" in r.text
+
+    # Details has Open spreadsheet button & preview table
+    r = c.get(f"/node/{n}")
+    assert r.status_code == 200
+    assert "Open spreadsheet" in r.text
+    assert "12.5" in r.text
+
+    # Direct sheet page renders full HTML + embedded JSON
+    r = c.get(f"/node/{n}/sheet/{did}")
+    assert r.status_code == 200
+    assert "tn-sheet-app" in r.text
+    assert "=SUM(B2:B3)" in r.text
+
+    # Missing node or field renders gone.html cleanly
+    assert "no longer" in c.get("/node/9999/sheet/1").text.lower() or c.get("/node/9999/sheet/1").status_code == 200
+    assert c.get(f"/node/{n}/sheet/9999").status_code == 200
+
+    # CSRF enforced on POST endpoints
+    assert c.post(f"/node/{n}/sheet/{did}/cell", json={"row": 0, "col": 0, "raw": "X"}).status_code == 403
+
+
+def test_web_sheet_api_mutations_undo_csv_and_xss(client):
+    c, store, n, did = client
+
+    # Set cell with formula & verify recalculation
+    r = c.post(f"/node/{n}/sheet/{did}/cell",
+               json={"row": 1, "col": 1, "raw": "40"}, headers=HX_JSON)
+    assert r.status_code == 200
+    data = r.json()
+    assert data["ok"] is True
+    assert data["sheet"]["eval"]["B2"]["display"] == "40"
+    assert data["sheet"]["eval"]["B4"]["display"] == "50"
+
+    # Paste with relative formula shifting
+    r = c.post(f"/node/{n}/sheet/{did}/paste",
+               json={"row": 1, "col": 2, "block": [["=B2*2"]], "src_row": 1, "src_col": 2},
+               headers=HX_JSON)
+    assert r.status_code == 200
+    assert r.json()["sheet"]["eval"]["C2"]["display"] == "80"
+
+    # Insert row at index 2 (between Host and Domain) -> Total formula shifts to B5 =SUM(B2:B4)
+    r = c.post(f"/node/{n}/sheet/{did}/row/insert", json={"index": 2}, headers=HX_JSON)
+    assert r.status_code == 200
+    assert r.json()["sheet"]["cells"]["B5"] == "=SUM(B2:B4)"
+
+    # Delete row 2 -> shifts back
+    r = c.post(f"/node/{n}/sheet/{did}/row/delete", json={"index": 2}, headers=HX_JSON)
+    assert r.status_code == 200
+    assert r.json()["sheet"]["cells"]["B4"] == "=SUM(B2:B3)"
+
+    # Insert & delete column
+    r = c.post(f"/node/{n}/sheet/{did}/col/insert", json={"index": 0}, headers=HX_JSON)
+    assert r.status_code == 200
+    assert r.json()["sheet"]["cells"]["C4"] == "=SUM(C2:C3)"
+    r = c.post(f"/node/{n}/sheet/{did}/col/delete", json={"index": 0}, headers=HX_JSON)
+    assert r.status_code == 200
+    assert r.json()["sheet"]["cells"]["B4"] == "=SUM(B2:B3)"
+
+    # Clear range
+    r = c.post(f"/node/{n}/sheet/{did}/clear-range",
+               json={"r1": 1, "c1": 2, "r2": 1, "c2": 2}, headers=HX_JSON)
+    assert r.status_code == 200
+    assert "C2" not in r.json()["sheet"]["cells"]
+
+    # CSV export (evaluated & raw)
+    csv_eval = c.get(f"/node/{n}/sheet/{did}/csv")
+    assert csv_eval.status_code == 200
+    assert "Total,50\n" in csv_eval.text
+    csv_raw = c.get(f"/node/{n}/sheet/{did}/csv?raw=1")
+    assert "Total,=SUM(B2:B3)\n" in csv_raw.text
+
+    # Import CSV + Undo reverts it!
+    r = c.post(f"/node/{n}/sheet/{did}/import-csv",
+               json={"csv": "A,B\n10,20\n,=A2+B2\n"}, headers=HX_JSON)
+    assert r.status_code == 200
+    assert r.json()["sheet"]["eval"]["B3"]["display"] == "30"
+
+    r_undo = c.post("/undo", headers=HX)
+    assert r_undo.status_code == 200
+    assert "Import CSV" in r_undo.text
+    assert ops.node_values(store, n)[did].get_raw(0, 0) == "Item"
+
+    # XSS safety: </script> inside a cell must never break out of <script>
+    payload = "</script><img src=x onerror=alert(1)>"
+    r = c.post(f"/node/{n}/sheet/{did}/cell",
+               json={"row": 0, "col": 0, "raw": payload}, headers=HX_JSON)
+    assert r.status_code == 200
+    html_page = c.get(f"/node/{n}/sheet/{did}").text
+    assert "</script><img" not in html_page
+    assert "\\u003c/script\\u003e" in html_page
+    details_html = c.get(f"/node/{n}").text
+    assert "<img src=x" not in details_html
+
+
+def test_web_sheet_readonly_rejects_edits(tmp_path):
+    db = tmp_path / "ro_web.db"
+    s = Store.open(db)
+    n = ops.create_node(s, "RO")
+    did = ops.add_field_def(s, "node", n, "Sheet", Kind.SPREADSHEET)
+    s.close()
+
+    ro = Store.open(db, readonly=True)
+    try:
+        with TestClient(create_app(ro)) as c:
+            r = c.post(f"/node/{n}/sheet/{did}/cell",
+                       json={"row": 0, "col": 0, "raw": "1"}, headers=HX_JSON)
+            assert r.status_code == 400
+            assert r.json()["ok"] is False
+    finally:
+        ro.close()
+
+
+# =============================================================================
+# Real Chrome Playwright End-to-End Tests
+# =============================================================================
+
+CHROME = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chrome")
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.mark.skipif(CHROME is None, reason="needs Chrome")
+def test_browser_spreadsheet_full_workflow_and_tui_sync(tmp_path):
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    db = tmp_path / "e2e_sheet.db"
+    seed = Store.open(db)
+    nid = ops.create_node(seed, "Quarterly")
+    seed.close()
+
+    web_store = Store.open(db, session="web")
+    tui_store = Store.open(db)
+    port = _free_port()
+    srv = uvicorn.Server(uvicorn.Config(create_app(web_store), host="127.0.0.1",
+                                        port=port, log_level="warning"))
+    th = threading.Thread(target=srv.run, daemon=True)
+    th.start()
+    for _ in range(100):
+        if srv.started:
+            break
+        time.sleep(0.05)
+
+    base = f"http://127.0.0.1:{port}"
+    errors: list[str] = []
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            pg = browser.new_page(viewport={"width": 1300, "height": 900})
+            pg.on("pageerror", lambda e: errors.append(str(e)))
+            pg.on("dialog", lambda d: d.accept())
+
+            # 1. Open node and add a spreadsheet field
+            pg.goto(f"{base}/node/{nid}")
+            pg.wait_for_selector("#panel input[aria-label=name]")
+            pg.fill("#panel input[placeholder='new field name']", "Expenses")
+            pg.select_option("#panel select[name=kind]", "spreadsheet")
+            pg.click("#panel button:has-text('Add field')")
+            pg.wait_for_selector("a:has-text('Open spreadsheet')")
+
+            # 2. Open full spreadsheet view
+            pg.click("a:has-text('Open spreadsheet')")
+            pg.wait_for_selector("#tn-sheet-app")
+            assert f"/node/{nid}/sheet/" in pg.url
+
+            # 3. Direct typing into A1 -> Enter moves to A2 -> type into A2 -> formula in A3
+            pg.click("td[data-coord='A1']")
+            pg.keyboard.type("15")
+            pg.keyboard.press("Enter")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='A1']\").textContent === '15'")
+
+            pg.keyboard.type("25")
+            pg.keyboard.press("Enter")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='A2']\").textContent === '25'")
+
+            # Edit A3 via formula bar
+            pg.fill("input[aria-label='formula']", "=SUM(A1:A2)")
+            pg.press("input[aria-label='formula']", "Enter")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='A3']\").textContent === '40'")
+
+            # Verify TUI store sees the exact web edit!
+            tui_store.sync()
+            sfields = ops.spreadsheet_fields(tui_store, nid)
+            assert len(sfields) == 1
+            did = sfields[0].id
+            assert ops.node_values(tui_store, nid)[did].evaluate()["A3"].display == "40"
+
+            # 4. Shift+Click range selection A1:A3 shows live sum & avg
+            pg.click("td[data-coord='A1']")
+            pg.click("td[data-coord='A3']", modifiers=["Shift"])
+            stats_text = pg.inner_text("[data-sheet-stats]")
+            assert "sum=80" in stats_text
+
+            # 5. Insert row below A1 -> formula shifts from A3 to A4 (=SUM(A1:A3))
+            pg.click("td[data-coord='A1']")
+            pg.click("button[data-sheet-act='row-ins']")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='A4']\").textContent === '40'")
+
+            # 6. Toolbar Undo reverts row insert!
+            pg.click("[aria-label='Undo']")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='A3']\").textContent === '40'")
+
+            # 7. Reload page preserves full sheet
+            pg.reload()
+            pg.wait_for_selector("#tn-sheet-app")
+            assert pg.inner_text("td[data-coord='A3']") == "40"
+
+            # 8. Simultaneous TUI edit propagates live to browser via poll!
+            cur_sheet = ops.node_values(tui_store, nid)[did]
+            ops.update_sheet(tui_store, nid, did, cur_sheet.set_cell(0, 0, "100"), label="TUI edit A1")
+            pg.wait_for_function(
+                "() => document.querySelector(\"td[data-coord='A3']\").textContent === '125'",
+                timeout=8000,
+            )
+
+            # 9. Copy/paste with formula shifting, double-click edit, header click, Delete clear
+            pg.click("td[data-coord='B1']")
+            pg.keyboard.type("=A1*2")
+            pg.keyboard.press("Enter")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='B1']\").textContent === '200'")
+            # Copy B1 (=A1*2) and paste to B2 -> shifts to =A2*2 (=50)
+            pg.click("td[data-coord='B1']")
+            pg.keyboard.press("Control+c")
+            pg.click("td[data-coord='B2']")
+            pg.keyboard.press("Control+v")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='B2']\").textContent === '50'")
+            # Delete B2 clears it
+            pg.keyboard.press("Delete")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='B2']\").textContent === ''")
+            # Double-click inline edit on C1
+            pg.dblclick("td[data-coord='C1']")
+            pg.wait_for_selector("input.tn-sheet-inline")
+            pg.keyboard.type("Hi")
+            pg.keyboard.press("Enter")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='C1']\").textContent === 'Hi'")
+            # Clicking column header moves cursor to that column
+            pg.click("th.tn-sheet-colhdr[data-col='3']")
+            assert pg.inner_text("[data-sheet-addr]").startswith("D")
+
+            # 10. Import CSV via UI box
+            pg.click("button[data-sheet-act='import-toggle']")
+            pg.fill("[data-sheet-import-text]", "Item,Val\nX,3\nY,4\nSum,=SUM(B2:B3)")
+            pg.click("button[data-sheet-act='import-apply']")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='B4']\").textContent === '7'")
+
+            # 11. Back to Details shows evaluated preview table, Tree shows ⊞ quick button
+            pg.click("a:has-text('← Details')")
+            pg.wait_for_selector(".tn-sheet-preview")
+            assert "Sum" in pg.inner_text(".tn-sheet-preview")
+            pg.click("button[aria-label='Tree']")
+            pg.wait_for_selector("#tree a[aria-label='Open spreadsheet Expenses']")
+
+            assert errors == []
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        tui_store.close()
+        web_store.close()

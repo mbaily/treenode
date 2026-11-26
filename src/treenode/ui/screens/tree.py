@@ -365,6 +365,44 @@ class TreeScreen(BaseScreen):
         cid = self.require_cursor()
         self.app.push_screen(MarkdownScreen(cid))
 
+    async def do_spreadsheet(self) -> None:
+        from treenode.ui.screens.spreadsheet import SpreadsheetScreen
+        cid = self.require_cursor()
+        sheets = ops.spreadsheet_fields(self.store, cid)
+        if not sheets:
+            if self.store.readonly:
+                self.flash("no spreadsheet fields on this node")
+                return
+            if not await self.confirm("No spreadsheet field on this node — add a 'Sheet' field?"):
+                return
+            taken = {d.name.casefold() for d in ops.node_fields(self.store, cid)}
+            name = "Sheet"
+            n = 2
+            while name.casefold() in taken:
+                name = f"Sheet {n}"
+                n += 1
+            did = ops.add_field_def(self.store, "node", cid, name, "spreadsheet")
+            self.app.push_screen(SpreadsheetScreen(cid, did))
+            return
+        if len(sheets) == 1:
+            field = sheets[0]
+        else:
+            vals = ops.node_values(self.store, cid)
+            items = [
+                PickItem(
+                    d,
+                    d.name,
+                    note=vals[d.id].summary() if d.id in vals else "empty sheet",
+                )
+                for d in sheets
+            ]
+            field = await self.app.push_screen_wait(
+                PickerScreen("Open spreadsheet", items, allow_fuzzy=False)
+            )
+            if field is None:
+                return
+        self.app.push_screen(SpreadsheetScreen(cid, field.id))
+
     async def do_edit_notes(self) -> None:
         cid = self.require_cursor()
         row = self.store.get("node", cid)
@@ -887,6 +925,9 @@ class TreeScreen(BaseScreen):
 
     def cmd_help(self, args: list[str], rest: str) -> None:
         self.do_help()
+
+    async def cmd_sheet(self, args: list[str], rest: str) -> None:
+        await self.do_spreadsheet()
 
 
 __all__ = ["TreeScreen", "TreenodeError"]

@@ -26,7 +26,7 @@ from markdown_it import MarkdownIt
 from markupsafe import Markup
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.middleware import Middleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.routing import Mount, Route
@@ -39,6 +39,7 @@ from treenode.core import wikilinks
 from treenode.core.fields import Kind
 from treenode.core.query import QueryError, resolve_node_ref, run_query
 from treenode.core.rollup import rollups
+from treenode.core.sheet import Sheet, format_coord, index_to_col, parse_coord
 from treenode.core.store import Store
 from treenode.core.tagops import all_tags
 from treenode.core.tags import normalize_tag
@@ -314,7 +315,10 @@ def endpoint(state: WebState, fn: Handler, *, mutating: bool = False) -> Callabl
                 with store.as_session("web:" + sid):
                     response = await fn(ctx)
             except TreenodeError as e:
-                response = toast(ctx, str(e), error=True)
+                if "application/json" in request.headers.get("accept", ""):
+                    response = JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+                else:
+                    response = toast(ctx, str(e), error=True)
         if new_cookie:
             response.set_cookie(COOKIE, sid, max_age=10 * 365 * 24 * 3600, httponly=True,
                                 samesite="strict", path=url_prefix(request) + "/")
@@ -343,6 +347,7 @@ def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
     rows: list[dict] = []
     total = 0
     cb_cache: dict = {}
+    sh_cache: dict = {}
     stack = [(c, 0) for c in reversed(idx.children(None))]
     while stack:
         nid, depth = stack.pop()
@@ -362,6 +367,7 @@ def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
                          "open": open_, "icon": icon, "color": color,
                          "tags": sorted(manual | ttags), "selected": nid in ws.selection,
                          "checks": [(d.id, d.name, on) for d, on in ops.checkbox_states(store, nid, cb_cache)],
+                         "sheets": [(d.id, d.name) for d in ops.spreadsheet_fields(store, nid, sh_cache)],
                          "current": nid == ws.current})
         if open_:
             stack.extend((c, depth + 1) for c in reversed(idx.children(nid)))
@@ -375,6 +381,56 @@ def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
 
 INPUT_TYPES = {Kind.INTEGER: "number", Kind.FLOAT: "number", Kind.DATE: "date",
                Kind.DATETIME: "datetime-local", Kind.URL: "url"}
+
+
+def _sheet_payload(sheet: Sheet, min_rows: int = 16, min_cols: int = 8) -> dict[str, Any]:
+    ur, uc = sheet.used_bounds()
+    num_rows = max(min_rows, ur + 4)
+    num_cols = max(min_cols, uc + 2)
+    evaluated = sheet.evaluate()
+    return {
+        "rows": num_rows,
+        "cols": num_cols,
+        "col_labels": [index_to_col(c) for c in range(num_cols)],
+        "col_widths": sheet.col_widths,
+        "cells": sheet.cells,
+        "eval": {
+            coord: {
+                "display": ce.display,
+                "is_formula": ce.is_formula,
+                "is_number": ce.is_number,
+                "is_error": ce.is_error,
+            }
+            for coord, ce in evaluated.items()
+        },
+        "summary": sheet.summary(),
+    }
+
+
+def _sheet_preview(sheet: Sheet, max_rows: int = 6, max_cols: int = 6) -> dict[str, Any] | None:
+    ur, uc = sheet.used_bounds()
+    if ur == 0 or uc == 0:
+        return None
+    pr = min(ur, max_rows)
+    pc = min(uc, max_cols)
+    evaluated = sheet.evaluate()
+    grid = []
+    for r in range(pr):
+        row = []
+        for c in range(pc):
+            ce = evaluated.get(format_coord(r, c))
+            row.append({
+                "display": ce.display if ce else "",
+                "is_number": ce.is_number if ce else False,
+                "is_formula": ce.is_formula if ce else False,
+                "is_error": ce.is_error if ce else False,
+            })
+        grid.append(row)
+    return {
+        "cols": [index_to_col(c) for c in range(pc)],
+        "rows": grid,
+        "truncated": ur > max_rows or uc > max_cols,
+    }
 
 
 def field_rows(store: Store, nid: int) -> list[dict]:
@@ -394,13 +450,17 @@ def field_rows(store: Store, nid: int) -> list[dict]:
             raw = F.canonical_text(d.kind, v)
         if has and d.kind is Kind.NODE_LINK:
             shown = store.index.path(v) if store.index.is_live(v) else f"#{v} (not in tree)"
+        elif d.kind is Kind.SPREADSHEET:
+            shown = v.summary() if isinstance(v, Sheet) else "empty sheet"
         else:
             shown = F.format_value(d.kind, v) if has else ""
+        sheet_preview = _sheet_preview(v) if d.kind is Kind.SPREADSHEET and isinstance(v, Sheet) else None
         source = "ad-hoc" if d.is_adhoc else T.get_type(store, d.owner_id).name
         out.append({"d": d, "kind": d.kind.value, "has": has, "raw": raw, "shown": shown,
                     "value": v, "input": INPUT_TYPES.get(d.kind, "text"),
                     "step": "1" if d.kind is Kind.INTEGER else "any",
                     "missing": d.id in missing, "source": source,
+                    "sheet_preview": sheet_preview,
                     "link_live": has and d.kind is Kind.NODE_LINK and store.index.is_live(v)})
     return out
 
@@ -730,6 +790,190 @@ def build_routes(state: WebState) -> list[Route]:
                                     default_currency=ctx.state.default_currency)
         return toast(ctx, f"added field {f.get('name')!r}")
 
+    # -- spreadsheet --
+    def _sheet_field(ctx: Ctx) -> tuple[int, int, dict, F.FieldDef, Sheet]:
+        nid, did = ctx.int_param("id"), ctx.int_param("did")
+        store = ctx.store
+        if not store.index.is_live(nid):
+            raise NotFoundError("node is not in the tree")
+        node = store.get("node", nid)
+        assert node is not None
+        d = _field_def(ctx, nid, did)
+        if d.kind is not Kind.SPREADSHEET:
+            raise ValidationError(f"{d.name!r} is not a spreadsheet field")
+        v = ops.node_values(store, nid).get(did)
+        sheet = v if isinstance(v, Sheet) else Sheet.empty()
+        return nid, did, node, d, sheet
+
+    async def _body_dict(ctx: Ctx) -> dict[str, Any]:
+        ctype = ctx.request.headers.get("content-type", "")
+        if "application/json" in ctype:
+            try:
+                data = await ctx.request.json()
+            except ValueError as e:
+                raise ValidationError(f"invalid JSON body: {e}") from e
+            if not isinstance(data, dict):
+                raise ValidationError("expected JSON object")
+            return data
+        return await ctx.form()
+
+    def _sheet_json(ctx: Ctx, sheet: Sheet, *, message: str = "",
+                    min_rows: int = 16, min_cols: int = 8) -> JSONResponse:
+        return JSONResponse({
+            "ok": True,
+            "message": message,
+            "version": ctx.store.version,
+            "sheet": _sheet_payload(sheet, min_rows=min_rows, min_cols=min_cols),
+        })
+
+    async def sheet_get(ctx: Ctx) -> Response:
+        nid, did = ctx.int_param("id"), ctx.int_param("did")
+        store = ctx.store
+        if not store.index.is_live(nid):
+            return panel(ctx, f"node/{nid}/sheet/{did}", "gone.html")
+        try:
+            _, _, node, d, sheet = _sheet_field(ctx)
+        except (NotFoundError, ValidationError):
+            return panel(ctx, f"node/{nid}/sheet/{did}", "gone.html")
+        ctx.ws.current = nid
+        idx = store.index
+        path = [{"id": a, "name": idx.get(a).name} for a in reversed(idx.ancestors(nid))]
+        payload = _sheet_payload(sheet)
+        safe_json = (json.dumps(payload, ensure_ascii=False)
+                     .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+        return panel(ctx, f"node/{nid}/sheet/{did}", "sheet.html",
+                     node=node, field=d, path=path, readonly=store.readonly,
+                     sheet=payload, sheet_json=safe_json)
+
+    async def sheet_cell(ctx: Ctx) -> Response:
+        nid, did, _, _, sheet = _sheet_field(ctx)
+        data = await _body_dict(ctx)
+        try:
+            row = int(data["row"])
+            col = int(data["col"])
+        except (KeyError, TypeError, ValueError):
+            raise ValidationError("invalid cell coordinate") from None
+        raw = str(data.get("raw", "")).replace("\r\n", "\n")
+        min_rows = max(16, int(data.get("min_rows", 16) or 16))
+        min_cols = max(8, int(data.get("min_cols", 8) or 8))
+        coord = format_coord(row, col)
+        old = sheet.get_raw(row, col)
+        if raw != old:
+            new_sheet = sheet.set_cell(row, col, raw)
+            label = f"Set {coord}" if raw else f"Clear {coord}"
+            ops.update_sheet(ctx.store, nid, did, new_sheet, label=label)
+            sheet = new_sheet
+        return _sheet_json(ctx, sheet, min_rows=min_rows, min_cols=min_cols)
+
+    async def sheet_clear_range(ctx: Ctx) -> Response:
+        nid, did, _, _, sheet = _sheet_field(ctx)
+        data = await _body_dict(ctx)
+        try:
+            r1, c1 = int(data["r1"]), int(data["c1"])
+            r2, c2 = int(data["r2"]), int(data["c2"])
+        except (KeyError, TypeError, ValueError):
+            raise ValidationError("invalid range") from None
+        min_rows = max(16, int(data.get("min_rows", 16) or 16))
+        min_cols = max(8, int(data.get("min_cols", 8) or 8))
+        new_sheet = sheet.clear_range(r1, c1, r2, c2)
+        if new_sheet.cells != sheet.cells:
+            lo_r, hi_r = sorted((r1, r2))
+            lo_c, hi_c = sorted((c1, c2))
+            span = (f"{format_coord(lo_r, lo_c)}:{format_coord(hi_r, hi_c)}"
+                    if (lo_r != hi_r or lo_c != hi_c) else format_coord(lo_r, lo_c))
+            ops.update_sheet(ctx.store, nid, did, new_sheet, label=f"Clear {span}")
+            sheet = new_sheet
+        return _sheet_json(ctx, sheet, message="cleared", min_rows=min_rows, min_cols=min_cols)
+
+    async def sheet_paste(ctx: Ctx) -> Response:
+        nid, did, _, _, sheet = _sheet_field(ctx)
+        data = await _body_dict(ctx)
+        try:
+            row = int(data["row"])
+            col = int(data["col"])
+        except (KeyError, TypeError, ValueError):
+            raise ValidationError("invalid destination coordinate") from None
+        block = data.get("block")
+        if isinstance(block, str):
+            block = json.loads(block)
+        if not isinstance(block, list) or not all(isinstance(r, list) for r in block):
+            raise ValidationError("paste block must be a 2D list")
+        clean_block = [[str(v) for v in r] for r in block]
+        src_origin = None
+        if data.get("src_row") is not None and data.get("src_col") is not None:
+            src_origin = (int(data["src_row"]), int(data["src_col"]))
+        min_rows = max(16, int(data.get("min_rows", 16) or 16))
+        min_cols = max(8, int(data.get("min_cols", 8) or 8))
+        new_sheet = sheet.paste_block(row, col, clean_block, src_origin=src_origin)
+        dest = format_coord(row, col)
+        ops.update_sheet(ctx.store, nid, did, new_sheet, label=f"Paste at {dest}")
+        return _sheet_json(ctx, new_sheet, message=f"pasted at {dest}",
+                           min_rows=min_rows, min_cols=min_cols)
+
+    async def sheet_row_op(ctx: Ctx) -> Response:
+        nid, did, _, _, sheet = _sheet_field(ctx)
+        op = ctx.request.path_params["op"]
+        data = await _body_dict(ctx)
+        try:
+            idx = int(data["index"])
+        except (KeyError, TypeError, ValueError):
+            raise ValidationError("invalid row index") from None
+        min_rows = max(16, int(data.get("min_rows", 16) or 16))
+        min_cols = max(8, int(data.get("min_cols", 8) or 8))
+        if op == "insert":
+            new_sheet = sheet.insert_row(idx)
+            label = f"Insert row {idx + 1}"
+        elif op == "delete":
+            new_sheet = sheet.delete_row(idx)
+            label = f"Delete row {idx + 1}"
+        else:
+            raise NotFoundError(op)
+        ops.update_sheet(ctx.store, nid, did, new_sheet, label=label)
+        return _sheet_json(ctx, new_sheet, message=label.lower(),
+                           min_rows=min_rows, min_cols=min_cols)
+
+    async def sheet_col_op(ctx: Ctx) -> Response:
+        nid, did, _, _, sheet = _sheet_field(ctx)
+        op = ctx.request.path_params["op"]
+        data = await _body_dict(ctx)
+        try:
+            idx = int(data["index"])
+        except (KeyError, TypeError, ValueError):
+            raise ValidationError("invalid column index") from None
+        min_rows = max(16, int(data.get("min_rows", 16) or 16))
+        min_cols = max(8, int(data.get("min_cols", 8) or 8))
+        cname = index_to_col(idx)
+        if op == "insert":
+            new_sheet = sheet.insert_col(idx)
+            label = f"Insert column {cname}"
+        elif op == "delete":
+            new_sheet = sheet.delete_col(idx)
+            label = f"Delete column {cname}"
+        else:
+            raise NotFoundError(op)
+        ops.update_sheet(ctx.store, nid, did, new_sheet, label=label)
+        return _sheet_json(ctx, new_sheet, message=label.lower(),
+                           min_rows=min_rows, min_cols=min_cols)
+
+    async def sheet_csv(ctx: Ctx) -> Response:
+        _, _, node, d, sheet = _sheet_field(ctx)
+        raw_mode = ctx.request.query_params.get("raw") == "1"
+        body = sheet.to_csv(evaluated=not raw_mode)
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{node['name']}-{d.name}").strip("_") or "sheet"
+        return Response(
+            body,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe}.csv"'},
+        )
+
+    async def sheet_import_csv(ctx: Ctx) -> Response:
+        nid, did, _, _, _ = _sheet_field(ctx)
+        data = await _body_dict(ctx)
+        text = str(data.get("csv", ""))
+        new_sheet = Sheet.from_csv(text)
+        ops.update_sheet(ctx.store, nid, did, new_sheet, label="Import CSV")
+        return _sheet_json(ctx, new_sheet, message=f"imported {new_sheet.summary()}")
+
     async def node_move(ctx: Ctx) -> Response:
         nid = ctx.int_param("id")
         how = ctx.request.path_params["how"]
@@ -1007,7 +1251,16 @@ def build_routes(state: WebState) -> list[Route]:
         post("/node/{id}/field/{did}/clear", field_clear),
         post("/node/{id}/field/{did}/delete", field_delete),
         post("/node/{id}/field/{did}/promote", field_promote),
-        post("/node/{id}/field-add", field_add), post("/node/{id}/move/{how}", node_move),
+        post("/node/{id}/field-add", field_add),
+        get("/node/{id}/sheet/{did}", sheet_get),
+        post("/node/{id}/sheet/{did}/cell", sheet_cell),
+        post("/node/{id}/sheet/{did}/clear-range", sheet_clear_range),
+        post("/node/{id}/sheet/{did}/paste", sheet_paste),
+        post("/node/{id}/sheet/{did}/row/{op}", sheet_row_op),
+        post("/node/{id}/sheet/{did}/col/{op}", sheet_col_op),
+        get("/node/{id}/sheet/{did}/csv", sheet_csv),
+        post("/node/{id}/sheet/{did}/import-csv", sheet_import_csv),
+        post("/node/{id}/move/{how}", node_move),
         post("/node/{id}/clone", node_clone), post("/node/{id}/delete", node_delete),
         post("/nodes/delete", nodes_delete), post("/nodes/field-add", nodes_field_add),
         post("/nodes/field-delete", nodes_field_delete), post("/nodes/type", nodes_type), post("/selection/add-child", selection_add_child), post("/nodes/move", nodes_move),

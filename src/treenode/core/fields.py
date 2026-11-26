@@ -26,6 +26,7 @@ class Kind(StrEnum):
     ENUM = "enum"
     URL = "url"
     NODE_LINK = "node_link"
+    SPREADSHEET = "spreadsheet"
 
 
 TAG_PARSED_KINDS = {Kind.STRING, Kind.TEXT, Kind.URL}
@@ -138,6 +139,9 @@ def _parse(kind: Kind, text: str, default_currency: str) -> Any:
             return dt.astimezone(UTC)
         case Kind.NODE_LINK:
             return int(text.strip().lstrip("#"))
+        case Kind.SPREADSHEET:
+            from treenode.core.sheet import Sheet
+            return Sheet.loads(text)
     raise ValueError(kind)
 
 
@@ -187,6 +191,8 @@ def to_storage(kind: Kind | str, value: Any) -> tuple[str, float | None, str | N
             return v.isoformat().replace("+00:00", "Z"), v.timestamp(), None
         case Kind.NODE_LINK:
             return str(value), float(value), None
+        case Kind.SPREADSHEET:
+            return value.dumps(), None, None
     raise ValueError(kind)
 
 
@@ -224,6 +230,8 @@ def format_value(kind: Kind | str, value: Any, *, date_format: str = "%Y-%m-%d",
             return f"{value.amount:,} {value.code}"
         case Kind.NODE_LINK:
             return f"#{value}"
+        case Kind.SPREADSHEET:
+            return value.summary()
     return str(value)
 
 

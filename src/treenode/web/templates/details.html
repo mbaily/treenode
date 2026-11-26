@@ -75,6 +75,38 @@
           <td>
             {% if f.kind in ('boolean', 'checkbox') %}
               <input type="checkbox" class="toggle toggle-sm" {{ 'checked' if f.value }} hx-post="node/{{ nid }}/field/{{ f.d.id }}/toggle" hx-target="#toast" aria-label="{{ f.d.name }}">
+            {% elif f.kind == 'spreadsheet' %}
+              <div class="flex flex-col gap-2">
+                <div class="flex items-center gap-2">
+                  <a class="btn btn-sm btn-primary" hx-get="node/{{ nid }}/sheet/{{ f.d.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" aria-label="Open {{ f.d.name }}">⊞ Open spreadsheet</a>
+                  <span class="text-xs opacity-60">{{ f.shown }}</span>
+                </div>
+                {% if f.sheet_preview %}
+                <div class="overflow-x-auto border border-neutral-800 rounded bg-black cursor-pointer"
+                     hx-get="node/{{ nid }}/sheet/{{ f.d.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true"
+                     title="Click to open spreadsheet editor">
+                  <table class="tn-sheet-preview">
+                    <thead>
+                      <tr>
+                        <th class="tn-sheet-corner"></th>
+                        {% for col in f.sheet_preview.cols %}<th>{{ col }}</th>{% endfor %}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {% for prow in f.sheet_preview.rows %}
+                      <tr>
+                        <th class="tn-sheet-rowhdr">{{ loop.index }}</th>
+                        {% for cell in prow %}
+                        <td class="{% if cell.is_error %}tn-cell-err{% elif cell.is_formula %}tn-cell-formula{% elif cell.is_number %}tn-cell-num{% endif %}{% if cell.is_number %} tn-align-r{% endif %}">{{ cell.display }}</td>
+                        {% endfor %}
+                      </tr>
+                      {% endfor %}
+                    </tbody>
+                  </table>
+                  {% if f.sheet_preview.truncated %}<div class="text-xs opacity-50 px-2 py-0.5">… more cells — click to open full sheet</div>{% endif %}
+                </div>
+                {% endif %}
+              </div>
             {% else %}
             <form class="flex gap-1 items-start" hx-post="node/{{ nid }}/field/{{ f.d.id }}" hx-target="#toast">
               {% if f.kind == 'enum' and f.d.enum_values %}

@@ -37,6 +37,25 @@
     .tn-md a.tn-wikilink { color: #93c5fd; text-decoration: underline; text-decoration-style: dotted; cursor: pointer; }
     .tn-md .tn-wikilink-broken { color: #f87171; border-bottom: 1px dashed #f87171; opacity: 0.85; cursor: help; }
     .tn-md .tn-wikilink-ambiguous { color: #fbbf24; border-bottom: 1px dotted #fbbf24; cursor: help; }
+    .tn-sheet-wrap { max-height: calc(100vh - 15rem); min-height: 18rem; outline: none; }
+    .tn-sheet-table { border-collapse: separate; border-spacing: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; width: max-content; min-width: 100%; }
+    .tn-sheet-table th, .tn-sheet-table td { border-right: 1px solid #262626; border-bottom: 1px solid #262626; padding: 0.2rem 0.5rem; height: 1.75rem; white-space: nowrap; }
+    .tn-sheet-colhdr { position: sticky; top: 0; z-index: 2; background: #141414; color: #a3a3a3; font-weight: 600; text-align: center; min-width: 6.5rem; user-select: none; cursor: pointer; }
+    .tn-sheet-rowhdr { position: sticky; left: 0; z-index: 1; background: #141414; color: #a3a3a3; font-weight: 600; text-align: right; min-width: 2.75rem; width: 2.75rem; user-select: none; cursor: pointer; }
+    .tn-sheet-corner { position: sticky; top: 0; left: 0; z-index: 3; background: #141414; min-width: 2.75rem; width: 2.75rem; }
+    .tn-sheet-colhdr.tn-hdr-active, .tn-sheet-rowhdr.tn-hdr-active { background: #1e3a5f; color: #ffa62b; }
+    .tn-sheet-cell { min-width: 6.5rem; max-width: 22rem; overflow: hidden; text-overflow: ellipsis; cursor: cell; background: #000; position: relative; }
+    .tn-sheet-cell.tn-cell-sel { background: rgba(58, 110, 165, 0.30); }
+    .tn-sheet-cell.tn-cell-active { outline: 2px solid #ffa62b; outline-offset: -2px; background: rgba(255, 166, 43, 0.14); z-index: 1; }
+    .tn-sheet-cell.tn-cell-editing { padding: 0; }
+    .tn-sheet-inline { width: 100%; height: 100%; min-width: 6.5rem; background: #111; color: #fff; border: 0; outline: none; padding: 0.2rem 0.5rem; font: inherit; }
+    .tn-cell-num { color: #93c5fd; }
+    .tn-cell-formula { color: #4EBF71; }
+    .tn-cell-err { color: #f87171; font-weight: 700; }
+    .tn-align-r { text-align: right; }
+    .tn-sheet-preview { border-collapse: collapse; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; width: 100%; }
+    .tn-sheet-preview th, .tn-sheet-preview td { border: 1px solid #262626; padding: 0.15rem 0.45rem; white-space: nowrap; }
+    .tn-sheet-preview th { background: #141414; color: #a3a3a3; font-weight: 600; text-align: center; }
   </style>
 </head>
 <body class="min-h-screen bg-black text-base-content">
@@ -135,7 +154,7 @@
     // re-check at swap time (navigation is issued by links, refreshes by #panel).
     document.body.addEventListener("htmx:beforeSwap", (e) => {
       const elt = e.detail.elt;
-      if (elt && elt.id === "panel" && document.querySelector("#panel form[data-dirty]")) {
+      if (elt && elt.id === "panel" && document.querySelector("#panel form[data-dirty], #panel [data-sheet-dirty]")) {
         e.detail.shouldSwap = false;
       }
     });
@@ -189,6 +208,530 @@
         document.getElementById("search-results").innerHTML = "";
       }
     });
+
+    // ---- Interactive Spreadsheet Controller ----
+    function tnInitSheet(root) {
+      const app = (root && root.id === "tn-sheet-app")
+        ? root
+        : (root && root.querySelector ? root.querySelector("#tn-sheet-app") : document.getElementById("tn-sheet-app"));
+      if (!app || app.dataset.inited === "1") return;
+      app.dataset.inited = "1";
+
+      const dataEl = app.querySelector("#tn-sheet-data");
+      if (!dataEl) return;
+      let state = JSON.parse(dataEl.textContent);
+      const baseUrl = app.dataset.baseUrl;
+      const readonly = app.dataset.readonly === "1";
+      const sheetKey = `${app.dataset.nid}:${app.dataset.did}`;
+
+      const wrap = app.querySelector("[data-sheet-wrap]");
+      const table = app.querySelector("[data-sheet-grid]");
+      const addrEl = app.querySelector("[data-sheet-addr]");
+      const formulaInput = app.querySelector("[data-sheet-formula]");
+      const previewEl = app.querySelector("[data-sheet-preview]");
+      const summaryEl = app.querySelector("[data-sheet-summary]");
+      const statsEl = app.querySelector("[data-sheet-stats]");
+      const importBox = app.querySelector("[data-sheet-import-box]");
+      const importText = app.querySelector("[data-sheet-import-text]");
+
+      let curR = 0, curC = 0;
+      if (window.tnSheetCursor && window.tnSheetCursor.key === sheetKey) {
+        curR = Math.max(0, Math.min(state.rows - 1, window.tnSheetCursor.r));
+        curC = Math.max(0, Math.min(state.cols - 1, window.tnSheetCursor.c));
+      }
+      let anchor = null; // {r, c} or null
+      let editing = false;
+      let inlineInput = null;
+      let yank = window.tnSheetYank || null;
+
+      function colName(c) {
+        let n = c + 1, s = "";
+        while (n > 0) {
+          const rem = (n - 1) % 26;
+          s = String.fromCharCode(65 + rem) + s;
+          n = Math.floor((n - 1) / 26);
+        }
+        return s;
+      }
+      function coordOf(r, c) { return colName(c) + (r + 1); }
+      function cellEl(r, c) { return table.querySelector(`td[data-r="${r}"][data-c="${c}"]`); }
+      function selBounds() {
+        if (!anchor) return [curR, curC, curR, curC];
+        return [Math.min(anchor.r, curR), Math.min(anchor.c, curC),
+                Math.max(anchor.r, curR), Math.max(anchor.c, curC)];
+      }
+      function showToast(msg, error) {
+        if (!msg) return;
+        const t = document.getElementById("toast");
+        if (!t) return;
+        const cls = error ? "alert-error" : "alert-info";
+        t.innerHTML = `<div class="alert ${cls} py-2 px-3 text-sm shadow"><span></span></div>`;
+        t.querySelector("span").textContent = msg;
+        clearTimeout(t._timer);
+        t._timer = setTimeout(() => { t.innerHTML = ""; }, 3500);
+      }
+      function syncPollVersion(v) {
+        const poll = document.getElementById("poll");
+        if (poll && v !== undefined) {
+          const cur = poll.getAttribute("hx-get") || "";
+          const next = cur.replace(/v=\d+/, "v=" + v);
+          if (next !== cur) {
+            poll.setAttribute("hx-get", next);
+            if (window.htmx) htmx.process(poll);
+          }
+        }
+      }
+      function setDirty(on) {
+        if (on) app.setAttribute("data-sheet-dirty", "1");
+        else app.removeAttribute("data-sheet-dirty");
+      }
+
+      async function postJson(subpath, body) {
+        const resp = await fetch(`${baseUrl}/${subpath}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "HX-Request": "true",
+          },
+          body: JSON.stringify(Object.assign({min_rows: state.rows, min_cols: state.cols}, body)),
+        });
+        const json = await resp.json();
+        if (!resp.ok || !json.ok) {
+          showToast(json.error || "Spreadsheet error", true);
+          return null;
+        }
+        state = json.sheet;
+        syncPollVersion(json.version);
+        if (json.message) showToast(json.message, false);
+        rebuildTable();
+        return json;
+      }
+
+      function rebuildTable() {
+        const thead = table.querySelector("thead");
+        const tbody = table.querySelector("tbody");
+        let h = `<tr><th class="tn-sheet-corner"></th>`;
+        for (let c = 0; c < state.cols; c++) {
+          h += `<th class="tn-sheet-colhdr" data-col="${c}">${colName(c)}</th>`;
+        }
+        h += `</tr>`;
+        thead.innerHTML = h;
+
+        const frag = document.createDocumentFragment();
+        for (let r = 0; r < state.rows; r++) {
+          const tr = document.createElement("tr");
+          tr.dataset.row = String(r);
+          const th = document.createElement("th");
+          th.className = "tn-sheet-rowhdr";
+          th.dataset.row = String(r);
+          th.textContent = String(r + 1);
+          tr.appendChild(th);
+          for (let c = 0; c < state.cols; c++) {
+            const coord = coordOf(r, c);
+            const ce = state.eval[coord];
+            const td = document.createElement("td");
+            td.className = "tn-sheet-cell";
+            if (ce) {
+              if (ce.is_error) td.classList.add("tn-cell-err");
+              else if (ce.is_formula) td.classList.add("tn-cell-formula");
+              else if (ce.is_number) td.classList.add("tn-cell-num");
+              if (ce.is_number) td.classList.add("tn-align-r");
+              td.textContent = ce.display;
+            }
+            td.dataset.r = String(r);
+            td.dataset.c = String(c);
+            td.dataset.coord = coord;
+            tr.appendChild(td);
+          }
+          frag.appendChild(tr);
+        }
+        tbody.innerHTML = "";
+        tbody.appendChild(frag);
+        if (summaryEl) summaryEl.textContent = state.summary;
+        curR = Math.max(0, Math.min(state.rows - 1, curR));
+        curC = Math.max(0, Math.min(state.cols - 1, curC));
+        updateSelectionUI();
+      }
+
+      function updateSelectionUI() {
+        window.tnSheetCursor = {key: sheetKey, r: curR, c: curC};
+        const [r1, c1, r2, c2] = selBounds();
+        const multi = r1 !== r2 || c1 !== c2;
+
+        table.querySelectorAll(".tn-cell-active, .tn-cell-sel").forEach((el) => {
+          el.classList.remove("tn-cell-active", "tn-cell-sel");
+        });
+        table.querySelectorAll(".tn-hdr-active").forEach((el) => el.classList.remove("tn-hdr-active"));
+
+        for (let r = r1; r <= r2; r++) {
+          const rh = table.querySelector(`th.tn-sheet-rowhdr[data-row="${r}"]`);
+          if (rh) rh.classList.add("tn-hdr-active");
+          if (multi) {
+            for (let c = c1; c <= c2; c++) {
+              const td = cellEl(r, c);
+              if (td) td.classList.add("tn-cell-sel");
+            }
+          }
+        }
+        for (let c = c1; c <= c2; c++) {
+          const ch = table.querySelector(`th.tn-sheet-colhdr[data-col="${c}"]`);
+          if (ch) ch.classList.add("tn-hdr-active");
+        }
+        const activeTd = cellEl(curR, curC);
+        if (activeTd) {
+          activeTd.classList.add("tn-cell-active");
+          activeTd.scrollIntoView({block: "nearest", inline: "nearest"});
+        }
+
+        const coord = coordOf(curR, curC);
+        addrEl.textContent = multi ? `${coordOf(r1, c1)}:${coordOf(r2, c2)}` : coord;
+        const raw = state.cells[coord] || "";
+        const ce = state.eval[coord];
+        if (!editing && document.activeElement !== formulaInput) {
+          formulaInput.value = raw;
+        }
+        if (ce && ce.is_formula) {
+          previewEl.textContent = `→ ${ce.display}`;
+          previewEl.classList.remove("hidden");
+          previewEl.classList.toggle("text-error", !!ce.is_error);
+          previewEl.classList.toggle("text-success", !ce.is_error);
+        } else {
+          previewEl.textContent = "";
+          previewEl.classList.add("hidden");
+        }
+
+        // Selection stats in footer
+        if (multi) {
+          let count = 0, numCount = 0, sum = 0;
+          for (let r = r1; r <= r2; r++) {
+            for (let c = c1; c <= c2; c++) {
+              const e = state.eval[coordOf(r, c)];
+              if (e) {
+                count++;
+                if (e.is_number) {
+                  const v = Number(e.display);
+                  if (!Number.isNaN(v)) { sum += v; numCount++; }
+                }
+              }
+            }
+          }
+          let txt = `Range ${coordOf(r1, c1)}:${coordOf(r2, c2)} · ${count} non-empty`;
+          if (numCount > 0) {
+            const avg = Math.round((sum / numCount) * 1e6) / 1e6;
+            const sumR = Math.round(sum * 1e6) / 1e6;
+            txt += ` · sum=${sumR} · avg=${avg}`;
+          }
+          statsEl.textContent = txt;
+        } else {
+          statsEl.textContent = ce
+            ? `${coord} = ${ce.display}${ce.is_formula ? " (formula)" : ""}`
+            : `${coord} (empty) — type directly or press Enter to edit`;
+        }
+      }
+
+      function moveTo(r, c, extend) {
+        if (extend) {
+          if (!anchor) anchor = {r: curR, c: curC};
+        } else {
+          anchor = null;
+        }
+        let grew = false;
+        if (r >= state.rows && state.rows < 10000) {
+          state.rows = Math.min(10000, r + 1);
+          grew = true;
+        }
+        if (c >= state.cols && state.cols < 702) {
+          state.cols = Math.min(702, c + 1);
+          grew = true;
+        }
+        curR = Math.max(0, Math.min(state.rows - 1, r));
+        curC = Math.max(0, Math.min(state.cols - 1, c));
+        if (grew) rebuildTable();
+        else updateSelectionUI();
+      }
+
+      function beginEdit(initial) {
+        if (readonly || editing) return;
+        const td = cellEl(curR, curC);
+        if (!td) return;
+        editing = true;
+        anchor = null;
+        setDirty(true);
+        const coord = coordOf(curR, curC);
+        const startVal = (initial !== undefined) ? initial : (state.cells[coord] || "");
+        td.classList.add("tn-cell-editing");
+        td.textContent = "";
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.className = "tn-sheet-inline";
+        inp.setAttribute("aria-label", `edit ${coord}`);
+        inp.value = startVal;
+        td.appendChild(inp);
+        inlineInput = inp;
+        formulaInput.value = startVal;
+        inp.focus();
+        inp.setSelectionRange(startVal.length, startVal.length);
+
+        inp.addEventListener("input", () => {
+          formulaInput.value = inp.value;
+        });
+        inp.addEventListener("keydown", async (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            await finishEdit(true, 1, 0);
+          } else if (ev.key === "Tab") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            await finishEdit(true, 0, ev.shiftKey ? -1 : 1);
+          } else if (ev.key === "Escape") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            await finishEdit(false, 0, 0);
+          }
+        });
+        inp.addEventListener("blur", () => {
+          // Commit if focus left to somewhere outside the formula bar
+          setTimeout(() => {
+            if (editing && document.activeElement !== formulaInput && document.activeElement !== inlineInput) {
+              finishEdit(true, 0, 0, true);
+            }
+          }, 10);
+        });
+      }
+
+      async function finishEdit(commit, dR, dC, keepFocus) {
+        if (!editing) return;
+        const val = inlineInput ? inlineInput.value : formulaInput.value;
+        const r = curR, c = curC;
+        editing = false;
+        inlineInput = null;
+        setDirty(false);
+        const coord = coordOf(r, c);
+        const old = state.cells[coord] || "";
+        if (commit && val !== old) {
+          await postJson("cell", {row: r, col: c, raw: val});
+        } else {
+          rebuildTable();
+        }
+        if (dR || dC) moveTo(r + dR, c + dC, false);
+        else updateSelectionUI();
+        if (!keepFocus) wrap.focus({preventScroll: true});
+      }
+
+      // Click & double-click on grid (cells + row/col headers)
+      table.addEventListener("mousedown", (e) => {
+        const colHdr = e.target.closest("th.tn-sheet-colhdr");
+        if (colHdr) {
+          const c = parseInt(colHdr.dataset.col, 10);
+          if (editing) finishEdit(true, 0, 0, true);
+          moveTo(curR, c, false);
+          wrap.focus({preventScroll: true});
+          return;
+        }
+        const rowHdr = e.target.closest("th.tn-sheet-rowhdr");
+        if (rowHdr) {
+          const r = parseInt(rowHdr.dataset.row, 10);
+          if (editing) finishEdit(true, 0, 0, true);
+          moveTo(r, curC, false);
+          wrap.focus({preventScroll: true});
+          return;
+        }
+        const td = e.target.closest("td.tn-sheet-cell");
+        if (!td) return;
+        if (editing && inlineInput && e.target === inlineInput) return;
+        const r = parseInt(td.dataset.r, 10);
+        const c = parseInt(td.dataset.c, 10);
+        if (editing) {
+          finishEdit(true, 0, 0, true).then(() => {
+            moveTo(r, c, e.shiftKey);
+            wrap.focus({preventScroll: true});
+          });
+          return;
+        }
+        moveTo(r, c, e.shiftKey);
+        wrap.focus({preventScroll: true});
+      });
+
+      table.addEventListener("dblclick", (e) => {
+        const td = e.target.closest("td.tn-sheet-cell");
+        if (!td || readonly) return;
+        const r = parseInt(td.dataset.r, 10);
+        const c = parseInt(td.dataset.c, 10);
+        moveTo(r, c, false);
+        beginEdit();
+      });
+
+      // Keyboard navigation when grid wrapper is focused
+      wrap.addEventListener("keydown", async (e) => {
+        if (editing) return;
+        const mod = e.ctrlKey || e.metaKey;
+        if (mod && e.key.toLowerCase() === "c") {
+          e.preventDefault();
+          const [r1, c1, r2, c2] = selBounds();
+          const block = [];
+          const tsv = [];
+          for (let r = r1; r <= r2; r++) {
+            const rowRaw = [], rowDisp = [];
+            for (let c = c1; c <= c2; c++) {
+              const coord = coordOf(r, c);
+              rowRaw.push(state.cells[coord] || "");
+              rowDisp.push(state.eval[coord] ? state.eval[coord].display : "");
+            }
+            block.push(rowRaw);
+            tsv.push(rowDisp.join("\t"));
+          }
+          yank = {srcRow: r1, srcCol: c1, block};
+          window.tnSheetYank = yank;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(tsv.join("\n")).catch(() => {});
+          }
+          showToast(`copied ${coordOf(r1, c1)}${(r1 !== r2 || c1 !== c2) ? ":" + coordOf(r2, c2) : ""}`);
+          return;
+        }
+        if (mod && e.key.toLowerCase() === "v" && !readonly) {
+          if (yank) {
+            e.preventDefault();
+            await postJson("paste", {
+              row: curR, col: curC, block: yank.block,
+              src_row: yank.srcRow, src_col: yank.srcCol,
+            });
+            wrap.focus({preventScroll: true});
+          }
+          return;
+        }
+        if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
+          e.preventDefault();
+          const btn = document.querySelector("[aria-label=Undo]");
+          if (btn) btn.click();
+          return;
+        }
+        if ((mod && e.key.toLowerCase() === "y") || (mod && e.shiftKey && e.key.toLowerCase() === "z")) {
+          e.preventDefault();
+          const btn = document.querySelector("[aria-label=Redo]");
+          if (btn) btn.click();
+          return;
+        }
+        if (e.key === "ArrowUp") { e.preventDefault(); moveTo(curR - 1, curC, e.shiftKey); return; }
+        if (e.key === "ArrowDown") { e.preventDefault(); moveTo(curR + 1, curC, e.shiftKey); return; }
+        if (e.key === "ArrowLeft") { e.preventDefault(); moveTo(curR, curC - 1, e.shiftKey); return; }
+        if (e.key === "ArrowRight") { e.preventDefault(); moveTo(curR, curC + 1, e.shiftKey); return; }
+        if (e.key === "Tab") { e.preventDefault(); moveTo(curR, curC + (e.shiftKey ? -1 : 1), false); return; }
+        if (e.key === "Escape") { anchor = null; updateSelectionUI(); return; }
+        if (readonly) return;
+        if (e.key === "Enter" || e.key === "F2") {
+          e.preventDefault();
+          beginEdit();
+          return;
+        }
+        if (e.key === "Delete" || e.key === "Backspace") {
+          e.preventDefault();
+          const [r1, c1, r2, c2] = selBounds();
+          anchor = null;
+          await postJson("clear-range", {r1, c1, r2, c2});
+          wrap.focus({preventScroll: true});
+          return;
+        }
+        if (!mod && !e.altKey && e.key.length === 1) {
+          e.preventDefault();
+          beginEdit(e.key);
+        }
+      });
+
+      // Paste external TSV when clipboard paste event fires on wrap
+      wrap.addEventListener("paste", async (e) => {
+        if (editing || readonly) return;
+        const txt = (e.clipboardData || window.clipboardData).getData("text");
+        if (!txt) return;
+        e.preventDefault();
+        const lines = txt.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+        const block = lines.map((l) => l.split("\t"));
+        await postJson("paste", {row: curR, col: curC, block});
+        wrap.focus({preventScroll: true});
+      });
+
+      // Formula bar direct editing
+      formulaInput.addEventListener("focus", () => { if (!readonly) setDirty(true); });
+      formulaInput.addEventListener("blur", () => { if (!editing) setDirty(false); });
+      formulaInput.addEventListener("keydown", async (e) => {
+        if (readonly) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          setDirty(false);
+          const val = formulaInput.value;
+          await postJson("cell", {row: curR, col: curC, raw: val});
+          moveTo(curR + 1, curC, false);
+          wrap.focus({preventScroll: true});
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          setDirty(false);
+          formulaInput.value = state.cells[coordOf(curR, curC)] || "";
+          wrap.focus({preventScroll: true});
+        }
+      });
+
+      // Toolbar actions
+      app.addEventListener("click", async (e) => {
+        const btn = e.target.closest && e.target.closest("[data-sheet-act]");
+        if (!btn) return;
+        const act = btn.dataset.sheetAct;
+        if (editing && act !== "formula-save") {
+          await finishEdit(true, 0, 0, true);
+        }
+        if (act === "formula-save") {
+          if (editing) {
+            await finishEdit(true, 0, 0, false);
+            return;
+          }
+          setDirty(false);
+          await postJson("cell", {row: curR, col: curC, raw: formulaInput.value});
+          wrap.focus({preventScroll: true});
+        } else if (act === "row-ins") {
+          await postJson("row/insert", {index: curR + 1});
+          moveTo(curR + 1, curC, false);
+          wrap.focus({preventScroll: true});
+        } else if (act === "row-del") {
+          await postJson("row/delete", {index: curR});
+          wrap.focus({preventScroll: true});
+        } else if (act === "col-ins") {
+          await postJson("col/insert", {index: curC + 1});
+          moveTo(curR, curC + 1, false);
+          wrap.focus({preventScroll: true});
+        } else if (act === "col-del") {
+          await postJson("col/delete", {index: curC});
+          wrap.focus({preventScroll: true});
+        } else if (act === "more-rows") {
+          state.rows += 10;
+          rebuildTable();
+          wrap.focus({preventScroll: true});
+        } else if (act === "more-cols") {
+          state.cols = Math.min(702, state.cols + 4);
+          rebuildTable();
+          wrap.focus({preventScroll: true});
+        } else if (act === "import-toggle" && importBox) {
+          importBox.classList.toggle("hidden");
+          const open = !importBox.classList.contains("hidden");
+          setDirty(open);
+          if (open && importText) importText.focus();
+        } else if (act === "import-apply" && importText) {
+          setDirty(false);
+          const ok = await postJson("import-csv", {csv: importText.value});
+          if (ok && importBox) {
+            importBox.classList.add("hidden");
+            importText.value = "";
+            moveTo(0, 0, false);
+            wrap.focus({preventScroll: true});
+          }
+        }
+      });
+
+      updateSelectionUI();
+    }
+
+    document.addEventListener("DOMContentLoaded", () => tnInitSheet(document));
+    document.body.addEventListener("htmx:afterSwap", (e) => tnInitSheet(e.detail.target));
+    document.body.addEventListener("htmx:load", (e) => tnInitSheet(e.detail.elt));
   </script>
 </body>
 </html>
