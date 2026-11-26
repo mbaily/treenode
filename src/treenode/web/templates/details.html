@@ -1,11 +1,17 @@
+{% import "icons.html" as icon %}
 {% set nid = node.id %}
 <div class="flex flex-col gap-4 max-w-4xl">
-  <div class="text-sm breadcrumbs py-0">
-    <ul>
-      <li><a hx-get="home" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" class="opacity-70">Tree</a></li>
-      {% for p in path %}<li><a hx-get="node/{{ p.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ p.name }}</a></li>{% endfor %}
-      <li class="font-bold">{{ node.name }}</li>
-    </ul>
+  <div class="flex items-center gap-2">
+    <button class="btn btn-sm btn-ghost btn-square shrink-0"
+            hx-get="home?reveal={{ nid }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
+            title="Show in tree" aria-label="Show in tree">{{ icon.tree() }}</button>
+    <div class="text-sm breadcrumbs py-0">
+      <ul>
+        <li><a hx-get="home" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true" class="opacity-70">Tree</a></li>
+        {% for p in path %}<li><a hx-get="node/{{ p.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ p.name }}</a></li>{% endfor %}
+        <li class="font-bold">{{ node.name }}</li>
+      </ul>
+    </div>
   </div>
 
   <form class="flex gap-2" hx-post="node/{{ nid }}/rename" hx-target="#toast">

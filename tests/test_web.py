@@ -563,3 +563,23 @@ def test_web_wikilinks_backlinks_and_xss(web):
     # Unused node has no backlinks section
     assert "data-backlinks" not in c.get(f"/node/{dup1}", headers=HX).text
     assert dup2 > 0
+
+
+def test_show_in_tree_from_details_expands_and_highlights(web):
+    app, store = web
+    c = client(app)
+    root = ops.create_node(store, "Root")
+    mid = ops.create_node(store, "Mid", root)
+    leaf = ops.create_node(store, "DeepLeaf", mid)
+
+    # Start collapsed, open the deep node directly
+    ok(post(c, "/collapse-all"))
+    detail = ok(c.get(f"/node/{leaf}", headers=HX)).text
+    assert f'hx-get="home?reveal={leaf}"' in detail
+    assert 'aria-label="Show in tree"' in detail
+
+    # Clicking the Show-in-tree icon expands ancestors and marks DeepLeaf as current
+    tree_html = ok(c.get(f"/home?reveal={leaf}", headers=HX)).text
+    assert f'id="row-{leaf}"' in tree_html
+    assert "DeepLeaf" in tree_html
+    assert f'tn-current bg-primary/30" id="row-{leaf}"' in tree_html

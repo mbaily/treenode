@@ -569,6 +569,12 @@ def build_routes(state: WebState) -> list[Route]:
 
     async def home(ctx: Ctx) -> Response:
         """The main view: the tree."""
+        rev = ctx.request.query_params.get("reveal", "")
+        if rev.isdigit():
+            nid = int(rev)
+            if ctx.store.index.is_live(nid):
+                ctx.ws.current = nid
+                ctx.ws.expanded |= set(ctx.store.index.ancestors(nid))
         rows, total = tree_rows(ctx)
         return panel(ctx, "home", "home.html", rows=rows, total=total, shown=len(rows),
                      indent=1.25, **bars_context(ctx))
