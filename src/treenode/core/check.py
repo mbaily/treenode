@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
+from treenode.core import wikilinks
 from treenode.core.store import Store, Tx
 from treenode.core.tags import parse_tags
 
@@ -177,6 +178,14 @@ def _run(store: Store, tx: Tx | None) -> list[Issue]:
         if tx:
             for nid in stale:
                 ops._recompute_parsed_tags(tx, nid)
+
+    # ---- wiki links -----------------------------------------------------------------
+    broken_wiki = wikilinks.find_broken_wikilinks(store, db=db)
+    if broken_wiki:
+        src_ids = sorted({nid for nid, _ in broken_wiki})
+        add("broken_wikilink",
+            f"{len(broken_wiki)} broken wiki link(s) in {len(src_ids)} node(s)",
+            src_ids, repairable=False)
 
     return issues
 

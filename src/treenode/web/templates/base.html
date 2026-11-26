@@ -34,6 +34,9 @@
     .tn-md th, .tn-md td { border: 1px solid #262626; padding: 0.35rem 0.6rem; text-align: left; }
     .tn-md th { background: #161616; font-weight: 600; }
     .tn-md hr { border: 0; border-top: 1px solid #262626; margin: 0.75em 0; }
+    .tn-md a.tn-wikilink { color: #93c5fd; text-decoration: underline; text-decoration-style: dotted; cursor: pointer; }
+    .tn-md .tn-wikilink-broken { color: #f87171; border-bottom: 1px dashed #f87171; opacity: 0.85; cursor: help; }
+    .tn-md .tn-wikilink-ambiguous { color: #fbbf24; border-bottom: 1px dotted #fbbf24; cursor: help; }
   </style>
 </head>
 <body class="min-h-screen bg-black text-base-content">
@@ -153,6 +156,31 @@
       if (editing) {
         const ta = form.querySelector("textarea");
         if (ta) ta.focus();
+      }
+    });
+    // handle wiki-link and anchor heading scroll in Markdown preview
+    function tnScrollToHeading(slug) {
+      if (!slug) return;
+      const el = document.querySelector(`[data-md-heading="${CSS.escape(slug)}"]`);
+      if (el) el.scrollIntoView({block: "start", behavior: "smooth"});
+    }
+    document.body.addEventListener("click", (e) => {
+      const jump = e.target.closest && e.target.closest("[data-md-jump]");
+      if (jump) {
+        e.preventDefault();
+        tnScrollToHeading(jump.dataset.mdJump);
+        return;
+      }
+      const scrollLink = e.target.closest && e.target.closest("[data-md-scroll]");
+      if (scrollLink) {
+        window.tnScrollHeading = scrollLink.dataset.mdScroll;
+      }
+    });
+    document.body.addEventListener("htmx:afterSettle", () => {
+      if (window.tnScrollHeading) {
+        const slug = window.tnScrollHeading;
+        window.tnScrollHeading = null;
+        tnScrollToHeading(slug);
       }
     });
     // close search results after choosing one

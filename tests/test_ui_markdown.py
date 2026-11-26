@@ -164,10 +164,154 @@ def test_markdown_link_handling_and_help(store):
         await ui.settle()
         assert "unsupported link" in ui.status
 
-        # F1 help works on MarkdownScreen
+        # F1 help works on MarkdownScreen (and '?' alias)
         await ui.press("f1")
         assert ui.screen_name == "HelpScreen"
         help_txt = ui.screen.plain_text()
         assert "toggle table of contents" in help_txt
+        assert "follow link" in help_txt
+        assert "show backlinks" in help_txt
+        await ui.press("q")
+        await ui.press("question_mark")
+        assert ui.screen_name == "HelpScreen"
+
+    run_ui(store, s)
+
+
+def test_wikilink_navigation_history_backlinks_and_goto_tree(store):
+    proj = ops.create_node(store, "Projects")
+    alpha = ops.create_node(
+        store,
+        "Alpha #p1",
+        proj,
+        notes="# Alpha\n\nGo to [[../Beta#Details|Beta details]] or [Web](https://example.com).",
+    )
+    beta_body = "# Beta\n\n" + "\n\n".join(f"Paragraph {i}." for i in range(30)) + "\n\n## Details\n\nTarget section!"
+    beta = ops.create_node(store, "Beta", proj, notes=beta_body)
+
+    async def s(ui):
+        await ui.goto("Alpha #p1")
+        await ui.press("v")
+        assert ui.screen_name == "MarkdownScreen"
+        assert ui.screen.node_id == alpha
+
+        # Follow wiki link via keyboard link picker (`f`)
+        await ui.press("f")
+        assert ui.screen_name == "PickerScreen"
+        await ui.type("Beta")
+        await ui.press("enter")
+        assert ui.screen_name == "MarkdownScreen"
+        assert ui.screen.node_id == beta
+        assert "Beta" in str(ui.screen.query_one("#title").render())
+        assert ui.screen.viewer.scroll_y > 0  # scrolled to ## Details
+
+        # Back (`Ctrl+o`) and forward (`Tab`) navigation history
+        await ui.press("ctrl+o")
+        assert ui.screen.node_id == alpha
+        await ui.press("ctrl+o")
+        assert "start of history" in ui.status
+        await ui.press("tab")
+        assert ui.screen.node_id == beta
+        await ui.press("tab")
+        assert "end of history" in ui.status
+
+        # Backlinks picker (`b`) from Beta navigates back to Alpha
+        await ui.press("b")
+        assert ui.screen_name == "PickerScreen"
+        await ui.press("enter")
+        assert ui.screen_name == "MarkdownScreen"
+        assert ui.screen.node_id == alpha
+
+        # Follow URL via keyboard link picker
+        await ui.press("f")
+        await ui.type("Web")
+        await ui.press("enter")
+        assert ui.opened == ["https://example.com"]
+
+        # Follow wiki link via mouse LinkClicked event
+        md = ui.screen.viewer.document
+        md.post_message(Markdown.LinkClicked(md, "treenode-wiki://0"))
+        await ui.settle()
+        assert ui.screen.node_id == beta
+
+        # `g d` jumps to currently viewed node in TreeScreen
+        await ui.press("g", "d")
+        assert ui.screen_name == "TreeScreen"
+        assert ui.cursor_name == "Beta"
+
+    run_ui(store, s)
+
+
+def test_wikilink_ambiguous_and_broken_create(store):
+    p1 = ops.create_node(store, "P1")
+    ops.create_node(store, "Shared", p1, notes="# Shared in P1")
+    p2 = ops.create_node(store, "P2")
+    s2 = ops.create_node(store, "Shared", p2, notes="# Shared in P2")
+    home = ops.create_node(
+        store,
+        "Home",
+        notes="Pick [[Shared]], create [[NewChild]], dead [[NoParent/Leaf]].",
+    )
+
+    async def s(ui):
+        await ui.goto("Home")
+        await ui.press("v")
+
+        # Ambiguous link opens candidate PickerScreen; choose second match (P2/Shared)
+        await ui.press("f")
+        await ui.type("Shared")
+        await ui.press("enter")
+        assert ui.screen_name == "PickerScreen"
+        await ui.press("down", "enter")
+        assert ui.screen_name == "MarkdownScreen"
+        assert ui.screen.node_id == s2
+
+        # Go back to Home
+        await ui.press("ctrl+o")
+        assert ui.screen.node_id == home
+
+        # Broken uncreatable link flashes error
+        await ui.press("f")
+        await ui.type("NoParent")
+        await ui.press("enter")
+        assert "unresolved link" in ui.status
+        assert ui.screen.node_id == home
+
+        # Broken creatable link: decline ('n') does not create
+        await ui.press("f")
+        await ui.type("NewChild")
+        await ui.press("enter")
+        assert "Create node 'NewChild'" in ui.status
+        await ui.press("n")
+        assert ui.screen.node_id == home
+        assert ui.store.index.children(home) == []
+
+        # Confirm ('y') creates NewChild under Home and navigates to it
+        await ui.press("f")
+        await ui.type("NewChild")
+        await ui.press("enter")
+        await ui.press("y")
+        kids = ui.store.index.children(home)
+        assert len(kids) == 1
+        assert ui.store.index.get(kids[0]).name == "NewChild"
+        assert ui.screen.node_id == kids[0]
+
+        # Going back to Home shows the link is now resolved (no [?] marker)
+        await ui.press("ctrl+o")
+        assert "NewChild [?]" not in ui.screen.viewer.document.source
+
+    run_ui(store, s)
+
+
+def test_wikilink_readonly_does_not_offer_create(store):
+    ops.create_node(store, "Home", notes="Broken [[Missing]] link.")
+    store.readonly = True
+
+    async def s(ui):
+        await ui.press("v")
+        await ui.press("f")
+        await ui.press("enter")
+        assert "unresolved link" in ui.status
+        assert "Create node" not in ui.status
 
     run_ui(store, s)

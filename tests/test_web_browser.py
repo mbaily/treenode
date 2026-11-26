@@ -485,3 +485,27 @@ def test_markdown_notes_preview_and_edit_toggle(page):
     pg.wait_for_selector("[data-notes-preview] h2:has-text('Updated')")
     assert pg.is_visible("[data-notes-preview]")
     assert not pg.is_visible("#panel textarea[aria-label=notes]")
+
+
+def test_wikilink_navigation_and_backlinks_in_browser(page):
+    pg, store, tui, base = page
+    p = nid(store, "Projects")
+    a = nid(store, "Alpha")
+    b = nid(store, "Beta")
+    ops.set_notes(tui, a, "# Alpha\n\nCheck [[../Beta#Details|Beta Details]] and [[Missing]].")
+    ops.set_notes(tui, b, "# Beta\n\n## Details\n\nFound via wiki link!")
+    pg.reload()
+    pg.click(f"#row-{p} button[aria-label=toggle]")
+    wait_tree(pg, "Alpha")
+    open_node(pg, store, "Alpha")
+    pg.wait_for_selector("a.tn-wikilink:has-text('Beta Details')")
+    assert pg.is_visible("span.tn-wikilink-broken:has-text('Missing')")
+    # Click resolved wiki link -> navigates to Beta via HTMX
+    pg.click("a.tn-wikilink:has-text('Beta Details')")
+    pg.wait_for_selector("[data-notes-preview] h2:has-text('Details')")
+    assert pg.input_value("#panel input[aria-label=name]") == "Beta"
+    # Beta shows Backlinks section pointing back to Alpha; clicking navigates to Alpha
+    pg.wait_for_selector("[data-backlinks] a:has-text('Alpha')")
+    pg.click("[data-backlinks] a:has-text('Alpha')")
+    pg.wait_for_selector("[data-notes-preview] h1:has-text('Alpha')")
+    assert pg.input_value("#panel input[aria-label=name]") == "Alpha"

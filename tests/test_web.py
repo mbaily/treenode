@@ -505,7 +505,7 @@ def test_notes_markdown_rendering_and_xss_safety(web):
     # Non-empty notes renders Markdown preview and hides edit form until toggled
     md_html = c.get(f"/node/{md_id}", headers=HX).text
     assert "data-notes-preview" in md_html
-    assert "<h1>Title</h1>" in md_html
+    assert '<h1 data-md-heading="title">Title</h1>' in md_html
     assert "<strong>bold</strong>" in md_html
     assert "<li>one</li>" in md_html
     assert 'href="https://example.com"' in md_html
@@ -514,3 +514,50 @@ def test_notes_markdown_rendering_and_xss_safety(web):
     assert 'href="javascript:' not in preview
     assert "[bad](javascript:alert(1))" in preview
     assert 'class="flex flex-col gap-2 hidden" data-notes-form' in md_html
+
+
+def test_web_wikilinks_backlinks_and_xss(web):
+    app, store = web
+    c = client(app)
+    p1 = ops.create_node(store, "P1")
+    dup1 = ops.create_node(store, "Dup", p1)
+    p2 = ops.create_node(store, "P2")
+    dup2 = ops.create_node(store, "Dup", p2)
+    target = ops.create_node(store, "Target #tag", p1, notes="# Top\n\n## _Sub_ Heading\n\nBody.")
+    src = ops.create_node(
+        store,
+        "Source",
+        p1,
+        notes=(
+            "See [[Target#Sub Heading|Go <b>safe</b>]], "
+            "[[#Local]], [[Dup]], [[<script>alert(1)</script>]], and `[[InCode]]`."
+        ),
+    )
+
+    src_html = c.get(f"/node/{src}", headers=HX).text
+    preview = src_html.split("data-notes-form")[0]
+    # Resolved wiki link with heading scroll attribute and escaped alias
+    assert f'hx-get="node/{target}"' in preview
+    assert 'data-md-scroll="sub-heading"' in preview
+    assert "Go &lt;b&gt;safe&lt;/b&gt;" in preview
+    assert "<b>safe</b>" not in preview
+    # Same-node anchor
+    assert 'data-md-jump="local"' in preview
+    # Ambiguous link lists candidate paths in title
+    assert "tn-wikilink-ambiguous" in preview
+    assert "P1/Dup" in preview and "P2/Dup" in preview
+    # Broken link escapes XSS payload
+    assert "tn-wikilink-broken" in preview
+    assert "<script>alert(1)</script>" not in preview
+    # Code span untouched
+    assert "<code>[[InCode]]</code>" in preview
+
+    # Target node shows heading data attribute and Backlinks section pointing to Source
+    tgt_html = c.get(f"/node/{target}", headers=HX).text
+    assert 'data-md-heading="sub-heading"' in tgt_html
+    assert "data-backlinks" in tgt_html
+    assert f'hx-get="node/{src}"' in tgt_html
+    assert "Source" in tgt_html
+    # Unused node has no backlinks section
+    assert "data-backlinks" not in c.get(f"/node/{dup1}", headers=HX).text
+    assert dup2 > 0

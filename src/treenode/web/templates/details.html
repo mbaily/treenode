@@ -49,7 +49,7 @@
       {% endif %}
     </div>
     {% if has_notes %}
-      <div class="tn-md border border-neutral-800 rounded p-3 bg-neutral-950 text-sm" data-notes-preview>{{ node.notes|markdown }}</div>
+      <div class="tn-md border border-neutral-800 rounded p-3 bg-neutral-950 text-sm" data-notes-preview>{{ notes_html }}</div>
     {% endif %}
     <form class="flex flex-col gap-2 {{ 'hidden' if has_notes }}" data-notes-form hx-post="node/{{ nid }}/notes" hx-target="#toast">
       <textarea name="notes" rows="6" class="textarea textarea-bordered bg-black font-mono text-sm" placeholder="Notes (Markdown supported; #hashtags are picked up)" aria-label="notes">{{ node.notes }}</textarea>
@@ -124,6 +124,21 @@
   <div>
     <h3 class="font-bold mb-1">Rollups (over descendants)</h3>
     <ul class="text-sm">{% for r in rollups %}<li><span class="opacity-60">{{ r.func }}({{ r.field }})</span> {{ r.format() }} <span class="opacity-50">[{{ r.count }} values]</span></li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+
+  {% if backlinks %}
+  <div data-backlinks>
+    <h3 class="font-bold mb-1">Backlinks</h3>
+    <ul class="text-sm flex flex-col gap-0.5">
+      {% for b in backlinks %}
+      <li>
+        <a class="link" hx-get="node/{{ b.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ b.name }}</a>
+        {% if b.path != b.name %}<span class="text-xs opacity-50 ml-1">{{ b.path }}</span>{% endif %}
+        {% if b.field %}<span class="text-xs opacity-50 ml-1">[{{ b.field }}]</span>{% endif %}
+      </li>
+      {% endfor %}
+    </ul>
   </div>
   {% endif %}
 

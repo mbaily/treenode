@@ -10,6 +10,7 @@ the tree and panel re-fetch themselves on `changed`. A poll element checks
 for edits made by other sessions every few seconds.
 """
 
+import html
 import json
 import re
 import secrets
@@ -34,6 +35,7 @@ from starlette.staticfiles import StaticFiles
 from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
+from treenode.core import wikilinks
 from treenode.core.fields import Kind
 from treenode.core.query import QueryError, resolve_node_ref, run_query
 from treenode.core.rollup import rollups
@@ -98,6 +100,94 @@ env.filters["local"] = _local
 
 _MD = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
 _orig_link_open = _MD.renderer.rules.get("link_open")
+_orig_heading_open = _MD.renderer.rules.get("heading_open")
+
+
+def _wikilink_inline_rule(state, silent: bool) -> bool:
+    pos = state.pos
+    src = state.src
+    if pos + 4 > state.posMax or src[pos:pos + 2] != "[[":
+        return False
+    line_end = src.find("\n", pos + 2, state.posMax)
+    limit = state.posMax if line_end == -1 else line_end
+    close = src.find("]]", pos + 2, limit)
+    if close == -1:
+        return False
+    # Do not swallow an inner `[[`
+    if src.find("[[", pos + 2, close) != -1:
+        return False
+    inner = src[pos + 2:close]
+    wl = wikilinks.parse_wikilink_inner(inner, raw=src[pos:close + 2], start=pos, end=close + 2)
+    if wl is None:
+        return False
+    if not silent:
+        tok = state.push("wikilink", "", 0)
+        tok.meta = {"link": wl}
+    state.pos = close + 2
+    return True
+
+
+_MD.inline.ruler.before("link", "wikilink", _wikilink_inline_rule)
+
+
+def _render_wikilink(tokens, idx, options, env_dict) -> str:
+    wl = tokens[idx].meta["link"]
+    store = env_dict.get("store")
+    node_id = env_dict.get("node_id")
+    if store is None or node_id is None:
+        return html.escape(wl.raw)
+    res = wikilinks.resolve_wikilink(store, node_id, wl)
+    label = html.escape(res.label(store))
+    if res.status == "ok" and res.node_id is not None:
+        scroll_attr = (
+            f' data-md-scroll="{html.escape(wikilinks.heading_slug(res.heading), quote=True)}"'
+            if res.heading
+            else ""
+        )
+        return (
+            f'<a class="tn-wikilink" hx-get="node/{res.node_id}" hx-target="#panel" '
+            f'hx-swap="outerHTML" hx-push-url="true" href="node/{res.node_id}"{scroll_attr}>'
+            f"{label}</a>"
+        )
+    if res.status == "self_anchor" and res.heading:
+        sl = html.escape(wikilinks.heading_slug(res.heading), quote=True)
+        return f'<a class="tn-wikilink" href="#{sl}" data-md-jump="{sl}">{label}</a>'
+    if res.status == "ambiguous":
+        paths = ", ".join(store.index.path(c) for c in res.candidates if store.index.is_live(c))
+        title = html.escape(f"Ambiguous link: {paths}", quote=True)
+        return f'<span class="tn-wikilink-ambiguous" title="{title}">{label}</span>'
+    title = html.escape(f"Unresolved link: {wl.raw}", quote=True)
+    return f'<span class="tn-wikilink-broken" title="{title}">{label}</span>'
+
+
+_MD.renderer.rules["wikilink"] = _render_wikilink
+
+
+def _render_heading_open(tokens, idx, options, env_dict):
+    text = ""
+    if idx + 1 < len(tokens) and tokens[idx + 1].type == "inline":
+        tok = tokens[idx + 1]
+        if tok.children:
+            text = "".join(
+                " " if c.type == "softbreak" else c.content
+                for c in tok.children
+                if c.type in ("text", "code_inline", "softbreak")
+            )
+        else:
+            text = tok.content
+    base = wikilinks.heading_slug(text)
+    if base:
+        used = env_dict.setdefault("_heading_slugs", {})
+        count = used.get(base, 0)
+        used[base] = count + 1
+        slug_val = f"{base}-{count}" if count else base
+        tokens[idx].attrSet("data-md-heading", slug_val)
+    if _orig_heading_open is not None:
+        return _orig_heading_open(tokens, idx, options, env_dict)
+    return _MD.renderer.renderToken(tokens, idx, options, env_dict)
+
+
+_MD.renderer.rules["heading_open"] = _render_heading_open
 
 
 def _render_link_open(tokens, idx, options, env_dict):
@@ -105,6 +195,8 @@ def _render_link_open(tokens, idx, options, env_dict):
     if href.startswith(("http://", "https://")):
         tokens[idx].attrSet("target", "_blank")
         tokens[idx].attrSet("rel", "noopener noreferrer")
+    elif href.startswith("#") and len(href) > 1:
+        tokens[idx].attrSet("data-md-jump", wikilinks.heading_slug(href[1:]))
     if _orig_link_open is not None:
         return _orig_link_open(tokens, idx, options, env_dict)
     return _MD.renderer.renderToken(tokens, idx, options, env_dict)
@@ -113,10 +205,14 @@ def _render_link_open(tokens, idx, options, env_dict):
 _MD.renderer.rules["link_open"] = _render_link_open
 
 
-def _markdown(text: str | None) -> Markup:
+def _markdown(text: str | None, *, store: Store | None = None, node_id: int | None = None) -> Markup:
     if not text:
         return Markup("")
-    return Markup(_MD.render(text))
+    md_env: dict[str, Any] = {}
+    if store is not None and node_id is not None:
+        md_env["store"] = store
+        md_env["node_id"] = node_id
+    return Markup(_MD.render(text, md_env))
 
 
 env.filters["markdown"] = _markdown
@@ -477,11 +573,21 @@ def build_routes(state: WebState) -> list[Route]:
         manual = sorted(t for t, src in tags.items() if "manual" in src)
         ru = [r for r in rollups(store, nid) if r.count]
         children = [{"id": c, "name": idx.get(c).name} for c in idx.children(nid)]
+        notes_html = _markdown(node["notes"], store=store, node_id=nid)
+        bls = [
+            {
+                "id": b.source_id,
+                "name": idx.get(b.source_id).name,
+                "path": idx.path(b.source_id),
+                "field": b.field_name,
+            }
+            for b in wikilinks.backlinks(store, nid)
+        ]
         resp = panel(ctx, f"node/{nid}", "details.html", node=node, path=path,
                      tags=sorted(tags.items()), manual=" ".join("#" + t for t in manual),
                      fields=field_rows(store, nid), types=type_options(store),
                      kinds=[k.value for k in Kind], rollups=ru, children=children,
-                     readonly=store.readonly)
+                     notes_html=notes_html, backlinks=bls, readonly=store.readonly)
         if moved:  # highlight the new current row in the tree
             resp.headers["HX-Trigger"] = "current"
         return resp
