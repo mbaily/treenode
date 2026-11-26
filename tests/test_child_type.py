@@ -76,7 +76,7 @@ def test_migrate_v2_file(tmp_path):
     c.commit()
     c.close()
     s = Store.open(p)
-    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == "3"
+    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == "4"
     t = ops.create_type(s, "L")
     ops.set_type_child_type(s, t, 1)
     s.close()

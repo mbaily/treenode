@@ -1,0 +1,43 @@
+<div class="flex flex-col gap-3 max-w-4xl">
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div>
+      <h2 class="text-xl font-bold">Database Snapshots</h2>
+      <p class="text-xs opacity-60">Full compressed checkpoints stored inside this .db file. Restoring saves a safety snapshot first and is undoable.</p>
+    </div>
+    <button class="btn btn-sm btn-ghost" hx-get="home" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">← Tree</button>
+  </div>
+
+  {% if not readonly %}
+  <form class="flex gap-2 items-center" hx-post="snapshots" hx-target="#toast">
+    <input name="label" class="input input-sm input-bordered bg-black flex-1" placeholder="Snapshot label (optional — defaults to timestamp)" aria-label="snapshot label">
+    <button class="btn btn-sm btn-primary">Take DB snapshot</button>
+  </form>
+  {% endif %}
+
+  <div id="db-diff-box"></div>
+
+  <table class="table table-sm text-sm">
+    <thead>
+      <tr><th>Label</th><th>Nodes</th><th>Size</th><th>Created</th><th></th></tr>
+    </thead>
+    <tbody>
+    {% for s in snapshots %}
+      <tr>
+        <td class="font-bold">{{ s.label }}</td>
+        <td class="opacity-70">{{ s.node_count }}</td>
+        <td class="opacity-70 font-mono text-xs">~{{ ((s.size_bytes + 1023) // 1024) or 1 }} KB</td>
+        <td class="opacity-60 text-xs">{{ s.created_at|local }}</td>
+        <td class="flex flex-wrap gap-1 justify-end">
+          <button type="button" class="btn btn-xs btn-ghost" hx-get="snapshots/{{ s.id }}/diff" hx-target="#db-diff-box" hx-swap="innerHTML">Diff</button>
+          {% if not readonly %}
+          <button type="button" class="btn btn-xs btn-warning btn-outline" hx-post="snapshots/{{ s.id }}/restore" hx-target="#toast" hx-confirm="Restore entire database to '{{ s.label }}'? (A safety snapshot of current state will be saved first.)">Restore</button>
+          <button type="button" class="btn btn-xs btn-ghost text-error" hx-post="snapshots/{{ s.id }}/delete" hx-target="#toast" hx-confirm="Delete database snapshot '{{ s.label }}'?">Delete</button>
+          {% endif %}
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="5" class="opacity-50">No database snapshots yet.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>

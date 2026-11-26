@@ -20,6 +20,7 @@
     {% endif %}
     <a class="cursor-pointer hover:underline truncate" hx-get="node/{{ r.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true"
        {% if r.color %}style="color: {{ r.color }}"{% endif %}>{% if r.icon %}{{ r.icon }} {% endif %}{{ r.name }}</a>
+    {% if r.branch %}<span class="badge badge-info badge-outline badge-xs shrink-0" title="Active branch">⎇ {{ r.branch }}</span>{% endif %}
     {% for did, sname in r.sheets %}
       <a class="btn btn-xs btn-ghost px-1 min-h-0 h-5 opacity-70 hover:opacity-100 shrink-0"
          hx-get="node/{{ r.id }}/sheet/{{ did }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true"

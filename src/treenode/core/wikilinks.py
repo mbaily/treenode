@@ -488,7 +488,7 @@ def _candidate_texts(store: Store, db: Any = None) -> Iterator[tuple[int, int | 
     notes and `text`-kind fields that contain `[[`."""
     reader = db or store
     idx = store.index
-    for r in reader.read("SELECT id, notes FROM node WHERE deleted_at IS NULL AND notes LIKE '%[[%'"):
+    for r in reader.read("SELECT id, notes FROM node WHERE deleted_at IS NULL AND branch_id IS NULL AND notes LIKE '%[[%'"):
         nid = r["id"]
         if idx.is_live(nid):
             yield nid, None, None, r["notes"]

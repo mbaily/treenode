@@ -679,6 +679,20 @@ class TreeScreen(BaseScreen):
         from treenode.ui.screens.types import TypeTreeScreen
         self.app.push_screen(TypeTreeScreen())
 
+    def do_branches(self) -> None:
+        cid = self.require_cursor()
+        from treenode.ui.screens.versioning import NodeBranchesScreen
+        self.app.push_screen(NodeBranchesScreen(cid))
+
+    def do_snapshots(self) -> None:
+        cid = self.require_cursor()
+        from treenode.ui.screens.versioning import NodeSnapshotsScreen
+        self.app.push_screen(NodeSnapshotsScreen(cid))
+
+    def do_db_snapshots(self) -> None:
+        from treenode.ui.screens.versioning import DbSnapshotsScreen
+        self.app.push_screen(DbSnapshotsScreen())
+
     def do_back(self) -> None:
         pass  # the main screen is never dismissed
 
@@ -858,6 +872,35 @@ class TreeScreen(BaseScreen):
         if await self.confirm("Clear all undo history?"):
             self.store.clear_undo()
             self.flash("undo history cleared")
+
+    def cmd_branch(self, args: list[str], rest: str) -> None:
+        cid = self.require_cursor()
+        if not rest:
+            self.do_branches()
+            return
+        from treenode.core import versioning as V
+        V.create_branch(self.store, cid, rest, switch=True)
+        self.after_change(cid, f"created and switched to branch {rest.strip()!r}")
+
+    def cmd_branches(self, args: list[str], rest: str) -> None:
+        self.do_branches()
+
+    def cmd_snapshot(self, args: list[str], rest: str) -> None:
+        cid = self.require_cursor()
+        from treenode.core import versioning as V
+        V.create_node_snapshot(self.store, cid, rest)
+        self.after_change(cid, "snapshot saved")
+
+    def cmd_snapshots(self, args: list[str], rest: str) -> None:
+        self.do_snapshots()
+
+    def cmd_dbsnapshot(self, args: list[str], rest: str) -> None:
+        from treenode.core import versioning as V
+        V.create_db_snapshot(self.store, rest)
+        self.flash("database snapshot saved")
+
+    def cmd_dbsnapshots(self, args: list[str], rest: str) -> None:
+        self.do_db_snapshots()
 
     def cmd_undolist(self, args: list[str], rest: str) -> None:
         from treenode.ui.screens.lists import UndoHistoryScreen

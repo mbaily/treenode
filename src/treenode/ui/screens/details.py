@@ -35,6 +35,8 @@ DETAIL_KEYS = LIST_KEYS | {
     "open_url": ["g x"],
     "change_type": ["T"],
     "edit_tags": ["#"],
+    "branches": ["B"],
+    "snapshots": ["s"],
     "undo": ["u"],
     "redo": ["ctrl+r"],
 }
@@ -113,6 +115,13 @@ class DetailsScreen(BaseScreen):
                                     "" if notes else "dim")))
         for extra in more[:20]:
             add(Row("notes", Text(" " * LABEL_W + extra, style="italic")))
+        from treenode.core import versioning as _V
+        brs = _V.list_branches(store, self.node_id)
+        snaps = _V.list_node_snapshots(store, self.node_id)
+        cur_br = next((b.name for b in brs if b.is_active), _V.MAIN_BRANCH)
+        bt = Text(f"⎇ {cur_br}", style="bold cyan" if cur_br != _V.MAIN_BRANCH else "")
+        bt.append(f"   ({len(brs) or 1} branch(es), {len(snaps)} snapshot(s) · B: branches · s: snapshots)", style="dim")
+        add(Row("branch", self._line("Branch", bt)))
         add(Row("blank", Text("")))
         add(Row("header", Text("Fields  (a: add ad-hoc · enter: edit · f: definition · M: move · D: delete ad-hoc)",
                                style="bold underline")))
@@ -125,8 +134,16 @@ class DetailsScreen(BaseScreen):
             v = vals.get(d.id)
             if d.id in vals:
                 if d.kind is Kind.NODE_LINK:
-                    shown = (store.index.path(v) if store.index.is_live(v)
-                             else f"#{v} (in trash)" if v in store.index else f"#{v} (missing)")
+                    from treenode.core import versioning as _V
+                    if store.index.is_live(v):
+                        shown = store.index.path(v)
+                    elif v in store.index and store.index.is_in_inactive_branch(v):
+                        bname = _V.inactive_branch_label(store, v) or "inactive"
+                        shown = f"{store.index.get(v).name} (in branch '{bname}')"
+                    elif v in store.index:
+                        shown = f"#{v} (in trash)"
+                    else:
+                        shown = f"#{v} (missing)"
                 else:
                     shown = F.format_value(d.kind, v, date_format=cfg["date_format"],
                                            datetime_format=cfg["datetime_format"])
@@ -174,6 +191,9 @@ class DetailsScreen(BaseScreen):
                     ops.rename_node(store, self.node_id, name)
             case "type":
                 await self.do_change_type()
+                return
+            case "branch":
+                self.do_branches()
                 return
             case "tags":
                 await self.do_edit_tags()
@@ -398,6 +418,14 @@ class DetailsScreen(BaseScreen):
             raise ValidationError("not a url field with a value")
         self.tapp.open_url(row.value)
         self.flash(f"opening {row.value}")
+
+    def do_branches(self) -> None:
+        from treenode.ui.screens.versioning import NodeBranchesScreen
+        self.app.push_screen(NodeBranchesScreen(self.node_id))
+
+    def do_snapshots(self) -> None:
+        from treenode.ui.screens.versioning import NodeSnapshotsScreen
+        self.app.push_screen(NodeSnapshotsScreen(self.node_id))
 
     def do_undo(self) -> None:
         label = self.store.undo()

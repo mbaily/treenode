@@ -7,6 +7,7 @@ import pytest
 from conftest import dump, index_snapshot
 from treenode.core import ops
 from treenode.core import typesys as T
+from treenode.core import versioning as V
 from treenode.core.check import check
 from treenode.core.fields import Kind
 from treenode.core.index import NodeIndex
@@ -39,7 +40,8 @@ def step(store: Store, rnd: random.Random) -> None:
         "delfield", "movefield", "sheetedit", "togglebox", "linkfield", "type",
         "newtype", "movetype", "deltype", "typefield", "typestyle", "childtype",
         "promote", "renametag", "notes", "bookmark", "delbookmark", "savesearch",
-        "bulkfield", "delbulkfield",
+        "bulkfield", "delbulkfield", "mkbranch", "swbranch", "promotebranch",
+        "delbranch", "mksnap", "restoresnap",
     ])
     match op:
         case "create":
@@ -165,6 +167,31 @@ def step(store: Store, rnd: random.Random) -> None:
             ops.add_adhoc_field_to_many(store, some(nodes), rnd.choice(["bf1", "bf2"]), Kind.STRING, "v")
         case "delbulkfield" if nodes:
             ops.delete_adhoc_field_from_many(store, some(nodes), rnd.choice(["bf1", "bf2"]))
+        case "mkbranch" if nodes:
+            V.create_branch(store, pick(nodes), f"b{rnd.randint(1, 4)}", switch=rnd.random() < 0.7)
+        case "swbranch" if nodes:
+            nid = pick(nodes)
+            brs = V.list_branches(store, nid)
+            if brs:
+                V.switch_branch(store, nid, rnd.choice(brs).id)
+        case "promotebranch" if nodes:
+            nid = pick(nodes)
+            brs = [b for b in V.list_branches(store, nid) if b.name != V.MAIN_BRANCH]
+            if brs:
+                V.promote_branch(store, rnd.choice(brs).id)
+        case "delbranch" if nodes:
+            nid = pick(nodes)
+            brs = [b for b in V.list_branches(store, nid) if not b.is_active and b.name != V.MAIN_BRANCH]
+            if brs:
+                V.delete_branch(store, rnd.choice(brs).id)
+        case "mksnap" if nodes:
+            V.create_node_snapshot(store, pick(nodes), f"s{rnd.randint(1, 5)}")
+        case "restoresnap" if nodes:
+            nid = pick(nodes)
+            snaps = V.list_node_snapshots(store, nid)
+            if snaps:
+                V.restore_node_snapshot(store, rnd.choice(snaps).id,
+                                        mode=rnd.choice(["inplace", "copy"]))
 
 
 def assert_consistent(store: Store) -> None:

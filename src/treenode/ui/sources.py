@@ -7,6 +7,7 @@ from treenode.config import Config
 from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
+from treenode.core import versioning
 from treenode.core.store import Store
 from treenode.errors import TreenodeError
 
@@ -47,6 +48,7 @@ class NodeSource:
         self.config = config
         self.types = TypeStyles(store)
         self.checkbox_cache: dict = {}
+        self.active_branches: dict[int, str] = {}
         self.check_slots = 0
         self._session: dict[int, bool] = {}   # fold state when read-only
 
@@ -73,6 +75,7 @@ class NodeSource:
     def prepare(self, visible: list[int]) -> None:
         """Before labels are drawn: room for the most checkboxes any visible
         row has, so names line up between siblings."""
+        self.active_branches = versioning.active_non_main_branches(self.store)
         self.check_slots = max((len(ops.checkbox_states(self.store, i, self.checkbox_cache))
                                 for i in visible), default=0)
 
@@ -94,6 +97,8 @@ class NodeSource:
         if icon:
             t.append(icon + " ", style=style)
         t.append(e.name, style=style)
+        if item_id in self.active_branches:
+            t.append(f"  [⎇ {self.active_branches[item_id]}]", style="bold cyan")
         tree_cfg = self.config["tree"]
         tags = {r["tag"] for r in store.read(
             "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual'", (item_id,))}
@@ -153,7 +158,9 @@ class TypeSource:
         tags = T.own_default_tags(self.store, item_id)
         if tags:
             out.append("  " + " ".join("#" + x for x in tags), style="dim italic")
-        n = self.store.scalar("SELECT COUNT(*) FROM node WHERE type_id = ? AND deleted_at IS NULL",
-                              (item_id,))
+        n = self.store.scalar(
+            "SELECT COUNT(*) FROM node WHERE type_id = ? AND deleted_at IS NULL AND branch_id IS NULL",
+            (item_id,),
+        )
         out.append(f"  ({n})", style="dim")
         return out

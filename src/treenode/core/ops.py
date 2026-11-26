@@ -28,7 +28,7 @@ def _plural(n: int, word: str) -> str:
 # =============================================================================
 
 def _sibling_ids(tx: Tx, table: str, parent_id: int | None) -> list[int]:
-    extra = " AND deleted_at IS NULL" if table == "node" else ""
+    extra = " AND deleted_at IS NULL AND branch_id IS NULL" if table == "node" else ""
     return [r["id"] for r in tx.read(
         f"SELECT id FROM {table} WHERE parent_id IS ? AND position >= 0{extra} ORDER BY position",
         (parent_id,))]
@@ -53,6 +53,8 @@ def _attach(tx: Tx, table: str, row_id: int, parent_id: int | None, index: int |
         # trashed roots use -1), so MAX+1 is the count — and MAX on the
         # (parent_id, position) index is O(log n).
         where = "parent_id IS NULL" if parent_id is None else "parent_id = ?"
+        if table == "node":
+            where += " AND deleted_at IS NULL AND branch_id IS NULL"
         args = () if parent_id is None else (parent_id,)
         top = tx.scalar(f"SELECT MAX(position) FROM {table} WHERE {where}", args)
         n = 0 if top is None or top < 0 else top + 1
@@ -309,7 +311,7 @@ def trash_nodes(store: Store, ids: Iterable[int]) -> int | None:
 def trash_items(store: Store) -> list[dict]:
     """Trashed subtree roots, newest batch first."""
     return store.read(
-        "SELECT * FROM node WHERE deleted_at IS NOT NULL "
+        "SELECT * FROM node WHERE deleted_at IS NOT NULL AND branch_id IS NULL "
         "ORDER BY deleted_batch DESC, orig_position")
 
 
@@ -340,23 +342,14 @@ def restore_batch(store: Store, batch: int) -> list[int]:
 
 def purge_nodes(store: Store, ids: Iterable[int]) -> None:
     """Hard-delete trashed roots and their subtrees (undoable)."""
+    from treenode.core.versioning import hard_delete_subtrees
     ids = list(ids)
     with store.action(f"Purge {_plural(len(ids), 'node')}") as tx:
-        doomed: list[int] = []
         for r in ids:
             row = _node(tx, r)
             if row["deleted_at"] is None:
                 raise ValidationError("only trashed nodes can be purged")
-            doomed.extend(reversed([r, *tx.index.descendants(r)]))
-        gone = {str(n) for n in doomed}
-        # links pointing at purged nodes are cleared (one scan, not one per node)
-        for v in tx.read(
-                "SELECT fv.* FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
-                "WHERE fd.kind = 'node_link'"):
-            if v["value_text"] in gone and tx.get("field_value", v) is not None:
-                tx.delete("field_value", v)
-        for nid in doomed:
-            _hard_delete(tx, nid)
+        hard_delete_subtrees(tx, ids)
 
 
 def empty_trash(store: Store) -> int:

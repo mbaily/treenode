@@ -142,6 +142,9 @@ TREE_KEYS: dict[str, list[str]] = {
     "jump_back": ["ctrl+o"],
     "jump_forward": ["tab"],
     "type_tree": ["g t"],
+    "branches": ["g b"],
+    "snapshots": ["g s"],
+    "db_snapshots": ["g S"],
     "undo": ["u"],
     "redo": ["ctrl+r"],
     "help": ["f1"],
@@ -207,7 +210,11 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "fold_close_all": "close all folds", "hoist": "hoist (zoom into) node",
     "unhoist": "un-hoist one level", "set_mark": "set bookmark letter",
     "jump_mark": "jump to bookmark letter", "jump_back": "jump back",
-    "jump_forward": "jump forward", "type_tree": "type tree", "undo": "undo",
+    "jump_forward": "jump forward", "type_tree": "type tree",
+    "branches": "node branches (switch/create/diff/promote)",
+    "snapshots": "node snapshots (take/diff/restore)",
+    "db_snapshots": "whole-database snapshots",
+    "undo": "undo",
     "redo": "redo", "help": "help", "quit": "quit",
 }
 

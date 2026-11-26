@@ -328,7 +328,14 @@ class BookmarksScreen(ListScreen):
             t = Text.assemble((f"'{b['letter']} " if b["letter"] else "   ", "bold cyan"))
             t.append(b["name"], style="bold")
             nid = b["node_id"]
-            where = idx.path(nid) if idx.is_live(nid) else "(in trash)"
+            if idx.is_live(nid):
+                where = idx.path(nid)
+            elif nid in idx and idx.is_in_inactive_branch(nid):
+                from treenode.core import versioning as _V
+                bname = _V.inactive_branch_label(self.store, nid) or "inactive"
+                where = f"(in branch '{bname}')"
+            else:
+                where = "(in trash)"
             t.append(f"   {where}", style="dim")
             out.append((b, t))
         return out

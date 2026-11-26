@@ -35,6 +35,7 @@ from starlette.staticfiles import StaticFiles
 from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
+from treenode.core import versioning as V
 from treenode.core import wikilinks
 from treenode.core.fields import Kind
 from treenode.core.query import QueryError, resolve_node_ref, run_query
@@ -348,6 +349,7 @@ def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
     total = 0
     cb_cache: dict = {}
     sh_cache: dict = {}
+    active_branches = V.active_non_main_branches(store)
     stack = [(c, 0) for c in reversed(idx.children(None))]
     while stack:
         nid, depth = stack.pop()
@@ -368,6 +370,7 @@ def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
                          "tags": sorted(manual | ttags), "selected": nid in ws.selection,
                          "checks": [(d.id, d.name, on) for d, on in ops.checkbox_states(store, nid, cb_cache)],
                          "sheets": [(d.id, d.name) for d in ops.spreadsheet_fields(store, nid, sh_cache)],
+                         "branch": active_branches.get(nid),
                          "current": nid == ws.current})
         if open_:
             stack.extend((c, depth + 1) for c in reversed(idx.children(nid)))
@@ -449,7 +452,13 @@ def field_rows(store: Store, nid: int) -> list[dict]:
         else:
             raw = F.canonical_text(d.kind, v)
         if has and d.kind is Kind.NODE_LINK:
-            shown = store.index.path(v) if store.index.is_live(v) else f"#{v} (not in tree)"
+            if store.index.is_live(v):
+                shown = store.index.path(v)
+            elif v in store.index and store.index.is_in_inactive_branch(v):
+                bname = V.inactive_branch_label(store, v) or "inactive"
+                shown = f"{store.index.get(v).name} (in branch '{bname}')"
+            else:
+                shown = f"#{v} (not in tree)"
         elif d.kind is Kind.SPREADSHEET:
             shown = v.summary() if isinstance(v, Sheet) else "empty sheet"
         else:
@@ -643,11 +652,15 @@ def build_routes(state: WebState) -> list[Route]:
             }
             for b in wikilinks.backlinks(store, nid)
         ]
+        brs = V.list_branches(store, nid)
+        active_branch = next((b.name for b in brs if b.is_active), V.MAIN_BRANCH)
+        nsnaps = V.list_node_snapshots(store, nid)
         resp = panel(ctx, f"node/{nid}", "details.html", node=node, path=path,
                      tags=sorted(tags.items()), manual=" ".join("#" + t for t in manual),
                      fields=field_rows(store, nid), types=type_options(store),
                      kinds=[k.value for k in Kind], rollups=ru, children=children,
-                     notes_html=notes_html, backlinks=bls, readonly=store.readonly)
+                     notes_html=notes_html, backlinks=bls, readonly=store.readonly,
+                     branches=brs, active_branch=active_branch, node_snapshots=nsnaps)
         if moved:  # highlight the new current row in the tree
             resp.headers["HX-Trigger"] = "current"
         return resp
@@ -1233,7 +1246,10 @@ def build_routes(state: WebState) -> list[Route]:
             tid, depth = stack.pop()
             t = T.get_type(store, tid)
             own = [d for d in T.own_field_defs(store, "type", tid) if d.overrides_def_id is None]
-            n = store.scalar("SELECT COUNT(*) FROM node WHERE type_id = ? AND deleted_at IS NULL", (tid,))
+            n = store.scalar(
+                "SELECT COUNT(*) FROM node WHERE type_id = ? AND deleted_at IS NULL AND branch_id IS NULL",
+                (tid,),
+            )
             rows.append({"t": t, "depth": depth, "fields": own, "count": n,
                          "icon": T.effective_icon(store, tid),
                          "color": safe_color(T.effective_color(store, tid)),
@@ -1288,6 +1304,123 @@ def build_routes(state: WebState) -> list[Route]:
         ops.delete_type(ctx.store, ctx.int_param("id"), reassign=True)
         return toast(ctx, "type deleted (its nodes now use the parent type)")
 
+    # -- branches & snapshots --
+    async def node_branch_create(ctx: Ctx) -> Response:
+        nid = ctx.int_param("id")
+        f = await ctx.form()
+        name = (f.get("name") or "").strip()
+        V.create_branch(ctx.store, nid, name, switch=True)
+        return toast(ctx, f"created and switched to branch {name!r}")
+
+    async def node_branch_switch(ctx: Ctx) -> Response:
+        nid, bid = ctx.int_param("id"), ctx.int_param("bid")
+        name = V.switch_branch(ctx.store, nid, bid)
+        return toast(ctx, f"switched to branch {name!r}")
+
+    async def node_branch_rename(ctx: Ctx) -> Response:
+        bid = ctx.int_param("bid")
+        f = await ctx.form()
+        name = (f.get("name") or "").strip()
+        V.rename_branch(ctx.store, bid, name)
+        return toast(ctx, f"renamed branch to {name!r}")
+
+    async def node_branch_promote(ctx: Ctx) -> Response:
+        bid = ctx.int_param("bid")
+        V.promote_branch(ctx.store, bid)
+        return toast(ctx, "promoted branch to main (old main saved as snapshot)")
+
+    async def node_branch_fork(ctx: Ctx) -> Response:
+        bid = ctx.int_param("bid")
+        new_id = V.fork_branch_to_sibling(ctx.store, bid)
+        new_name = ctx.store.index.get(new_id).name
+        return toast(ctx, f"forked to sibling {new_name!r}")
+
+    async def node_branch_delete(ctx: Ctx) -> Response:
+        bid = ctx.int_param("bid")
+        V.delete_branch(ctx.store, bid)
+        return toast(ctx, "branch deleted")
+
+    async def node_branch_diff(ctx: Ctx) -> Response:
+        nid, bid = ctx.int_param("id"), ctx.int_param("bid")
+        brs = V.list_branches(ctx.store, nid)
+        target = next((b for b in brs if b.id == bid), None)
+        if target is None:
+            raise NotFoundError("branch not found")
+        others = [b for b in brs if b.id != bid]
+        if not others:
+            raise ValidationError("need at least two branches to diff")
+        if target.name.casefold() != V.MAIN_BRANCH:
+            main = next((b for b in others if b.name.casefold() == V.MAIN_BRANCH), others[0])
+            left_id, right_id = main.id, target.id
+        else:
+            other = next((b for b in others if b.is_active), others[0])
+            left_id, right_id = target.id, other.id
+        diff = V.diff_branches(ctx.store, nid, left_id, right_id)
+        return HTMLResponse(render(
+            "diff.html", diff=diff, summary=diff.summary(), is_empty=diff.is_empty,
+            types_added=[], types_removed=[],
+        ))
+
+    async def node_snapshot_create(ctx: Ctx) -> Response:
+        nid = ctx.int_param("id")
+        f = await ctx.form()
+        V.create_node_snapshot(ctx.store, nid, f.get("label") or "")
+        return toast(ctx, "snapshot saved")
+
+    async def node_snapshot_restore(ctx: Ctx) -> Response:
+        sid = ctx.int_param("sid")
+        f = await ctx.form()
+        mode = (f.get("mode") or "inplace").strip()
+        bname = (f.get("branch_name") or "").strip() or None
+        V.restore_node_snapshot(ctx.store, sid, mode=mode, branch_name=bname)
+        msg = {
+            "inplace": "snapshot restored (undoable)",
+            "branch": "restored snapshot into new branch",
+            "copy": "restored snapshot as sibling copy",
+        }.get(mode, "snapshot restored")
+        return toast(ctx, msg)
+
+    async def node_snapshot_delete(ctx: Ctx) -> Response:
+        sid = ctx.int_param("sid")
+        V.delete_node_snapshot(ctx.store, sid)
+        return toast(ctx, "snapshot deleted")
+
+    async def node_snapshot_diff(ctx: Ctx) -> Response:
+        sid = ctx.int_param("sid")
+        diff = V.diff_node_snapshot(ctx.store, sid)
+        return HTMLResponse(render(
+            "diff.html", diff=diff, summary=diff.summary(), is_empty=diff.is_empty,
+            types_added=[], types_removed=[],
+        ))
+
+    async def db_snapshots_get(ctx: Ctx) -> Response:
+        snaps = V.list_db_snapshots(ctx.store)
+        return panel(ctx, "snapshots", "snapshots.html", snapshots=snaps,
+                     readonly=ctx.store.readonly)
+
+    async def db_snapshot_create(ctx: Ctx) -> Response:
+        f = await ctx.form()
+        V.create_db_snapshot(ctx.store, f.get("label") or "")
+        return toast(ctx, "database snapshot saved")
+
+    async def db_snapshot_restore(ctx: Ctx) -> Response:
+        sid = ctx.int_param("sid")
+        V.restore_db_snapshot(ctx.store, sid, auto_snapshot=True)
+        return toast(ctx, "database restored (safety snapshot saved; undoable)")
+
+    async def db_snapshot_delete(ctx: Ctx) -> Response:
+        sid = ctx.int_param("sid")
+        V.delete_db_snapshot(ctx.store, sid)
+        return toast(ctx, "database snapshot deleted")
+
+    async def db_snapshot_diff(ctx: Ctx) -> Response:
+        sid = ctx.int_param("sid")
+        d = V.diff_db_snapshot(ctx.store, sid)
+        return HTMLResponse(render(
+            "diff.html", diff=d.subtree_diff, summary=d.summary(), is_empty=d.is_empty,
+            types_added=d.types_added, types_removed=d.types_removed,
+        ))
+
     # -- undo --
     async def history(ctx: Ctx) -> Response:
         items = list(reversed(ctx.store.undo_history()))
@@ -1338,6 +1471,22 @@ def build_routes(state: WebState) -> list[Route]:
         post("/types/{id}/field/{did}/delete", type_delete_field),
         post("/types/{id}/child-type", type_child),
         post("/types/{id}/delete", type_delete),
+        post("/node/{id}/branch", node_branch_create),
+        post("/node/{id}/branch/{bid}/switch", node_branch_switch),
+        post("/node/{id}/branch/{bid}/rename", node_branch_rename),
+        post("/node/{id}/branch/{bid}/promote", node_branch_promote),
+        post("/node/{id}/branch/{bid}/fork", node_branch_fork),
+        post("/node/{id}/branch/{bid}/delete", node_branch_delete),
+        get("/node/{id}/branch/{bid}/diff", node_branch_diff),
+        post("/node/{id}/snapshot", node_snapshot_create),
+        post("/node/{id}/snapshot/{sid}/restore", node_snapshot_restore),
+        post("/node/{id}/snapshot/{sid}/delete", node_snapshot_delete),
+        get("/node/{id}/snapshot/{sid}/diff", node_snapshot_diff),
+        get("/snapshots", db_snapshots_get),
+        post("/snapshots", db_snapshot_create),
+        post("/snapshots/{sid}/restore", db_snapshot_restore),
+        post("/snapshots/{sid}/delete", db_snapshot_delete),
+        get("/snapshots/{sid}/diff", db_snapshot_diff),
         get("/history", history), post("/undo", undo), post("/redo", redo),
     ]
 

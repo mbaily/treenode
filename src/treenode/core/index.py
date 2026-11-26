@@ -17,9 +17,10 @@ class Entry:
     name: str
     type_id: int
     deleted_at: str | None
+    branch_id: int | None = None
 
 
-_COLS = ("parent_id", "position", "name", "type_id", "deleted_at")
+_COLS = ("parent_id", "position", "name", "type_id", "deleted_at", "branch_id")
 
 
 class NodeIndex:
@@ -37,16 +38,16 @@ class NodeIndex:
         self._children.clear()
         self._dirty.clear()
         for r in self._conn.execute(
-            "SELECT id, parent_id, position, name, type_id, deleted_at FROM node"
+            "SELECT id, parent_id, position, name, type_id, deleted_at, branch_id FROM node"
         ):
-            e = Entry(r[0], r[1], r[2], r[3], r[4], r[5])
+            e = Entry(r[0], r[1], r[2], r[3], r[4], r[5], r[6])
             self.entries[e.id] = e
             self._children.setdefault(e.parent_id, []).append(e.id)
         self._dirty.update(self._children)
 
     def on_insert(self, row: dict) -> None:
         e = Entry(row["id"], row["parent_id"], row["position"], row["name"],
-                  row["type_id"], row["deleted_at"])
+                  row["type_id"], row["deleted_at"], row.get("branch_id"))
         self.entries[e.id] = e
         self._children.setdefault(e.parent_id, []).append(e.id)
         self._dirty.add(e.parent_id)
@@ -85,9 +86,11 @@ class NodeIndex:
         return kids
 
     def children(self, parent_id: int | None) -> list[int]:
-        """Live children in sibling order (excludes trashed roots)."""
+        """Live children in sibling order (excludes trashed & inactive-branch nodes)."""
         return [i for i in self._sorted(parent_id)
-                if self.entries[i].deleted_at is None and self.entries[i].position >= 0]
+                if self.entries[i].deleted_at is None
+                and self.entries[i].branch_id is None
+                and self.entries[i].position >= 0]
 
     def roots(self) -> list[int]:
         return self.children(None)
@@ -113,8 +116,21 @@ class NodeIndex:
             i = e.parent_id
         return False
 
+    def is_in_inactive_branch(self, node_id: int) -> bool:
+        i: int | None = node_id
+        while i is not None:
+            e = self.entries[i]
+            if e.branch_id is not None:
+                return True
+            i = e.parent_id
+        return False
+
     def is_live(self, node_id: int) -> bool:
-        return node_id in self.entries and not self.is_trashed(node_id)
+        return (
+            node_id in self.entries
+            and not self.is_trashed(node_id)
+            and not self.is_in_inactive_branch(node_id)
+        )
 
     def path(self, node_id: int, sep: str = "/") -> str:
         names = [self.entries[i].name for i in reversed(self.ancestors(node_id))]

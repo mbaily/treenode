@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -20,6 +20,8 @@ TABLE_KEYS: dict[str, tuple[str, ...]] = {
     "field_value": ("node_id", "field_def_id"),
     "bookmark": ("id",),
     "saved_search": ("id",),
+    "node_branch": ("id",),
+    "node_snapshot": ("id",),
 }
 
 # NOTE: no ON DELETE CASCADE on data tables. Every dependent row must be
@@ -62,12 +64,14 @@ CREATE TABLE node (
     deleted_at     TEXT NULL,
     deleted_batch  INTEGER NULL,
     orig_parent_id INTEGER NULL,
-    orig_position  INTEGER NULL
+    orig_position  INTEGER NULL,
+    branch_id      INTEGER NULL REFERENCES node_branch(id)
 );
 CREATE INDEX node_parent_pos ON node(parent_id, position);
 CREATE INDEX node_name ON node(name);
 CREATE INDEX node_type ON node(type_id);
 CREATE INDEX node_deleted ON node(deleted_batch) WHERE deleted_at IS NOT NULL;
+CREATE INDEX node_branch_idx ON node(branch_id) WHERE branch_id IS NOT NULL;
 
 CREATE TABLE node_tag (
     node_id INTEGER NOT NULL REFERENCES node(id),
@@ -134,6 +138,38 @@ CREATE TABLE undo_op (
     seq      INTEGER NOT NULL,
     op       TEXT NOT NULL,
     PRIMARY KEY (group_id, seq)
+);
+
+CREATE TABLE node_snapshot (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id     INTEGER NOT NULL REFERENCES node(id),
+    label       TEXT NOT NULL,
+    branch_name TEXT NOT NULL DEFAULT 'main',
+    node_count  INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL,
+    payload     TEXT NOT NULL
+);
+CREATE INDEX node_snapshot_node ON node_snapshot(node_id, id);
+
+CREATE TABLE node_branch (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id          INTEGER NOT NULL REFERENCES node(id),
+    name             TEXT NOT NULL,
+    is_active        INTEGER NOT NULL DEFAULT 0,
+    stash_node_id    INTEGER NULL REFERENCES node(id),
+    base_snapshot_id INTEGER NULL REFERENCES node_snapshot(id),
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE(node_id, name COLLATE NOCASE)
+);
+CREATE INDEX node_branch_node ON node_branch(node_id);
+
+CREATE TABLE db_snapshot (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    label      TEXT NOT NULL,
+    node_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    payload_gz TEXT NOT NULL
 );
 """
 
@@ -218,7 +254,60 @@ def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
         raise
 
 
-MIGRATIONS: dict[int, object] = {1: _migrate_1_to_2, 2: _migrate_2_to_3}
+def _migrate_3_to_4(conn: sqlite3.Connection) -> None:
+    """Node branches, node snapshots, and whole-DB snapshots."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) >= 4:
+            conn.execute("COMMIT")
+            return
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS node_snapshot (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_id     INTEGER NOT NULL REFERENCES node(id),
+                label       TEXT NOT NULL,
+                branch_name TEXT NOT NULL DEFAULT 'main',
+                node_count  INTEGER NOT NULL DEFAULT 1,
+                created_at  TEXT NOT NULL,
+                payload     TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS node_snapshot_node ON node_snapshot(node_id, id)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS node_branch (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_id          INTEGER NOT NULL REFERENCES node(id),
+                name             TEXT NOT NULL,
+                is_active        INTEGER NOT NULL DEFAULT 0,
+                stash_node_id    INTEGER NULL REFERENCES node(id),
+                base_snapshot_id INTEGER NULL REFERENCES node_snapshot(id),
+                created_at       TEXT NOT NULL,
+                updated_at       TEXT NOT NULL,
+                UNIQUE(node_id, name COLLATE NOCASE)
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS node_branch_node ON node_branch(node_id)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS db_snapshot (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                label      TEXT NOT NULL,
+                node_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                payload_gz TEXT NOT NULL
+            )
+        """)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(node)")}
+        if "branch_id" not in cols:
+            conn.execute("ALTER TABLE node ADD COLUMN branch_id INTEGER NULL REFERENCES node_branch(id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS node_branch_idx ON node(branch_id) WHERE branch_id IS NOT NULL")
+        conn.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+MIGRATIONS: dict[int, object] = {1: _migrate_1_to_2, 2: _migrate_2_to_3, 3: _migrate_3_to_4}
 
 
 def ensure_schema(conn: sqlite3.Connection, readonly: bool) -> None:

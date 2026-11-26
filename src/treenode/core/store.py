@@ -543,7 +543,7 @@ class Store(_Reader):
     def _renumber(self, parents: set[tuple[str, int | None]]) -> None:
         """Make live sibling positions 0..n-1, keeping their order."""
         for table, parent in parents:
-            extra = " AND deleted_at IS NULL" if table == "node" else ""
+            extra = " AND deleted_at IS NULL AND branch_id IS NULL" if table == "node" else ""
             kids = self.read(f"SELECT id, position FROM {_q(table)} WHERE parent_id IS ? "
                              f"AND position >= 0{extra} ORDER BY position, id", (parent,))
             for i, k in enumerate(kids):

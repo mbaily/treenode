@@ -34,7 +34,7 @@ def _run(store: Store, tx: Tx | None) -> list[Issue]:
     issues: list[Issue] = []
     db = tx or store
     nodes = {r["id"]: r for r in db.read(
-        "SELECT id, parent_id, position, type_id, deleted_at FROM node")}
+        "SELECT id, parent_id, position, type_id, deleted_at, branch_id FROM node")}
     types = {r["id"]: r for r in db.read("SELECT id, parent_id, position FROM type")}
 
     def add(kind: str, msg: str, ids: list[int], repairable: bool = True) -> None:
@@ -72,7 +72,7 @@ def _run(store: Store, tx: Tx | None) -> list[Issue]:
 
     # ---- sibling positions --------------------------------------------------------
     for table in ("node", "type"):
-        extra = " AND deleted_at IS NULL" if table == "node" else ""
+        extra = " AND deleted_at IS NULL AND branch_id IS NULL" if table == "node" else ""
         groups: dict[int | None, list[dict]] = {}
         for r in db.read(f"SELECT id, parent_id, position FROM {table} "
                          f"WHERE position >= 0{extra} ORDER BY position, id"):
@@ -186,6 +186,18 @@ def _run(store: Store, tx: Tx | None) -> list[Issue]:
         add("broken_wikilink",
             f"{len(broken_wiki)} broken wiki link(s) in {len(src_ids)} node(s)",
             src_ids, repairable=False)
+
+    # ---- branches -------------------------------------------------------------------
+    bad_branches = [
+        r["node_id"] for r in db.read(
+            "SELECT node_id FROM node_branch "
+            "WHERE (is_active = 0 AND stash_node_id IS NULL) "
+            "   OR (is_active = 1 AND stash_node_id IS NOT NULL)"
+        )
+    ]
+    if bad_branches:
+        add("branch_state", f"{len(bad_branches)} branch(es) with inconsistent active/stash state",
+            sorted(set(bad_branches)), repairable=False)
 
     return issues
 

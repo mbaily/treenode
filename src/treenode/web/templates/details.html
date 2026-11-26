@@ -207,4 +207,91 @@
     <ul class="text-sm">{% for c in children %}<li><a class="link" hx-get="node/{{ c.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ c.name }}</a></li>{% endfor %}</ul>
   </div>
   {% endif %}
+
+  <div class="border border-neutral-800 rounded p-3 bg-neutral-950 flex flex-col gap-3" data-versioning>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h3 class="font-bold">Branches &amp; Snapshots <span class="badge badge-info badge-outline badge-sm ml-1">⎇ {{ active_branch }}</span></h3>
+      <span class="text-xs opacity-60">Covers this node &amp; its entire subtree (undoable)</span>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+      <div class="flex flex-col gap-2">
+        <div class="text-xs font-bold uppercase opacity-60">Branches</div>
+        {% if branches %}
+        <ul class="flex flex-col gap-1 text-sm">
+          {% for b in branches %}
+          <li class="flex flex-wrap items-center justify-between gap-1 bg-black border border-neutral-800 rounded px-2 py-1">
+            <div class="flex items-center gap-1.5">
+              {% if b.is_active %}<span class="badge badge-success badge-xs">active</span>{% endif %}
+              <span class="font-mono font-bold{% if b.is_active and b.name != 'main' %} text-info{% endif %}">{{ b.name }}</span>
+              <span class="text-xs opacity-50">({{ b.node_count }})</span>
+            </div>
+            <div class="flex flex-wrap gap-1">
+              {% if not b.is_active and not readonly %}
+                <button type="button" class="btn btn-xs btn-primary" hx-post="node/{{ nid }}/branch/{{ b.id }}/switch" hx-target="#toast">Switch</button>
+              {% endif %}
+              {% if branches|length > 1 %}
+                <button type="button" class="btn btn-xs btn-ghost" hx-get="node/{{ nid }}/branch/{{ b.id }}/diff" hx-target="#node-diff-box" hx-swap="innerHTML">Diff</button>
+              {% endif %}
+              {% if not readonly %}
+                {% if b.name != 'main' %}
+                  <button type="button" class="btn btn-xs btn-outline" hx-post="node/{{ nid }}/branch/{{ b.id }}/promote" hx-target="#toast" hx-confirm="Promote '{{ b.name }}' to main? Old main will be snapshotted first.">Promote</button>
+                {% endif %}
+                <button type="button" class="btn btn-xs btn-ghost" hx-post="node/{{ nid }}/branch/{{ b.id }}/fork" hx-target="#toast" title="Copy this branch as a standalone sibling node">Fork copy</button>
+                {% if not b.is_active and b.name != 'main' %}
+                  <button type="button" class="btn btn-xs btn-ghost text-error" hx-post="node/{{ nid }}/branch/{{ b.id }}/delete" hx-target="#toast" hx-confirm="Delete branch '{{ b.name }}'?">Delete</button>
+                {% endif %}
+              {% endif %}
+            </div>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+          <p class="text-xs opacity-60">Currently on <span class="font-mono">main</span> (no other branches yet).</p>
+        {% endif %}
+        {% if not readonly %}
+        <form class="flex gap-1" hx-post="node/{{ nid }}/branch" hx-target="#toast">
+          <input name="name" required class="input input-xs input-bordered bg-black flex-1" placeholder="new branch name (e.g. plan-b)" aria-label="new branch name">
+          <button class="btn btn-xs">New branch</button>
+        </form>
+        {% endif %}
+      </div>
+
+      <div class="flex flex-col gap-2">
+        <div class="text-xs font-bold uppercase opacity-60">Node Snapshots</div>
+        {% if not readonly %}
+        <form class="flex gap-1" hx-post="node/{{ nid }}/snapshot" hx-target="#toast">
+          <input name="label" class="input input-xs input-bordered bg-black flex-1" placeholder="snapshot label (optional)" aria-label="node snapshot label">
+          <button class="btn btn-xs">Take snapshot</button>
+        </form>
+        {% endif %}
+        {% if node_snapshots %}
+        <ul class="flex flex-col gap-1 text-sm">
+          {% for s in node_snapshots %}
+          <li class="flex flex-wrap items-center justify-between gap-1 bg-black border border-neutral-800 rounded px-2 py-1">
+            <div>
+              <span class="font-bold text-xs">{{ s.label }}</span>
+              <span class="badge badge-ghost badge-xs ml-1">⎇ {{ s.branch_name }}</span>
+              <span class="text-xs opacity-50 ml-1">{{ s.node_count }}n · {{ s.created_at|local }}</span>
+            </div>
+            <div class="flex flex-wrap gap-1">
+              <button type="button" class="btn btn-xs btn-ghost" hx-get="node/{{ nid }}/snapshot/{{ s.id }}/diff" hx-target="#node-diff-box" hx-swap="innerHTML">Diff</button>
+              {% if not readonly %}
+                <button type="button" class="btn btn-xs btn-warning btn-outline" hx-post="node/{{ nid }}/snapshot/{{ s.id }}/restore" hx-vals='{"mode":"inplace"}' hx-target="#toast" hx-confirm="Restore '{{ s.label }}' in place?">Restore</button>
+                <button type="button" class="btn btn-xs btn-ghost" hx-post="node/{{ nid }}/snapshot/{{ s.id }}/restore" hx-vals='{"mode":"branch"}' hx-target="#toast" title="Restore snapshot into a new branch">To branch</button>
+                <button type="button" class="btn btn-xs btn-ghost" hx-post="node/{{ nid }}/snapshot/{{ s.id }}/restore" hx-vals='{"mode":"copy"}' hx-target="#toast" title="Restore snapshot as a sibling copy">As copy</button>
+                <button type="button" class="btn btn-xs btn-ghost text-error" hx-post="node/{{ nid }}/snapshot/{{ s.id }}/delete" hx-target="#toast" hx-confirm="Delete snapshot '{{ s.label }}'?">Delete</button>
+              {% endif %}
+            </div>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+          <p class="text-xs opacity-60">No snapshots for this node yet.</p>
+        {% endif %}
+      </div>
+    </div>
+
+    <div id="node-diff-box"></div>
+  </div>
 </div>
