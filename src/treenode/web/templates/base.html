@@ -49,8 +49,8 @@
     .tn-sheet-cell.tn-cell-active { outline: 2px solid #ffa62b; outline-offset: -2px; background: rgba(255, 166, 43, 0.14); z-index: 1; }
     .tn-sheet-cell.tn-cell-point-range { background: rgba(56, 189, 248, 0.14); box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45); }
     .tn-sheet-cell.tn-cell-point { outline: 2px dashed #38bdf8; outline-offset: -2px; background: rgba(56, 189, 248, 0.22); z-index: 2; }
-    .tn-sheet-cell.tn-cell-editing { padding: 0; }
-    .tn-sheet-inline { width: 100%; height: 100%; min-width: 6.5rem; background: #111; color: #fff; border: 0; outline: none; padding: 0.2rem 0.5rem; font: inherit; }
+    .tn-sheet-cell.tn-cell-editing { z-index: 2; }
+    .tn-sheet-inline { position: absolute; inset: 0; width: 100%; height: 100%; min-width: 0; box-sizing: border-box; background: #111; color: #fff; border: 0; outline: none; box-shadow: inset 0 0 0 2px #ffa62b; padding: 0.2rem 0.5rem; font: inherit; text-align: left; }
     .tn-cell-num { color: #93c5fd; }
     .tn-cell-formula { color: #4EBF71; }
     .tn-cell-err { color: #f87171; font-weight: 700; }
@@ -744,7 +744,6 @@
         const coord = coordOf(curR, curC);
         const startVal = (initial !== undefined) ? initial : (state.cells[coord] || "");
         td.classList.add("tn-cell-editing");
-        td.textContent = "";
         const inp = document.createElement("input");
         inp.type = "text";
         inp.className = "tn-sheet-inline";
@@ -823,7 +822,7 @@
         const coord = coordOf(r, c);
         const old = state.cells[coord] || "";
         if (commit && val !== old) {
-          await postJson("cell", {row: r, col: c, raw: val});
+          if (!(await postJson("cell", {row: r, col: c, raw: val}))) rebuildTable();
         } else {
           rebuildTable();
         }

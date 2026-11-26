@@ -241,12 +241,16 @@ def test_browser_spreadsheet_full_workflow_and_tui_sync(tmp_path):
             assert f"/node/{nid}/sheet/" in pg.url
 
             # 3. Direct typing into A1 -> ArrowDown commits and moves to A2;
-            #    direct typing into B1 -> ArrowLeft commits and moves back to A1;
-            #    explicit Enter edit -> ArrowLeft moves caret inside text!
+            #    verify inline editor does NOT temporarily change column width!
             pg.click("td[data-coord='A1']")
+            w_before = pg.eval_on_selector("td[data-coord='A1']", "el => el.getBoundingClientRect().width")
             pg.keyboard.type("15")
+            w_during = pg.eval_on_selector("td[data-coord='A1']", "el => el.getBoundingClientRect().width")
+            assert abs(w_during - w_before) < 1.0, f"column width jumped while typing: {w_before} -> {w_during}"
             pg.keyboard.press("ArrowDown")
             pg.wait_for_function("() => document.querySelector(\"td[data-coord='A1']\").textContent === '15'")
+            w_after = pg.eval_on_selector("td[data-coord='A1']", "el => el.getBoundingClientRect().width")
+            assert abs(w_after - w_before) < 1.0
             assert pg.inner_text("[data-sheet-addr]") == "A2"
 
             pg.keyboard.type("25")
@@ -319,12 +323,18 @@ def test_browser_spreadsheet_full_workflow_and_tui_sync(tmp_path):
             # Delete B2 clears it
             pg.keyboard.press("Delete")
             pg.wait_for_function("() => document.querySelector(\"td[data-coord='B2']\").textContent === ''")
-            # Double-click inline edit on C1
+            # Double-click inline edit on C1 (also test wide-text cell doesn't shrink while editing)
             pg.dblclick("td[data-coord='C1']")
             pg.wait_for_selector("input.tn-sheet-inline")
-            pg.keyboard.type("Hi")
+            pg.keyboard.type("Long column header value")
             pg.keyboard.press("Enter")
-            pg.wait_for_function("() => document.querySelector(\"td[data-coord='C1']\").textContent === 'Hi'")
+            pg.wait_for_function("() => document.querySelector(\"td[data-coord='C1']\").textContent === 'Long column header value'")
+            w_wide_before = pg.eval_on_selector("td[data-coord='C1']", "el => el.getBoundingClientRect().width")
+            pg.dblclick("td[data-coord='C1']")
+            pg.wait_for_selector("input.tn-sheet-inline")
+            w_wide_during = pg.eval_on_selector("td[data-coord='C1']", "el => el.getBoundingClientRect().width")
+            assert abs(w_wide_during - w_wide_before) < 1.0, f"wide column shrank while editing: {w_wide_before} -> {w_wide_during}"
+            pg.keyboard.press("Escape")
             # Clicking column header moves cursor to that column
             pg.click("th.tn-sheet-colhdr[data-col='3']")
             assert pg.inner_text("[data-sheet-addr]").startswith("D")
