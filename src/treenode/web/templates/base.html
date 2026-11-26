@@ -64,6 +64,9 @@
     .tn-sheet-preview { border-collapse: collapse; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; width: 100%; }
     .tn-sheet-preview th, .tn-sheet-preview td { border: 1px solid #262626; padding: 0.15rem 0.45rem; white-space: nowrap; }
     .tn-sheet-preview th { background: #141414; color: #a3a3a3; font-weight: 600; text-align: center; }
+    .menu li > a.tn-search-hit { display: grid; grid-auto-flow: row; grid-auto-columns: initial; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 0.25rem 0.75rem; align-items: baseline; }
+    .tn-search-hit > span { min-width: 0; overflow-wrap: anywhere; }
+    @media (max-width: 640px) { .menu li > a.tn-search-hit { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; } }
   </style>
 </head>
 <body class="min-h-screen bg-black text-base-content">

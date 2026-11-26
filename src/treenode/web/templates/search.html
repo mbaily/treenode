@@ -3,7 +3,7 @@
   {% if error %}<div class="p-2 text-error text-sm">{{ error }}</div>{% endif %}
   <ul class="menu menu-sm">
   {% for h in hits %}
-    <li><a hx-post="reveal/{{ h.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ h.name }} <span class="opacity-50 text-xs">{{ h.path }}</span></a></li>
+    <li><a class="tn-search-hit" hx-post="reveal/{{ h.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true"><span>{{ h.name }}</span><span class="opacity-50 text-xs">{{ h.path }}</span></a></li>
   {% else %}{% if not error %}<li class="disabled"><span>no matches</span></li>{% endif %}{% endfor %}
   </ul>
   {% if total > hits|length %}<div class="text-xs opacity-60 p-2">{{ total }} matches; showing {{ hits|length }}</div>{% endif %}
