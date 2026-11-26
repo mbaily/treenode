@@ -1143,10 +1143,11 @@ def checkbox_states(db: Store | Tx, node_id: int,
     return [(d, d.id in checked) for d in defs]
 
 
-def toggle_checkbox(store: Store, ids: Iterable[int], name: str) -> bool:
+def toggle_checkbox(store: Store, ids: Iterable[int], name: str, *, def_id: int | None = None) -> bool:
     """Toggle the checkbox field `name` on the given nodes (those that have
     it) as one undo step: if any is unchecked all become checked, otherwise
-    all become unchecked. Returns the new state."""
+    all become unchecked. Pass `def_id` to require a specific definition,
+    such as one chosen in a picker. Returns the new state."""
     ids = list(ids)
     key = name.casefold()
     with store.action(f"Toggle {name}") as tx:
@@ -1154,9 +1155,11 @@ def toggle_checkbox(store: Store, ids: Iterable[int], name: str) -> bool:
         for nid in ids:
             _require_live(tx, nid)
             for d, on in checkbox_states(tx, nid):
-                if d.name.casefold() == key:
+                if d.name.casefold() == key and (def_id is None or d.id == def_id):
                     targets.append((nid, d, on))
         if not targets:
+            if def_id is not None:
+                raise ValidationError(f"checkbox field {name!r} is no longer available")
             raise ValidationError(f"no checkbox field named {name!r} here")
         new = not all(on for _, _, on in targets)
         for nid, d, on in targets:

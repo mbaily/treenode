@@ -126,3 +126,77 @@ def test_tui_names_align_with_mixed_checkboxes(store):
         assert col["none"] == col["one"] == col["two"]           # siblings line up
         assert col["none"] == col["Parent"] + tree.indent        # one step under the parent
     run_ui(store, s)
+
+
+def test_tui_checkbox_shortcut_toggles_cursor_node_and_undoes(store, todo):
+    milk = ops.create_node(store, "milk", todo["top"])
+    bread = ops.create_node(store, "bread", todo["top"])
+    ops.set_expanded(store, todo["top"], True)
+
+    async def s(ui):
+        await ui.press("c")
+        assert ui.status == "no checkbox fields on this node"
+        await ui.press("z", "c")
+        assert ui.visible() == ["Groceries"]
+        await ui.press("z", "o", "j", "space")
+        assert ui.app.selection == {milk}
+        assert ui.cursor_name == "bread"
+
+        await ui.press("c")
+        assert ui.screen_name == "TreeScreen"
+        assert ui.cursor_name == "bread"
+        assert ui.app.selection == {milk}
+        assert ops.node_values(store, milk) == {}
+        assert ops.node_values(store, bread) == {todo["done"]: True}
+        assert "☑ bread" in ui.screen.tree.get_row(ui.screen.tree.cursor).plain
+
+        await ui.press("u")
+        assert ops.node_values(store, bread) == {}
+        assert "☐ bread" in ui.screen.tree.get_row(ui.screen.tree.cursor).plain
+        await ui.press("ctrl+r")
+        assert ops.node_values(store, bread) == {todo["done"]: True}
+        await ui.press("c")
+        assert ops.node_values(store, bread) == {todo["done"]: False}
+        assert "☐ bread" in ui.screen.tree.get_row(ui.screen.tree.cursor).plain
+    run_ui(store, s)
+
+
+def test_tui_checkbox_shortcut_picks_one_of_several_fields(store, todo):
+    milk = ops.create_node(store, "milk", todo["top"])
+    urgent = ops.add_field_def(store, "node", milk, "urgent", "checkbox")
+    ops.set_field_value(store, milk, todo["done"], True)
+    ops.set_expanded(store, todo["top"], True)
+
+    async def s(ui):
+        await ui.press("j", "c")
+        assert ui.screen_name == "PickerScreen"
+        assert ui.screen.results.get_row(0).plain == "completed   checked"
+        assert ui.screen.results.get_row(1).plain == "urgent   unchecked"
+        await ui.press("escape")
+        assert ui.cursor_name == "milk"
+        assert ops.node_values(store, milk) == {todo["done"]: True}
+
+        await ui.press("c")
+        await ui.enter_text("urgent")
+        assert ui.screen_name == "TreeScreen"
+        assert ui.cursor_name == "milk"
+        assert ops.node_values(store, milk) == {todo["done"]: True, urgent: True}
+        assert "☑ ☑ milk" in ui.screen.tree.get_row(ui.screen.tree.cursor).plain
+    run_ui(store, s)
+
+
+def test_tui_checkbox_picker_rejects_a_replaced_field(store, todo):
+    milk = ops.create_node(store, "milk", todo["top"])
+    urgent = ops.add_field_def(store, "node", milk, "urgent", "checkbox")
+    ops.set_expanded(store, todo["top"], True)
+
+    async def s(ui):
+        await ui.press("j", "c", "down")
+        assert ui.screen_name == "PickerScreen"
+        ops.delete_field_def(store, urgent)
+        ops.add_field_def(store, "node", milk, "urgent", "checkbox")
+        await ui.press("enter")
+        assert ui.screen_name == "TreeScreen"
+        assert ui.status == "checkbox field 'urgent' is no longer available"
+        assert ops.node_values(store, milk) == {}
+    run_ui(store, s)

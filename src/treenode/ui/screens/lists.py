@@ -80,12 +80,55 @@ UNDO_KEYS = {"undo": ["u"], "redo": ["ctrl+r"]}
 
 
 class HelpScreen(ListScreen):
+    KEYMAP = LIST_KEYS | {"search_help": ["/"], "search_next": ["n"], "search_prev": ["N"]}
     TITLE_TEXT = "Help"
-    HELP = "(q: back)"
+    HELP = "(/: search · n/N: next/previous match · q: back)"
 
     def __init__(self, for_screen: BaseScreen | None = None):
         super().__init__()
         self.for_screen = for_screen
+        self.search_text = ""
+
+    def _show_match(self, text: str, start: int, *, step: int = 1,
+                    skip_current: bool = False) -> None:
+        count = self.lst.row_count()
+        needle = text.casefold()
+        first = 1 if skip_current else 0
+        for offset in range(first, first + count):
+            row = (start + offset * step) % count
+            if needle in self.lst.get_row(row).plain.casefold():
+                self.lst.move_cursor(row)
+                self.status.set("")
+                return
+        self.lst.move_cursor(start)
+        self.flash(f"no match: {text}", error=True)
+
+    async def do_search_help(self) -> None:
+        start = self.lst.cursor
+
+        def preview(text: str) -> None:
+            if text:
+                self._show_match(text, start)
+            else:
+                self.lst.move_cursor(start)
+                self.status.set("")
+
+        text = await self.ask("/", on_change=preview)
+        if text:
+            self.search_text = text
+        preview(text or "")
+
+    def _repeat_search(self, step: int) -> None:
+        if not self.search_text:
+            self.flash("no previous search", error=True)
+            return
+        self._show_match(self.search_text, self.lst.cursor, step=step, skip_current=True)
+
+    def do_search_next(self) -> None:
+        self._repeat_search(1)
+
+    def do_search_prev(self) -> None:
+        self._repeat_search(-1)
 
     def load(self) -> list[tuple[Any, Text]]:
         out: list[tuple[Any, Text]] = []

@@ -47,9 +47,9 @@ child NODES in the node tree.
   * Every checkbox field a node has is shown just LEFT of the node's name in
     the trees:
       - web: a green box you can click to check/uncheck;
-      - terminal: shown as ☐ / ☑ (toggle it on the node's details screen:
-        e, move to the field, Enter). A one-key toggle in the tree (c) is
-        NOT built yet.
+      - terminal: shown as ☐ / ☑. Press c on the current node to toggle its
+        checkbox, or choose a field if it has several. Undo with u, redo
+        with Ctrl+r. You can also toggle a field in details with Enter.
   * Usable in queries:  ?completed=true   ?completed=false
     and with the "count" rollup.
 
@@ -80,7 +80,7 @@ Then for each list:
                  node's selection box -> "Add child under ‘…’"
        terminal: cursor on the list, a (add child)
        also:     pasting indented text under the list (terminal: g p).
-  g) Check items off by clicking the box (web) or via details (terminal).
+  g) Check items off by clicking the box (web) or pressing c (terminal).
 
 The list node itself has no checkbox (it is a "Todo list", not a "Todo").
 
@@ -96,7 +96,6 @@ The list node itself has no checkbox (it is a "Todo list", not a "Todo").
     a "New children are" setting (e.g. Todo -> Todo for nested sub-tasks).
   * Choosing a type explicitly (terminal  :new Type , JSON imports with type
     names) always wins over "New children are".
-  * No one-key checkbox toggle in the terminal tree yet (planned:  c ).
   * No "% done" summary on the list node yet; a "count" rollup on
     "completed" counts items that have a value, not only checked ones.
     Query  ?under:"My list" completed=false  lists what is still open.

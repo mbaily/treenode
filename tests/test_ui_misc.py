@@ -93,6 +93,34 @@ def test_help_on_details_lists_its_keys(store):
     run_ui(store, s)
 
 
+def test_help_incremental_search_and_repeat(store):
+    async def s(ui):
+        await ui.press("f1", "slash")
+        await ui.type("UNDO")
+        assert ui.screen.current == "undo"
+        await ui.press("enter", "n")
+        assert "clear undo history" in ui.screen.lst.get_row(ui.screen.lst.cursor).plain
+        await ui.press("n")
+        assert ui.screen.current == "undolist"
+        await ui.press("n", "N")
+        assert ui.screen.current == "undolist"
+
+        await ui.press("slash")
+        await ui.type(":CHECK")
+        assert ui.screen.current == "check"
+        await ui.type("xyz")
+        assert ui.status == "no match: :CHECKxyz"
+        await ui.press("escape")
+        assert ui.screen_name == "HelpScreen"
+        assert ui.screen.current == "undolist"
+        await ui.press("n")
+        assert ui.screen.current == "undo"
+        assert ui.app.last_search is None
+        await ui.press("q")
+        assert ui.screen_name == "TreeScreen"
+    run_ui(store, s)
+
+
 def test_datetime_field_round_trip(store):
     n = ops.create_node(store, "N")
     ops.add_field_def(store, "node", n, "at", "datetime")

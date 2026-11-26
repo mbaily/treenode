@@ -339,6 +339,27 @@ class TreeScreen(BaseScreen):
         from treenode.ui.screens.details import DetailsScreen
         self.app.push_screen(DetailsScreen(self.require_cursor()))
 
+    async def do_toggle_checkbox(self) -> None:
+        cid = self.require_cursor()
+        boxes = ops.checkbox_states(self.store, cid)
+        if not boxes:
+            self.flash("no checkbox fields on this node")
+            return
+
+        if len(boxes) == 1:
+            field, _ = boxes[0]
+        else:
+            items = [PickItem(field, field.name, note="checked" if checked else "unchecked")
+                     for field, checked in boxes]
+            picker = PickerScreen("Toggle checkbox", items, allow_fuzzy=False)
+            field = await self.app.push_screen_wait(picker)
+            if field is None:
+                return
+
+        checked = ops.toggle_checkbox(self.store, [cid], field.name, def_id=field.id)
+        state = "checked" if checked else "unchecked"
+        self.after_change(cid, f"{field.name}: {state}")
+
     async def do_edit_notes(self) -> None:
         cid = self.require_cursor()
         row = self.store.get("node", cid)
