@@ -631,6 +631,10 @@ def build_routes(state: WebState) -> list[Route]:
     def node_panel(ctx: Ctx, nid: int) -> HTMLResponse:
         store = ctx.store
         if not store.index.is_live(nid):
+            if nid in store.index and store.index.is_in_inactive_branch(nid):
+                bname = V.inactive_branch_label(store, nid) or "inactive"
+                return panel(ctx, f"node/{nid}", "gone.html",
+                             message=f"This node is currently inside inactive branch '{bname}'.")
             return panel(ctx, f"node/{nid}", "gone.html")
         moved = ctx.ws.current != nid
         ctx.ws.current = nid
@@ -877,6 +881,10 @@ def build_routes(state: WebState) -> list[Route]:
         nid, did = ctx.int_param("id"), ctx.int_param("did")
         store = ctx.store
         if not store.index.is_live(nid):
+            if nid in store.index and store.index.is_in_inactive_branch(nid):
+                bname = V.inactive_branch_label(store, nid) or "inactive"
+                return panel(ctx, f"node/{nid}/sheet/{did}", "gone.html",
+                             message=f"This node is currently inside inactive branch '{bname}'.")
             return panel(ctx, f"node/{nid}/sheet/{did}", "gone.html")
         try:
             _, _, node, d, sheet = _sheet_field(ctx)
@@ -1317,26 +1325,42 @@ def build_routes(state: WebState) -> list[Route]:
         name = V.switch_branch(ctx.store, nid, bid)
         return toast(ctx, f"switched to branch {name!r}")
 
+    def _require_node_branch(ctx: Ctx, nid: int, bid: int) -> dict:
+        br = ctx.store.get("node_branch", bid)
+        if br is None or br["node_id"] != nid:
+            raise NotFoundError("branch not found on this node")
+        return br
+
+    def _require_node_snapshot(ctx: Ctx, nid: int, sid: int) -> dict:
+        srow = ctx.store.get("node_snapshot", sid)
+        if srow is None or srow["node_id"] != nid:
+            raise NotFoundError("snapshot not found on this node")
+        return srow
+
     async def node_branch_rename(ctx: Ctx) -> Response:
-        bid = ctx.int_param("bid")
+        nid, bid = ctx.int_param("id"), ctx.int_param("bid")
+        _require_node_branch(ctx, nid, bid)
         f = await ctx.form()
         name = (f.get("name") or "").strip()
         V.rename_branch(ctx.store, bid, name)
         return toast(ctx, f"renamed branch to {name!r}")
 
     async def node_branch_promote(ctx: Ctx) -> Response:
-        bid = ctx.int_param("bid")
+        nid, bid = ctx.int_param("id"), ctx.int_param("bid")
+        _require_node_branch(ctx, nid, bid)
         V.promote_branch(ctx.store, bid)
         return toast(ctx, "promoted branch to main (old main saved as snapshot)")
 
     async def node_branch_fork(ctx: Ctx) -> Response:
-        bid = ctx.int_param("bid")
+        nid, bid = ctx.int_param("id"), ctx.int_param("bid")
+        _require_node_branch(ctx, nid, bid)
         new_id = V.fork_branch_to_sibling(ctx.store, bid)
         new_name = ctx.store.index.get(new_id).name
         return toast(ctx, f"forked to sibling {new_name!r}")
 
     async def node_branch_delete(ctx: Ctx) -> Response:
-        bid = ctx.int_param("bid")
+        nid, bid = ctx.int_param("id"), ctx.int_param("bid")
+        _require_node_branch(ctx, nid, bid)
         V.delete_branch(ctx.store, bid)
         return toast(ctx, "branch deleted")
 
@@ -1368,7 +1392,8 @@ def build_routes(state: WebState) -> list[Route]:
         return toast(ctx, "snapshot saved")
 
     async def node_snapshot_restore(ctx: Ctx) -> Response:
-        sid = ctx.int_param("sid")
+        nid, sid = ctx.int_param("id"), ctx.int_param("sid")
+        _require_node_snapshot(ctx, nid, sid)
         f = await ctx.form()
         mode = (f.get("mode") or "inplace").strip()
         bname = (f.get("branch_name") or "").strip() or None
@@ -1381,12 +1406,14 @@ def build_routes(state: WebState) -> list[Route]:
         return toast(ctx, msg)
 
     async def node_snapshot_delete(ctx: Ctx) -> Response:
-        sid = ctx.int_param("sid")
+        nid, sid = ctx.int_param("id"), ctx.int_param("sid")
+        _require_node_snapshot(ctx, nid, sid)
         V.delete_node_snapshot(ctx.store, sid)
         return toast(ctx, "snapshot deleted")
 
     async def node_snapshot_diff(ctx: Ctx) -> Response:
-        sid = ctx.int_param("sid")
+        nid, sid = ctx.int_param("id"), ctx.int_param("sid")
+        _require_node_snapshot(ctx, nid, sid)
         diff = V.diff_node_snapshot(ctx.store, sid)
         return HTMLResponse(render(
             "diff.html", diff=diff, summary=diff.summary(), is_empty=diff.is_empty,

@@ -314,6 +314,9 @@ class Store(_Reader):
                     ok = False
                 else:
                     return False
+            if ok and table == "node" and moved and "branch_id" not in expect \
+                    and cur["branch_id"] is not None:
+                ok = False
         else:
             row = op["row"]
             cur = self.get(table, _pk(table, row))
@@ -479,8 +482,15 @@ class Store(_Reader):
                 row = self.read_one(f"SELECT * FROM {_q(table)} WHERE id = ?", (i,))
                 if row is None:
                     continue
-                if table == "node" and row["deleted_at"] is not None and row["parent_id"] is not None:
-                    return False
+                if table == "node":
+                    if row["deleted_at"] is not None and row["parent_id"] is not None:
+                        return False
+                    if row["branch_id"] is not None and row["deleted_at"] is not None:
+                        return False
+                    if row["parent_id"] is not None:
+                        p_br = self.scalar("SELECT branch_id FROM node WHERE id = ?", (row["parent_id"],))
+                        if p_br != row["branch_id"]:
+                            return False
                 seen = {i}
                 p = row["parent_id"]
                 while p is not None:

@@ -213,7 +213,11 @@ def _comparable(kind: Kind, row: dict, raw: str) -> tuple[Any, Any] | None:
         if _HAS_CODE.search(raw) and q.code != (row["currency_code"] or ""):
             return None  # query named a currency and it differs
         return Decimal(row["value_text"]), q.amount
-    return row["value_num"], F.to_storage(kind, q)[1]
+    lhs = row["value_num"]
+    rhs = F.to_storage(kind, q)[1]
+    if lhs is None or rhs is None:
+        return None
+    return lhs, rhs
 
 
 def _eval_cmp(store: Store, t: Term, cands: set[int]) -> set[int]:

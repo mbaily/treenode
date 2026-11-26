@@ -443,6 +443,76 @@ def test_web_api_branches_snapshots_and_diffs(store):
         assert "AfterSnap" in [store.index.get(i).name for i in store.index.walk()]
 
 
+def test_versioning_edge_cases_query_conflict_cross_node_and_complex_db_restore(tmp_path):
+    from treenode.core.query import run_query
+    from treenode.core.store import ConflictError
+
+    p = tmp_path / "edge.db"
+    a = Store.open(p, session="a")
+    b = Store.open(p, session="b")
+    try:
+        # 1. Querying Kind.SPREADSHEET with comparison ops never crashes with TypeError
+        n = ops.create_node(a, "SNode")
+        sh = ops.add_field_def(a, "node", n, "Calc", Kind.SPREADSHEET)
+        ops.update_sheet(a, n, sh, Sheet.empty().set_cell(0, 0, "10"))
+        assert run_query(a, 'Calc>"{}"') == []
+        assert run_query(a, 'Calc<"{}"') == []
+        assert run_query(a, 'Calc~"10"') == [n]
+
+        # 2. Restoring same snapshot to branch twice without explicit name auto-disambiguates
+        sid = V.create_node_snapshot(a, n, "base")
+        b1 = V.restore_node_snapshot(a, sid, mode="branch")
+        b2 = V.restore_node_snapshot(a, sid, mode="branch")
+        assert b1 != b2
+        assert len({x.name for x in V.list_branches(a, n)}) == 3
+
+        # 3. Concurrent move + ancestor branch switch refuses conflicting undo
+        par = ops.create_node(a, "Par")
+        k1 = ops.create_node(a, "K1", par)
+        k2 = ops.create_node(a, "K2", par)
+        ops.shift_nodes(a, [k2], -1)  # a reorders K2
+        b.sync()
+        V.create_branch(b, par, "b-alt", switch=True)  # b stashes K1, K2 into main!
+        with pytest.raises(ConflictError):
+            a.undo()
+        assert check(a) == []
+
+        # 4. Cross-node Web branch/snapshot ownership enforcement & inactive branch message
+        other = ops.create_node(a, "Other")
+        with TestClient(create_app(a)) as c:
+            r_bad = c.post(f"/node/{other}/branch/{b1}/delete", headers=HX)
+            assert "not found" in r_bad.text
+            r_bad_snap = c.post(f"/node/{other}/snapshot/{sid}/delete", headers=HX)
+            assert "not found" in r_bad_snap.text
+            r_inact = c.get(f"/node/{k1}", headers=HX)
+            assert "inactive branch" in r_inact.text
+
+        # 5. Complex DB snapshot restore with nested branches + node_link + child_type_id + undo/redo
+        t1 = ops.create_type(a, "ProjectType")
+        ops.set_type_child_type(a, t1, t1)
+        lnk = ops.add_field_def(a, "node", par, "See", Kind.NODE_LINK)
+        ops.set_field_value(a, par, lnk, other)
+        db_s = V.create_db_snapshot(a, "ComplexSnap")
+        snap_dump = dump(a)
+        # Mutate heavily including another nested branch
+        c_new = ops.create_node(a, "NestedOwner", par, type_id=t1)
+        V.create_branch(a, c_new, "deep-b", switch=True)
+        ops.create_node(a, "DeepChild", c_new)
+        mut_dump = dump(a)
+        V.restore_db_snapshot(a, db_s, auto_snapshot=True)
+        assert dump(a) == snap_dump
+        assert check(a) == []
+        assert a.undo() == "Restore DB snapshot 'ComplexSnap'"
+        assert dump(a) == mut_dump
+        assert check(a) == []
+        assert a.redo() == "Restore DB snapshot 'ComplexSnap'"
+        assert dump(a) == snap_dump
+        assert check(a) == []
+    finally:
+        a.close()
+        b.close()
+
+
 @pytest.mark.skipif(CHROME is None, reason="needs Chrome")
 def test_browser_branches_and_snapshots_e2e(tmp_path):
     import uvicorn

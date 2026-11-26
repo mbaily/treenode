@@ -811,14 +811,20 @@ def _swap_root_and_stash(tx: Tx, node_id: int, outgoing_bid: int,
         tx.insert("field_value", dict(v) | {"node_id": node_id})
 
     # 4. Swap direct children and branch_id scopes (preserving every child's node.id!)
+    p_kids_set = set(p_kids)
+    s_kids_set = set(s_kids)
     for pos, cid in enumerate(p_kids):
-        tx.update("node", cid, {"parent_id": stash_id, "position": pos}, always=("parent_id",))
+        tx.update("node", cid, {"parent_id": stash_id, "position": pos, "branch_id": outgoing_bid},
+                  always=("parent_id", "branch_id"))
     for nid in out_desc:
-        tx.update("node", nid, {"branch_id": outgoing_bid})
+        if nid not in p_kids_set:
+            tx.update("node", nid, {"branch_id": outgoing_bid})
     for pos, cid in enumerate(s_kids):
-        tx.update("node", cid, {"parent_id": node_id, "position": pos}, always=("parent_id",))
+        tx.update("node", cid, {"parent_id": node_id, "position": pos, "branch_id": enclosing_bid},
+                  always=("parent_id", "branch_id"))
     for nid in in_desc:
-        tx.update("node", nid, {"branch_id": enclosing_bid})
+        if nid not in s_kids_set:
+            tx.update("node", nid, {"branch_id": enclosing_bid})
 
     # 5. Flip active/stash pointers on node_branch rows
     tx.update("node_branch", outgoing_bid, {
@@ -1134,7 +1140,16 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
         raise NotFoundError("snapshot not found")
     nid = srow["node_id"]
     if mode == "branch":
-        bname = (branch_name or "").strip() or f"from-{srow['id']}"
+        if branch_name and branch_name.strip():
+            bname = branch_name.strip()
+        else:
+            existing = {b.name.casefold() for b in list_branches(store, nid)}
+            base = f"from-{srow['id']}"
+            bname = base
+            n_try = 2
+            while bname.casefold() in existing:
+                bname = f"{base}-{n_try}"
+                n_try += 1
         return create_branch(store, nid, bname, from_snapshot_id=snapshot_id, switch=True)
 
     payload = json.loads(srow["payload"])

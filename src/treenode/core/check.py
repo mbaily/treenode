@@ -199,6 +199,16 @@ def _run(store: Store, tx: Tx | None) -> list[Issue]:
         add("branch_state", f"{len(bad_branches)} branch(es) with inconsistent active/stash state",
             sorted(set(bad_branches)), repairable=False)
 
+    branch_mismatch = [
+        i for i, r in nodes.items()
+        if r["parent_id"] is not None and r["parent_id"] in nodes
+        and nodes[r["parent_id"]]["branch_id"] != r["branch_id"]
+    ]
+    if branch_mismatch:
+        add("branch_parent_mismatch",
+            f"{len(branch_mismatch)} node(s) whose branch_id differs from their parent",
+            sorted(branch_mismatch), repairable=False)
+
     return issues
 
 

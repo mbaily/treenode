@@ -109,7 +109,12 @@ class TreeScreen(BaseScreen):
     def goto(self, node_id: int, record: bool = True) -> bool:
         idx = self.store.index
         if not idx.is_live(node_id):
-            self.flash("node is not in the tree", error=True)
+            if node_id in idx and idx.is_in_inactive_branch(node_id):
+                from treenode.core import versioning as _V
+                bname = _V.inactive_branch_label(self.store, node_id) or "inactive"
+                self.flash(f"node is in inactive branch {bname!r}", error=True)
+            else:
+                self.flash("node is not in the tree", error=True)
             return False
         tree = self.tree
         if tree.root is not None and tree.root != node_id and tree.root not in idx.ancestors(node_id):

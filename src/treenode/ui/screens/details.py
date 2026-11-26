@@ -409,6 +409,10 @@ class DetailsScreen(BaseScreen):
         if row is None or row.field is None or row.field.kind is not Kind.NODE_LINK or row.value is None:
             raise ValidationError("not a link field with a value")
         if not self.store.index.is_live(row.value):
+            if row.value in self.store.index and self.store.index.is_in_inactive_branch(row.value):
+                from treenode.core import versioning as _V
+                bname = _V.inactive_branch_label(self.store, row.value) or "inactive"
+                raise NotFoundError(f"linked node is in inactive branch {bname!r}")
             raise NotFoundError("linked node is not in the tree")
         self.tapp.goto_node(row.value)
 
