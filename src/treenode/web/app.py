@@ -39,7 +39,7 @@ from treenode.core import wikilinks
 from treenode.core.fields import Kind
 from treenode.core.query import QueryError, resolve_node_ref, run_query
 from treenode.core.rollup import rollups
-from treenode.core.sheet import Sheet, format_coord, index_to_col, parse_coord
+from treenode.core.sheet import MAX_COLS, MAX_ROWS, Sheet, format_coord, index_to_col, parse_coord
 from treenode.core.store import Store
 from treenode.core.tagops import all_tags
 from treenode.core.tags import normalize_tag
@@ -817,6 +817,14 @@ def build_routes(state: WebState) -> list[Route]:
             return data
         return await ctx.form()
 
+    def _sheet_dims(data: dict[str, Any]) -> tuple[int, int]:
+        try:
+            mr = int(data.get("min_rows", 16) or 16)
+            mc = int(data.get("min_cols", 8) or 8)
+        except (TypeError, ValueError):
+            raise ValidationError("invalid grid dimensions") from None
+        return max(16, min(2000, mr)), max(8, min(MAX_COLS, mc))
+
     def _sheet_json(ctx: Ctx, sheet: Sheet, *, message: str = "",
                     min_rows: int = 16, min_cols: int = 8) -> JSONResponse:
         return JSONResponse({
@@ -854,8 +862,7 @@ def build_routes(state: WebState) -> list[Route]:
         except (KeyError, TypeError, ValueError):
             raise ValidationError("invalid cell coordinate") from None
         raw = str(data.get("raw", "")).replace("\r\n", "\n")
-        min_rows = max(16, int(data.get("min_rows", 16) or 16))
-        min_cols = max(8, int(data.get("min_cols", 8) or 8))
+        min_rows, min_cols = _sheet_dims(data)
         coord = format_coord(row, col)
         old = sheet.get_raw(row, col)
         if raw != old:
@@ -873,8 +880,9 @@ def build_routes(state: WebState) -> list[Route]:
             r2, c2 = int(data["r2"]), int(data["c2"])
         except (KeyError, TypeError, ValueError):
             raise ValidationError("invalid range") from None
-        min_rows = max(16, int(data.get("min_rows", 16) or 16))
-        min_cols = max(8, int(data.get("min_cols", 8) or 8))
+        format_coord(r1, c1)
+        format_coord(r2, c2)
+        min_rows, min_cols = _sheet_dims(data)
         new_sheet = sheet.clear_range(r1, c1, r2, c2)
         if new_sheet.cells != sheet.cells:
             lo_r, hi_r = sorted((r1, r2))
@@ -893,20 +901,30 @@ def build_routes(state: WebState) -> list[Route]:
             col = int(data["col"])
         except (KeyError, TypeError, ValueError):
             raise ValidationError("invalid destination coordinate") from None
+        format_coord(row, col)
         block = data.get("block")
         if isinstance(block, str):
-            block = json.loads(block)
+            try:
+                block = json.loads(block)
+            except json.JSONDecodeError as e:
+                raise ValidationError(f"invalid paste block: {e}") from None
         if not isinstance(block, list) or not all(isinstance(r, list) for r in block):
             raise ValidationError("paste block must be a 2D list")
         clean_block = [[str(v) for v in r] for r in block]
         src_origin = None
         if data.get("src_row") is not None and data.get("src_col") is not None:
-            src_origin = (int(data["src_row"]), int(data["src_col"]))
+            try:
+                src_origin = (int(data["src_row"]), int(data["src_col"]))
+            except (TypeError, ValueError):
+                raise ValidationError("invalid source coordinate") from None
         dest_end = None
         if data.get("end_row") is not None and data.get("end_col") is not None:
-            dest_end = (int(data["end_row"]), int(data["end_col"]))
-        min_rows = max(16, int(data.get("min_rows", 16) or 16))
-        min_cols = max(8, int(data.get("min_cols", 8) or 8))
+            try:
+                dest_end = (int(data["end_row"]), int(data["end_col"]))
+            except (TypeError, ValueError):
+                raise ValidationError("invalid end coordinate") from None
+            format_coord(*dest_end)
+        min_rows, min_cols = _sheet_dims(data)
         new_sheet = sheet.paste_block(row, col, clean_block, src_origin=src_origin, dest_end=dest_end)
         if dest_end is not None and dest_end != (row, col):
             lo_r, hi_r = sorted((row, dest_end[0]))
@@ -926,8 +944,7 @@ def build_routes(state: WebState) -> list[Route]:
             idx = int(data["index"])
         except (KeyError, TypeError, ValueError):
             raise ValidationError("invalid row index") from None
-        min_rows = max(16, int(data.get("min_rows", 16) or 16))
-        min_cols = max(8, int(data.get("min_cols", 8) or 8))
+        min_rows, min_cols = _sheet_dims(data)
         if op == "insert":
             new_sheet = sheet.insert_row(idx)
             label = f"Insert row {idx + 1}"
@@ -948,8 +965,7 @@ def build_routes(state: WebState) -> list[Route]:
             idx = int(data["index"])
         except (KeyError, TypeError, ValueError):
             raise ValidationError("invalid column index") from None
-        min_rows = max(16, int(data.get("min_rows", 16) or 16))
-        min_cols = max(8, int(data.get("min_cols", 8) or 8))
+        min_rows, min_cols = _sheet_dims(data)
         cname = index_to_col(idx)
         if op == "insert":
             new_sheet = sheet.insert_col(idx)

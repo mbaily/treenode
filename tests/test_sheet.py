@@ -554,6 +554,29 @@ def test_paste_tiling_and_jump_edge():
     assert s4.jump_edge(2, 0, -1, 0) == (0, 0)  # top of first block
 
 
+def test_adversarial_formulas_never_crash():
+    ev = _eval({
+        "A1": "=ROUND(1e50, 2)",
+        "A2": '=LEFT("abc", 1e30)',
+        "A3": '=RIGHT("abc", 1e30)',
+        "A4": '=MID("abc", 1e30, 5)',
+        "A5": '=MID("abc", 1, 1e30)',
+        "A6": "=" + "(" * 200 + "1" + ")" * 200,
+        "A7": "=SUM()",
+        "A8": "=AVG()",
+        "A9": "=STDEV(1e60, 2e60)",
+    })
+    assert ev["A1"].value == ERR_NUM
+    assert ev["A2"].display == "abc"
+    assert ev["A3"].display == "abc"
+    assert ev["A4"].display == ""
+    assert ev["A5"].display == "abc"
+    assert ev["A6"].value == ERR_ERROR
+    assert ev["A7"].display == "0"
+    assert ev["A8"].value == ERR_DIV0
+    assert ev["A9"].value in (ERR_NUM,) or ev["A9"].is_number
+
+
 def test_readonly_store_blocks_sheet_updates(tmp_path):
     db = tmp_path / "ro.db"
     s = Store.open(db)

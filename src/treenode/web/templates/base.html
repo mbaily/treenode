@@ -216,8 +216,18 @@
       const app = (root && root.id === "tn-sheet-app")
         ? root
         : (root && root.querySelector ? root.querySelector("#tn-sheet-app") : document.getElementById("tn-sheet-app"));
-      if (!app || app.dataset.inited === "1") return;
+      if (!app) {
+        if (!document.getElementById("tn-sheet-app") && window.tnSheetAbort) {
+          window.tnSheetAbort.abort();
+          window.tnSheetAbort = null;
+        }
+        return;
+      }
+      if (app.dataset.inited === "1") return;
       app.dataset.inited = "1";
+      if (window.tnSheetAbort) window.tnSheetAbort.abort();
+      const sheetAC = new AbortController();
+      window.tnSheetAbort = sheetAC;
 
       const dataEl = app.querySelector("#tn-sheet-data");
       if (!dataEl) return;
@@ -540,25 +550,31 @@
       }
 
       async function postJson(subpath, body) {
-        const resp = await fetch(`${baseUrl}/${subpath}`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "HX-Request": "true",
-          },
-          body: JSON.stringify(Object.assign({min_rows: state.rows, min_cols: state.cols}, body)),
-        });
-        const json = await resp.json();
-        if (!resp.ok || !json.ok) {
-          showToast(json.error || "Spreadsheet error", true);
+        try {
+          const resp = await fetch(`${baseUrl}/${subpath}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+              "HX-Request": "true",
+            },
+            body: JSON.stringify(Object.assign({min_rows: state.rows, min_cols: state.cols}, body)),
+          });
+          let json = null;
+          try { json = await resp.json(); } catch (_) { json = null; }
+          if (!resp.ok || !json || !json.ok) {
+            showToast((json && json.error) || `Spreadsheet error (${resp.status})`, true);
+            return null;
+          }
+          state = json.sheet;
+          syncPollVersion(json.version);
+          if (json.message) showToast(json.message, false);
+          rebuildTable();
+          return json;
+        } catch (err) {
+          showToast("Network error saving spreadsheet", true);
           return null;
         }
-        state = json.sheet;
-        syncPollVersion(json.version);
-        if (json.message) showToast(json.message, false);
-        rebuildTable();
-        return json;
       }
 
       function rebuildTable() {
@@ -867,7 +883,7 @@
           selDragging = false;
           if (anchor && anchor.r === curR && anchor.c === curC) anchor = null;
         }
-      });
+      }, {signal: sheetAC.signal});
 
       table.addEventListener("dblclick", (e) => {
         const td = e.target.closest("td.tn-sheet-cell");

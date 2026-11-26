@@ -508,3 +508,31 @@ def test_tui_paste_fill_range_and_point_mode_jumps(store):
         assert sh.evaluate()["B21"].display == "40"
 
     run_ui(store, s)
+
+
+def test_tui_wide_unicode_alignment_and_clipboard_range_tile(store):
+    from rich.cells import cell_len
+
+    n = ops.create_node(store, "Unicode")
+    did = ops.add_field_def(store, "node", n, "Sheet", Kind.SPREADSHEET)
+    ops.update_sheet(
+        store, n, did,
+        Sheet.empty().set_cell(0, 0, "日本語テスト").set_cell(0, 1, "⊞"),
+    )
+
+    async def s(ui):
+        await ui.press("S")
+        scr = ui.screen
+        for txt in ("日本語テスト", "⊞", "hello\tworld", "a\nb"):
+            fitted = scr.grid._fit_cell(txt, 10, align_right=False)
+            assert cell_len(fitted) == 10
+        # Visually select B2:B4 and bracketed-paste "7" -> tiles across B2:B4!
+        await ui.press("l", "j", "v", "j", "j")
+        scr.grid.post_message(events.Paste("7"))
+        await ui.settle()
+        sh = ops.node_values(ui.store, n)[did]
+        assert sh.get_raw(1, 1) == "7"
+        assert sh.get_raw(2, 1) == "7"
+        assert sh.get_raw(3, 1) == "7"
+
+    run_ui(store, s)

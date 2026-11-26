@@ -143,6 +143,27 @@ def test_web_sheet_api_mutations_undo_csv_and_xss(client):
     details_html = c.get(f"/node/{n}").text
     assert "<img src=x" not in details_html
 
+    # Malformed / out-of-range inputs return clean 400 JSON errors (never 500)
+    for path, body in (
+        ("cell", {"row": -1, "col": 0, "raw": "1"}),
+        ("cell", {"row": 0, "col": 0, "raw": "1", "min_rows": "bad"}),
+        ("clear-range", {"r1": -1, "c1": 0, "r2": 1, "c2": 1}),
+        ("paste", {"row": 0, "col": 0, "block": "not json"}),
+        ("paste", {"row": 0, "col": 0, "block": [["1"]], "src_row": "x", "src_col": 0}),
+        ("paste", {"row": 0, "col": 0, "block": [["1"]], "end_row": -1, "end_col": 0}),
+        ("row/insert", {"index": -1}),
+        ("col/delete", {"index": 9999}),
+    ):
+        resp = c.post(f"/node/{n}/sheet/{did}/{path}", json=body, headers=HX_JSON)
+        assert resp.status_code == 400, (path, body, resp.status_code, resp.text)
+        assert resp.json()["ok"] is False
+
+    # Huge min_rows is clamped cleanly without DoS
+    resp = c.post(f"/node/{n}/sheet/{did}/cell",
+                  json={"row": 0, "col": 0, "raw": "ok", "min_rows": 99999999}, headers=HX_JSON)
+    assert resp.status_code == 200
+    assert resp.json()["sheet"]["rows"] <= 2000
+
 
 def test_web_sheet_readonly_rejects_edits(tmp_path):
     db = tmp_path / "ro_web.db"

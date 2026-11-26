@@ -502,9 +502,20 @@ class FuncCall:
 
 
 class _Parser:
+    MAX_DEPTH = 100
+
     def __init__(self, tokens: list[Token]):
         self.tokens = tokens
         self.pos = 0
+        self.depth = 0
+
+    def _enter(self) -> None:
+        self.depth += 1
+        if self.depth > self.MAX_DEPTH:
+            raise ValidationError("formula nesting too deep")
+
+    def _leave(self) -> None:
+        self.depth -= 1
 
     def peek(self, offset: int = 0) -> Token:
         i = self.pos + offset
@@ -607,14 +618,18 @@ class _Parser:
             up = tok.text.upper()
             if self.peek().kind == "LPAREN":
                 self.consume("LPAREN")
-                args: list[Any] = []
-                if self.peek().kind != "RPAREN":
-                    args.append(self._comparison())
-                    while self.peek().kind == "COMMA":
-                        self.consume("COMMA")
+                self._enter()
+                try:
+                    args: list[Any] = []
+                    if self.peek().kind != "RPAREN":
                         args.append(self._comparison())
-                self.consume("RPAREN")
-                return FuncCall(up, tuple(args))
+                        while self.peek().kind == "COMMA":
+                            self.consume("COMMA")
+                            args.append(self._comparison())
+                    self.consume("RPAREN")
+                    return FuncCall(up, tuple(args))
+                finally:
+                    self._leave()
             if up == "TRUE":
                 return BoolLit(True)
             if up == "FALSE":
@@ -622,9 +637,13 @@ class _Parser:
             return ErrLit(ERR_NAME)
         if tok.kind == "LPAREN":
             self.consume("LPAREN")
-            expr = self._comparison()
-            self.consume("RPAREN")
-            return expr
+            self._enter()
+            try:
+                expr = self._comparison()
+                self.consume("RPAREN")
+                return expr
+            finally:
+                self._leave()
         raise ValidationError(f"unexpected token {tok.text!r}")
 
 
@@ -795,10 +814,15 @@ class _Evaluator:
             else:
                 try:
                     ast = parse_formula(expr)
-                except ValidationError:
+                except (ValidationError, RecursionError):
                     val = ERR_ERROR
                 else:
-                    val = self._eval_node(ast)
+                    try:
+                        val = self._eval_node(ast)
+                    except RecursionError:
+                        val = ERR_ERROR
+                    except (InvalidOperation, ArithmeticError, OverflowError, ValueError):
+                        val = ERR_NUM
         finally:
             self.visiting.discard(coord)
         res = CellEval(
@@ -1199,11 +1223,14 @@ class _Evaluator:
                 d = _to_number(self._eval_node(args[1]))
                 if isinstance(d, CellError):
                     return d
+                if abs(d) > 20:
+                    return ERR_NUM
                 digits = int(d)
-            if abs(digits) > 20:
-                return ERR_NUM
             q = Decimal(10) ** (-digits)
-            return n.quantize(q, rounding=ROUND_HALF_UP)
+            try:
+                return n.quantize(q, rounding=ROUND_HALF_UP)
+            except InvalidOperation:
+                return ERR_NUM
 
         if name in ("FLOOR", "INT"):
             if len(args) != 1:
@@ -1269,7 +1296,8 @@ class _Evaluator:
             cnt = Decimal(1) if len(args) == 1 else _to_number(self._eval_node(args[1]))
             if isinstance(cnt, CellError) or cnt < 0:
                 return ERR_VALUE
-            return s[:int(cnt)]
+            k = len(s) if cnt > len(s) else int(cnt)
+            return s[:k]
 
         if name == "RIGHT":
             if len(args) not in (1, 2):
@@ -1280,7 +1308,7 @@ class _Evaluator:
             cnt = Decimal(1) if len(args) == 1 else _to_number(self._eval_node(args[1]))
             if isinstance(cnt, CellError) or cnt < 0:
                 return ERR_VALUE
-            k = int(cnt)
+            k = len(s) if cnt > len(s) else int(cnt)
             return "" if k == 0 else s[-k:]
 
         if name == "MID":
@@ -1293,8 +1321,11 @@ class _Evaluator:
             cnt = _to_number(self._eval_node(args[2]))
             if isinstance(start, CellError) or isinstance(cnt, CellError) or start < 1 or cnt < 0:
                 return ERR_VALUE
+            if start > len(s) + 1:
+                return ""
             st = int(start) - 1
-            return s[st:st + int(cnt)]
+            k = len(s) if cnt > len(s) else int(cnt)
+            return s[st:st + k]
 
         if name in ("CONCAT", "CONCATENATE"):
             vals = self._iter_arg_values(args, skip_empty_ranges=True)

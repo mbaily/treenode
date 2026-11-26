@@ -17,7 +17,8 @@ from treenode.errors import TreenodeError
 WORDS = ["alpha", "beta #x", "gamma #y/z", "delta", "#q eps", "zeta"]
 VALUES = {Kind.STRING: ["s #v", "plain"], Kind.INTEGER: ["1", "-5", "x"], Kind.FLOAT: ["2.5"],
           Kind.CURRENCY: ["3 USD", "4"], Kind.DATE: ["2026-01-01"], Kind.BOOLEAN: ["yes"],
-          Kind.TEXT: ["multi\nline #t"]}
+          Kind.TEXT: ["multi\nline #t"],
+          Kind.SPREADSHEET: ["{}", '{"v":1,"cells":{"A1":"10","A2":"=A1*2"}}', "not-json"]}
 
 
 def live(store):

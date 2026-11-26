@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from rich.cells import cell_len, set_cell_size
 from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
@@ -312,13 +313,17 @@ class SheetGrid(Widget, can_focus=True):
         self.refresh()
 
     def _fit_cell(self, text: str, width: int, align_right: bool) -> str:
-        clean = text.replace("\n", "↵").replace("\r", "")
+        clean = text.replace("\n", "↵").replace("\r", "").replace("\t", " ")
         inner = max(1, width - 2)
-        if len(clean) > inner:
-            clean = clean[: max(1, inner - 1)] + "…" if inner > 1 else clean[:1]
+        if cell_len(clean) > inner:
+            if inner > 1:
+                clean = set_cell_size(clean, inner - 1) + "…"
+            else:
+                clean = set_cell_size(clean, 1)
+        pad = max(0, inner - cell_len(clean))
         if align_right:
-            return " " + clean.rjust(inner) + " "
-        return " " + clean.ljust(inner) + " "
+            return " " + (" " * pad) + clean + " "
+        return " " + clean + (" " * pad) + " "
 
     def render_line(self, y: int) -> Strip:
         width = self.size.width
@@ -1010,9 +1015,15 @@ class SpreadsheetScreen(BaseScreen):
         if not block:
             raise ValidationError("clipboard is empty")
         g = self.grid
+        r1, c1, r2, c2 = g.selection_bounds()
+        has_range = g.anchor is not None and (r1 != r2 or c1 != c2)
         g.anchor = None
-        new_sheet = g.sheet.paste_block(g.cur_row, g.cur_col, block)
-        dest = format_coord(g.cur_row, g.cur_col)
+        if has_range:
+            new_sheet = g.sheet.paste_block(r1, c1, block, dest_end=(r2, c2))
+            dest = f"{format_coord(r1, c1)}:{format_coord(r2, c2)}"
+        else:
+            new_sheet = g.sheet.paste_block(g.cur_row, g.cur_col, block)
+            dest = format_coord(g.cur_row, g.cur_col)
         rows = len(block)
         cols = max((len(r) for r in block), default=0)
         self._save(new_sheet, f"Paste clipboard at {dest}", f"pasted {rows}×{cols} at {dest}")
@@ -1085,7 +1096,7 @@ class SpreadsheetScreen(BaseScreen):
         for coord, ce in self.grid.evaluated.items():
             _, cc = parse_coord(coord)
             if cc == c:
-                best = max(best, len(ce.display.replace("\n", "↵")) + 2)
+                best = max(best, cell_len(ce.display.replace("\n", "↵").replace("\t", " ")) + 2)
         w = max(MIN_COL_WIDTH, min(MAX_COL_WIDTH, best))
         self._save(self.grid.sheet.set_col_width(c, w), f"Auto-fit column {index_to_col(c)}",
                    f"column {index_to_col(c)} width = {w}")
