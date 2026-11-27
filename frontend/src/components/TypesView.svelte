@@ -343,7 +343,8 @@
           href="#type-{r.t.id}"
           onclick={(e) => {
             e.preventDefault();
-            onSearchQuery(`?type:${r.t.name}`);
+            const qName = /[\s()]/.test(r.t.name) ? `"${r.t.name}"` : r.t.name;
+            onSearchQuery(`?type:${qName}`);
           }}
           title="Show all nodes of type {r.t.name}"
         >{r.count} node(s)</a>

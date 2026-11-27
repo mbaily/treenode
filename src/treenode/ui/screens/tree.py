@@ -797,7 +797,10 @@ class TreeScreen(BaseScreen):
 
     def cmd_tags(self, args: list[str], rest: str) -> None:
         from treenode.ui.screens.lists import TagBrowserScreen
-        self.app.push_screen(TagBrowserScreen())
+        q = rest.strip()
+        if q:
+            run_query(self.store, q)  # validate before opening
+        self.app.push_screen(TagBrowserScreen(node_query=q))
 
     def cmd_trash(self, args: list[str], rest: str) -> None:
         from treenode.ui.screens.lists import TrashScreen

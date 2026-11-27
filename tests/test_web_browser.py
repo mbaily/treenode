@@ -203,6 +203,43 @@ def test_search_reveal_and_query(page):
     pg.wait_for_selector("#search-results a:has-text('Alpha')")
     pg.fill("#search", "?type:Nope")
     pg.wait_for_selector("#search-results:has-text('no type named')")
+    # Query syntax help appears inside dropdown in query mode
+    pg.wait_for_selector("#search-results summary:has-text('Query syntax help')")
+
+
+def test_tags_browser_query_filter_and_v2_dsl(page):
+    pg, store, tui, base = page
+    task_t = ops.create_type(store, "Task")
+    f_done = ops.add_field_def(store, "type", task_t, "completed", "checkbox")
+    ops.create_node(store, "Buy milk #errand #shared", type_id=task_t)
+    t_done = ops.create_node(store, "Paid rent #doneonly #shared", type_id=task_t)
+    ops.set_field_value(store, t_done, f_done, "true")
+
+    pg.goto(f"{base}/tags")
+    pg.wait_for_selector("#tags-query-filter")
+    pg.wait_for_selector("#panel a:has-text('#errand')")
+    pg.wait_for_selector("#panel a:has-text('#doneonly')")
+
+    # Filter tags by completed=false (catches unset checkbox!)
+    pg.fill("#tags-query-filter", "completed=false")
+    pg.wait_for_selector("[data-tags-scope-status]:has-text('from 1 matching node(s)')")
+    assert pg.query_selector("#panel a:has-text('#errand')") is not None
+    assert pg.query_selector("#panel a:has-text('#doneonly')") is None
+    assert "q=completed%3Dfalse" in pg.url
+
+    # Clicking #shared runs composed query returning only open task
+    pg.click("#panel a:has-text('#shared')")
+    pg.wait_for_selector("#search-results a:has-text('Buy milk')")
+    assert pg.input_value("#search") == "?#shared completed=false"
+    assert pg.query_selector("#search-results a:has-text('Paid rent')") is None
+
+    # v2 DSL in navbar search: OR, #*, sort:
+    pg.fill("#search", "?(#errand OR #doneonly) sort:name")
+    pg.wait_for_selector("#search-results a:has-text('Buy milk')")
+    pg.wait_for_selector("#search-results a:has-text('Paid rent')")
+    pg.fill("#search", "?#* completed=false")
+    pg.wait_for_selector("#search-results a:has-text('Buy milk')")
+    assert pg.query_selector("#search-results a:has-text('Paid rent')") is None
 
 
 def test_bulk_select_move_and_delete(page):

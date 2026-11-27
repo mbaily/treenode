@@ -84,6 +84,58 @@ def test_tag_browser_filter_open_rename_merge(store):
     run_ui(store, s)
 
 
+def test_tag_browser_node_query_filter_and_help(store):
+    task_t = ops.create_type(store, "Task")
+    f_done = ops.add_field_def(store, "type", task_t, "completed", "checkbox")
+    t1 = ops.create_node(store, "Open task #errand #shared", type_id=task_t)
+    t2 = ops.create_node(store, "Done task #finished #shared", type_id=task_t)
+    ops.set_field_value(store, t2, f_done, "true")
+    ops.save_search(store, "Open", "completed=false")
+
+    async def s(ui):
+        # :tags with initial node query
+        await ui.cmd("tags completed=false")
+        assert ui.screen_name == "TagBrowserScreen"
+        assert ui.screen.items == ["errand", "shared"]
+        assert ui.screen.matched_count == 1
+
+        # Enter opens composed query: #errand completed=false
+        await ui.press("enter")
+        assert ui.screen_name == "SearchResultsScreen"
+        assert ui.screen.query_text == "#errand completed=false"
+        assert ui.screen.items == [t1]
+        await ui.press("q")
+
+        # Select (s) on #shared selects only uncompleted matching node
+        ui.screen.lst.move_cursor(1)
+        await ui.press("s")
+        assert ui.app.selection == {t1}
+
+        # Clear filter (c) restores all tags including #finished
+        await ui.press("c")
+        assert ui.screen.items == ["errand", "finished", "shared"]
+
+        # Saved search filter (F)
+        await ui.press("F")
+        assert ui.screen_name == "PickerScreen"
+        await ui.press("enter")
+        assert ui.screen_name == "TagBrowserScreen"
+        assert ui.screen.items == ["errand", "shared"]
+
+        # Edit filter (f) with bad query keeps previous filter and flashes error
+        await ui.press("f", "ctrl+u")
+        await ui.enter_text("is:bogus")
+        assert "unknown is:" in ui.status
+        assert ui.screen.items == ["errand", "shared"]
+
+        # F1 help includes Query syntax section
+        await ui.press("f1")
+        assert ui.screen_name == "HelpScreen"
+        assert "Query syntax" in ui.screen.plain_text()
+        assert "completed=false" in ui.screen.plain_text()
+    run_ui(store, s)
+
+
 def test_saved_searches_screen(store):
     ops.create_node(store, "a #x")
     ops.create_node(store, "b")

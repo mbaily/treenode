@@ -1,14 +1,22 @@
 /**
- * Query language parser and evaluator.
+ * Composable structured filter DSL v2 parser and evaluator.
  * Exact port of `src/treenode/core/query.py`.
  */
 
 import Decimal from 'decimal.js';
 import { NodeIndex } from '../index';
-import type { DbTables, FieldDefRow, FieldKind } from '../types';
-import { canonicalText, fromStorage, parseFieldValue, toStorage, type Money } from './fields';
-import { normalizeTag, tagMatches } from './tags';
-import { allTypes, defaultTags, findType, typeSubtree } from './typesys';
+import type { DbTables, FieldDefRow, FieldKind, NodeRow } from '../types';
+import {
+  canonicalText,
+  fieldDefFromRow,
+  fromStorage,
+  parseFieldValue,
+  toStorage,
+  type Money,
+  type ParsedFieldDef,
+} from './fields';
+import { normalizeTagPattern, tagMatches } from './tags';
+import { allTypes, defaultTags, effectiveTypeFields, findType, typeSubtree } from './typesys';
 
 export class QueryError extends Error {
   constructor(msg: string) {
@@ -17,99 +25,539 @@ export class QueryError extends Error {
   }
 }
 
-export interface Term {
-  kind: 'tag' | 'type' | 'name' | 'notes' | 'under' | 'has' | 'cmp' | 'is';
+// ---- AST --------------------------------------------------------------------
+
+export interface TermExpr {
+  node: 'term';
+  kind: 'tag' | 'type' | 'name' | 'notes' | 'under' | 'has' | 'defined' | 'cmp' | 'is';
   value: string;
-  negate: boolean;
   field?: string;
   op?: string;
 }
 
+export interface NotExpr {
+  node: 'not';
+  expr: Expr;
+}
+
+export interface AndExpr {
+  node: 'and';
+  items: Expr[];
+}
+
+export interface OrExpr {
+  node: 'or';
+  items: Expr[];
+}
+
+export interface RelExpr {
+  node: 'rel';
+  rel: 'parent' | 'child' | 'ancestor' | 'descendant';
+  sub: Expr;
+}
+
+export interface SortSpec {
+  key: string;
+  desc: boolean;
+}
+
+interface SortMarkerExpr {
+  node: 'sort';
+  spec: SortSpec;
+}
+
+export type Expr = TermExpr | NotExpr | AndExpr | OrExpr | RelExpr | SortMarkerExpr;
+
+export interface ParsedQuery {
+  expr: Expr | null;
+  sorts: SortSpec[];
+}
+
+// ---- Lexer ------------------------------------------------------------------
+
+interface LexTok {
+  kind: 'LPAREN' | 'RPAREN' | 'WORD';
+  value: string;
+  quoted: boolean;
+  leadingQuoted: boolean;
+  start: number;
+  end: number;
+}
+
 const CMP_RE = /^([^:=<>!~"]+?)\s*(<=|>=|!=|=|<|>|~)\s*(.*)$/s;
-const PREFIXES = new Set(['type', 'name', 'notes', 'under', 'has', 'is']);
+const PREFIXES = new Set(['type', 'name', 'notes', 'under', 'has', 'defined', 'is', 'sort']);
+const REL_PREFIXES = new Set(['parent', 'child', 'ancestor', 'descendant']);
+const IS_FLAGS = new Set(['trashed', 'tagged', 'leaf', 'root', 'bookmarked']);
+const REL_DATE_RE = /^([+-])(\d+)([hdwmy])$/i;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const HAS_CODE_RE = /(?<![A-Za-z])[A-Za-z]{3}(?![A-Za-z])/;
 
-export function tokenizeQuery(text: string): string[] {
-  const tokens: string[] = [];
+export const QUERY_HELP_LINES: readonly [string, string][] = [
+  ['#tag  #a/*  #*  #*sub*', 'Exact tag, nested prefix, any tag, or wildcard glob'],
+  ['OR  AND  NOT  -  (...)', 'Boolean logic (uppercase OR/AND/NOT; lowercase matches names)'],
+  ['completed=false  amt>100', 'Field compare (= != < <= > >= ~); unset checkboxes count as false'],
+  ['has:field  defined:field', 'Explicitly set value vs field defined on type/node'],
+  ['has:notes  has:children  has:tag', 'Built-in node content/structure/tag presence'],
+  ['is:tagged  is:leaf  is:root  is:bookmarked  is:trashed', 'Built-in node state flags'],
+  ['type:Name  name:txt  notes:txt  under:Path', 'Type (with subtypes), name, notes, or subtree'],
+  ['due<=+7d  modified>=today  depth<=2', 'Relative dates (today/yesterday/tomorrow/±Nd/w/m/y/h) & metadata'],
+  ['parent:(...)  child:(...)  ancestor:(...)  descendant:(...)', 'Tree-relational subqueries'],
+  ['sort:due  sort:-modified', 'Sort results ascending or descending (missing values last)'],
+];
+
+function lexQuery(text: string): LexTok[] {
+  const tokens: LexTok[] = [];
   let cur = '';
   let inQuote = false;
   let started = false;
-  for (const ch of text) {
-    if (ch === '"') {
-      inQuote = !inQuote;
-      started = true;
-    } else if (/\s/.test(ch) && !inQuote) {
-      if (started) tokens.push(cur);
+  let hadQuote = false;
+  let leadingQuoted = false;
+  let tokStart = 0;
+
+  const flush = (endPos: number) => {
+    if (started) {
+      tokens.push({
+        kind: 'WORD',
+        value: cur,
+        quoted: hadQuote,
+        leadingQuoted,
+        start: tokStart,
+        end: endPos,
+      });
       cur = '';
       started = false;
+      hadQuote = false;
+      leadingQuoted = false;
+    }
+  };
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (!started) {
+        leadingQuoted = true;
+        tokStart = i;
+      }
+      inQuote = !inQuote;
+      started = true;
+      hadQuote = true;
+    } else if (!inQuote && ch === '(') {
+      flush(i);
+      tokens.push({ kind: 'LPAREN', value: '(', quoted: false, leadingQuoted: false, start: i, end: i + 1 });
+    } else if (!inQuote && ch === ')') {
+      flush(i);
+      tokens.push({ kind: 'RPAREN', value: ')', quoted: false, leadingQuoted: false, start: i, end: i + 1 });
+    } else if (!inQuote && /\s/.test(ch)) {
+      flush(i);
     } else {
+      if (!started) tokStart = i;
       cur += ch;
       started = true;
     }
   }
   if (inQuote) throw new QueryError('unterminated quote');
-  if (started) tokens.push(cur);
+  flush(text.length);
   return tokens;
 }
 
-function parseTerm(tok: string, negate: boolean): Term {
+export function tokenizeQuery(text: string): string[] {
+  return lexQuery(text).map((t) => t.value);
+}
+
+// ---- Parser -----------------------------------------------------------------
+
+function parsePositiveAtomic(tok: string): Expr {
   if (tok.startsWith('#')) {
     const pat = tok.slice(1);
-    const nested = pat.endsWith('/*');
     try {
-      const base = normalizeTag(nested ? pat.slice(0, -2) : pat);
-      return { kind: 'tag', value: base + (nested ? '/*' : ''), negate };
+      const norm = normalizeTagPattern(pat);
+      return { node: 'term', kind: 'tag', value: norm };
     } catch (e) {
       throw new QueryError((e as Error).message);
     }
   }
+
   const colonIdx = tok.indexOf(':');
   if (colonIdx !== -1) {
     const p = tok.slice(0, colonIdx).toLowerCase();
     const rest = tok.slice(colonIdx + 1);
+    if (REL_PREFIXES.has(p)) {
+      if (!rest) throw new QueryError(`${p}: needs a subquery or term`);
+      const sub = parseAtomic(rest, false);
+      if (sub.node === 'sort') {
+        throw new QueryError('sort: cannot be used inside a subquery');
+      }
+      return { node: 'rel', rel: p as RelExpr['rel'], sub };
+    }
     if (PREFIXES.has(p)) {
       if (!rest) throw new QueryError(`${p}: needs a value`);
-      if (p === 'is' && rest.toLowerCase() !== 'trashed') {
-        throw new QueryError(`unknown is:${rest}`);
+      if (p === 'is') {
+        const flag = rest.toLowerCase();
+        if (!IS_FLAGS.has(flag)) throw new QueryError(`unknown is:${rest}`);
+        return { node: 'term', kind: 'is', value: flag };
       }
-      return { kind: p as Term['kind'], value: rest, negate };
+      if (p === 'sort') {
+        const desc = rest.startsWith('-');
+        const key = (desc ? rest.slice(1) : rest).trim();
+        if (!key) throw new QueryError('sort: needs a key');
+        return { node: 'sort', spec: { key, desc } };
+      }
+      return { node: 'term', kind: p as TermExpr['kind'], value: rest };
     }
   }
+
   const m = CMP_RE.exec(tok);
   if (m) {
     return {
+      node: 'term',
       kind: 'cmp',
       value: m[3],
-      negate,
       field: m[1].trim(),
       op: m[2],
     };
   }
-  return { kind: 'name', value: tok, negate };
+  return { node: 'term', kind: 'name', value: tok };
 }
 
-export function parseQuery(text: string): Term[] {
-  return tokenizeQuery(text).map((raw) => {
-    if (raw.startsWith('-') && raw.length > 1) {
-      return parseTerm(raw.slice(1), true);
+function parseAtomic(raw: string, leadingQuoted: boolean): Expr {
+  let negate = false;
+  let tok = raw;
+  if (!leadingQuoted && tok.startsWith('-') && tok.length > 1) {
+    negate = true;
+    tok = tok.slice(1);
+  }
+  const atom = parsePositiveAtomic(tok);
+  if (negate) {
+    if (atom.node === 'sort') {
+      throw new QueryError('sort: cannot be negated (use sort:-key for descending)');
     }
-    return parseTerm(raw, false);
-  });
+    return { node: 'not', expr: atom };
+  }
+  return atom;
 }
 
-export function resolveNodeRef(index: NodeIndex, ref: string): number[] {
-  const key = ref.toLowerCase();
-  const out: number[] = [];
-  if (ref.includes('/')) {
-    for (const i of index.walk()) {
-      if (index.path(i).toLowerCase() === key) out.push(i);
+class QueryParser {
+  private pos = 0;
+  private parenDepth = 0;
+
+  constructor(private readonly tokens: LexTok[]) {}
+
+  private peek(offset = 0): LexTok | undefined {
+    return this.tokens[this.pos + offset];
+  }
+
+  private consume(): LexTok {
+    return this.tokens[this.pos++];
+  }
+
+  private isKw(kw: string, offset = 0): boolean {
+    const t = this.peek(offset);
+    return t !== undefined && t.kind === 'WORD' && !t.quoted && t.value === kw;
+  }
+
+  private isSortTok(offset = 0): boolean {
+    const t = this.peek(offset);
+    if (!t || t.kind !== 'WORD' || t.leadingQuoted) return false;
+    const ci = t.value.indexOf(':');
+    return ci !== -1 && t.value.slice(0, ci).toLowerCase() === 'sort';
+  }
+
+  private consumeSort(): SortSpec {
+    const t = this.consume();
+    const rest = t.value.slice(t.value.indexOf(':') + 1);
+    if (!rest) throw new QueryError('sort: needs a key');
+    const desc = rest.startsWith('-');
+    const key = (desc ? rest.slice(1) : rest).trim();
+    if (!key) throw new QueryError('sort: needs a key');
+    return { key, desc };
+  }
+
+  parse(): ParsedQuery {
+    if (this.tokens.length === 0) return { expr: null, sorts: [] };
+    const sorts: SortSpec[] = [];
+    const parts: Expr[] = [];
+    while (this.peek() !== undefined) {
+      if (this.isSortTok()) {
+        sorts.push(this.consumeSort());
+      } else {
+        parts.push(this.parseOr());
+      }
     }
-  } else {
-    for (const i of index.walk()) {
-      if (index.get(i)!.name.toLowerCase() === key) out.push(i);
+    if (parts.length === 0) return { expr: null, sorts };
+    if (parts.length === 1) return { expr: parts[0], sorts };
+    return { expr: { node: 'and', items: parts }, sorts };
+  }
+
+  private parseOr(): Expr {
+    const items: Expr[] = [this.parseAnd()];
+    while (this.isKw('OR')) {
+      this.consume();
+      const nxt = this.peek();
+      if (!nxt || nxt.kind === 'RPAREN' || this.isKw('OR') || this.isKw('AND')) {
+        throw new QueryError('OR needs a right-hand term');
+      }
+      if (this.isSortTok()) {
+        throw new QueryError('sort: cannot be used inside OR, NOT, or subqueries');
+      }
+      items.push(this.parseAnd());
+    }
+    return items.length === 1 ? items[0] : { node: 'or', items };
+  }
+
+  private parseAnd(): Expr {
+    const items: Expr[] = [this.parseNot()];
+    while (true) {
+      const nxt = this.peek();
+      if (!nxt || nxt.kind === 'RPAREN' || this.isKw('OR')) break;
+      if (this.parenDepth === 0 && this.isSortTok()) break;
+      if (this.isKw('AND')) {
+        this.consume();
+        const nxt2 = this.peek();
+        if (!nxt2 || nxt2.kind === 'RPAREN' || this.isKw('OR') || this.isKw('AND')) {
+          throw new QueryError('AND needs a right-hand term');
+        }
+        if (this.isSortTok()) {
+          throw new QueryError('sort: cannot be used after AND');
+        }
+      }
+      items.push(this.parseNot());
+    }
+    return items.length === 1 ? items[0] : { node: 'and', items };
+  }
+
+  private parseNot(): Expr {
+    if (this.isKw('NOT')) {
+      this.consume();
+      const nxt = this.peek();
+      if (!nxt || nxt.kind === 'RPAREN' || this.isKw('OR') || this.isKw('AND')) {
+        throw new QueryError('NOT needs a term');
+      }
+      if (this.isSortTok()) throw new QueryError('sort: cannot be negated');
+      const sub = this.parseNot();
+      if (sub.node === 'sort') throw new QueryError('sort: cannot be negated');
+      return { node: 'not', expr: sub };
+    }
+    const t = this.peek();
+    if (t && t.kind === 'WORD' && !t.leadingQuoted && t.value === '-') {
+      const nxt = this.peek(1);
+      if (nxt && nxt.kind === 'LPAREN') {
+        this.consume();
+        return { node: 'not', expr: this.parsePrimary() };
+      }
+    }
+    return this.parsePrimary();
+  }
+
+  private parsePrimary(): Expr {
+    const t = this.peek();
+    if (!t) throw new QueryError('unexpected end of query');
+    if (t.kind === 'RPAREN') throw new QueryError("unexpected ')'");
+    if (t.kind === 'LPAREN') {
+      this.consume();
+      if (this.peek()?.kind === 'RPAREN') throw new QueryError('empty parentheses');
+      this.parenDepth++;
+      let inner: Expr;
+      try {
+        inner = this.parseOr();
+      } finally {
+        this.parenDepth--;
+      }
+      const closing = this.peek();
+      if (!closing || closing.kind !== 'RPAREN') throw new QueryError("unterminated '('");
+      this.consume();
+      return inner;
+    }
+    if (this.isKw('OR') || this.isKw('AND')) {
+      throw new QueryError(`unexpected ${t.value}`);
+    }
+    if (this.isSortTok()) {
+      throw new QueryError('sort: cannot be used inside parentheses, OR, NOT, or subqueries');
+    }
+
+    this.consume();
+    if (!t.leadingQuoted) {
+      let negate = false;
+      let w = t.value;
+      if (w.startsWith('-') && w.length > 1) {
+        negate = true;
+        w = w.slice(1);
+      }
+      if (w.endsWith(':') && REL_PREFIXES.has(w.slice(0, -1).toLowerCase())) {
+        const nxt = this.peek();
+        if (nxt && nxt.kind === 'LPAREN') {
+          this.consume();
+          if (this.peek()?.kind === 'RPAREN') {
+            throw new QueryError(`${w} needs a non-empty subquery`);
+          }
+          this.parenDepth++;
+          let sub: Expr;
+          try {
+            sub = this.parseOr();
+          } finally {
+            this.parenDepth--;
+          }
+          const closing = this.peek();
+          if (!closing || closing.kind !== 'RPAREN') throw new QueryError("unterminated '('");
+          this.consume();
+          const relExpr: RelExpr = { node: 'rel', rel: w.slice(0, -1).toLowerCase() as RelExpr['rel'], sub };
+          return negate ? { node: 'not', expr: relExpr } : relExpr;
+        }
+      }
+    }
+    return parseAtomic(t.value, t.leadingQuoted);
+  }
+}
+
+export function parseQuery(text: string): ParsedQuery {
+  return new QueryParser(lexQuery(text)).parse();
+}
+
+function formatSort(s: SortSpec): string {
+  const prefix = s.desc ? '-' : '';
+  if (/[\s()]/.test(s.key)) return `sort:${prefix}"${s.key}"`;
+  return `sort:${prefix}${s.key}`;
+}
+
+export function combineTagQuery(tag: string, filterQuery = ''): string {
+  const q = filterQuery.trim();
+  if (!q) return `#${tag}`;
+  const parsed = parseQuery(q);
+  if (parsed.sorts.length === 0) {
+    if (parsed.expr?.node === 'or') return `#${tag} (${q})`;
+    return `#${tag} ${q}`;
+  }
+  const sortsText = parsed.sorts.map(formatSort).join(' ');
+  if (parsed.expr === null) return `#${tag} ${sortsText}`;
+
+  const rawToks = lexQuery(q);
+  const cuts: [number, number][] = [];
+  let depth = 0;
+  for (const t of rawToks) {
+    if (t.kind === 'LPAREN') depth++;
+    else if (t.kind === 'RPAREN') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && !t.leadingQuoted) {
+      const ci = t.value.indexOf(':');
+      if (ci !== -1 && t.value.slice(0, ci).toLowerCase() === 'sort') {
+        cuts.push([t.start, t.end]);
+      }
     }
   }
-  return out;
+  let body = '';
+  let pos = 0;
+  for (const [s, e] of cuts) {
+    body += q.slice(pos, s);
+    pos = e;
+  }
+  body += q.slice(pos);
+  body = body.trim().replace(/\s+/g, ' ');
+  if (!body) return `#${tag} ${sortsText}`;
+  if (parsed.expr.node === 'or') return `#${tag} (${body}) ${sortsText}`;
+  return `#${tag} ${body} ${sortsText}`;
+}
+
+// ---- Relative date helpers --------------------------------------------------
+
+interface LocalDate {
+  y: number;
+  m: number; // 1..12
+  d: number; // 1..31
+}
+
+function dateToOrdinal(d: LocalDate): number {
+  const ms = Date.UTC(d.y, d.m - 1, d.d);
+  // Python date(1970, 1, 1).toordinal() === 719163
+  return Math.floor(ms / 86400000) + 719163;
+}
+
+function localDateOf(dt: Date): LocalDate {
+  return { y: dt.getFullYear(), m: dt.getMonth() + 1, d: dt.getDate() };
+}
+
+function addDays(d: LocalDate, days: number): LocalDate {
+  const dt = new Date(Date.UTC(d.y, d.m - 1, d.d + days));
+  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
+}
+
+function daysInMonth(y: number, m: number): number {
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
+function addMonths(d: LocalDate, months: number): LocalDate {
+  const total = d.y * 12 + (d.m - 1) + months;
+  const y = Math.floor(total / 12);
+  const m = ((total % 12) + 12) % 12 + 1;
+  const day = Math.min(d.d, daysInMonth(y, m));
+  return { y, m, d: day };
+}
+
+function parseDateQuery(
+  raw: string,
+  now: Date,
+): { kind: 'date'; value: LocalDate } | { kind: 'datetime'; value: number } | null {
+  const s = raw.trim();
+  const sl = s.toLowerCase();
+  const today = localDateOf(now);
+
+  if (sl === 'today') return { kind: 'date', value: today };
+  if (sl === 'yesterday') return { kind: 'date', value: addDays(today, -1) };
+  if (sl === 'tomorrow') return { kind: 'date', value: addDays(today, 1) };
+
+  const rm = REL_DATE_RE.exec(sl);
+  if (rm) {
+    const sign = rm[1] === '+' ? 1 : -1;
+    const n = Number(rm[2]) * sign;
+    const unit = rm[3];
+    if (unit === 'h') return { kind: 'datetime', value: now.getTime() / 1000 + n * 3600 };
+    if (unit === 'd') return { kind: 'date', value: addDays(today, n) };
+    if (unit === 'w') return { kind: 'date', value: addDays(today, n * 7) };
+    if (unit === 'm') return { kind: 'date', value: addMonths(today, n) };
+    if (unit === 'y') return { kind: 'date', value: addMonths(today, n * 12) };
+  }
+
+  const im = ISO_DATE_RE.exec(s);
+  if (im) {
+    const y = Number(im[1]);
+    const m = Number(im[2]);
+    const d = Number(im[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= daysInMonth(y, m)) {
+      return { kind: 'date', value: { y, m, d } };
+    }
+    return null;
+  }
+
+  try {
+    const dt = parseFieldValue('datetime', s) as Date;
+    return { kind: 'datetime', value: dt.getTime() / 1000 };
+  } catch {
+    return null;
+  }
+}
+
+function parseIsoTs(text: string): Date | null {
+  if (!text) return null;
+  const s = text.includes('T') || text.includes(' ') ? text.replace(' ', 'T') : text;
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s);
+  const dt = new Date(hasTz ? s : s + 'Z');
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
+// ---- Evaluation -------------------------------------------------------------
+
+function hasPositiveTrashed(e: Expr | null, negated = false): boolean {
+  if (!e) return false;
+  switch (e.node) {
+    case 'term':
+      return e.kind === 'is' && e.value === 'trashed' && !negated;
+    case 'not':
+      return hasPositiveTrashed(e.expr, !negated);
+    case 'and':
+    case 'or':
+      return e.items.some((x) => hasPositiveTrashed(x, negated));
+    case 'rel':
+      return hasPositiveTrashed(e.sub, false);
+    default:
+      return false;
+  }
 }
 
 function applyCmpOp(op: string, a: number | string | Decimal, b: number | string | Decimal): boolean {
@@ -134,167 +582,576 @@ function applyCmpOp(op: string, a: number | string | Decimal, b: number | string
   }
 }
 
+export function resolveNodeRef(index: NodeIndex, ref: string): number[] {
+  const key = ref.toLowerCase();
+  const out: number[] = [];
+  if (ref.includes('/')) {
+    for (const i of index.walk()) {
+      if (index.path(i).toLowerCase() === key) out.push(i);
+    }
+  } else {
+    for (const i of index.walk()) {
+      if (index.get(i)!.name.toLowerCase() === key) out.push(i);
+    }
+  }
+  return out;
+}
+
+class EvalCtx {
+  readonly defById: Map<number, FieldDefRow>;
+  private _typeFieldsCache: Map<number, ParsedFieldDef[]> | null = null;
+  private _typeNamesCache: Map<number, string> | null = null;
+  private _nodeByIdCache: Map<number, NodeRow> | null = null;
+  private _bookmarksCache: Set<number> | null = null;
+  private _taggedCache: Set<number> | null = null;
+
+  constructor(
+    readonly tables: DbTables,
+    readonly idx: NodeIndex,
+    readonly now: Date,
+  ) {
+    this.defById = new Map(tables.field_def.map((d) => [d.id, d]));
+  }
+
+  typeFields(): Map<number, ParsedFieldDef[]> {
+    if (!this._typeFieldsCache) {
+      this._typeFieldsCache = new Map();
+      for (const ty of allTypes(this.tables)) {
+        this._typeFieldsCache.set(ty.id, effectiveTypeFields(this.tables, ty.id));
+      }
+    }
+    return this._typeFieldsCache;
+  }
+
+  typeNames(): Map<number, string> {
+    if (!this._typeNamesCache) {
+      this._typeNamesCache = new Map(this.tables.type.map((t) => [t.id, t.name]));
+    }
+    return this._typeNamesCache;
+  }
+
+  nodeById(): Map<number, NodeRow> {
+    if (!this._nodeByIdCache) {
+      this._nodeByIdCache = new Map(this.tables.node.map((n) => [n.id, n]));
+    }
+    return this._nodeByIdCache;
+  }
+
+  bookmarkedIds(): Set<number> {
+    if (!this._bookmarksCache) {
+      this._bookmarksCache = new Set(this.tables.bookmark.map((b) => b.node_id));
+    }
+    return this._bookmarksCache;
+  }
+
+  taggedIds(cands: Set<number>): Set<number> {
+    if (!this._taggedCache) {
+      const out = new Set<number>();
+      for (const r of this.tables.node_tag) out.add(r.node_id);
+      const typesWithTags = new Set<number>();
+      for (const ty of allTypes(this.tables)) {
+        if (defaultTags(this.tables, ty.id).size > 0) typesWithTags.add(ty.id);
+      }
+      if (typesWithTags.size > 0) {
+        for (const [nid, e] of this.idx.entries) {
+          if (typesWithTags.has(e.type_id)) out.add(nid);
+        }
+      }
+      this._taggedCache = out;
+    }
+    const res = new Set<number>();
+    for (const i of cands) {
+      if (this._taggedCache.has(i)) res.add(i);
+    }
+    return res;
+  }
+
+  fieldRowsByName(name: string): { fv: DbTables['field_value'][number]; kind: FieldKind }[] {
+    const key = name.toLowerCase();
+    const out: { fv: DbTables['field_value'][number]; kind: FieldKind }[] = [];
+    for (const fv of this.tables.field_value) {
+      const fd = this.defById.get(fv.field_def_id);
+      if (fd && fd.name.toLowerCase() === key) {
+        out.push({ fv, kind: fd.kind });
+      }
+    }
+    return out;
+  }
+
+  definedNodeIds(name: string, cands: Set<number>, kind?: FieldKind): Map<number, ParsedFieldDef[]> {
+    const key = name.toLowerCase();
+    const tf = this.typeFields();
+    const typeMatches = new Map<number, ParsedFieldDef[]>();
+    for (const [tid, defs] of tf) {
+      const hits = defs.filter((d) => d.name.toLowerCase() === key && (!kind || d.kind === kind));
+      if (hits.length > 0) typeMatches.set(tid, hits);
+    }
+
+    const out = new Map<number, ParsedFieldDef[]>();
+    if (typeMatches.size > 0) {
+      for (const nid of cands) {
+        const e = this.idx.get(nid);
+        if (!e) continue;
+        const hits = typeMatches.get(e.type_id);
+        if (hits) out.set(nid, hits.slice());
+      }
+    }
+
+    for (const fd of this.tables.field_def) {
+      if (
+        fd.owner_kind === 'node' &&
+        fd.name.toLowerCase() === key &&
+        (!kind || fd.kind === kind) &&
+        cands.has(fd.owner_id)
+      ) {
+        const arr = out.get(fd.owner_id) ?? [];
+        arr.push(fieldDefFromRow(fd));
+        out.set(fd.owner_id, arr);
+      }
+    }
+    return out;
+  }
+}
+
 export function runQuery(
   tables: DbTables,
   text: string,
-  opts?: { index?: NodeIndex; root?: number | null },
+  opts?: { index?: NodeIndex; root?: number | null; now?: Date },
 ): number[] {
-  const terms = parseQuery(text);
+  const parsed = parseQuery(text);
   const idx = opts?.index ?? new NodeIndex(tables.node);
   const root = opts?.root ?? null;
+  const now = opts?.now ?? new Date();
 
-  const trashed = terms.some((t) => t.kind === 'is' && !t.negate);
+  const liveUniverse = [...idx.walk(root)];
+  const includeTrashed = hasPositiveTrashed(parsed.expr);
   let universe: number[];
-  if (trashed) {
-    universe = [...idx.entries.keys()].filter((i) => idx.isTrashed(i)).sort((a, b) => a - b);
+  if (includeTrashed) {
+    const trashedUniverse = [...idx.entries.keys()]
+      .filter((i) => idx.isTrashed(i))
+      .sort((a, b) => a - b);
+    universe = [...liveUniverse, ...trashedUniverse];
   } else {
-    universe = [...idx.walk(root)];
+    universe = liveUniverse;
   }
 
-  let result = new Set<number>(universe);
-  const defById = new Map<number, FieldDefRow>(tables.field_def.map((d) => [d.id, d]));
+  const ctx = new EvalCtx(tables, idx, now);
+  const universeSet = new Set<number>(universe);
+  const matched = parsed.expr ? evalExpr(ctx, parsed.expr, universeSet) : universeSet;
 
-  const fieldRowsByName = (name: string) => {
-    const key = name.toLowerCase();
-    return tables.field_value
-      .map((fv) => {
-        const fd = defById.get(fv.field_def_id);
-        return fd && fd.name.toLowerCase() === key ? { fv, kind: fd.kind } : null;
-      })
-      .filter((x): x is { fv: DbTables['field_value'][number]; kind: FieldKind } => x !== null);
-  };
+  const ordered = universe.filter((i) => matched.has(i));
+  if (parsed.sorts.length > 0) {
+    return sortIds(ctx, ordered, parsed.sorts);
+  }
+  return ordered;
+}
 
-  for (const t of terms) {
-    if (t.kind === 'is') continue;
-    const matched = new Set<number>();
+function evalExpr(ctx: EvalCtx, expr: Expr, universe: Set<number>): Set<number> {
+  switch (expr.node) {
+    case 'term':
+      return evalTerm(ctx, expr, universe);
+    case 'not': {
+      const sub = evalExpr(ctx, expr.expr, universe);
+      const out = new Set<number>();
+      for (const i of universe) {
+        if (!sub.has(i)) out.add(i);
+      }
+      return out;
+    }
+    case 'and': {
+      let cur = new Set<number>(universe);
+      for (const item of expr.items) {
+        if (cur.size === 0) break;
+        if (item.node === 'not') {
+          const drop = evalExpr(ctx, item.expr, cur);
+          for (const d of drop) cur.delete(d);
+        } else {
+          cur = evalExpr(ctx, item, cur);
+        }
+      }
+      return cur;
+    }
+    case 'or': {
+      const out = new Set<number>();
+      for (const item of expr.items) {
+        for (const i of evalExpr(ctx, item, universe)) out.add(i);
+      }
+      return out;
+    }
+    case 'rel':
+      return evalRel(ctx, expr, universe);
+    default:
+      throw new QueryError(`unexpected expression: ${expr.node}`);
+  }
+}
 
-    switch (t.kind) {
-      case 'tag': {
-        for (const r of tables.node_tag) {
-          if (result.has(r.node_id) && tagMatches(t.value, r.tag)) {
-            matched.add(r.node_id);
-          }
-        }
-        const matchingTypes = new Set<number>();
-        for (const ty of allTypes(tables)) {
-          for (const dt of defaultTags(tables, ty.id)) {
-            if (tagMatches(t.value, dt)) {
-              matchingTypes.add(ty.id);
-              break;
-            }
-          }
-        }
-        if (matchingTypes.size > 0) {
-          for (const i of result) {
-            if (matchingTypes.has(idx.get(i)!.type_id)) matched.add(i);
-          }
-        }
-        break;
+function evalRel(ctx: EvalCtx, rel: RelExpr, cands: Set<number>): Set<number> {
+  const idx = ctx.idx;
+  const liveAll = new Set<number>(idx.walk());
+  let subUniverse = liveAll;
+  if (hasPositiveTrashed(rel.sub)) {
+    subUniverse = new Set<number>(liveAll);
+    for (const i of idx.entries.keys()) {
+      if (idx.isTrashed(i)) subUniverse.add(i);
+    }
+  }
+  const subMatched = evalExpr(ctx, rel.sub, subUniverse);
+  if (subMatched.size === 0) return new Set();
+
+  const out = new Set<number>();
+  if (rel.rel === 'parent') {
+    for (const m of subMatched) {
+      for (const ch of idx.children(m)) {
+        if (cands.has(ch)) out.add(ch);
       }
-      case 'type': {
-        let ty;
-        try {
-          ty = findType(tables, t.value);
-        } catch (e) {
-          throw new QueryError((e as Error).message);
-        }
-        const types = new Set(typeSubtree(tables, ty.id));
-        for (const i of result) {
-          if (types.has(idx.get(i)!.type_id)) matched.add(i);
-        }
-        break;
+    }
+  } else if (rel.rel === 'child') {
+    for (const m of subMatched) {
+      const p = idx.get(m)?.parent_id ?? null;
+      if (p !== null && cands.has(p)) out.add(p);
+    }
+  } else if (rel.rel === 'ancestor') {
+    for (const m of subMatched) {
+      for (const d of idx.walk(m)) {
+        if (cands.has(d)) out.add(d);
       }
-      case 'name': {
-        const needle = t.value.toLowerCase();
-        for (const i of result) {
-          if (idx.get(i)!.name.toLowerCase().includes(needle)) matched.add(i);
-        }
-        break;
+    }
+  } else if (rel.rel === 'descendant') {
+    for (const m of subMatched) {
+      for (const a of idx.ancestors(m)) {
+        if (cands.has(a)) out.add(a);
       }
-      case 'notes': {
-        const needle = t.value.toLowerCase();
-        for (const n of tables.node) {
-          if (result.has(n.id) && n.notes && n.notes.toLowerCase().includes(needle)) {
-            matched.add(n.id);
-          }
+    }
+  }
+  return out;
+}
+
+function evalTerm(ctx: EvalCtx, t: TermExpr, cands: Set<number>): Set<number> {
+  const idx = ctx.idx;
+  const matched = new Set<number>();
+
+  switch (t.kind) {
+    case 'tag': {
+      if (t.value === '*') return ctx.taggedIds(cands);
+      for (const r of ctx.tables.node_tag) {
+        if (cands.has(r.node_id) && tagMatches(t.value, r.tag)) {
+          matched.add(r.node_id);
         }
-        break;
       }
-      case 'under': {
-        const targets = resolveNodeRef(idx, t.value);
-        if (targets.length === 0) {
-          throw new QueryError(`under: no node ${JSON.stringify(t.value)}`);
-        }
-        for (const n of targets) {
-          for (const d of idx.descendants(n)) {
-            if (result.has(d)) matched.add(d);
+      const matchingTypes = new Set<number>();
+      for (const ty of allTypes(ctx.tables)) {
+        for (const dt of defaultTags(ctx.tables, ty.id)) {
+          if (tagMatches(t.value, dt)) {
+            matchingTypes.add(ty.id);
+            break;
           }
         }
-        break;
       }
-      case 'has': {
-        for (const { fv } of fieldRowsByName(t.value)) {
-          if (result.has(fv.node_id)) matched.add(fv.node_id);
+      if (matchingTypes.size > 0) {
+        for (const i of cands) {
+          if (matchingTypes.has(idx.get(i)!.type_id)) matched.add(i);
         }
-        break;
       }
-      case 'cmp': {
-        for (const { fv, kind } of fieldRowsByName(t.field!)) {
-          if (!result.has(fv.node_id)) continue;
-          if (t.op === '~') {
-            try {
-              const txt = canonicalText(kind, fromStorage(kind, fv.value_text, fv.currency_code));
-              if (txt.toLowerCase().includes(t.value.toLowerCase())) {
-                matched.add(fv.node_id);
-              }
-            } catch {
-              // ignore malformed value
-            }
-            continue;
-          }
-          if (kind === 'string' || kind === 'text' || kind === 'enum' || kind === 'url') {
-            if (applyCmpOp(t.op!, fv.value_text.toLowerCase(), t.value.toLowerCase())) {
-              matched.add(fv.node_id);
-            }
-            continue;
-          }
-          let qVal: unknown;
-          try {
-            qVal = parseFieldValue(kind, t.value);
-          } catch {
-            continue;
-          }
-          if (kind === 'currency') {
-            const qm = qVal as Money;
-            if (HAS_CODE_RE.test(t.value) && qm.code !== (fv.currency_code || '')) {
-              continue;
-            }
-            if (applyCmpOp(t.op!, new Decimal(fv.value_text), new Decimal(qm.amount))) {
-              matched.add(fv.node_id);
-            }
-            continue;
-          }
-          const lhs = fv.value_num;
-          const rhs = toStorage(kind, qVal)[1];
-          if (lhs !== null && rhs !== null && applyCmpOp(t.op!, lhs, rhs)) {
-            matched.add(fv.node_id);
-          }
+      return matched;
+    }
+    case 'type': {
+      let ty;
+      try {
+        ty = findType(ctx.tables, t.value);
+      } catch (e) {
+        throw new QueryError((e as Error).message);
+      }
+      const types = new Set(typeSubtree(ctx.tables, ty.id));
+      for (const i of cands) {
+        if (types.has(idx.get(i)!.type_id)) matched.add(i);
+      }
+      return matched;
+    }
+    case 'name': {
+      const needle = t.value.toLowerCase();
+      for (const i of cands) {
+        if (idx.get(i)!.name.toLowerCase().includes(needle)) matched.add(i);
+      }
+      return matched;
+    }
+    case 'notes': {
+      const needle = t.value.toLowerCase();
+      const byId = ctx.nodeById();
+      for (const i of cands) {
+        const n = byId.get(i);
+        if (n && n.notes && n.notes.toLowerCase().includes(needle)) matched.add(i);
+      }
+      return matched;
+    }
+    case 'under': {
+      const targets = resolveNodeRef(idx, t.value);
+      if (targets.length === 0) {
+        throw new QueryError(`under: no node ${JSON.stringify(t.value)}`);
+      }
+      for (const n of targets) {
+        for (const d of idx.descendants(n)) {
+          if (cands.has(d)) matched.add(d);
         }
-        break;
+      }
+      return matched;
+    }
+    case 'is': {
+      if (t.value === 'trashed') {
+        for (const i of cands) if (idx.isTrashed(i)) matched.add(i);
+        return matched;
+      }
+      if (t.value === 'tagged') return ctx.taggedIds(cands);
+      if (t.value === 'leaf') {
+        for (const i of cands) if (idx.isLive(i) && !idx.hasChildren(i)) matched.add(i);
+        return matched;
+      }
+      if (t.value === 'root') {
+        for (const i of cands) if (idx.isLive(i) && idx.get(i)!.parent_id === null) matched.add(i);
+        return matched;
+      }
+      if (t.value === 'bookmarked') {
+        const bms = ctx.bookmarkedIds();
+        for (const i of cands) if (bms.has(i)) matched.add(i);
+        return matched;
+      }
+      throw new QueryError(`unknown is:${t.value}`);
+    }
+    case 'has': {
+      const wl = t.value.toLowerCase();
+      if (wl === 'notes') {
+        const byId = ctx.nodeById();
+        for (const i of cands) if (byId.get(i)?.notes) matched.add(i);
+      } else if (wl === 'children') {
+        for (const i of cands) if (idx.isLive(i) && idx.hasChildren(i)) matched.add(i);
+      } else if (wl === 'tag' || wl === 'tags') {
+        for (const i of ctx.taggedIds(cands)) matched.add(i);
+      }
+      for (const { fv } of ctx.fieldRowsByName(t.value)) {
+        if (cands.has(fv.node_id)) matched.add(fv.node_id);
+      }
+      return matched;
+    }
+    case 'defined': {
+      for (const nid of ctx.definedNodeIds(t.value, cands).keys()) matched.add(nid);
+      return matched;
+    }
+    case 'cmp':
+      return evalCmp(ctx, t, cands);
+  }
+}
+
+function cmpDatetimeTs(op: string, nodeDt: Date, raw: string, now: Date): boolean {
+  const parsed = parseDateQuery(raw, now);
+  if (!parsed) return false;
+  if (parsed.kind === 'date') {
+    return applyCmpOp(op, dateToOrdinal(localDateOf(nodeDt)), dateToOrdinal(parsed.value));
+  }
+  return applyCmpOp(op, nodeDt.getTime() / 1000, parsed.value);
+}
+
+function evalMetaCmp(
+  ctx: EvalCtx,
+  fieldL: string,
+  op: string,
+  raw: string,
+  cands: Set<number>,
+): Set<number> {
+  const out = new Set<number>();
+  if (fieldL === 'depth') {
+    if (op === '~') {
+      const needle = raw.toLowerCase();
+      for (const i of cands) {
+        if (String(ctx.idx.ancestors(i).length).includes(needle)) out.add(i);
+      }
+      return out;
+    }
+    if (!/^[+-]?\d+$/.test(raw.trim())) return out;
+    const rhs = Number(raw.trim());
+    for (const i of cands) {
+      if (applyCmpOp(op, ctx.idx.ancestors(i).length, rhs)) out.add(i);
+    }
+    return out;
+  }
+
+  const byId = ctx.nodeById();
+  for (const nid of cands) {
+    const n = byId.get(nid);
+    if (!n) continue;
+    const tsStr = fieldL === 'created' ? n.created_at : n.modified_at;
+    if (op === '~') {
+      if (tsStr.toLowerCase().includes(raw.toLowerCase())) out.add(nid);
+      continue;
+    }
+    const dt = parseIsoTs(tsStr);
+    if (dt && cmpDatetimeTs(op, dt, raw, ctx.now)) out.add(nid);
+  }
+  return out;
+}
+
+function evalFieldRowCmp(
+  kind: FieldKind,
+  valueText: string,
+  valueNum: number | null,
+  currencyCode: string | null,
+  op: string,
+  raw: string,
+  now: Date,
+): boolean {
+  if (op === '~') {
+    try {
+      const txt = canonicalText(kind, fromStorage(kind, valueText, currencyCode));
+      return txt.toLowerCase().includes(raw.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+  if (kind === 'string' || kind === 'text' || kind === 'enum' || kind === 'url') {
+    return applyCmpOp(op, valueText.toLowerCase(), raw.toLowerCase());
+  }
+  if (kind === 'date') {
+    const parsed = parseDateQuery(raw, now);
+    if (!parsed || valueNum === null) return false;
+    const rhs =
+      parsed.kind === 'date'
+        ? dateToOrdinal(parsed.value)
+        : dateToOrdinal(localDateOf(new Date(parsed.value * 1000)));
+    return applyCmpOp(op, valueNum, rhs);
+  }
+  if (kind === 'datetime') {
+    const parsed = parseDateQuery(raw, now);
+    if (!parsed) return false;
+    if (parsed.kind === 'date') {
+      const dt = parseIsoTs(valueText);
+      if (!dt) return false;
+      return applyCmpOp(op, dateToOrdinal(localDateOf(dt)), dateToOrdinal(parsed.value));
+    }
+    return valueNum !== null && applyCmpOp(op, valueNum, parsed.value);
+  }
+  let qVal: unknown;
+  try {
+    qVal = parseFieldValue(kind, raw);
+  } catch {
+    return false;
+  }
+  if (kind === 'currency') {
+    const qm = qVal as Money;
+    if (HAS_CODE_RE.test(raw) && qm.code !== (currencyCode || '')) return false;
+    return applyCmpOp(op, new Decimal(valueText), new Decimal(qm.amount));
+  }
+  const rhs = toStorage(kind, qVal)[1];
+  return valueNum !== null && rhs !== null && applyCmpOp(op, valueNum, rhs);
+}
+
+function evalCmp(ctx: EvalCtx, t: TermExpr, cands: Set<number>): Set<number> {
+  const field = t.field!;
+  const op = t.op!;
+  const fieldL = field.toLowerCase();
+  if (fieldL === 'created' || fieldL === 'modified' || fieldL === 'depth') {
+    return evalMetaCmp(ctx, fieldL, op, t.value, cands);
+  }
+
+  const out = new Set<number>();
+  const storedPairs = new Set<string>();
+  for (const { fv, kind } of ctx.fieldRowsByName(field)) {
+    if (!cands.has(fv.node_id)) continue;
+    storedPairs.add(`${fv.node_id}:${fv.field_def_id}`);
+    if (evalFieldRowCmp(kind, fv.value_text, fv.value_num, fv.currency_code, op, t.value, ctx.now)) {
+      out.add(fv.node_id);
+    }
+  }
+
+  // Unset checkbox fields defined on the node's type/node evaluate as `false`
+  const cbDefsByNode = ctx.definedNodeIds(field, cands, 'checkbox');
+  if (cbDefsByNode.size > 0) {
+    const cbMatches = evalFieldRowCmp('checkbox', 'false', 0, null, op, t.value, ctx.now);
+    if (cbMatches) {
+      for (const [nid, defs] of cbDefsByNode) {
+        if (out.has(nid)) continue;
+        if (defs.some((d) => !storedPairs.has(`${nid}:${d.id}`))) {
+          out.add(nid);
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+// ---- Sorting ----------------------------------------------------------------
+
+function cmpStr(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function sortIds(ctx: EvalCtx, ids: number[], sorts: SortSpec[]): number[] {
+  if (ids.length <= 1) return ids;
+  let result = ids.slice();
+  const idx = ctx.idx;
+  const byId = ctx.nodeById();
+  const typeNames = ctx.typeNames();
+
+  for (let si = sorts.length - 1; si >= 0; si--) {
+    const spec = sorts[si];
+    const kl = spec.key.toLowerCase();
+    const dir = spec.desc ? -1 : 1;
+
+    if (kl === 'name' || kl === 'type' || kl === 'created' || kl === 'modified' || kl === 'depth') {
+      result.sort((a, b) => {
+        const ea = idx.get(a)!;
+        const eb = idx.get(b)!;
+        let c = 0;
+        if (kl === 'name') {
+          c = cmpStr(ea.name.toLowerCase(), eb.name.toLowerCase());
+        } else if (kl === 'type') {
+          const ta = (typeNames.get(ea.type_id) ?? '').toLowerCase();
+          const tb = (typeNames.get(eb.type_id) ?? '').toLowerCase();
+          c = cmpStr(ta, tb) || cmpStr(ea.name.toLowerCase(), eb.name.toLowerCase());
+        } else if (kl === 'created') {
+          c = cmpStr(byId.get(a)?.created_at ?? '', byId.get(b)?.created_at ?? '');
+        } else if (kl === 'modified') {
+          c = cmpStr(byId.get(a)?.modified_at ?? '', byId.get(b)?.modified_at ?? '');
+        } else {
+          c = idx.ancestors(a).length - idx.ancestors(b).length;
+        }
+        return c * dir;
+      });
+      continue;
+    }
+
+    const valMap = new Map<number, { tag: 0; num: number } | { tag: 1; text: string }>();
+    for (const { fv } of ctx.fieldRowsByName(spec.key)) {
+      if (!valMap.has(fv.node_id)) {
+        if (fv.value_num !== null) {
+          valMap.set(fv.node_id, { tag: 0, num: fv.value_num });
+        } else {
+          valMap.set(fv.node_id, { tag: 1, text: fv.value_text.toLowerCase() });
+        }
+      }
+    }
+    const idSet = new Set(result);
+    for (const nid of ctx.definedNodeIds(spec.key, idSet, 'checkbox').keys()) {
+      if (!valMap.has(nid)) {
+        valMap.set(nid, { tag: 0, num: 0 });
       }
     }
 
-    if (t.negate) {
-      const next = new Set<number>();
-      for (const i of result) {
-        if (!matched.has(i)) next.add(i);
-      }
-      result = next;
-    } else {
-      result = matched;
+    const present: number[] = [];
+    const missing: number[] = [];
+    for (const nid of result) {
+      if (valMap.has(nid)) present.push(nid);
+      else missing.push(nid);
     }
-    if (result.size === 0) break;
+    present.sort((a, b) => {
+      const va = valMap.get(a)!;
+      const vb = valMap.get(b)!;
+      let c: number;
+      if (va.tag !== vb.tag) c = va.tag - vb.tag;
+      else if (va.tag === 0 && vb.tag === 0) c = va.num < vb.num ? -1 : va.num > vb.num ? 1 : 0;
+      else c = cmpStr((va as { tag: 1; text: string }).text, (vb as { tag: 1; text: string }).text);
+      return c * dir;
+    });
+    result = [...present, ...missing];
   }
 
-  return universe.filter((i) => result.has(i));
+  return result;
 }

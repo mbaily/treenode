@@ -1,19 +1,33 @@
-"""Query language for saved searches, `:select` and search results (SPEC §10).
+"""Composable structured filter DSL v2 for search, saved searches, `:select`,
+and query-scoped browsers.
 
-Space-separated terms, all ANDed; a leading `-` negates a term; values with
-spaces are double-quoted.
-
-    #tag  #a/*  type:Name  name:text  notes:text  under:"path or name"
-    has:field  field=value  field!=value  field<value  <= > >=  field~text
-    is:trashed  bareword (= name contains)
-
-Each term is evaluated to a set of node ids (via SQL or the in-memory index)
-and the sets are intersected, so queries stay fast at ~100k nodes.
+Grammar:
+  - Space-separated terms are implicitly ANDed.
+  - Uppercase `OR`, `AND`, `NOT`, `-` prefix negation (including `-(...)`),
+    and parentheses `(...)` for grouping. Precedence: NOT/- > AND > OR.
+    Lowercase `or`/`and`/`not` stay normal name-search words.
+  - Tags: `#tag` (exact), `#a/*` (tag + subtags), `#*` (any tag), glob `#*foo*` / `#a?b`.
+  - Prefixes:
+      type:Name  name:text  notes:text  under:"path or name"
+      has:field | has:tag | has:tags | has:notes | has:children
+      defined:field
+      is:trashed | is:tagged | is:leaf | is:root | is:bookmarked
+      parent:(...)  child:(...)  ancestor:(...)  descendant:(...)
+      sort:key | sort:-key   (name, type, created, modified, depth, or any field)
+  - Field & metadata comparisons:
+      field=value  !=  <  <=  >  >=  ~text
+      Unset checkbox fields defined on a node's type/node evaluate as `false`.
+      Built-in metadata: `created`, `modified`, `depth`.
+      Relative dates on date/datetime fields and created/modified:
+        today, yesterday, tomorrow, ±Nd, ±Nw, ±Nm, ±Ny, ±Nh
+  - Bare words match node names (case-insensitive substring).
 """
 
+import calendar
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -21,7 +35,7 @@ from treenode.core import fields as F
 from treenode.core import typesys as T
 from treenode.core.fields import Kind
 from treenode.core.store import Store
-from treenode.core.tags import normalize_tag, tag_matches
+from treenode.core.tags import normalize_tag_pattern, tag_matches
 from treenode.errors import NotFoundError, ValidationError
 
 
@@ -29,136 +43,587 @@ class QueryError(ValidationError):
     pass
 
 
+# ---- AST --------------------------------------------------------------------
+
 @dataclass(frozen=True, slots=True)
 class Term:
-    kind: str           # tag, type, name, notes, under, has, cmp, is
+    kind: str           # tag, type, name, notes, under, has, defined, cmp, is
     value: str
-    negate: bool = False
     field: str | None = None
     op: str | None = None
 
 
-# field names may contain spaces when the term is quoted: "unit price>3"
+@dataclass(frozen=True, slots=True)
+class NotExpr:
+    expr: "Expr"
+
+
+@dataclass(frozen=True, slots=True)
+class AndExpr:
+    items: tuple["Expr", ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OrExpr:
+    items: tuple["Expr", ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RelExpr:
+    rel: str            # parent, child, ancestor, descendant
+    sub: "Expr"
+
+
+@dataclass(frozen=True, slots=True)
+class SortSpec:
+    key: str
+    desc: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _SortMarker:
+    spec: SortSpec
+
+
+Expr = Term | NotExpr | AndExpr | OrExpr | RelExpr | _SortMarker
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedQuery:
+    expr: Expr | None
+    sorts: tuple[SortSpec, ...]
+
+
+# ---- Lexer ------------------------------------------------------------------
+
+@dataclass(frozen=True, slots=True)
+class _Tok:
+    kind: str           # LPAREN, RPAREN, WORD
+    value: str
+    quoted: bool = False
+    leading_quoted: bool = False
+    start: int = 0
+    end: int = 0
+
+
 _CMP_RE = re.compile(r"^([^:=<>!~\"]+?)\s*(<=|>=|!=|=|<|>|~)\s*(.*)$", re.S)
-_PREFIXES = ("type", "name", "notes", "under", "has", "is")
+_PREFIXES = frozenset({"type", "name", "notes", "under", "has", "defined", "is", "sort"})
+_REL_PREFIXES = frozenset({"parent", "child", "ancestor", "descendant"})
+_IS_FLAGS = frozenset({"trashed", "tagged", "leaf", "root", "bookmarked"})
+_REL_DATE_RE = re.compile(r"^([+-])(\d+)([hdwmy])$", re.I)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_HAS_CODE = re.compile(r"(?<![A-Za-z])[A-Za-z]{3}(?![A-Za-z])")
+
+QUERY_HELP_LINES: tuple[tuple[str, str], ...] = (
+    ("#tag  #a/*  #*  #*sub*", "Exact tag, nested prefix, any tag, or wildcard glob"),
+    ("OR  AND  NOT  -  (...)", "Boolean logic (uppercase OR/AND/NOT; lowercase matches names)"),
+    ("completed=false  amt>100", "Field compare (= != < <= > >= ~); unset checkboxes count as false"),
+    ("has:field  defined:field", "Explicitly set value vs field defined on type/node"),
+    ("has:notes  has:children  has:tag", "Built-in node content/structure/tag presence"),
+    ("is:tagged  is:leaf  is:root  is:bookmarked  is:trashed", "Built-in node state flags"),
+    ("type:Name  name:txt  notes:txt  under:Path", "Type (with subtypes), name, notes, or subtree"),
+    ("due<=+7d  modified>=today  depth<=2", "Relative dates (today/yesterday/tomorrow/±Nd/w/m/y/h) & metadata"),
+    ("parent:(...)  child:(...)  ancestor:(...)  descendant:(...)", "Tree-relational subqueries"),
+    ("sort:due  sort:-modified", "Sort results ascending or descending (missing values last)"),
+)
 
 
-def tokenize(text: str) -> list[str]:
-    """Split on whitespace; double quotes group (and are removed)."""
-    tokens: list[str] = []
+def _lex(text: str) -> list[_Tok]:
+    tokens: list[_Tok] = []
     cur: list[str] = []
     in_quote = False
     started = False
-    for ch in text:
+    had_quote = False
+    leading_quoted = False
+    tok_start = 0
+
+    def flush(end_pos: int) -> None:
+        nonlocal cur, started, had_quote, leading_quoted
+        if started:
+            tokens.append(_Tok("WORD", "".join(cur), had_quote, leading_quoted, tok_start, end_pos))
+            cur = []
+            started = False
+            had_quote = False
+            leading_quoted = False
+
+    for i, ch in enumerate(text):
         if ch == '"':
+            if not started:
+                leading_quoted = True
+                tok_start = i
             in_quote = not in_quote
             started = True
-        elif ch.isspace() and not in_quote:
-            if started:
-                tokens.append("".join(cur))
-            cur, started = [], False
+            had_quote = True
+        elif not in_quote and ch == "(":
+            flush(i)
+            tokens.append(_Tok("LPAREN", "(", start=i, end=i + 1))
+        elif not in_quote and ch == ")":
+            flush(i)
+            tokens.append(_Tok("RPAREN", ")", start=i, end=i + 1))
+        elif not in_quote and ch.isspace():
+            flush(i)
         else:
+            if not started:
+                tok_start = i
             cur.append(ch)
             started = True
     if in_quote:
         raise QueryError("unterminated quote")
-    if started:
-        tokens.append("".join(cur))
+    flush(len(text))
     return tokens
 
 
-def parse_query(text: str) -> list[Term]:
-    terms = []
-    for tok in tokenize(text):
-        negate = False
-        if tok.startswith("-") and len(tok) > 1:
-            negate, tok = True, tok[1:]
-        terms.append(_parse_term(tok, negate))
-    return terms
+def tokenize(text: str) -> list[str]:
+    """Split query text into tokens (preserving parens as separate tokens)."""
+    return [t.value for t in _lex(text)]
 
 
-def _parse_term(tok: str, negate: bool) -> Term:
+# ---- Parser -----------------------------------------------------------------
+
+def _parse_atomic(raw: str, leading_quoted: bool) -> Expr:
+    negate = False
+    tok = raw
+    if not leading_quoted and tok.startswith("-") and len(tok) > 1:
+        negate = True
+        tok = tok[1:]
+    atom = _parse_positive_atomic(tok)
+    if negate:
+        if isinstance(atom, _SortMarker):
+            raise QueryError("sort: cannot be negated (use sort:-key for descending)")
+        return NotExpr(atom)
+    return atom
+
+
+def _parse_positive_atomic(tok: str) -> Expr:
     if tok.startswith("#"):
         pat = tok[1:]
-        nested = pat.endswith("/*")
         try:
-            base = normalize_tag(pat[:-2] if nested else pat)
+            norm = normalize_tag_pattern(pat)
         except ValueError as e:
             raise QueryError(str(e)) from e
-        return Term("tag", base + ("/*" if nested else ""), negate)
+        return Term("tag", norm)
+
     prefix, sep, rest = tok.partition(":")
-    if sep and prefix.lower() in _PREFIXES:
+    if sep:
         p = prefix.lower()
-        if not rest:
-            raise QueryError(f"{p}: needs a value")
-        if p == "is" and rest.lower() != "trashed":
-            raise QueryError(f"unknown is:{rest}")
-        return Term(p, rest, negate)
+        if p in _REL_PREFIXES:
+            if not rest:
+                raise QueryError(f"{p}: needs a subquery or term")
+            sub = _parse_atomic(rest, False)
+            if isinstance(sub, _SortMarker):
+                raise QueryError("sort: cannot be used inside a subquery")
+            return RelExpr(p, sub)
+        if p in _PREFIXES:
+            if not rest:
+                raise QueryError(f"{p}: needs a value")
+            if p == "is":
+                flag = rest.lower()
+                if flag not in _IS_FLAGS:
+                    raise QueryError(f"unknown is:{rest}")
+                return Term("is", flag)
+            if p == "sort":
+                desc = rest.startswith("-")
+                key = rest[1:].strip() if desc else rest.strip()
+                if not key:
+                    raise QueryError("sort: needs a key")
+                return _SortMarker(SortSpec(key, desc))
+            return Term(p, rest)
+
     m = _CMP_RE.match(tok)
     if m:
-        return Term("cmp", m.group(3), negate, field=m.group(1).strip(), op=m.group(2))
-    return Term("name", tok, negate)
+        return Term("cmp", m.group(3), field=m.group(1).strip(), op=m.group(2))
+    return Term("name", tok)
 
 
-# ---- evaluation ----------------------------------------------------------------
+class _Parser:
+    def __init__(self, tokens: list[_Tok]):
+        self.tokens = tokens
+        self.pos = 0
+        self.paren_depth = 0
 
-def run_query(store: Store, text: str, root: int | None = None) -> list[int]:
-    """Matching node ids in tree order. Live nodes only (below `root` if
-    given), unless the query contains is:trashed (then trashed nodes only)."""
-    terms = parse_query(text)
-    idx = store.index
-    trashed = any(t.kind == "is" and not t.negate for t in terms)
-    if trashed:
-        universe = [i for i in idx.entries if idx.is_trashed(i)]
-        universe.sort()
-    else:
-        universe = list(idx.walk(root))
-    result = set(universe)
-    for t in terms:
-        if t.kind == "is":
-            continue
-        matched = _EVAL[t.kind](store, t, result)
-        result = result - matched if t.negate else result & matched
-        if not result:
-            break
-    return [i for i in universe if i in result]
+    def peek(self, offset: int = 0) -> _Tok | None:
+        i = self.pos + offset
+        return self.tokens[i] if 0 <= i < len(self.tokens) else None
+
+    def consume(self) -> _Tok:
+        t = self.tokens[self.pos]
+        self.pos += 1
+        return t
+
+    def is_kw(self, kw: str, offset: int = 0) -> bool:
+        t = self.peek(offset)
+        return t is not None and t.kind == "WORD" and not t.quoted and t.value == kw
+
+    def is_sort_tok(self, offset: int = 0) -> bool:
+        t = self.peek(offset)
+        if t is None or t.kind != "WORD" or t.leading_quoted:
+            return False
+        pref, sep, _ = t.value.partition(":")
+        return bool(sep) and pref.lower() == "sort"
+
+    def _consume_sort(self) -> SortSpec:
+        t = self.consume()
+        _, _, rest = t.value.partition(":")
+        if not rest:
+            raise QueryError("sort: needs a key")
+        desc = rest.startswith("-")
+        key = rest[1:].strip() if desc else rest.strip()
+        if not key:
+            raise QueryError("sort: needs a key")
+        return SortSpec(key, desc)
+
+    def parse(self) -> ParsedQuery:
+        if not self.tokens:
+            return ParsedQuery(None, ())
+        sorts: list[SortSpec] = []
+        parts: list[Expr] = []
+        while self.peek() is not None:
+            if self.is_sort_tok():
+                sorts.append(self._consume_sort())
+            else:
+                parts.append(self.parse_or())
+        if not parts:
+            return ParsedQuery(None, tuple(sorts))
+        if len(parts) == 1:
+            return ParsedQuery(parts[0], tuple(sorts))
+        return ParsedQuery(AndExpr(tuple(parts)), tuple(sorts))
+
+    def parse_or(self) -> Expr:
+        items = [self.parse_and()]
+        while self.is_kw("OR"):
+            self.consume()
+            nxt = self.peek()
+            if nxt is None or nxt.kind == "RPAREN" or self.is_kw("OR") or self.is_kw("AND"):
+                raise QueryError("OR needs a right-hand term")
+            if self.is_sort_tok():
+                raise QueryError("sort: cannot be used inside OR, NOT, or subqueries")
+            items.append(self.parse_and())
+        return items[0] if len(items) == 1 else OrExpr(tuple(items))
+
+    def parse_and(self) -> Expr:
+        items = [self.parse_not()]
+        while True:
+            nxt = self.peek()
+            if nxt is None or nxt.kind == "RPAREN" or self.is_kw("OR"):
+                break
+            if self.paren_depth == 0 and self.is_sort_tok():
+                break
+            if self.is_kw("AND"):
+                self.consume()
+                nxt2 = self.peek()
+                if nxt2 is None or nxt2.kind == "RPAREN" or self.is_kw("OR") or self.is_kw("AND"):
+                    raise QueryError("AND needs a right-hand term")
+                if self.is_sort_tok():
+                    raise QueryError("sort: cannot be used after AND")
+            items.append(self.parse_not())
+        return items[0] if len(items) == 1 else AndExpr(tuple(items))
+
+    def parse_not(self) -> Expr:
+        if self.is_kw("NOT"):
+            self.consume()
+            nxt = self.peek()
+            if nxt is None or nxt.kind == "RPAREN" or self.is_kw("OR") or self.is_kw("AND"):
+                raise QueryError("NOT needs a term")
+            if self.is_sort_tok():
+                raise QueryError("sort: cannot be negated")
+            sub = self.parse_not()
+            if isinstance(sub, _SortMarker):
+                raise QueryError("sort: cannot be negated")
+            return NotExpr(sub)
+        t = self.peek()
+        if t is not None and t.kind == "WORD" and not t.leading_quoted and t.value == "-":
+            nxt = self.peek(1)
+            if nxt is not None and nxt.kind == "LPAREN":
+                self.consume()
+                sub = self.parse_primary()
+                return NotExpr(sub)
+        return self.parse_primary()
+
+    def parse_primary(self) -> Expr:
+        t = self.peek()
+        if t is None:
+            raise QueryError("unexpected end of query")
+        if t.kind == "RPAREN":
+            raise QueryError("unexpected ')'")
+        if t.kind == "LPAREN":
+            self.consume()
+            if self.peek() is not None and self.peek().kind == "RPAREN":  # type: ignore[union-attr]
+                raise QueryError("empty parentheses")
+            self.paren_depth += 1
+            try:
+                inner = self.parse_or()
+            finally:
+                self.paren_depth -= 1
+            closing = self.peek()
+            if closing is None or closing.kind != "RPAREN":
+                raise QueryError("unterminated '('")
+            self.consume()
+            return inner
+        if self.is_kw("OR") or self.is_kw("AND"):
+            raise QueryError(f"unexpected {t.value}")
+        if self.is_sort_tok():
+            raise QueryError("sort: cannot be used inside parentheses, OR, NOT, or subqueries")
+
+        self.consume()
+        # Check relational prefix followed immediately by `(`: e.g. `parent:(...)`, `-child:(...)`
+        if not t.leading_quoted:
+            negate = False
+            w = t.value
+            if w.startswith("-") and len(w) > 1:
+                negate = True
+                w = w[1:]
+            if w.endswith(":") and w[:-1].lower() in _REL_PREFIXES:
+                nxt = self.peek()
+                if nxt is not None and nxt.kind == "LPAREN":
+                    self.consume()  # '('
+                    if self.peek() is not None and self.peek().kind == "RPAREN":  # type: ignore[union-attr]
+                        raise QueryError(f"{w} needs a non-empty subquery")
+                    self.paren_depth += 1
+                    try:
+                        sub = self.parse_or()
+                    finally:
+                        self.paren_depth -= 1
+                    closing = self.peek()
+                    if closing is None or closing.kind != "RPAREN":
+                        raise QueryError("unterminated '('")
+                    self.consume()
+                    rel_expr: Expr = RelExpr(w[:-1].lower(), sub)
+                    return NotExpr(rel_expr) if negate else rel_expr
+        return _parse_atomic(t.value, t.leading_quoted)
 
 
-def _eval_tag(store: Store, t: Term, cands: set[int]) -> set[int]:
-    out = set()
-    for r in store.read("SELECT DISTINCT node_id, tag FROM node_tag"):
-        if tag_matches(t.value, r["tag"]):
-            out.add(r["node_id"])
-    types = set()
-    for ty in T.all_types(store):
-        if any(tag_matches(t.value, tag) for tag in T.default_tags(store, ty.id)):
-            types.add(ty.id)
-    if types:
-        idx = store.index
-        out.update(i for i in cands if idx.get(i).type_id in types)
-    return out & cands
+def parse_query(text: str) -> ParsedQuery:
+    """Parse a v2 filter query string into a `ParsedQuery(expr, sorts)`."""
+    return _Parser(_lex(text)).parse()
 
 
-def _eval_type(store: Store, t: Term, cands: set[int]) -> set[int]:
+def combine_tag_query(tag: str, filter_query: str = "") -> str:
+    """Compose `#<tag>` with an optional node filter query cleanly (preserving
+    parentheses around top-level `OR` and keeping `sort:` directives at the end)."""
+    q = filter_query.strip()
+    if not q:
+        return f"#{tag}"
+    parsed = parse_query(q)
+    if not parsed.sorts:
+        if isinstance(parsed.expr, OrExpr):
+            return f"#{tag} ({q})"
+        return f"#{tag} {q}"
+    sorts_text = " ".join(_format_sort(s) for s in parsed.sorts)
+    if parsed.expr is None:
+        return f"#{tag} {sorts_text}"
+    # Remove top-level sort:... spans verbatim from q so quoting/parens stay exact.
+    raw_toks = _lex(q)
+    cut: list[tuple[int, int]] = []
+    depth = 0
+    for t in raw_toks:
+        if t.kind == "LPAREN":
+            depth += 1
+        elif t.kind == "RPAREN":
+            depth = max(0, depth - 1)
+        elif depth == 0 and not t.leading_quoted:
+            pref, sep, _ = t.value.partition(":")
+            if sep and pref.lower() == "sort":
+                cut.append((t.start, t.end))
+    pieces: list[str] = []
+    pos = 0
+    for s, e in cut:
+        pieces.append(q[pos:s])
+        pos = e
+    pieces.append(q[pos:])
+    body = " ".join("".join(pieces).split())
+    if not body:
+        return f"#{tag} {sorts_text}"
+    if isinstance(parsed.expr, OrExpr):
+        return f"#{tag} ({body}) {sorts_text}"
+    return f"#{tag} {body} {sorts_text}"
+
+
+def _format_sort(s: SortSpec) -> str:
+    prefix = "-" if s.desc else ""
+    if any(c.isspace() or c in "()" for c in s.key):
+        return f'sort:{prefix}"{s.key}"'
+    return f"sort:{prefix}{s.key}"
+
+
+# ---- Relative date helpers --------------------------------------------------
+
+def _add_months(d: date, months: int) -> date:
+    total = (d.year * 12 + (d.month - 1)) + months
+    y, m0 = divmod(total, 12)
+    m = m0 + 1
+    day = min(d.day, calendar.monthrange(y, m)[1])
+    return date(y, m, day)
+
+
+def _parse_date_query(raw: str, now: datetime) -> tuple[str, Any] | None:
+    """Parse an absolute or relative date/datetime query token.
+    Returns `("date", date)` for date-only expressions or `("datetime", float_utc_ts)`
+    for timestamp expressions, or `None` if not parseable."""
+    s = raw.strip()
+    sl = s.lower()
+    now_local = now.astimezone()
+    today = now_local.date()
+
+    if sl == "today":
+        return ("date", today)
+    if sl == "yesterday":
+        return ("date", today - timedelta(days=1))
+    if sl == "tomorrow":
+        return ("date", today + timedelta(days=1))
+
+    m = _REL_DATE_RE.match(sl)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        n = int(m.group(2)) * sign
+        unit = m.group(3)
+        if unit == "h":
+            return ("datetime", (now.astimezone(UTC) + timedelta(hours=n)).timestamp())
+        if unit == "d":
+            return ("date", today + timedelta(days=n))
+        if unit == "w":
+            return ("date", today + timedelta(weeks=n))
+        if unit == "m":
+            return ("date", _add_months(today, n))
+        if unit == "y":
+            return ("date", _add_months(today, n * 12))
+
+    if _ISO_DATE_RE.match(s):
+        try:
+            return ("date", date.fromisoformat(s))
+        except ValueError:
+            return None
+
     try:
-        ty = T.find_type(store, t.value)
-    except NotFoundError as e:
-        raise QueryError(str(e)) from e
-    types = set(T.type_subtree(store, ty.id))
-    idx = store.index
-    return {i for i in cands if idx.get(i).type_id in types}
+        dt = F.parse(Kind.DATETIME, s)
+        return ("datetime", dt.timestamp())
+    except ValidationError:
+        return None
 
 
-def _eval_name(store: Store, t: Term, cands: set[int]) -> set[int]:
-    needle = t.value.casefold()
-    idx = store.index
-    return {i for i in cands if needle in idx.get(i).name.casefold()}
+def _parse_iso_ts(text: str) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    except ValueError:
+        return None
 
 
-def _eval_notes(store: Store, t: Term, cands: set[int]) -> set[int]:
-    needle = t.value.casefold()
-    return {r["id"] for r in store.read("SELECT id, notes FROM node WHERE notes != ''")
-            if r["id"] in cands and needle in r["notes"].casefold()}
+# ---- Evaluation -------------------------------------------------------------
+
+def _has_positive_trashed(e: Expr | None, negated: bool = False) -> bool:
+    if e is None:
+        return False
+    if isinstance(e, Term):
+        return e.kind == "is" and e.value == "trashed" and not negated
+    if isinstance(e, NotExpr):
+        return _has_positive_trashed(e.expr, not negated)
+    if isinstance(e, (AndExpr, OrExpr)):
+        return any(_has_positive_trashed(x, negated) for x in e.items)
+    if isinstance(e, RelExpr):
+        return _has_positive_trashed(e.sub, False)
+    return False
+
+
+_OPS: dict[str, Callable[[Any, Any], bool]] = {
+    "=": lambda a, b: a == b,
+    "!=": lambda a, b: a != b,
+    "<": lambda a, b: a < b,
+    "<=": lambda a, b: a <= b,
+    ">": lambda a, b: a > b,
+    ">=": lambda a, b: a >= b,
+}
+
+
+class _EvalCtx:
+    def __init__(self, store: Store, now: datetime):
+        self.store = store
+        self.idx = store.index
+        self.now = now
+        self._type_fields_cache: dict[int, list[F.FieldDef]] | None = None
+        self._type_names_cache: dict[int, str] | None = None
+        self._node_meta_cache: dict[int, dict] | None = None
+        self._bookmarks_cache: set[int] | None = None
+        self._tagged_nodes_cache: set[int] | None = None
+
+    def type_fields(self) -> dict[int, list[F.FieldDef]]:
+        if self._type_fields_cache is None:
+            self._type_fields_cache = {
+                ty.id: T.effective_type_fields(self.store, ty.id)
+                for ty in T.all_types(self.store)
+            }
+        return self._type_fields_cache
+
+    def type_names(self) -> dict[int, str]:
+        if self._type_names_cache is None:
+            self._type_names_cache = {ty.id: ty.name for ty in T.all_types(self.store)}
+        return self._type_names_cache
+
+    def node_meta(self) -> dict[int, dict]:
+        if self._node_meta_cache is None:
+            self._node_meta_cache = {
+                r["id"]: r
+                for r in self.store.read("SELECT id, notes, created_at, modified_at FROM node")
+            }
+        return self._node_meta_cache
+
+    def bookmarked_ids(self) -> set[int]:
+        if self._bookmarks_cache is None:
+            self._bookmarks_cache = {
+                r["node_id"] for r in self.store.read("SELECT DISTINCT node_id FROM bookmark")
+            }
+        return self._bookmarks_cache
+
+    def tagged_ids(self, cands: set[int]) -> set[int]:
+        if self._tagged_nodes_cache is None:
+            out = {r["node_id"] for r in self.store.read("SELECT DISTINCT node_id FROM node_tag")}
+            types_with_tags = {
+                ty.id for ty in T.all_types(self.store) if T.default_tags(self.store, ty.id)
+            }
+            if types_with_tags:
+                for nid, e in self.idx.entries.items():
+                    if e.type_id in types_with_tags:
+                        out.add(nid)
+            self._tagged_nodes_cache = out
+        return self._tagged_nodes_cache & cands
+
+    def field_rows(self, name: str) -> list[dict]:
+        return self.store.read(
+            "SELECT fv.node_id, fv.field_def_id, fv.value_text, fv.value_num, fv.currency_code, fd.kind "
+            "FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
+            "WHERE fd.name = ? COLLATE NOCASE",
+            (name,),
+        )
+
+    def defined_node_ids(self, name: str, cands: set[int], *, kind: Kind | None = None) -> dict[int, list[F.FieldDef]]:
+        """Map node_id -> matching effective FieldDefs named `name` (case-insensitive)."""
+        key = name.casefold()
+        tf = self.type_fields()
+        type_matches: dict[int, list[F.FieldDef]] = {}
+        for tid, defs in tf.items():
+            hits = [d for d in defs if d.name.casefold() == key and (kind is None or d.kind is kind)]
+            if hits:
+                type_matches[tid] = hits
+
+        out: dict[int, list[F.FieldDef]] = {}
+        if type_matches:
+            for nid in cands:
+                e = self.idx.get(nid)
+                hits = type_matches.get(e.type_id)
+                if hits:
+                    out[nid] = list(hits)
+
+        adhoc_sql = (
+            "SELECT * FROM field_def WHERE owner_kind = 'node' AND name = ? COLLATE NOCASE"
+            + (" AND kind = ?" if kind is not None else "")
+        )
+        args: tuple[Any, ...] = (name, kind.value) if kind is not None else (name,)
+        for r in self.store.read(adhoc_sql, args):
+            nid = r["owner_id"]
+            if nid in cands:
+                out.setdefault(nid, []).append(F.FieldDef.from_row(r))
+        return out
 
 
 def resolve_node_ref(store: Store, ref: str) -> list[int]:
@@ -170,41 +635,258 @@ def resolve_node_ref(store: Store, ref: str) -> list[int]:
     return [i for i in idx.walk() if idx.get(i).name.casefold() == key]
 
 
-def _eval_under(store: Store, t: Term, cands: set[int]) -> set[int]:
-    targets = resolve_node_ref(store, t.value)
-    if not targets:
-        raise QueryError(f"under: no node {t.value!r}")
+def run_query(
+    store: Store,
+    text: str,
+    root: int | None = None,
+    *,
+    now: datetime | None = None,
+) -> list[int]:
+    """Matching node ids in tree order (or sorted by `sort:` directives).
+    Live nodes only (below `root` if given), unless the query includes a
+    positive `is:trashed` term."""
+    parsed = parse_query(text)
+    idx = store.index
+    now_dt = now if now is not None else datetime.now(UTC)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+
+    live_universe = list(idx.walk(root))
+    include_trashed = _has_positive_trashed(parsed.expr)
+    if include_trashed:
+        trashed_universe = sorted(i for i in idx.entries if idx.is_trashed(i))
+        universe = live_universe + trashed_universe
+    else:
+        universe = live_universe
+
+    ctx = _EvalCtx(store, now_dt)
+    universe_set = set(universe)
+    if parsed.expr is None:
+        matched = universe_set
+    else:
+        matched = _eval_expr(ctx, parsed.expr, universe_set, root=root)
+
+    ordered = [i for i in universe if i in matched]
+    if parsed.sorts:
+        ordered = _sort_ids(ctx, ordered, parsed.sorts)
+    return ordered
+
+
+def _eval_expr(ctx: _EvalCtx, expr: Expr, universe: set[int], *, root: int | None) -> set[int]:
+    if isinstance(expr, Term):
+        return _eval_term(ctx, expr, universe)
+    if isinstance(expr, NotExpr):
+        return universe - _eval_expr(ctx, expr.expr, universe, root=root)
+    if isinstance(expr, AndExpr):
+        cur = set(universe)
+        for item in expr.items:
+            if not cur:
+                break
+            if isinstance(item, NotExpr):
+                cur -= _eval_expr(ctx, item.expr, cur, root=root)
+            else:
+                cur &= _eval_expr(ctx, item, cur, root=root)
+        return cur
+    if isinstance(expr, OrExpr):
+        out: set[int] = set()
+        for item in expr.items:
+            out |= _eval_expr(ctx, item, universe, root=root)
+        return out
+    if isinstance(expr, RelExpr):
+        return _eval_rel(ctx, expr, universe)
+    raise QueryError(f"unexpected expression: {expr!r}")
+
+
+def _eval_rel(ctx: _EvalCtx, rel: RelExpr, cands: set[int]) -> set[int]:
+    idx = ctx.idx
+    live_all = set(idx.walk())
+    if _has_positive_trashed(rel.sub):
+        sub_universe = live_all | {i for i in idx.entries if idx.is_trashed(i)}
+    else:
+        sub_universe = live_all
+    sub_matched = _eval_expr(ctx, rel.sub, sub_universe, root=None)
+    if not sub_matched:
+        return set()
+
     out: set[int] = set()
-    for n in targets:
-        out.update(store.index.descendants(n))
+    if rel.rel == "parent":
+        for m in sub_matched:
+            out.update(idx.children(m))
+    elif rel.rel == "child":
+        for m in sub_matched:
+            p = idx.get(m).parent_id
+            if p is not None:
+                out.add(p)
+    elif rel.rel == "ancestor":
+        for m in sub_matched:
+            out.update(idx.walk(m))
+    elif rel.rel == "descendant":
+        for m in sub_matched:
+            out.update(idx.ancestors(m))
     return out & cands
 
 
-def _field_rows(store: Store, name: str) -> list[dict]:
-    return store.read(
-        "SELECT fv.node_id, fv.value_text, fv.value_num, fv.currency_code, fd.kind "
-        "FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
-        "WHERE fd.name = ? COLLATE NOCASE", (name,))
+def _eval_term(ctx: _EvalCtx, t: Term, cands: set[int]) -> set[int]:
+    if t.kind == "tag":
+        return _eval_tag(ctx, t, cands)
+    if t.kind == "type":
+        return _eval_type(ctx, t, cands)
+    if t.kind == "name":
+        needle = t.value.casefold()
+        idx = ctx.idx
+        return {i for i in cands if needle in idx.get(i).name.casefold()}
+    if t.kind == "notes":
+        needle = t.value.casefold()
+        meta = ctx.node_meta()
+        return {i for i in cands if i in meta and meta[i]["notes"] and needle in meta[i]["notes"].casefold()}
+    if t.kind == "under":
+        targets = resolve_node_ref(ctx.store, t.value)
+        if not targets:
+            raise QueryError(f"under: no node {t.value!r}")
+        out: set[int] = set()
+        for n in targets:
+            out.update(ctx.idx.descendants(n))
+        return out & cands
+    if t.kind == "is":
+        return _eval_is(ctx, t.value, cands)
+    if t.kind == "has":
+        return _eval_has(ctx, t.value, cands)
+    if t.kind == "defined":
+        return set(ctx.defined_node_ids(t.value, cands).keys())
+    if t.kind == "cmp":
+        return _eval_cmp(ctx, t, cands)
+    raise QueryError(f"unknown term kind: {t.kind}")
 
 
-def _eval_has(store: Store, t: Term, cands: set[int]) -> set[int]:
-    return {r["node_id"] for r in _field_rows(store, t.value)} & cands
+def _eval_tag(ctx: _EvalCtx, t: Term, cands: set[int]) -> set[int]:
+    if t.value == "*":
+        return ctx.tagged_ids(cands)
+    out: set[int] = set()
+    for r in ctx.store.read("SELECT DISTINCT node_id, tag FROM node_tag"):
+        if r["node_id"] in cands and tag_matches(t.value, r["tag"]):
+            out.add(r["node_id"])
+    types = {
+        ty.id
+        for ty in T.all_types(ctx.store)
+        if any(tag_matches(t.value, tag) for tag in T.default_tags(ctx.store, ty.id))
+    }
+    if types:
+        idx = ctx.idx
+        out.update(i for i in cands if idx.get(i).type_id in types)
+    return out & cands
 
 
-_HAS_CODE = re.compile(r"(?<![A-Za-z])[A-Za-z]{3}(?![A-Za-z])")
+def _eval_type(ctx: _EvalCtx, t: Term, cands: set[int]) -> set[int]:
+    try:
+        ty = T.find_type(ctx.store, t.value)
+    except NotFoundError as e:
+        raise QueryError(str(e)) from e
+    types = set(T.type_subtree(ctx.store, ty.id))
+    idx = ctx.idx
+    return {i for i in cands if idx.get(i).type_id in types}
 
-_OPS: dict[str, Callable[[Any, Any], bool]] = {
-    "=": lambda a, b: a == b, "!=": lambda a, b: a != b,
-    "<": lambda a, b: a < b, "<=": lambda a, b: a <= b,
-    ">": lambda a, b: a > b, ">=": lambda a, b: a >= b,
-}
+
+def _eval_is(ctx: _EvalCtx, flag: str, cands: set[int]) -> set[int]:
+    idx = ctx.idx
+    if flag == "trashed":
+        return {i for i in cands if idx.is_trashed(i)}
+    if flag == "tagged":
+        return ctx.tagged_ids(cands)
+    if flag == "leaf":
+        return {i for i in cands if idx.is_live(i) and not idx.has_children(i)}
+    if flag == "root":
+        return {i for i in cands if idx.is_live(i) and idx.get(i).parent_id is None}
+    if flag == "bookmarked":
+        return ctx.bookmarked_ids() & cands
+    raise QueryError(f"unknown is:{flag}")
 
 
-def _comparable(kind: Kind, row: dict, raw: str) -> tuple[Any, Any] | None:
+def _eval_has(ctx: _EvalCtx, what: str, cands: set[int]) -> set[int]:
+    wl = what.casefold()
+    out: set[int] = set()
+    if wl == "notes":
+        meta = ctx.node_meta()
+        out.update(i for i in cands if i in meta and bool(meta[i]["notes"]))
+    elif wl == "children":
+        idx = ctx.idx
+        out.update(i for i in cands if idx.is_live(i) and idx.has_children(i))
+    elif wl in ("tag", "tags"):
+        out.update(ctx.tagged_ids(cands))
+    # Also union any custom field matching `what` (so custom fields named e.g. "notes" still work)
+    out.update(r["node_id"] for r in ctx.field_rows(what) if r["node_id"] in cands)
+    return out
+
+
+def _cmp_datetime_ts(op: str, node_dt: datetime, raw: str, now: datetime) -> bool:
+    parsed = _parse_date_query(raw, now)
+    if parsed is None:
+        return False
+    kind, target = parsed
+    if kind == "date":
+        return _OPS[op](node_dt.astimezone().date(), target)
+    return _OPS[op](node_dt.timestamp(), target)
+
+
+def _eval_meta_cmp(ctx: _EvalCtx, field_l: str, op: str, raw: str, cands: set[int]) -> set[int]:
+    out: set[int] = set()
+    if field_l == "depth":
+        idx = ctx.idx
+        if op == "~":
+            needle = raw.casefold()
+            return {i for i in cands if needle in str(len(idx.ancestors(i)))}
+        try:
+            rhs = int(raw.strip())
+        except ValueError:
+            return set()
+        fn = _OPS[op]
+        return {i for i in cands if fn(len(idx.ancestors(i)), rhs)}
+
+    # created / modified
+    col = "created_at" if field_l == "created" else "modified_at"
+    meta = ctx.node_meta()
+    for nid in cands:
+        row = meta.get(nid)
+        if row is None:
+            continue
+        ts_str = row[col]
+        if op == "~":
+            if raw.casefold() in ts_str.casefold():
+                out.add(nid)
+            continue
+        dt = _parse_iso_ts(ts_str)
+        if dt is not None and _cmp_datetime_ts(op, dt, raw, ctx.now):
+            out.add(nid)
+    return out
+
+
+def _comparable(kind: Kind, row: dict, raw: str, now: datetime) -> tuple[Any, Any] | None:
     """(stored, query) values in comparable form, or None if the query value
     does not make sense for this field kind."""
     if kind in (Kind.STRING, Kind.TEXT, Kind.ENUM, Kind.URL):
         return row["value_text"].casefold(), raw.casefold()
+    if kind is Kind.DATE:
+        parsed = _parse_date_query(raw, now)
+        if parsed is None:
+            return None
+        pkind, pval = parsed
+        if pkind == "date":
+            rhs = float(pval.toordinal())
+        else:
+            rhs = float(datetime.fromtimestamp(pval, tz=UTC).astimezone().date().toordinal())
+        lhs = row["value_num"]
+        return None if lhs is None else (lhs, rhs)
+    if kind is Kind.DATETIME:
+        parsed = _parse_date_query(raw, now)
+        if parsed is None:
+            return None
+        pkind, pval = parsed
+        if pkind == "date":
+            dt = _parse_iso_ts(row["value_text"])
+            if dt is None:
+                return None
+            return dt.astimezone().date(), pval
+        lhs = row["value_num"]
+        return None if lhs is None else (lhs, pval)
     try:
         q = F.parse(kind, raw)
     except ValidationError:
@@ -220,25 +902,96 @@ def _comparable(kind: Kind, row: dict, raw: str) -> tuple[Any, Any] | None:
     return lhs, rhs
 
 
-def _eval_cmp(store: Store, t: Term, cands: set[int]) -> set[int]:
+def _eval_cmp(ctx: _EvalCtx, t: Term, cands: set[int]) -> set[int]:
     assert t.field is not None and t.op is not None
-    out = set()
-    for r in _field_rows(store, t.field):
-        if r["node_id"] not in cands:
+    field_l = t.field.casefold()
+    if field_l in ("created", "modified", "depth"):
+        return _eval_meta_cmp(ctx, field_l, t.op, t.value, cands)
+
+    out: set[int] = set()
+    stored_pairs: set[tuple[int, int]] = set()
+    for r in ctx.field_rows(t.field):
+        nid = r["node_id"]
+        if nid not in cands:
             continue
+        stored_pairs.add((nid, r["field_def_id"]))
         kind = Kind(r["kind"])
         if t.op == "~":
             text = F.canonical_text(kind, F.from_storage(kind, r["value_text"], r["currency_code"]))
             if t.value.casefold() in text.casefold():
-                out.add(r["node_id"])
+                out.add(nid)
             continue
-        pair = _comparable(kind, r, t.value)
+        pair = _comparable(kind, r, t.value, ctx.now)
         if pair is not None and _OPS[t.op](*pair):
-            out.add(r["node_id"])
+            out.add(nid)
+
+    # Unset checkbox fields defined on the node's type/node evaluate as `false`
+    cb_defs_by_node = ctx.defined_node_ids(t.field, cands, kind=Kind.CHECKBOX)
+    if cb_defs_by_node:
+        fake_row = {"value_text": "false", "value_num": 0.0, "currency_code": None}
+        if t.op == "~":
+            cb_matches = t.value.casefold() in "false"
+        else:
+            pair = _comparable(Kind.CHECKBOX, fake_row, t.value, ctx.now)
+            cb_matches = pair is not None and _OPS[t.op](*pair)
+        if cb_matches:
+            for nid, defs in cb_defs_by_node.items():
+                if nid in out:
+                    continue
+                if any((nid, d.id) not in stored_pairs for d in defs):
+                    out.add(nid)
+
     return out
 
 
-_EVAL: dict[str, Callable[[Store, Term, set[int]], set[int]]] = {
-    "tag": _eval_tag, "type": _eval_type, "name": _eval_name, "notes": _eval_notes,
-    "under": _eval_under, "has": _eval_has, "cmp": _eval_cmp,
-}
+# ---- Sorting ----------------------------------------------------------------
+
+def _sort_ids(ctx: _EvalCtx, ids: list[int], sorts: tuple[SortSpec, ...]) -> list[int]:
+    if len(ids) <= 1:
+        return ids
+    # Apply sorts from least-significant to most-significant using Python's stable sort,
+    # keeping missing values ALWAYS last (regardless of ascending/descending).
+    result = list(ids)
+    idx = ctx.idx
+    meta = ctx.node_meta()
+    type_names = ctx.type_names()
+
+    for spec in reversed(sorts):
+        kl = spec.key.casefold()
+        if kl in ("name", "type", "created", "modified", "depth"):
+            def builtin_key(nid: int, k: str = kl) -> Any:
+                e = idx.get(nid)
+                if k == "name":
+                    return e.name.casefold()
+                if k == "type":
+                    return (type_names.get(e.type_id, "").casefold(), e.name.casefold())
+                if k == "created":
+                    return meta.get(nid, {}).get("created_at", "")
+                if k == "modified":
+                    return meta.get(nid, {}).get("modified_at", "")
+                return len(idx.ancestors(nid))
+
+            result.sort(key=builtin_key, reverse=spec.desc)
+            continue
+
+        # Custom field sort: present values sorted by (type-safe num/text), missing last
+        val_map: dict[int, tuple[int, Any]] = {}
+        for r in ctx.field_rows(spec.key):
+            nid = r["node_id"]
+            if nid not in val_map:
+                if r["value_num"] is not None:
+                    val_map[nid] = (0, r["value_num"])
+                else:
+                    val_map[nid] = (1, r["value_text"].casefold())
+        # Unset checkboxes count as 0.0 (false)
+        id_set = set(result)
+        for nid in ctx.defined_node_ids(spec.key, id_set, kind=Kind.CHECKBOX):
+            if nid not in val_map:
+                val_map[nid] = (0, 0.0)
+
+        present = [nid for nid in result if nid in val_map]
+        missing = [nid for nid in result if nid not in val_map]
+        present.sort(key=lambda nid: val_map[nid], reverse=spec.desc)
+        result = present + missing
+
+    return result

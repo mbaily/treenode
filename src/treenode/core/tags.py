@@ -44,12 +44,56 @@ def normalize_tag(tag: str) -> str:
     return cleaned
 
 
+def normalize_tag_pattern(pattern: str) -> str:
+    """Validate and normalise a tag query pattern (`foo`, `a/*`, `*`, `*errand*`, `a?b`).
+    Raises InvalidTagError on bad input."""
+    body = pattern.strip()
+    if body.startswith("#"):
+        body = body[1:]
+    if not body:
+        raise InvalidTagError(f"invalid tag: {pattern!r}")
+    if "*" not in body and "?" not in body:
+        return normalize_tag(body)
+    if body == "*":
+        return "*"
+    if body.endswith("/*") and "*" not in body[:-2] and "?" not in body[:-2]:
+        return normalize_tag(body[:-2]) + "/*"
+    if not re.fullmatch(r"[\w@/*?-]+", body):
+        raise InvalidTagError(f"invalid tag: {pattern!r}")
+    return body.lower()
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    parts: list[str] = ["^"]
+    for ch in pattern:
+        if ch == "*":
+            parts.append(".*")
+        elif ch == "?":
+            parts.append(".")
+        else:
+            parts.append(re.escape(ch))
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
 def tag_matches(pattern: str, tag: str) -> bool:
-    """`a/*` matches `a` and `a/...`; otherwise exact match."""
-    if pattern.endswith("/*"):
-        base = pattern[:-2]
-        return tag == base or tag.startswith(base + "/")
-    return tag == pattern
+    """Match a normalised tag against a pattern:
+    - `*` matches any non-empty tag
+    - `a/*` (no other wildcards) matches `a` and `a/...`
+    - glob patterns with `*` / `?` match across the full tag string
+    - otherwise exact match."""
+    if not tag:
+        return False
+    p = pattern.lower()
+    t = tag.lower()
+    if p == "*":
+        return True
+    if p.endswith("/*") and "*" not in p[:-2] and "?" not in p[:-2]:
+        base = p[:-2]
+        return t == base or t.startswith(base + "/")
+    if "*" in p or "?" in p:
+        return _glob_to_regex(p).match(t) is not None
+    return t == p
 
 
 def rewrite_tags(text: str, fn) -> str:

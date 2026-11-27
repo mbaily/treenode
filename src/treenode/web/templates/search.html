@@ -14,5 +14,18 @@
     <button class="btn btn-xs">Save search</button>
   </form>
   {% endif %}
+  {% if q.startswith('?') %}
+  <details class="text-xs px-2 py-1.5 border-t border-neutral-800 opacity-80">
+    <summary class="cursor-pointer opacity-70 hover:opacity-100 select-none">Query syntax help</summary>
+    <div class="mt-1.5 flex flex-col gap-1">
+      {% for syntax, desc in query_help %}
+      <div class="flex flex-wrap gap-x-2">
+        <code class="font-mono text-info shrink-0">{{ syntax }}</code>
+        <span class="opacity-70">{{ desc }}</span>
+      </div>
+      {% endfor %}
+    </div>
+  </details>
+  {% endif %}
 </div>
 {% endif %}

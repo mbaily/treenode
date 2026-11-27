@@ -32,7 +32,7 @@ with a message, if someone else has changed the same thing since).
   date, datetime, enum, url, node link — with required/default/min/max/regex/rollups
 - Node types in their own tree with field inheritance and per-subtype overrides
 - Incremental (substring) search everywhere; separate fuzzy path finder (`ctrl+p`)
-- Query language for saved searches and selection: `#tag type:Invoice amount>100 under:Projects -#done`
+- Query language (v2 filter DSL) for saved searches, `:select`, and query-scoped Tags browser: `(#work OR #home) completed=false due<=+7d parent:(type:Project) sort:due`
 - Import/export: JSON (full fidelity), OPML, Markdown, CSV, indented text; clipboard copy/paste
 - Trash with restore/purge, tag browser with rename/merge, integrity check & repair,
   automatic backup on start

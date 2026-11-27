@@ -20,9 +20,9 @@ import {
 import { fuzzyScore, fuzzySearchNodes } from './fuzzy';
 import { renderMarkdown } from './markdown';
 import * as ops from './ops';
-import { runQuery } from './query';
+import { combineTagQuery, runQuery } from './query';
 import { rollups } from './rollup';
-import { allTags, normalizeTag, parseTags, tagMatches } from './tags';
+import { allTags, normalizeTag, normalizeTagPattern, parseTags, tagMatches } from './tags';
 import { effectiveTypeFields } from './typesys';
 import { backlinks, headingSlug, iterWikilinks, resolveWikilink } from './wikilinks';
 
@@ -35,8 +35,10 @@ interface PyFixture {
   fuzzy_scores: [string, string, number | null][];
   fuzzy_queries: Record<string, number[]>;
   queries: Record<string, number[]>;
+  combine_tag_queries: Record<string, string>;
   rollups: Record<string, { field: string; func: string; count: number; formatted: string }[]>;
   all_tags: [string, number][];
+  scoped_all_tags: [string, number][];
   wikilinks: Record<
     string,
     { raw: string; status: string; node_id: number | null; heading: string | null }[]
@@ -49,6 +51,7 @@ interface PyFixture {
 
 const PY_SCRIPT = `
 import json
+from datetime import UTC, datetime
 from treenode.core import fields as F, fuzzy, ops, query, rollup, sync, tagops, tags, typesys as T, wikilinks
 from treenode.core.store import Store
 
@@ -59,23 +62,41 @@ ops.set_type_default_tags(s, proj_t, ["proj"])
 ops.set_type_default_tags(s, task_t, ["work/todo"])
 f_cost = ops.add_field_def(s, "type", proj_t, "cost", "currency", rollup="sum")
 f_done = ops.add_field_def(s, "type", task_t, "done", "checkbox", allow_cancelled=True)
+f_due = ops.add_field_def(s, "type", task_t, "due", "date")
 ops.set_field_override(s, task_t, f_cost, min_value="0", required=True)
 
 p1 = ops.create_node(s, "Projects #active", type_id=proj_t, notes="# Overview\\n\\nSee [[Alpha#Details|A]] and [[Missing]].")
 a = ops.create_node(s, "Alpha #urgent", p1, type_id=task_t, notes="## Details\\n\\nLink to [[../Beta]] and [[#1]]")
 b = ops.create_node(s, "Beta Celco knife", p1, type_id=task_t, notes="Back to [[Alpha]]")
+d = ops.create_node(s, "Delta open #errand", p1, type_id=task_t)
 c = ops.create_node(s, "Inbox", notes="Check [[Projects/Alpha]]")
+plain = ops.create_node(s, "Plain untagged or milk")
 
 ops.set_field_value(s, a, f_cost, "12.50 USD")
 ops.set_field_value(s, b, f_cost, "7.50 USD")
 ops.set_field_value(s, a, f_done, "true")
 ops.set_field_value(s, b, f_done, "cancelled")
+# d has unset checkbox \`done\`!
+ops.set_field_value(s, a, f_due, "2026-06-14")
+ops.set_field_value(s, b, f_due, "2026-06-15")
+ops.set_field_value(s, d, f_due, "2026-07-15")
 f_num = ops.add_field_def(s, "node", a, "score", "integer", rollup="avg")
 ops.set_field_value(s, a, f_num, "10")
 f_num2 = ops.add_field_def(s, "node", b, "score", "integer")
 ops.set_field_value(s, b, f_num2, "20")
 ops.add_manual_tags(s, [c], ["home/chores"])
+ops.set_bookmark(s, a, name="top")
 
+# Fixed timestamps for deterministic created/modified parity
+s.conn.execute("UPDATE node SET created_at=?, modified_at=? WHERE id=?", ("2026-06-01T10:00:00Z", "2026-06-15T11:30:00Z", p1))
+s.conn.execute("UPDATE node SET created_at=?, modified_at=? WHERE id=?", ("2026-06-14T10:00:00Z", "2026-06-14T10:00:00Z", a))
+s.conn.execute("UPDATE node SET created_at=?, modified_at=? WHERE id=?", ("2026-06-15T09:00:00Z", "2026-06-15T09:00:00Z", b))
+s.conn.execute("UPDATE node SET created_at=?, modified_at=? WHERE id=?", ("2026-05-01T10:00:00Z", "2026-05-01T10:00:00Z", d))
+s.conn.execute("UPDATE node SET created_at=?, modified_at=? WHERE id=?", ("2026-06-10T10:00:00Z", "2026-06-10T10:00:00Z", c))
+s.conn.execute("UPDATE node SET created_at=?, modified_at=? WHERE id=?", ("2025-06-15T10:00:00Z", "2025-06-15T10:00:00Z", plain))
+s.conn.commit()
+
+fixed_now = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
 snap = sync.get_full_snapshot(s)
 
 tag_samples = [
@@ -88,6 +109,11 @@ tag_match_cases = [
     ("work/*", "workshop"),
     ("work", "work/todo"),
     ("work", "work"),
+    ("*", "work/todo"),
+    ("*", ""),
+    ("*err*", "errand"),
+    ("*err*", "work"),
+    ("a?c", "abc"),
 ]
 fuzzy_score_cases = [
     ("cel", "Projects/Beta Celco knife"),
@@ -99,17 +125,64 @@ fuzzy_q = ["cel", "alp", "prj b", "inb"]
 query_cases = [
     "#active",
     "#work/*",
+    "#*",
+    "-#*",
+    "#*err*",
+    "is:tagged",
+    "-is:tagged",
+    "has:tag",
+    "has:notes",
+    "has:children",
+    "is:leaf",
+    "is:root",
+    "is:bookmarked",
     "type:Project",
     "type:Task",
     "-type:Task",
     "cost>10",
     "cost=12.50 USD",
-    "cost=12.50 AUD",
+    'cost="12.50 USD"',
+    'cost="12.50 AUD"',
     "has:score",
     "score>=15",
+    "done=false",
+    "done!=true",
+    "done=cancelled",
+    "defined:done",
+    "defined:done -has:done",
+    "(#urgent OR #errand)",
+    "(#urgent OR #errand) done=false",
+    "-(#urgent OR #errand) type:Task",
+    "NOT (#active OR #home/*)",
+    "untagged or milk",
     'under:"Projects #active"',
     "notes:Details",
     "name:celco",
+    "due=yesterday",
+    "due=today",
+    "due=+1m",
+    "created=today",
+    "modified>-1h",
+    "created=-1y",
+    "depth=0",
+    "depth=1",
+    "parent:(#active)",
+    "child:(done=false)",
+    "ancestor:(#active)",
+    "descendant:(#errand)",
+    "sort:name",
+    "sort:-name",
+    "sort:cost sort:name",
+    "sort:-cost sort:name",
+    "type:Task sort:-done sort:name",
+]
+combine_cases = [
+    ("work", ""),
+    ("work", "done=false"),
+    ("work", "#a OR #b"),
+    ("work", "#a OR #b sort:-modified"),
+    ("work", "done=false sort:due"),
+    ("work", "sort:name"),
 ]
 heading_cases = ["Hello World", "Section 1: Overview!", "Foo_Bar -- Baz"]
 field_cases = [
@@ -124,19 +197,23 @@ field_cases = [
     ("node_link", "#2"),
 ]
 
+open_ids = query.run_query(s, "done=false", now=fixed_now)
+
 out = {
     "tables": snap["tables"],
     "tag_parse": {x: tags.parse_tags(x) for x in tag_samples},
     "tag_matches": [[p, t, tags.tag_matches(p, t)] for p, t in tag_match_cases],
     "fuzzy_scores": [[n, h, fuzzy.fuzzy_score(n, h)] for n, h in fuzzy_score_cases],
     "fuzzy_queries": {q: fuzzy.fuzzy_search_nodes(s.index, q) for q in fuzzy_q},
-    "queries": {q: query.run_query(s, q) for q in query_cases},
+    "queries": {q: query.run_query(s, q, now=fixed_now) for q in query_cases},
+    "combine_tag_queries": {f"{t}|{f}": query.combine_tag_query(t, f) for t, f in combine_cases},
     "rollups": {
         str(nid): [{"field": r.field, "func": r.func, "count": r.count, "formatted": r.format()}
                    for r in rollup.rollups(s, nid)]
         for nid in (p1, a)
     },
     "all_tags": [[k, v] for k, v in tagops.all_tags(s).items()],
+    "scoped_all_tags": [[k, v] for k, v in tagops.all_tags(s, node_ids=open_ids).items()],
     "wikilinks": {
         str(nid): [
             {"raw": wl.raw, "status": r.status, "node_id": r.node_id, "heading": r.heading}
@@ -191,7 +268,11 @@ describe('Python-vs-JS Cross-Engine Parity', () => {
       expect(tagMatches(pat, tag)).toBe(expected);
     }
     expect(allTags(py.tables, idx)).toEqual(py.all_tags);
+    const openIds = runQuery(py.tables, 'done=false', { index: idx, now: new Date('2026-06-15T12:00:00Z') });
+    expect(allTags(py.tables, idx, openIds)).toEqual(py.scoped_all_tags);
     expect(normalizeTag('#Work/Sub-/')).toBe('work/sub');
+    expect(normalizeTagPattern('#*')).toBe('*');
+    expect(normalizeTagPattern('#*Errand*')).toBe('*errand*');
   });
 
   it('matches field parse / toStorage / formatValue / canonicalText identically', () => {
@@ -230,8 +311,13 @@ describe('Python-vs-JS Cross-Engine Parity', () => {
   });
 
   it('matches query language evaluation identically', () => {
+    const fixedNow = new Date('2026-06-15T12:00:00Z');
     for (const [q, expected] of Object.entries(py.queries)) {
-      expect(runQuery(py.tables, q, { index: idx })).toEqual(expected);
+      expect(runQuery(py.tables, q, { index: idx, now: fixedNow }), `query: ${q}`).toEqual(expected);
+    }
+    for (const [key, expected] of Object.entries(py.combine_tag_queries)) {
+      const [tag, filter] = key.split('|');
+      expect(combineTagQuery(tag, filter), `combine: ${key}`).toBe(expected);
     }
   });
 

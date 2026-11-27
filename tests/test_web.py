@@ -303,9 +303,23 @@ def test_trash_restore_purge_empty(web):
 
 def test_tags_page(web):
     app, store = web
-    ops.create_node(store, "a #work/x #home")
-    body = client(app).get("/tags").text
-    assert "#home" in body and "#work/x" in body
+    task_t = ops.create_type(store, "Task")
+    f_done = ops.add_field_def(store, "type", task_t, "completed", "checkbox")
+    ops.create_node(store, "a #work/x #home", type_id=task_t)
+    done = ops.create_node(store, "b #archived #home", type_id=task_t)
+    ops.set_field_value(store, done, f_done, "true")
+
+    c = client(app)
+    body = c.get("/tags").text
+    assert "#home" in body and "#work/x" in body and "#archived" in body
+
+    filtered = c.get("/tags", params={"q": "completed=false"}).text
+    assert "#work/x" in filtered and "#home" in filtered
+    assert "#archived" not in filtered
+    assert "from 1 matching node(s)" in filtered
+
+    bad = c.get("/tags", params={"q": "is:bogus"}).text
+    assert "unknown is:" in bad
 
 
 # ---- sessions & simultaneous editing --------------------------------------------------------

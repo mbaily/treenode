@@ -1,5 +1,7 @@
 """Tag browser support: listing and rename/merge (SPEC §15)."""
 
+from collections.abc import Iterable
+
 from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
@@ -7,17 +9,23 @@ from treenode.core.store import Store
 from treenode.core.tags import normalize_tag, rewrite_tags
 
 
-def all_tags(store: Store) -> dict[str, int]:
-    """Every effective tag on live nodes -> number of nodes carrying it."""
+def all_tags(store: Store, node_ids: Iterable[int] | None = None) -> dict[str, int]:
+    """Every effective tag on live nodes (or only those in `node_ids` when given)
+    -> number of nodes carrying it."""
     idx = store.index
-    live = set(idx.walk())
+    if node_ids is None:
+        scope = set(idx.walk())
+    else:
+        scope = {i for i in node_ids if idx.is_live(i)}
+    if not scope:
+        return {}
     holders: dict[str, set[int]] = {}
     for r in store.read("SELECT DISTINCT node_id, tag FROM node_tag"):
-        if r["node_id"] in live:
+        if r["node_id"] in scope:
             holders.setdefault(r["tag"], set()).add(r["node_id"])
     type_tags = {t.id: T.default_tags(store, t.id) for t in T.all_types(store)}
     if any(type_tags.values()):
-        for nid in live:
+        for nid in scope:
             for tag in type_tags[idx.get(nid).type_id]:
                 holders.setdefault(tag, set()).add(nid)
     return {t: len(n) for t, n in sorted(holders.items())}

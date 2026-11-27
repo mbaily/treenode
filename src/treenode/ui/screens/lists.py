@@ -10,7 +10,7 @@ from textual.app import ComposeResult
 
 from treenode.core import ops
 from treenode.core.check import Issue
-from treenode.core.query import run_query
+from treenode.core.query import QUERY_HELP_LINES, QueryError, combine_tag_query, run_query
 from treenode.core.tagops import all_tags, rename_tag
 from treenode.errors import ValidationError
 from treenode.ui.base import BaseScreen
@@ -175,6 +175,13 @@ class HelpScreen(ListScreen):
                 t = Text.assemble((f"  :{c.name} {c.args}".ljust(46), "bold cyan"))
                 t.append(c.help)
                 out.append((c.name, t))
+        if scr is not None and scr.SCREEN_NAME in ("tree", "tags", "searches", "results"):
+            out.append((None, Text("")))
+            out.append((None, Text("Query syntax (:search, :select, :tags, Tags filter)", style="bold underline")))
+            for syntax, desc in QUERY_HELP_LINES:
+                t = Text.assemble((f"  {syntax:<56}", "bold cyan"))
+                t.append(desc)
+                out.append((syntax, t))
         cfg = self.tapp.config.path
         out.append((None, Text("")))
         out.append((None, Text(f"Rebind keys in {cfg} under \"keybindings\", e.g. "
@@ -245,23 +252,59 @@ class TrashScreen(ListScreen):
 # ---- tags ------------------------------------------------------------------------------
 
 class TagBrowserScreen(ListScreen):
-    KEYMAP = LIST_KEYS | UNDO_KEYS | {"open": ["enter"], "rename": ["r"], "filter": ["/"],
-                                      "select": ["s"]}
+    KEYMAP = LIST_KEYS | UNDO_KEYS | {
+        "open": ["enter"],
+        "rename": ["r"],
+        "filter": ["/"],
+        "query_filter": ["f"],
+        "saved_filter": ["F"],
+        "clear_query": ["c"],
+        "select": ["s"],
+    }
     SCREEN_NAME = "tags"
     TITLE_TEXT = "Tags"
-    HELP = "(enter: show nodes · s: select nodes · r: rename/merge · /: filter · q: back)"
+    HELP = "(enter: show · s: select · f: query filter · F: saved search · /: filter names · r: rename · q: back)"
 
-    def __init__(self) -> None:
+    def __init__(self, node_query: str = "") -> None:
         super().__init__()
         self.filter = ""
+        self.node_query = node_query.strip()
+        self.matched_count: int | None = None
 
     def empty_text(self) -> str:
+        if self.node_query:
+            return f"(no tags on nodes matching: {self.node_query})"
         return "(no tags)"
+
+    def _update_header(self) -> None:
+        if self.node_query:
+            n = self.matched_count if self.matched_count is not None else 0
+            self.set_title(
+                f"Tags [filter: {self.node_query} — {n} node(s)]   "
+                "(enter: show · s: select · f: edit filter · F: saved · c: clear · /: names · q: back)"
+            )
+        else:
+            self.set_title(f"{self.TITLE_TEXT}   {self.HELP}".rstrip())
 
     def load(self) -> list[tuple[Any, Text]]:
         out = []
+        if self.node_query:
+            try:
+                ids = run_query(self.store, self.node_query)
+            except QueryError as e:
+                self.matched_count = 0
+                self._update_header()
+                self.flash(str(e), error=True)
+                return []
+            self.matched_count = len(ids)
+            counts = all_tags(self.store, node_ids=ids)
+        else:
+            self.matched_count = None
+            counts = all_tags(self.store)
+        self._update_header()
+        self.lst.empty_text = self.empty_text()
         f = self.filter.casefold().lstrip("#")
-        for tag, count in all_tags(self.store).items():
+        for tag, count in counts.items():
             if f and f not in tag:
                 continue
             depth = tag.count("/")
@@ -282,17 +325,69 @@ class TagBrowserScreen(ListScreen):
             self.filter = ""
             self.reload()
 
+    async def do_query_filter(self) -> None:
+        v = await self.ask("Node query filter (blank to clear):", self.node_query)
+        if v is None:
+            return
+        q = v.strip()
+        if q:
+            run_query(self.store, q)  # validate before replacing current filter
+        self.node_query = q
+        self.reload(0)
+        if q:
+            self.flash(f"filtered tags to {self.matched_count} matching node(s)")
+        else:
+            self.flash("cleared node query filter")
+
+    async def do_saved_filter(self) -> None:
+        from treenode.ui.screens.picker import PickerScreen, PickItem
+        saved = self.store.read("SELECT * FROM saved_search ORDER BY position, id")
+        items: list[PickItem] = []
+        if self.node_query:
+            items.append(PickItem("", "(clear filter)", note="show tags from all live nodes"))
+        for s in saved:
+            items.append(PickItem(s["query"], s["name"], note=s["query"]))
+        if not items:
+            self.flash("no saved searches — save one with :search save NAME QUERY")
+            return
+        picked = await self.app.push_screen_wait(
+            PickerScreen("Filter tags by saved search", items, allow_fuzzy=False)
+        )
+        if picked is None:
+            return
+        q = str(picked).strip()
+        if q:
+            run_query(self.store, q)
+        self.node_query = q
+        self.reload(0)
+        if q:
+            self.flash(f"filtered tags to {self.matched_count} matching node(s)")
+        else:
+            self.flash("cleared node query filter")
+
+    def do_clear_query(self) -> None:
+        if not self.node_query:
+            return
+        self.node_query = ""
+        self.reload(0)
+        self.flash("cleared node query filter")
+
+    def _composed_query(self, tag: str) -> str:
+        return combine_tag_query(tag, self.node_query)
+
     def do_open(self) -> None:
         tag = self.current
         if tag:
-            self.app.push_screen(SearchResultsScreen(f"#{tag}", run_query(self.store, f"#{tag}")))
+            q = self._composed_query(tag)
+            self.app.push_screen(SearchResultsScreen(q, run_query(self.store, q)))
 
     def do_select(self) -> None:
         tag = self.current
         if tag:
-            ids = run_query(self.store, f"#{tag}")
+            q = self._composed_query(tag)
+            ids = run_query(self.store, q)
             self.tapp.selection.update(ids)
-            self.flash(f"selected {len(ids)} node(s) tagged #{tag}")
+            self.flash(f"selected {len(ids)} node(s) matching {q}")
             self.update_info()
 
     async def do_rename(self) -> None:

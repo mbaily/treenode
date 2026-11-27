@@ -41,7 +41,7 @@ from treenode.core import versioning as V
 from treenode.core import wikilinks
 from treenode.core.fields import Kind
 from treenode.core.fuzzy import fuzzy_search_nodes
-from treenode.core.query import QueryError, resolve_node_ref, run_query
+from treenode.core.query import QUERY_HELP_LINES, QueryError, combine_tag_query, resolve_node_ref, run_query
 from treenode.core.rollup import rollups
 from treenode.core.sheet import MAX_COLS, MAX_ROWS, Sheet, format_coord, index_to_col, parse_coord
 from treenode.core.store import Store
@@ -1444,7 +1444,8 @@ def build_routes(state: WebState) -> list[Route]:
         query_body = q[1:].strip() if q.startswith("?") else ""
         return HTMLResponse(render("search.html", hits=hits, total=len(ids), q=q, error=error,
                                    is_query=q.startswith("?") and bool(query_body),
-                                   query_body=query_body, readonly=ctx.store.readonly))
+                                   query_body=query_body, readonly=ctx.store.readonly,
+                                   query_help=QUERY_HELP_LINES))
 
     # -- bookmarks & saved searches --
     async def bookmarks_page(ctx: Ctx) -> Response:
@@ -1569,8 +1570,40 @@ def build_routes(state: WebState) -> list[Route]:
 
     # -- tags & types --
     async def tags(ctx: Ctx) -> Response:
-        items = [{"tag": t, "count": c, "depth": t.count("/")} for t, c in all_tags(ctx.store).items()]
-        return panel(ctx, "tags", "tags.html", items=items)
+        q = (ctx.request.query_params.get("q") or "").strip()
+        error = None
+        matched_count = None
+        if q:
+            try:
+                ids = run_query(ctx.store, q)
+                matched_count = len(ids)
+                tag_counts = all_tags(ctx.store, node_ids=ids)
+            except QueryError as e:
+                error = str(e)
+                tag_counts = {}
+        else:
+            tag_counts = all_tags(ctx.store)
+        items = [
+            {
+                "tag": t,
+                "count": c,
+                "depth": t.count("/"),
+                "query": combine_tag_query(t, q if q and not error else ""),
+            }
+            for t, c in tag_counts.items()
+        ]
+        saved = ctx.store.read("SELECT id, name, query FROM saved_search ORDER BY position, id")
+        return panel(
+            ctx,
+            "tags",
+            "tags.html",
+            items=items,
+            q=q,
+            error=error,
+            matched_count=matched_count,
+            saved_searches=saved,
+            query_help=QUERY_HELP_LINES,
+        )
 
     async def types(ctx: Ctx) -> Response:
         store = ctx.store

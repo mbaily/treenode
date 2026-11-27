@@ -428,3 +428,90 @@ http://127.0.0.1:{caddy_port} {{
         srv.should_exit = True
         th.join(timeout=5)
         reg.close_all()
+
+
+def test_pwa_tags_browser_query_filter_and_v2_dsl(tmp_path):
+    """Real-Chrome Svelte 5 PWA test for v2 DSL and query-scoped Tags browser."""
+    from playwright.sync_api import sync_playwright
+
+    db = tmp_path / "tasks.db"
+    seed = Store.open(db)
+    task_t = ops.create_type(seed, "Task")
+    proj_t = ops.create_type(seed, "Project")
+    f_done = ops.add_field_def(seed, "type", task_t, "completed", "checkbox")
+    proj = ops.create_node(seed, "Home Reno", type_id=proj_t)
+    ops.create_node(seed, "Buy paint #errand #shared", proj, type_id=task_t)
+    t_done = ops.create_node(seed, "Paid invoice #doneonly #shared", proj, type_id=task_t)
+    ops.set_field_value(seed, t_done, f_done, "true")
+    ops.create_node(seed, "Plain note")
+    ops.save_search(seed, "Open Tasks", "completed=false")
+    seed.close()
+
+    srv, th, reg, port = _start_multi_server({"tasks": db})
+    base = f"http://127.0.0.1:{port}"
+    page_errors: list[str] = []
+
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            context = browser.new_context(viewport={"width": 1280, "height": 900})
+            pg = context.new_page()
+            pg.on("pageerror", lambda e: page_errors.append(str(e)))
+
+            pg.goto(f"{base}/tasks/tags")
+            pg.wait_for_selector("#tags-query-filter")
+            pg.wait_for_selector("#panel a:has-text('#errand')")
+            pg.wait_for_selector("#panel a:has-text('#doneonly')")
+
+            # Filter tags by completed=false (catches unset checkbox!)
+            pg.fill("#tags-query-filter", "completed=false")
+            pg.wait_for_selector("[data-tags-scope-status]:has-text('from 1 matching node(s)')")
+            assert pg.query_selector("#panel a:has-text('#errand')") is not None
+            assert pg.query_selector("#panel a:has-text('#doneonly')") is None
+            assert "q=completed%3Dfalse" in pg.url
+
+            # Hard reload preserves URL ?q= filter
+            pg.reload()
+            pg.wait_for_selector("[data-tags-scope-status]:has-text('from 1 matching node(s)')")
+            assert pg.input_value("#tags-query-filter") == "completed=false"
+            assert pg.query_selector("#panel a:has-text('#doneonly')") is None
+
+            # Clicking #shared composes ?#shared completed=false in navbar search
+            pg.click("#panel a:has-text('#shared')")
+            pg.wait_for_selector("#search-results a:has-text('Buy paint')")
+            assert pg.input_value("#search") == "?#shared completed=false"
+            assert pg.query_selector("#search-results a:has-text('Paid invoice')") is None
+            pg.wait_for_selector("#search-results summary:has-text('Query syntax help')")
+
+            # Dismiss search dropdown with Escape, then Clear & select Saved Search preset
+            pg.keyboard.press("Escape")
+            pg.wait_for_selector("#search-results a:has-text('Buy paint')", state="detached")
+            pg.click("#panel button:has-text('Clear')")
+            pg.wait_for_selector("#panel a:has-text('#doneonly')")
+            pg.select_option("select[aria-label='Filter tags by saved search']", label="Open Tasks")
+            pg.wait_for_selector("[data-tags-scope-status]:has-text('from 1 matching node(s)')")
+            assert pg.query_selector("#panel a:has-text('#doneonly')") is None
+
+            # Invalid query shows inline error
+            pg.fill("#tags-query-filter", "is:bogus")
+            pg.wait_for_selector("[data-tags-query-error]:has-text('unknown is:')")
+
+            # v2 DSL in navbar search: OR, #*, parent:(...), -is:tagged
+            pg.fill("#search", "?(#errand OR #doneonly) sort:name")
+            pg.wait_for_selector("#search-results a:has-text('Buy paint')")
+            pg.wait_for_selector("#search-results a:has-text('Paid invoice')")
+
+            pg.fill("#search", "?parent:(type:Project) completed=false")
+            pg.wait_for_selector("#search-results a:has-text('Buy paint')")
+            assert pg.query_selector("#search-results a:has-text('Paid invoice')") is None
+
+            pg.fill("#search", "?-is:tagged")
+            pg.wait_for_selector("#search-results a:has-text('Plain note')")
+            assert pg.query_selector("#search-results a:has-text('Buy paint')") is None
+
+            assert page_errors == []
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()

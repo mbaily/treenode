@@ -14,10 +14,11 @@
   <div class="border border-neutral-800 rounded p-3" style="margin-left: {{ r.depth * 1.5 }}rem">
     <div class="flex flex-wrap items-center gap-2">
       <span class="font-bold"{% if r.color %} style="color: {{ r.color }}"{% endif %}>{% if r.icon %}{{ r.icon }} {% endif %}{{ r.t.name }}</span>
+      {% set tq = ('"' ~ r.t.name ~ '"') if (' ' in r.t.name or '(' in r.t.name or ')' in r.t.name) else r.t.name %}
       <a class="link text-xs opacity-60 hover:opacity-100" href="#"
-         onclick="const inp=document.getElementById('search'); inp.value='?type:'+this.dataset.tname; inp.focus();"
-         data-tname="{{ r.t.name }}"
-         hx-get="search?q=%3Ftype%3A{{ r.t.name|urlencode }}" hx-target="#search-results"
+         onclick="const inp=document.getElementById('search'); inp.value='?type:'+this.dataset.tq; inp.focus();"
+         data-tq="{{ tq }}"
+         hx-get="search?q={{ ('?type:' ~ tq)|urlencode }}" hx-target="#search-results"
          title="Show all nodes of type {{ r.t.name }}">{{ r.count }} node(s)</a>
       {% if r.t.builtin %}<span class="text-xs opacity-50">· built-in</span>{% endif %}
       {% if not r.t.builtin and not readonly %}

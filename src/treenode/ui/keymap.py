@@ -219,6 +219,9 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "db_snapshots": "whole-database snapshots",
     "undo": "undo",
     "redo": "redo", "help": "help", "quit": "quit",
+    "query_filter": "filter tags by node query",
+    "saved_filter": "filter tags by saved search",
+    "clear_query": "clear node query filter",
 }
 
 LIST_KEYS: dict[str, list[str]] = {

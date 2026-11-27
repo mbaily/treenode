@@ -3,7 +3,7 @@
   import { DbController } from '../lib/controller.svelte';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
   import * as ops from '../lib/domain/ops';
-  import { QueryError, runQuery } from '../lib/domain/query';
+  import { QUERY_HELP_LINES, QueryError, runQuery } from '../lib/domain/query';
   import { getOfflineOptIns, getOfflineOptInSync, hasOutboxSync } from '../lib/idb';
   import { remapUrlPath } from '../lib/lww';
   import BookmarksView from './BookmarksView.svelte';
@@ -46,7 +46,7 @@
     | { kind: 'sheet'; nid: number; did: number }
     | { kind: 'trash' }
     | { kind: 'bookmarks' }
-    | { kind: 'tags' }
+    | { kind: 'tags'; q: string }
     | { kind: 'types' }
     | { kind: 'snapshots' }
     | { kind: 'history' };
@@ -134,7 +134,7 @@
     }
     if (rel === 'trash') { view = { kind: 'trash' }; return; }
     if (rel === 'bookmarks') { view = { kind: 'bookmarks' }; return; }
-    if (rel === 'tags') { view = { kind: 'tags' }; return; }
+    if (rel === 'tags') { view = { kind: 'tags', q: qp.get('q') ?? '' }; return; }
     if (rel === 'types') { view = { kind: 'types' }; return; }
     if (rel === 'snapshots') { view = { kind: 'snapshots' }; return; }
     if (rel === 'history') { view = { kind: 'history' }; return; }
@@ -236,8 +236,21 @@
   }
 
   function goView(kindName: 'trash' | 'bookmarks' | 'tags' | 'types' | 'snapshots' | 'history') {
-    view = { kind: kindName };
+    if (kindName === 'tags') {
+      view = { kind: 'tags', q: '' };
+    } else {
+      view = { kind: kindName };
+    }
     pushUrl(`${cleanBase()}/${kindName}`);
+  }
+
+  function handleTagsQueryChange(q: string) {
+    const trimmed = q.trim();
+    if (view.kind === 'tags') {
+      view = { kind: 'tags', q };
+    }
+    const base = `${cleanBase()}/tags`;
+    replaceUrl(trimmed ? `${base}?q=${encodeURIComponent(trimmed)}` : base);
   }
 
   // ---- Search ---------------------------------------------------------------
@@ -285,10 +298,14 @@
     }
   }
 
+  let suppressNextGlobalClick = false;
+
   function triggerSearchQuery(q: string) {
+    suppressNextGlobalClick = true;
     searchQuery = q;
     searchOpen = true;
     void tick().then(() => {
+      suppressNextGlobalClick = false;
       alignSearchResults();
       searchInputEl?.focus();
     });
@@ -316,6 +333,10 @@
   // ---- Lifecycle ------------------------------------------------------------
 
   function handleGlobalClick(e: MouseEvent) {
+    if (suppressNextGlobalClick) {
+      suppressNextGlobalClick = false;
+      return;
+    }
     const target = e.target as HTMLElement | null;
     if (target && !target.closest('#search-results') && !target.closest('#search')) {
       searchOpen = false;
@@ -497,7 +518,8 @@
         bind:value={searchQuery}
         oninput={() => { searchOpen = true; alignSearchResults(); }}
         onfocus={() => { if (searchQuery.trim()) { searchOpen = true; alignSearchResults(); } }}
-        placeholder="Fuzzy search names/paths…  (start with ? for a query: ?#tag type:Task amount>5)"
+        onkeydown={(e) => { if (e.key === 'Escape') { searchOpen = false; (e.currentTarget as HTMLInputElement).blur(); } }}
+        placeholder="Fuzzy search names/paths…  (start with ? for query: ?#tag completed=false (a OR b))"
         class="input input-sm input-bordered w-full bg-black"
         autocomplete="off"
         aria-label="search"
@@ -570,6 +592,19 @@
             <button class="btn btn-xs">Save search</button>
           </form>
         {/if}
+        {#if searchQuery.trim().startsWith('?')}
+          <details class="text-xs px-2 py-1.5 border-t border-neutral-800 opacity-80">
+            <summary class="cursor-pointer opacity-70 hover:opacity-100 select-none">Query syntax help</summary>
+            <div class="mt-1.5 flex flex-col gap-1">
+              {#each QUERY_HELP_LINES as [syntax, desc] (syntax)}
+                <div class="flex flex-wrap gap-x-2">
+                  <code class="font-mono text-info shrink-0">{syntax}</code>
+                  <span class="opacity-70">{desc}</span>
+                </div>
+              {/each}
+            </div>
+          </details>
+        {/if}
       </div>
     {/if}
   </div>
@@ -618,7 +653,12 @@
         onSearchQuery={triggerSearchQuery}
       />
     {:else if view.kind === 'tags'}
-      <TagsView {ctrl} onSearchQuery={triggerSearchQuery} />
+      <TagsView
+        {ctrl}
+        initialQuery={view.q}
+        onQueryChange={handleTagsQueryChange}
+        onSearchQuery={triggerSearchQuery}
+      />
     {:else if view.kind === 'types'}
       <TypesView {ctrl} onSearchQuery={triggerSearchQuery} />
     {:else if view.kind === 'history'}

@@ -195,7 +195,7 @@ COMMANDS: list[CommandSpec] = [
     CommandSpec("new", "TYPE", "add a child node of the given type"),
     CommandSpec("type", "NAME", "change type of selection/cursor"),
     CommandSpec("types", "", "type tree"),
-    CommandSpec("tags", "", "tag browser"),
+    CommandSpec("tags", "[QUERY]", "tag browser (optionally filtered by node query)"),
     CommandSpec("trash", "", "trash"),
     CommandSpec("bookmarks", "", "bookmarks"),
     CommandSpec("bookmark", "NAME", "bookmark cursor node with a name"),

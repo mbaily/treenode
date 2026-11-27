@@ -46,12 +46,51 @@ export function normalizeTag(tag: string): string {
   return cleaned;
 }
 
-export function tagMatches(pattern: string, tag: string): boolean {
-  if (pattern.endsWith('/*')) {
-    const base = pattern.slice(0, -2);
-    return tag === base || tag.startsWith(base + '/');
+const FULL_TAG_PATTERN_RE = /^[\p{L}\p{N}_@/*?-]+$/u;
+
+export function normalizeTagPattern(pattern: string): string {
+  let body = pattern.trim();
+  if (body.startsWith('#')) body = body.slice(1);
+  if (!body) {
+    throw new Error(`invalid tag: ${JSON.stringify(pattern)}`);
   }
-  return tag === pattern;
+  if (!body.includes('*') && !body.includes('?')) {
+    return normalizeTag(body);
+  }
+  if (body === '*') return '*';
+  if (body.endsWith('/*') && !body.slice(0, -2).includes('*') && !body.slice(0, -2).includes('?')) {
+    return normalizeTag(body.slice(0, -2)) + '/*';
+  }
+  if (!FULL_TAG_PATTERN_RE.test(body)) {
+    throw new Error(`invalid tag: ${JSON.stringify(pattern)}`);
+  }
+  return body.toLowerCase();
+}
+
+function globToRegex(pattern: string): RegExp {
+  let out = '^';
+  for (const ch of pattern) {
+    if (ch === '*') out += '.*';
+    else if (ch === '?') out += '.';
+    else out += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  out += '$';
+  return new RegExp(out);
+}
+
+export function tagMatches(pattern: string, tag: string): boolean {
+  if (!tag) return false;
+  const p = pattern.toLowerCase();
+  const t = tag.toLowerCase();
+  if (p === '*') return true;
+  if (p.endsWith('/*') && !p.slice(0, -2).includes('*') && !p.slice(0, -2).includes('?')) {
+    const base = p.slice(0, -2);
+    return t === base || t.startsWith(base + '/');
+  }
+  if (p.includes('*') || p.includes('?')) {
+    return globToRegex(p).test(t);
+  }
+  return t === p;
 }
 
 export function rewriteTags(text: string, fn: (tag: string) => string | null): string {
@@ -76,13 +115,25 @@ export function stripInlineTags(name: string): string {
   return stripped.trim().split(/\s+/).filter(Boolean).join(' ');
 }
 
-export function allTags(tables: DbTables, index?: NodeIndex): [string, number][] {
+export function allTags(
+  tables: DbTables,
+  index?: NodeIndex,
+  nodeIds?: Iterable<number> | null,
+): [string, number][] {
   const idx = index ?? new NodeIndex(tables.node);
-  const live = new Set<number>(idx.walk());
+  const scope = new Set<number>();
+  if (nodeIds == null) {
+    for (const id of idx.walk()) scope.add(id);
+  } else {
+    for (const id of nodeIds) {
+      if (idx.isLive(id)) scope.add(id);
+    }
+  }
+  if (scope.size === 0) return [];
   const holders = new Map<string, Set<number>>();
 
   for (const r of tables.node_tag) {
-    if (!live.has(r.node_id)) continue;
+    if (!scope.has(r.node_id)) continue;
     let s = holders.get(r.tag);
     if (!s) {
       s = new Set();
@@ -95,7 +146,7 @@ export function allTags(tables: DbTables, index?: NodeIndex): [string, number][]
   for (const t of tables.type) {
     typeTagCache.set(t.id, defaultTags(tables, t.id));
   }
-  for (const nid of live) {
+  for (const nid of scope) {
     const tid = idx.get(nid)!.type_id;
     const ttags = typeTagCache.get(tid);
     if (ttags) {
