@@ -258,12 +258,13 @@ class TagBrowserScreen(ListScreen):
         "filter": ["/"],
         "query_filter": ["f"],
         "saved_filter": ["F"],
+        "save_filter": ["S"],
         "clear_query": ["c"],
         "select": ["s"],
     }
     SCREEN_NAME = "tags"
     TITLE_TEXT = "Tags"
-    HELP = "(enter: show · s: select · f: query filter · F: saved search · /: filter names · r: rename · q: back)"
+    HELP = "(enter: show · s: select · f: query filter · F: saved search · S: save filter · /: names · r: rename · q: back)"
 
     def __init__(self, node_query: str = "") -> None:
         super().__init__()
@@ -281,7 +282,7 @@ class TagBrowserScreen(ListScreen):
             n = self.matched_count if self.matched_count is not None else 0
             self.set_title(
                 f"Tags [filter: {self.node_query} — {n} node(s)]   "
-                "(enter: show · s: select · f: edit filter · F: saved · c: clear · /: names · q: back)"
+                "(enter: show · s: select · f: edit · F: saved · S: save · c: clear · /: names · q: back)"
             )
         else:
             self.set_title(f"{self.TITLE_TEXT}   {self.HELP}".rstrip())
@@ -364,6 +365,15 @@ class TagBrowserScreen(ListScreen):
             self.flash(f"filtered tags to {self.matched_count} matching node(s)")
         else:
             self.flash("cleared node query filter")
+
+    async def do_save_filter(self) -> None:
+        if not self.node_query:
+            self.flash("no node query filter active (press f to set one)")
+            return
+        name = await self.ask("Save filter query as:")
+        if name:
+            ops.save_search(self.store, name, self.node_query)
+            self.flash(f"saved search {name!r}")
 
     def do_clear_query(self) -> None:
         if not self.node_query:

@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { DbController } from '../lib/controller.svelte';
+  import * as ops from '../lib/domain/ops';
   import {
     QUERY_HELP_LINES,
     QueryError,
@@ -18,6 +19,7 @@
   let { ctrl, initialQuery = '', onQueryChange, onSearchQuery }: Props = $props();
 
   let filterQuery = $state('');
+  let saveName = $state('');
   let lastSyncedProp = '';
 
   $effect(() => {
@@ -79,6 +81,25 @@
     const combined = combineTagQuery(tag, activeFilter);
     onSearchQuery(`?${combined}`);
   }
+
+  async function handleSaveFilter(e: SubmitEvent) {
+    e.preventDefault();
+    const name = saveName.trim();
+    const query = filterQuery.trim();
+    if (!name || !query) return;
+    const res = await ctrl.mutate(
+      `Save search '${name}'`,
+      (ctx) => {
+        const r = ops.saveSearch(ctx, name, query);
+        return { result: r, syncType: 'saved_search.save', payload: { temp_id: r.id, name, query } };
+      },
+      '',
+    );
+    if (res) {
+      saveName = '';
+      ctrl.showToast(`saved search '${name}' (${res.hits.length} match(es))`);
+    }
+  }
 </script>
 
 <div class="flex flex-col gap-3 max-w-3xl">
@@ -131,6 +152,18 @@
 
   {#if scoped.error}
     <div class="text-error text-xs" role="alert" data-tags-query-error>{scoped.error}</div>
+  {:else if scoped.active && !ctrl.readonly}
+    <form class="flex flex-wrap items-center gap-2" onsubmit={handleSaveFilter}>
+      <input
+        bind:value={saveName}
+        name="name"
+        required
+        class="input input-xs input-bordered bg-black w-56"
+        placeholder="Save this filter as…"
+        aria-label="Save tags filter name"
+      />
+      <button type="submit" class="btn btn-xs">Save filter</button>
+    </form>
   {/if}
 
   <details class="text-xs opacity-80">

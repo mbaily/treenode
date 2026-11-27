@@ -25,6 +25,12 @@
 
   {% if error %}
   <div class="text-error text-xs" role="alert">{{ error }}</div>
+  {% elif q and not readonly %}
+  <form class="flex flex-wrap items-center gap-2" hx-post="searches" hx-target="#toast" hx-on::after-request="if (event.detail.successful) this.reset()">
+    <input type="hidden" name="query" value="{{ q }}">
+    <input name="name" required class="input input-xs input-bordered bg-black w-56" placeholder="Save this filter as…" aria-label="Save tags filter name">
+    <button class="btn btn-xs">Save filter</button>
+  </form>
   {% endif %}
 
   <details class="text-xs opacity-80">

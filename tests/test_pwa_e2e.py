@@ -492,6 +492,18 @@ def test_pwa_tags_browser_query_filter_and_v2_dsl(tmp_path):
             pg.wait_for_selector("[data-tags-scope-status]:has-text('from 1 matching node(s)')")
             assert pg.query_selector("#panel a:has-text('#doneonly')") is None
 
+            # Save a new filter directly from TagsView and reuse it via Saved search dropdown
+            pg.fill("#tags-query-filter", "#* completed=false")
+            pg.wait_for_selector("[data-tags-scope-status]:has-text('from 1 matching node(s)')")
+            pg.fill("input[aria-label='Save tags filter name']", "Tagged Open")
+            pg.click("#panel button:has-text('Save filter')")
+            pg.wait_for_selector("#toast:has-text(\"saved search 'Tagged Open'\")")
+            pg.click("#panel button:has-text('Clear')")
+            pg.wait_for_selector("#panel a:has-text('#doneonly')")
+            pg.select_option("select[aria-label='Filter tags by saved search']", label="Tagged Open")
+            pg.wait_for_selector("[data-tags-scope-status]:has-text('from 1 matching node(s)')")
+            assert pg.query_selector("#panel a:has-text('#doneonly')") is None
+
             # Invalid query shows inline error
             pg.fill("#tags-query-filter", "is:bogus")
             pg.wait_for_selector("[data-tags-query-error]:has-text('unknown is:')")

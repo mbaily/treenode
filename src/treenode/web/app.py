@@ -1603,6 +1603,7 @@ def build_routes(state: WebState) -> list[Route]:
             matched_count=matched_count,
             saved_searches=saved,
             query_help=QUERY_HELP_LINES,
+            readonly=ctx.store.readonly,
         )
 
     async def types(ctx: Ctx) -> Response:

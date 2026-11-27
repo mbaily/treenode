@@ -221,6 +221,7 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "redo": "redo", "help": "help", "quit": "quit",
     "query_filter": "filter tags by node query",
     "saved_filter": "filter tags by saved search",
+    "save_filter": "save current node query filter",
     "clear_query": "clear node query filter",
 }
 

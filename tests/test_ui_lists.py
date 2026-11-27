@@ -111,6 +111,13 @@ def test_tag_browser_node_query_filter_and_help(store):
         await ui.press("s")
         assert ui.app.selection == {t1}
 
+        # Save active filter directly with S
+        await ui.press("S")
+        await ui.enter_text("Uncompleted")
+        assert "saved search 'Uncompleted'" in ui.status
+        assert any(r["name"] == "Uncompleted" and r["query"] == "completed=false"
+                   for r in ui.store.read("SELECT name, query FROM saved_search"))
+
         # Clear filter (c) restores all tags including #finished
         await ui.press("c")
         assert ui.screen.items == ["errand", "finished", "shared"]
