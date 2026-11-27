@@ -50,6 +50,7 @@ from treenode.core.tags import normalize_tag
 from treenode.db.schema import SCHEMA_VERSION
 from treenode.errors import NotFoundError, ReadOnlyError, TreenodeError, ValidationError
 from treenode.io import json_io
+from treenode.web.pwa import manifest_response, sw_response
 
 COOKIE = "tn_sid"
 MAX_TREE_ROWS = 3000
@@ -1897,7 +1898,21 @@ def build_routes(state: WebState) -> list[Route]:
         label = ctx.store.redo()
         return toast(ctx, f"redid: {label}" if label else "nothing to redo", changed=bool(label))
 
+    async def pwa_manifest(ctx: Ctx) -> Response:
+        prefix = url_prefix(ctx.request)
+        return manifest_response(prefix, title=_db_title(ctx.store))
+
+    pwa_manifest.no_db_ok = True  # type: ignore[attr-defined]
+
+    async def pwa_sw(ctx: Ctx) -> Response:
+        prefix = url_prefix(ctx.request)
+        return sw_response(prefix)
+
+    pwa_sw.no_db_ok = True  # type: ignore[attr-defined]
+
     return [
+        get("/manifest.webmanifest", pwa_manifest),
+        get("/sw.js", pwa_sw),
         get("/api/meta", api_meta),
         get("/api/sync/full", api_sync_full),
         get("/api/sync/pull", api_sync_pull),

@@ -19,7 +19,7 @@ STATIC = WEB / "static"
 
 def class_tokens() -> set[str]:
     """Every word that may appear in a class attribute (including Jinja
-    string literals inside them)."""
+    string literals and Svelte/TS component classes)."""
     tokens: set[str] = set()
     for f in (WEB / "templates").glob("*.html"):
         text = f.read_text()
@@ -28,6 +28,19 @@ def class_tokens() -> set[str]:
                 tokens.update(lit.split())
             plain = re.sub(r"\{[{%].*?[}%]\}", " ", attr)
             tokens.update(plain.split())
+    fe_src = ROOT / "frontend" / "src"
+    if fe_src.is_dir():
+        for ext in ("*.svelte", "*.ts"):
+            for f in fe_src.rglob(ext):
+                text = f.read_text()
+                for attr in re.findall(r'class="([^"]*)"', text):
+                    for lit in re.findall(r"['\"]([^'\"]*)['\"]", attr) or []:
+                        tokens.update(lit.split())
+                    plain = re.sub(r"\{[^}]*\}", " ", attr)
+                    tokens.update(plain.split())
+                for lit in re.findall(r"class=\{[^}]*\}", text):
+                    for s in re.findall(r"['\"`]([^'\"`]*)['\"`]", lit):
+                        tokens.update(s.split())
     return {t for t in tokens if re.fullmatch(r"[A-Za-z0-9:/\[\]._%#-]+", t)}
 
 

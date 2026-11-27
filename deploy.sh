@@ -52,6 +52,8 @@ run_as_user rsync -a --delete \
     --exclude="node_types_and_todo_lists.txt" \
     --exclude="sample_markdown.md" \
     --exclude="treenode_tui/" \
+    --exclude="frontend/" \
+    --exclude="node_modules/" \
     "$SOURCE_DIR/" "$TARGET_DIR/"
 
 echo "== Syncing production Python environment ($TARGET_DIR/.venv)"

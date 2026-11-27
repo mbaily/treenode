@@ -31,9 +31,10 @@ from starlette.staticfiles import StaticFiles
 from treenode.core.store import Store
 from treenode.errors import TreenodeError, ValidationError
 from treenode.web.app import STATIC, create_app, render
+from treenode.web.pwa import manifest_response, sw_response
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-RESERVED = {"admin", "static"}
+RESERVED = {"admin", "static", "api", "local", "manifest.webmanifest", "sw.js"}
 _PREFIX_RE = re.compile(r"^(/[A-Za-z0-9._~-]+)*$")
 _PROXY_HEADERS = (b"x-forwarded-for", b"x-forwarded-prefix", b"x-forwarded-host", b"forwarded",
                   b"via")
@@ -205,6 +206,8 @@ class Server:
         self.token = token
         self.top = Starlette(routes=[
             Route("/", self.index, methods=["GET"]),
+            Route("/manifest.webmanifest", self.manifest, methods=["GET"]),
+            Route("/sw.js", self.service_worker, methods=["GET"]),
             Route("/api/mounts", self.api_mounts, methods=["GET"]),
             Route("/admin/mounts", self.admin_list, methods=["GET"]),
             Route("/admin/mounts", self.admin_add, methods=["POST"]),
@@ -269,6 +272,14 @@ class Server:
         return HTMLResponse(render("mounts.html", base=prefix + "/", mounts=self.listing(prefix),
                                    missing=None, error=None),
                             headers={"Cache-Control": "no-store"})
+
+    async def manifest(self, request: Request) -> Response:
+        prefix = request.scope.get("tn_prefix", "")
+        return manifest_response(prefix)
+
+    async def service_worker(self, request: Request) -> Response:
+        prefix = request.scope.get("tn_prefix", "")
+        return sw_response(prefix)
 
     async def api_mounts(self, request: Request) -> Response:
         prefix = request.scope.get("tn_prefix", "")

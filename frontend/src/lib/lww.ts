@@ -1,0 +1,326 @@
+/**
+ * Monotonic microsecond UTC timestamps, field-level LWW helpers, and
+ * temp-ID remapping across DB tables, outbox ops, wikilinks, and URLs.
+ */
+
+import type { DbTables, IdMap, LwwMap, SyncOp, TableName } from './types';
+
+let _lastEpochMs = 0;
+let _subMsCounter = 0;
+
+/** Generate a strictly monotonic 27-char ISO-8601 UTC microsecond timestamp. */
+export function monotonicUtcNow(): string {
+  const nowMs = Date.now();
+  if (nowMs > _lastEpochMs) {
+    _lastEpochMs = nowMs;
+    _subMsCounter = 0;
+  } else {
+    _subMsCounter += 1;
+    if (_subMsCounter >= 1000) {
+      _lastEpochMs += 1;
+      _subMsCounter = 0;
+    }
+  }
+  const iso = new Date(_lastEpochMs).toISOString(); // YYYY-MM-DDTHH:MM:SS.mmmZ
+  const us = String(_subMsCounter).padStart(3, '0');
+  return iso.slice(0, -1) + us + 'Z';
+}
+
+/** Normalize any ISO-8601 UTC timestamp to fixed 27-char microsecond UTC form. */
+export function normalizeTs(ts: string): string {
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z$/.exec(ts.trim());
+  if (m) {
+    const frac = (m[2] ?? '').padEnd(6, '0').slice(0, 6);
+    return `${m[1]}.${frac}Z`;
+  }
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return monotonicUtcNow();
+  return d.toISOString().slice(0, -1) + '000Z';
+}
+
+/**
+ * Exact match with Python `treenode.core.sync.lww_wins`.
+ * Returns true if `(ts, writer)` wins over `current`.
+ */
+export function lwwWins(
+  current: [string, string] | undefined,
+  ts: string,
+  writer: string,
+): boolean {
+  if (!current) return true;
+  const [curTs, curWriter] = current;
+  if (ts !== curTs) return ts > curTs;
+  if (writer === curWriter) return true;
+  return writer > curWriter;
+}
+
+export function mergeLwwMaps(base: LwwMap, incoming: LwwMap): LwwMap {
+  const out: LwwMap = { ...base };
+  for (const [k, [ts, writer]] of Object.entries(incoming)) {
+    if (lwwWins(out[k], ts, writer)) {
+      out[k] = [ts, writer];
+    }
+  }
+  return out;
+}
+
+const TEMP_WIKILINK_RE = /\[\[#(-\d+)(?=[\]|#])/g;
+
+export function remapWikilinksText(text: string, nodeMap: Record<string, number>): string {
+  if (!text || !text.includes('[[#-')) return text;
+  return text.replace(TEMP_WIKILINK_RE, (full, negId: string) => {
+    const mapped = nodeMap[negId];
+    return mapped !== undefined ? `[[#${mapped}` : full;
+  });
+}
+
+function mapNum(map: Record<string, number> | undefined, val: number | null): number | null {
+  if (val === null || val === undefined || !map) return val;
+  const m = map[String(val)];
+  return m !== undefined ? m : val;
+}
+
+function mapReq(map: Record<string, number> | undefined, val: number): number {
+  if (!map) return val;
+  const m = map[String(val)];
+  return m !== undefined ? m : val;
+}
+
+/**
+ * Remap temporary negative IDs to server IDs across all tables in-place (returns new tables object).
+ */
+export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
+  const nmap = idMap.node;
+  const tmap = idMap.type;
+  const fmap = idMap.field_def;
+  const bmap = idMap.bookmark;
+  const smap = idMap.saved_search;
+  const brmap = idMap.node_branch;
+  const nsmap = idMap.node_snapshot;
+  const dsmap = idMap.db_snapshot;
+
+  const hasAny = Boolean(nmap || tmap || fmap || bmap || smap || brmap || nsmap || dsmap);
+  if (!hasAny) return tables;
+
+  // Lookup field_def kinds before remapping so we know which field_values are node_link / text
+  const defKinds = new Map<number, string>();
+  for (const d of tables.field_def) {
+    defKinds.set(d.id, d.kind);
+    const mappedId = mapReq(fmap, d.id);
+    defKinds.set(mappedId, d.kind);
+  }
+
+  return {
+    type: tables.type.map((t) => ({
+      ...t,
+      id: mapReq(tmap, t.id),
+      parent_id: mapNum(tmap, t.parent_id),
+      child_type_id: mapNum(tmap, t.child_type_id),
+    })),
+    type_default_tag: tables.type_default_tag.map((r) => ({
+      ...r,
+      type_id: mapReq(tmap, r.type_id),
+    })),
+    node: tables.node.map((n) => ({
+      ...n,
+      id: mapReq(nmap, n.id),
+      parent_id: mapNum(nmap, n.parent_id),
+      orig_parent_id: mapNum(nmap, n.orig_parent_id),
+      type_id: mapReq(tmap, n.type_id),
+      branch_id: mapNum(brmap, n.branch_id),
+      notes: nmap ? remapWikilinksText(n.notes, nmap) : n.notes,
+    })),
+    node_tag: tables.node_tag.map((r) => ({
+      ...r,
+      node_id: mapReq(nmap, r.node_id),
+    })),
+    field_def: tables.field_def.map((d) => ({
+      ...d,
+      id: mapReq(fmap, d.id),
+      owner_id: d.owner_kind === 'type' ? mapReq(tmap, d.owner_id) : mapReq(nmap, d.owner_id),
+      overrides_def_id: mapNum(fmap, d.overrides_def_id),
+    })),
+    field_value: tables.field_value.map((v) => {
+      const nid = mapReq(nmap, v.node_id);
+      const did = mapReq(fmap, v.field_def_id);
+      const kind = defKinds.get(did);
+      let value_text = v.value_text;
+      let value_num = v.value_num;
+      if (kind === 'node_link' && nmap) {
+        const mappedTarget = nmap[value_text];
+        if (mappedTarget !== undefined) {
+          value_text = String(mappedTarget);
+          value_num = mappedTarget;
+        }
+      } else if (kind === 'text' && nmap) {
+        value_text = remapWikilinksText(value_text, nmap);
+      }
+      return { ...v, node_id: nid, field_def_id: did, value_text, value_num };
+    }),
+    bookmark: tables.bookmark.map((b) => ({
+      ...b,
+      id: mapReq(bmap, b.id),
+      node_id: mapReq(nmap, b.node_id),
+    })),
+    saved_search: tables.saved_search.map((s) => ({
+      ...s,
+      id: mapReq(smap, s.id),
+    })),
+    node_branch: tables.node_branch.map((b) => ({
+      ...b,
+      id: mapReq(brmap, b.id),
+      node_id: mapReq(nmap, b.node_id),
+      stash_node_id: mapNum(nmap, b.stash_node_id),
+      base_snapshot_id: mapNum(nsmap, b.base_snapshot_id),
+    })),
+    node_snapshot: tables.node_snapshot.map((s) => ({
+      ...s,
+      id: mapReq(nsmap, s.id),
+      node_id: mapReq(nmap, s.node_id),
+    })),
+    db_snapshot: tables.db_snapshot.map((s) => ({
+      ...s,
+      id: mapReq(dsmap, s.id),
+    })),
+  };
+}
+
+/** Remap temporary IDs inside pending outbox ops. */
+export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
+  const nmap = idMap.node;
+  const tmap = idMap.type;
+  const fmap = idMap.field_def;
+  const bmap = idMap.bookmark;
+  const smap = idMap.saved_search;
+  const brmap = idMap.node_branch;
+  const nsmap = idMap.node_snapshot;
+  const dsmap = idMap.db_snapshot;
+
+  const mapVal = (map: Record<string, number> | undefined, v: unknown): unknown => {
+    if (v === null || v === undefined || !map) return v;
+    const m = map[String(v)];
+    return m !== undefined ? m : v;
+  };
+  const mapList = (map: Record<string, number> | undefined, v: unknown): unknown => {
+    if (!Array.isArray(v) || !map) return v;
+    return v.map((x) => mapVal(map, x));
+  };
+
+  return ops.map((op) => {
+    const p = { ...op.payload };
+    if ('node_id' in p) p.node_id = mapVal(nmap, p.node_id);
+    if ('src_node_id' in p) p.src_node_id = mapVal(nmap, p.src_node_id);
+    if ('dst_node_id' in p) p.dst_node_id = mapVal(nmap, p.dst_node_id);
+    if ('parent_id' in p) {
+      const m = op.type.startsWith('type.') ? tmap : nmap;
+      p.parent_id = mapVal(m, p.parent_id);
+    }
+    if ('ids' in p) p.ids = mapList(nmap, p.ids);
+    if ('type_id' in p) p.type_id = mapVal(tmap, p.type_id);
+    if ('child_type_id' in p) p.child_type_id = mapVal(tmap, p.child_type_id);
+    if ('def_id' in p) p.def_id = mapVal(fmap, p.def_id);
+    if ('base_def_id' in p) p.base_def_id = mapVal(fmap, p.base_def_id);
+    if ('adhoc_def_id' in p) p.adhoc_def_id = mapVal(fmap, p.adhoc_def_id);
+    if ('owner_id' in p) {
+      p.owner_id = mapVal(p.owner_kind === 'type' ? tmap : nmap, p.owner_id);
+    }
+    if ('bookmark_id' in p) p.bookmark_id = mapVal(bmap, p.bookmark_id);
+    if ('search_id' in p) p.search_id = mapVal(smap, p.search_id);
+    if ('branch_id' in p) p.branch_id = mapVal(brmap, p.branch_id);
+    if ('from_snapshot_id' in p) p.from_snapshot_id = mapVal(nsmap, p.from_snapshot_id);
+    if ('snapshot_id' in p) {
+      p.snapshot_id = mapVal(op.type.startsWith('db_snapshot.') ? dsmap : nsmap, p.snapshot_id);
+    }
+    if (typeof p.notes === 'string' && nmap) {
+      p.notes = remapWikilinksText(p.notes, nmap);
+    }
+    if (typeof p.value === 'string' && nmap) {
+      if (/^#-\d+$/.test(p.value.trim())) {
+        const m = nmap[p.value.trim().slice(1)];
+        if (m !== undefined) p.value = `#${m}`;
+      } else {
+        p.value = remapWikilinksText(p.value, nmap);
+      }
+    }
+    return { ...op, payload: p };
+  });
+}
+
+/** Remap temporary IDs inside a URL path/query (e.g. /node/-1, /node/-1/sheet/-10, ?hoist=-1). */
+export function remapUrlPath(url: string, idMap: IdMap): string {
+  let out = url;
+  if (idMap.node) {
+    out = out.replace(/\/node\/(-\d+)(?=\/|\?|#|$)/g, (m, tid: string) => {
+      const sid = idMap.node[tid];
+      return sid !== undefined ? `/node/${sid}` : m;
+    });
+    out = out.replace(/([?&]hoist=)(-\d+)(?=&|#|$)/g, (m, pfx: string, tid: string) => {
+      const sid = idMap.node[tid];
+      return sid !== undefined ? `${pfx}${sid}` : m;
+    });
+  }
+  if (idMap.field_def) {
+    out = out.replace(/\/sheet\/(-\d+)(?=\/|\?|#|$)/g, (m, tid: string) => {
+      const sid = idMap.field_def[tid];
+      return sid !== undefined ? `/sheet/${sid}` : m;
+    });
+  }
+  return out;
+}
+
+/** Primary key comparison helper for applying delta changes to a table array. */
+const TABLE_PKS: Record<TableName, string[]> = {
+  type: ['id'],
+  type_default_tag: ['type_id', 'tag'],
+  node: ['id'],
+  node_tag: ['node_id', 'tag', 'source'],
+  field_def: ['id'],
+  field_value: ['node_id', 'field_def_id'],
+  bookmark: ['id'],
+  saved_search: ['id'],
+  node_branch: ['id'],
+  node_snapshot: ['id'],
+  db_snapshot: ['id'],
+};
+
+export function pkMatches(
+  table: TableName,
+  row: Record<string, unknown>,
+  pk: Record<string, unknown>,
+): boolean {
+  for (const col of TABLE_PKS[table]) {
+    if (row[col] !== pk[col]) return false;
+  }
+  return true;
+}
+
+/** Apply incremental server changes onto an in-memory DbTables snapshot. */
+export function applyServerChanges(
+  tables: DbTables,
+  changes: { table: TableName; op: 'i' | 'u' | 'd'; pk: Record<string, unknown>; row: Record<string, unknown> | null }[],
+): DbTables {
+  if (changes.length === 0) return tables;
+  const next: DbTables = { ...tables };
+  const cloned = new Set<TableName>();
+
+  const ensureClone = (t: TableName): Record<string, unknown>[] => {
+    if (!cloned.has(t)) {
+      (next as unknown as Record<string, unknown>)[t] = [...(tables[t] as unknown as Record<string, unknown>[])];
+      cloned.add(t);
+    }
+    return next[t] as unknown as Record<string, unknown>[];
+  };
+
+  for (const ch of changes) {
+    const arr = ensureClone(ch.table);
+    const idx = arr.findIndex((r) => pkMatches(ch.table, r, ch.pk));
+    if (ch.op === 'd' || ch.row === null) {
+      if (idx >= 0) arr.splice(idx, 1);
+    } else if (idx >= 0) {
+      arr[idx] = ch.row;
+    } else {
+      arr.push(ch.row);
+    }
+  }
+  return next;
+}

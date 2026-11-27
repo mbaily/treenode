@@ -1,0 +1,454 @@
+/**
+ * Bidirectional Sync Engine + Multi-Tab BroadcastChannel Coordinator.
+ *
+ * Supports three storage modes through one unified interface:
+ *   1. `online`: Mounted server DB without offline opt-in (in-memory + immediate sync).
+ *   2. `synced`: Mounted server DB with offline opt-in (IndexedDB + outbox + delta sync).
+ *   3. `local`:  Standalone browser-only IndexedDB DB (no server calls).
+ */
+
+import {
+  deleteDbBundle,
+  getOrCreateClientId,
+  loadDbBundle,
+  saveDbBundle,
+  type CachedDbBundle,
+} from './idb';
+import { NodeIndex } from './index';
+import {
+  applyServerChanges,
+  mergeLwwMaps,
+  monotonicUtcNow,
+  remapOutbox,
+  remapTables,
+} from './lww';
+import {
+  emptyTables,
+  type DbMetaRecord,
+  type DbTables,
+  type IdMap,
+  type LwwMap,
+  type SyncOp,
+  type SyncPullResponse,
+  type SyncPushResponse,
+  type UndoHistoryItem,
+} from './types';
+
+export type SyncStatus = 'idle' | 'syncing' | 'offline' | 'error' | 'local';
+
+export interface SyncEvent {
+  type: 'updated' | 'remapped' | 'status' | 'conflict' | 'unmounted';
+  idMap?: IdMap;
+  status?: SyncStatus;
+  error?: string;
+}
+
+type Listener = (ev: SyncEvent) => void;
+
+export interface FetchLike {
+  (input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+export class SyncEngine {
+  readonly dbKey: string;
+  readonly mode: 'online' | 'synced' | 'local';
+  readonly apiBase: string; // e.g. "/treenode_web/work" or "" (single-db mode)
+  private readonly fetchFn: FetchLike;
+
+  meta: DbMetaRecord;
+  tables: DbTables = emptyTables();
+  index: NodeIndex = new NodeIndex([]);
+  outbox: SyncOp[] = [];
+  lww: LwwMap = {};
+  idMap: IdMap = {};
+  undoHistory: UndoHistoryItem[] = [];
+  status: SyncStatus;
+  lastError: string | null = null;
+  generation: number | null = null;
+
+  private clientId = '';
+  private listeners = new Set<Listener>();
+  private channel: BroadcastChannel | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private syncInFlight: Promise<void> | null = null;
+  private onlineHandler: (() => void) | null = null;
+  private offlineHandler: (() => void) | null = null;
+  private destroyed = false;
+
+  constructor(opts: {
+    dbKey: string;
+    mode: 'online' | 'synced' | 'local';
+    apiBase: string;
+    title?: string;
+    readonly?: boolean;
+    defaultCurrency?: string;
+    fetchFn?: FetchLike;
+  }) {
+    this.dbKey = opts.dbKey;
+    this.mode = opts.mode;
+    this.apiBase = opts.apiBase.replace(/\/+$/, '');
+    this.fetchFn = opts.fetchFn ?? ((i, init) => fetch(i, init));
+    this.status = opts.mode === 'local' ? 'local' : 'idle';
+    this.meta = {
+      dbKey: opts.dbKey,
+      kind: opts.mode === 'local' ? 'local' : 'synced',
+      title: opts.title ?? 'treenode',
+      fileUuid: '',
+      seq: 0,
+      readonly: opts.readonly ?? false,
+      defaultCurrency: opts.defaultCurrency ?? 'AUD',
+      lastSyncedAt: null,
+      createdAt: new Date().toISOString(),
+      nextTempId: opts.mode === 'local' ? 2 : -1,
+    };
+  }
+
+  subscribe(fn: Listener): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emit(ev: SyncEvent): void {
+    for (const fn of this.listeners) {
+      try {
+        fn(ev);
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  private setStatus(st: SyncStatus, error: string | null = null): void {
+    this.status = st;
+    this.lastError = error;
+    this.emit({ type: 'status', status: st, error: error ?? undefined });
+  }
+
+  /** Allocate a fresh local ID (negative for synced offline entities, positive for local-only DBs). */
+  allocId(): number {
+    if (this.mode === 'local') {
+      const id = this.meta.nextTempId;
+      this.meta.nextTempId = id + 1;
+      return id;
+    }
+    const id = this.meta.nextTempId;
+    this.meta.nextTempId = id - 1;
+    return id;
+  }
+
+  newOpId(): string {
+    return typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `op-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  getClientId(): string {
+    return this.clientId;
+  }
+
+  async init(): Promise<void> {
+    this.clientId = await getOrCreateClientId();
+    this.setupMultiTab();
+
+    if (this.mode === 'local') {
+      const bundle = await loadDbBundle(this.dbKey);
+      if (bundle) {
+        this.applyBundle(bundle);
+      } else {
+        await this.persist();
+      }
+      this.setStatus('local');
+      this.emit({ type: 'updated' });
+      return;
+    }
+
+    // Load cached bundle immediately if opted in (instant offline-first render!)
+    if (this.mode === 'synced') {
+      const cached = await loadDbBundle(this.dbKey);
+      if (cached) {
+        this.applyBundle(cached);
+        this.emit({ type: 'updated' });
+      }
+    }
+
+    // Try initial sync with server
+    await this.syncNow();
+
+    // Listen for browser online/offline transitions
+    if (typeof window !== 'undefined') {
+      this.onlineHandler = () => {
+        void this.syncNow();
+      };
+      this.offlineHandler = () => {
+        if (this.mode === 'synced') {
+          this.setStatus('offline');
+        }
+      };
+      window.addEventListener('online', this.onlineHandler);
+      window.addEventListener('offline', this.offlineHandler);
+    }
+  }
+
+  startPolling(intervalMs = 2000): void {
+    if (this.mode === 'local' || this.pollTimer) return;
+    this.pollTimer = setInterval(() => {
+      if (this.destroyed) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void this.syncNow();
+    }, intervalMs);
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.channel) {
+      this.channel.close();
+      this.channel = null;
+    }
+    if (typeof window !== 'undefined') {
+      if (this.onlineHandler) window.removeEventListener('online', this.onlineHandler);
+      if (this.offlineHandler) window.removeEventListener('offline', this.offlineHandler);
+    }
+    this.listeners.clear();
+  }
+
+  private applyBundle(bundle: CachedDbBundle): void {
+    this.meta = bundle.meta;
+    this.tables = bundle.tables;
+    this.outbox = bundle.outbox;
+    this.lww = bundle.lww;
+    this.idMap = bundle.idMap;
+    this.index.rebuild(this.tables.node);
+  }
+
+  async persist(): Promise<void> {
+    if (this.mode === 'online') return;
+    await saveDbBundle({
+      meta: this.meta,
+      tables: this.tables,
+      outbox: this.outbox,
+      lww: this.lww,
+      idMap: this.idMap,
+    });
+    this.broadcast({ kind: 'idb-updated', dbKey: this.dbKey });
+  }
+
+  /** Enqueue a mutation op (already applied optimistically to `this.tables`), persist, and push if online. */
+  async enqueueOp(
+    type: string,
+    payload: Record<string, unknown>,
+    ts: string = monotonicUtcNow(),
+  ): Promise<SyncOp> {
+    const op: SyncOp = {
+      op_id: this.newOpId(),
+      type,
+      ts,
+      payload,
+    };
+    this.index.rebuild(this.tables.node);
+    if (this.mode === 'local') {
+      await this.persist();
+      this.emit({ type: 'updated' });
+      return op;
+    }
+    this.outbox = [...this.outbox, op];
+    if (this.mode === 'synced') {
+      await this.persist();
+    }
+    this.emit({ type: 'updated' });
+    await this.syncNow();
+    return op;
+  }
+
+  /** Push any queued ops and pull latest server deltas. Coalesces concurrent calls. */
+  async syncNow(): Promise<void> {
+    if (this.mode === 'local' || this.destroyed) return;
+    if (this.syncInFlight) {
+      await this.syncInFlight;
+      // If new outbox items arrived while previous sync ran, run one more pass
+      if (this.outbox.length > 0 && !this.destroyed && this.status !== 'offline') {
+        return this.syncNow();
+      }
+      return;
+    }
+    this.syncInFlight = this._doSync().finally(() => {
+      this.syncInFlight = null;
+    });
+    await this.syncInFlight;
+  }
+
+  private async _doSync(): Promise<void> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.setStatus('offline');
+      return;
+    }
+    this.setStatus('syncing');
+
+    try {
+      // 1. Push pending outbox in order
+      if (this.outbox.length > 0) {
+        const batch = this.outbox.slice();
+        const resp = await this.fetchFn(`${this.apiBase}/api/sync/push`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-Requested-With': 'treenode',
+          },
+          body: JSON.stringify({
+            client_id: this.clientId,
+            ops: batch,
+          }),
+        });
+        if (resp.status === 404 || resp.status === 503) {
+          this.emit({ type: 'unmounted' });
+          this.setStatus('error', 'Database is no longer mounted');
+          return;
+        }
+        const data = (await resp.json()) as SyncPushResponse;
+        if (!resp.ok || !data.ok) {
+          // On 400/403 (e.g. readonly), drop failed batch in online mode or report error
+          this.setStatus('error', data.error || `Sync push failed (${resp.status})`);
+          if (resp.status === 403) {
+            this.outbox = [];
+            if (this.mode === 'synced') await this.persist();
+          }
+          return;
+        }
+
+        // Remove pushed ops (keep any ops appended while push was in flight!)
+        const pushedIds = new Set(batch.map((o) => o.op_id));
+        this.outbox = this.outbox.filter((o) => !pushedIds.has(o.op_id));
+
+        // Merge & apply ID remapping across tables, remaining outbox, and notify UI (for URL/undo)
+        if (data.id_map && Object.keys(data.id_map).length > 0) {
+          for (const [kind, m] of Object.entries(data.id_map)) {
+            this.idMap[kind] = { ...(this.idMap[kind] ?? {}), ...m };
+          }
+          this.tables = remapTables(this.tables, data.id_map);
+          this.outbox = remapOutbox(this.outbox, data.id_map);
+          this.index.rebuild(this.tables.node);
+          this.emit({ type: 'remapped', idMap: data.id_map });
+        }
+
+        if (data.undo_history) {
+          this.undoHistory = data.undo_history;
+        }
+
+        // Report any per-op errors cleanly
+        const opErr = data.results.find((r) => r.status === 'error');
+        if (opErr) {
+          this.emit({ type: 'conflict', error: opErr.error || 'Operation error' });
+        }
+      }
+
+      // 2. Pull server state (full if first load, else incremental delta since seq)
+      const url =
+        !this.meta.fileUuid
+          ? `${this.apiBase}/api/sync/full`
+          : `${this.apiBase}/api/sync/pull?since=${this.meta.seq}&file_uuid=${encodeURIComponent(this.meta.fileUuid)}`;
+
+      const pullResp = await this.fetchFn(url, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      if (pullResp.status === 404 || pullResp.status === 503) {
+        this.emit({ type: 'unmounted' });
+        this.setStatus('error', 'Database is no longer mounted');
+        return;
+      }
+      if (!pullResp.ok) {
+        this.setStatus('error', `Sync pull failed (${pullResp.status})`);
+        return;
+      }
+
+      const pull = (await pullResp.json()) as SyncPullResponse;
+      let changed = false;
+
+      if (pull.title) this.meta.title = pull.title;
+      this.meta.readonly = pull.readonly;
+      this.meta.fileUuid = pull.file_uuid;
+      if (pull.generation !== undefined) this.generation = pull.generation;
+
+      if (pull.full) {
+        this.meta.defaultCurrency = pull.default_currency;
+        this.meta.seq = pull.seq;
+        // Only overwrite local tables if no unpushed local ops exist
+        if (this.outbox.length === 0) {
+          this.tables = pull.tables;
+          this.lww = pull.lww;
+          this.index.rebuild(this.tables.node);
+          changed = true;
+        }
+      } else {
+        if (pull.changes.length > 0 && this.outbox.length === 0) {
+          this.tables = applyServerChanges(this.tables, pull.changes);
+          this.lww = mergeLwwMaps(this.lww, pull.lww);
+          this.index.rebuild(this.tables.node);
+          changed = true;
+        }
+        if (pull.seq > this.meta.seq) {
+          this.meta.seq = pull.seq;
+        }
+      }
+
+      if (pull.undo_history) {
+        this.undoHistory = pull.undo_history;
+      }
+      this.meta.lastSyncedAt = new Date().toISOString();
+
+      if (this.mode === 'synced') {
+        await this.persist();
+      }
+      this.setStatus('idle');
+      if (changed || pull.full) {
+        this.emit({ type: 'updated' });
+      }
+    } catch {
+      // Network failure -> transition smoothly to offline mode
+      this.setStatus('offline');
+    }
+  }
+
+  /** Clear cached IndexedDB data for this synced DB. */
+  async clearCache(): Promise<void> {
+    await deleteDbBundle(this.dbKey);
+    this.broadcast({ kind: 'cache-cleared', dbKey: this.dbKey });
+  }
+
+  // ---- Multi-tab coordination ---------------------------------------------
+
+  private setupMultiTab(): void {
+    if (typeof BroadcastChannel === 'undefined') return;
+    try {
+      this.channel = new BroadcastChannel(`treenode-sync:${this.dbKey}`);
+      this.channel.onmessage = async (ev: MessageEvent) => {
+        if (this.destroyed) return;
+        const msg = ev.data as { kind?: string; dbKey?: string } | null;
+        if (!msg || msg.dbKey !== this.dbKey) return;
+        if (msg.kind === 'idb-updated' && this.mode !== 'online') {
+          const fresh = await loadDbBundle(this.dbKey);
+          if (fresh) {
+            this.applyBundle(fresh);
+            this.emit({ type: 'updated' });
+          }
+        }
+      };
+    } catch {
+      this.channel = null;
+    }
+  }
+
+  private broadcast(msg: Record<string, unknown>): void {
+    try {
+      this.channel?.postMessage(msg);
+    } catch {
+      // ignore closed channel
+    }
+  }
+}

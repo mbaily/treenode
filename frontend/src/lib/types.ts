@@ -1,0 +1,292 @@
+/**
+ * Core data types matching SQLite schema v6 and the server Sync API.
+ */
+
+export type FieldKind =
+  | 'string'
+  | 'text'
+  | 'integer'
+  | 'float'
+  | 'currency'
+  | 'boolean'
+  | 'checkbox'
+  | 'date'
+  | 'datetime'
+  | 'enum'
+  | 'url'
+  | 'node_link'
+  | 'spreadsheet';
+
+export interface TypeRow {
+  id: number;
+  parent_id: number | null;
+  position: number;
+  name: string;
+  icon: string | null;
+  color: string | null;
+  builtin: number;
+  child_type_id: number | null;
+}
+
+export interface TypeDefaultTagRow {
+  type_id: number;
+  tag: string;
+}
+
+export interface NodeRow {
+  id: number;
+  parent_id: number | null;
+  position: number;
+  type_id: number;
+  name: string;
+  notes: string;
+  expanded: number;
+  created_at: string;
+  modified_at: string;
+  deleted_at: string | null;
+  deleted_batch: number | null;
+  orig_parent_id: number | null;
+  orig_position: number | null;
+  branch_id: number | null;
+}
+
+export interface NodeTagRow {
+  node_id: number;
+  tag: string;
+  source: 'parsed' | 'manual';
+}
+
+export interface FieldDefRow {
+  id: number;
+  owner_kind: 'type' | 'node';
+  owner_id: number;
+  name: string;
+  kind: FieldKind;
+  position: number;
+  required: number;
+  default_value: string | null;
+  min_value: string | null;
+  max_value: string | null;
+  regex: string | null;
+  enum_values: string | null; // JSON array string
+  rollup: string | null;
+  overrides_def_id: number | null;
+  allow_cancelled: number;
+}
+
+export interface FieldValueRow {
+  node_id: number;
+  field_def_id: number;
+  value_text: string;
+  value_num: number | null;
+  currency_code: string | null;
+}
+
+export interface BookmarkRow {
+  id: number;
+  letter: string | null;
+  name: string;
+  node_id: number;
+  position: number;
+}
+
+export interface SavedSearchRow {
+  id: number;
+  name: string;
+  query: string;
+  position: number;
+}
+
+export interface NodeBranchRow {
+  id: number;
+  node_id: number;
+  name: string;
+  is_active: number;
+  stash_node_id: number | null;
+  base_snapshot_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NodeSnapshotRow {
+  id: number;
+  node_id: number;
+  label: string;
+  branch_name: string;
+  node_count: number;
+  created_at: string;
+  payload: string;
+}
+
+export interface DbSnapshotRow {
+  id: number;
+  label: string;
+  node_count: number;
+  created_at: string;
+  payload_gz: string;
+}
+
+export interface DbTables {
+  type: TypeRow[];
+  type_default_tag: TypeDefaultTagRow[];
+  node: NodeRow[];
+  node_tag: NodeTagRow[];
+  field_def: FieldDefRow[];
+  field_value: FieldValueRow[];
+  bookmark: BookmarkRow[];
+  saved_search: SavedSearchRow[];
+  node_branch: NodeBranchRow[];
+  node_snapshot: NodeSnapshotRow[];
+  db_snapshot: DbSnapshotRow[];
+}
+
+export type TableName = keyof DbTables;
+
+export const TABLE_NAMES: TableName[] = [
+  'type',
+  'type_default_tag',
+  'node',
+  'node_tag',
+  'field_def',
+  'field_value',
+  'bookmark',
+  'saved_search',
+  'node_branch',
+  'node_snapshot',
+  'db_snapshot',
+];
+
+export interface UndoHistoryItem {
+  id: number;
+  label: string;
+  created_at: string;
+  undone: number;
+}
+
+/** entity_key -> [ts, writer] */
+export type LwwMap = Record<string, [string, string]>;
+
+export interface SyncChange {
+  seq: number;
+  table: TableName;
+  op: 'i' | 'u' | 'd';
+  pk: Record<string, unknown>;
+  row: Record<string, unknown> | null;
+  client_id: string | null;
+  ts: string;
+}
+
+export interface SyncFullResponse {
+  full: true;
+  title?: string;
+  file_uuid: string;
+  schema_version: number;
+  readonly: boolean;
+  default_currency: string;
+  seq: number;
+  min_seq: number;
+  generation?: number;
+  tables: DbTables;
+  lww: LwwMap;
+  undo_history: UndoHistoryItem[];
+}
+
+export interface SyncPullDeltaResponse {
+  full: false;
+  title?: string;
+  file_uuid: string;
+  readonly: boolean;
+  seq: number;
+  generation?: number;
+  changes: SyncChange[];
+  lww: LwwMap;
+  undo_history: UndoHistoryItem[];
+}
+
+export type SyncPullResponse = SyncFullResponse | SyncPullDeltaResponse;
+
+export interface SyncOp {
+  op_id: string;
+  type: string;
+  ts: string;
+  payload: Record<string, unknown>;
+}
+
+export type IdMap = Record<string, Record<string, number>>;
+
+export interface SyncPushResultItem {
+  op_id: string | null;
+  status: 'applied' | 'lww_skipped' | 'error';
+  duplicate?: boolean;
+  error?: string;
+  reason?: string;
+  created?: IdMap;
+  id?: number;
+  ids?: number[];
+  label?: string | null;
+  [k: string]: unknown;
+}
+
+export interface SyncPushResponse {
+  ok: boolean;
+  seq: number;
+  id_map: IdMap;
+  results: SyncPushResultItem[];
+  undo_history: UndoHistoryItem[];
+  error?: string;
+}
+
+export interface MountInfo {
+  name: string;
+  path: string;
+  readonly: boolean;
+  url: string;
+  nodes?: number;
+  file_uuid?: string;
+  seq?: number;
+  error?: string;
+}
+
+export interface DbMetaRecord {
+  dbKey: string; // e.g. "mount:work" | "single" | "local:<id>"
+  kind: 'synced' | 'local';
+  mountName?: string;
+  localId?: string;
+  title: string;
+  fileUuid: string;
+  seq: number;
+  readonly: boolean;
+  defaultCurrency: string;
+  lastSyncedAt: string | null;
+  createdAt: string;
+  nextTempId: number; // starts at -1, decrements on each offline temp entity
+}
+
+export function emptyTables(): DbTables {
+  return {
+    type: [
+      {
+        id: 1,
+        parent_id: null,
+        position: 0,
+        name: 'Node',
+        icon: null,
+        color: null,
+        builtin: 1,
+        child_type_id: null,
+      },
+    ],
+    type_default_tag: [],
+    node: [],
+    node_tag: [],
+    field_def: [],
+    field_value: [],
+    bookmark: [],
+    saved_search: [],
+    node_branch: [],
+    node_snapshot: [],
+    db_snapshot: [],
+  };
+}
+
+export const ROOT_TYPE_ID = 1;
