@@ -727,3 +727,25 @@ def test_type_and_field_def_editing(web):
     }), "updated field")
     ad2 = ops.get_field_def(store, ad.id)
     assert ad2.name == "Rating" and ad2.kind.value == "float" and ad2.rollup == "avg"
+
+
+def test_tree_word_wrap_toggle(web):
+    app, store = web
+    c = client(app)
+    ops.create_node(store, "A very long node title that benefits from word wrapping on narrow screens")
+
+    # Off by default
+    h0 = ok(c.get("/home", headers=HX)).text
+    assert 'aria-pressed="false"' in h0
+    assert "tn-wrap" not in h0
+
+    # Toggle on -> tn-wrap applied on both /home and /tree
+    ok(post(c, "/toggle-wrap"))
+    h1 = ok(c.get("/home", headers=HX)).text
+    assert 'aria-pressed="true"' in h1
+    assert "tn-wrap" in h1
+    assert "tn-wrap" in ok(c.get("/tree", headers=HX)).text
+
+    # Toggle off -> back to single-line truncate
+    ok(post(c, "/toggle-wrap"))
+    assert "tn-wrap" not in ok(c.get("/home", headers=HX)).text

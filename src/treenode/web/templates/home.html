@@ -18,6 +18,8 @@
   <div class="flex gap-1 flex-wrap items-center text-xs">
     <button class="btn btn-xs btn-ghost" hx-post="expand-all" hx-target="#toast">Expand all</button>
     <button class="btn btn-xs btn-ghost" hx-post="collapse-all" hx-target="#toast">Collapse all</button>
+    <button class="btn btn-xs {{ 'btn-active' if wrap else 'btn-ghost' }}" hx-post="toggle-wrap" hx-target="#toast"
+            title="Toggle word wrapping on tree rows" aria-pressed="{{ 'true' if wrap else 'false' }}">Wrap</button>
     <form class="flex gap-1" hx-post="select-query" hx-target="#toast">
       <input name="q" class="input input-xs input-bordered bg-black w-44" placeholder="select by query" aria-label="select by query">
     </form>

@@ -64,6 +64,7 @@ class WebSession:
     selection: set[int] = field(default_factory=set)
     current: int | None = None
     hoist: int | None = None
+    wrap: bool = False
 
 
 ROLLUP_OPTIONS = ("none", "sum", "count", "avg", "min", "max")
@@ -611,7 +612,7 @@ def build_routes(state: WebState) -> list[Route]:
                     ctx.ws.hoist = None
         rows, total = tree_rows(ctx)
         return panel(ctx, "home", "home.html", rows=rows, total=total, shown=len(rows),
-                     indent=1.25, hoist=hoist_context(ctx), **bars_context(ctx))
+                     indent=1.25, hoist=hoist_context(ctx), wrap=ctx.ws.wrap, **bars_context(ctx))
 
     welcome = home  # old URL
 
@@ -620,7 +621,7 @@ def build_routes(state: WebState) -> list[Route]:
             return HTMLResponse('<p class="opacity-60 p-2 text-sm">No database open.</p>')
         rows, total = tree_rows(ctx)
         return HTMLResponse(render("tree.html", rows=rows, total=total, shown=len(rows),
-                                   indent=1.25, **bars_context(ctx)))
+                                   indent=1.25, wrap=ctx.ws.wrap, **bars_context(ctx)))
 
     tree.no_db_ok = True  # type: ignore[attr-defined]
 
@@ -643,6 +644,10 @@ def build_routes(state: WebState) -> list[Route]:
     async def toggle(ctx: Ctx) -> Response:
         nid = ctx.int_param("id")
         ctx.ws.expanded ^= {nid}
+        return toast(ctx, "", changed=True)
+
+    async def toggle_wrap(ctx: Ctx) -> Response:
+        ctx.ws.wrap = not ctx.ws.wrap
         return toast(ctx, "", changed=True)
 
     async def expand_all(ctx: Ctx) -> Response:
@@ -1727,7 +1732,7 @@ def build_routes(state: WebState) -> list[Route]:
 
     return [
         get("/", index), get("/nodb", nodb), get("/welcome", welcome), get("/home", home), get("/tree", tree), get("/poll", poll),
-        post("/toggle/{id}", toggle), post("/expand-all", expand_all),
+        post("/toggle/{id}", toggle), post("/toggle-wrap", toggle_wrap), post("/expand-all", expand_all),
         post("/collapse-all", collapse_all), post("/select/{id}", select),
         post("/select-clear", select_clear), post("/select-query", select_query),
         post("/reveal/{id}", reveal),
