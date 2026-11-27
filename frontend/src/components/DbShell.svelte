@@ -631,7 +631,7 @@
   </div>
 </main>
 
-<div id="toast" class="toast toast-top toast-end z-50 mt-14">
+<div id="toast" class="toast toast-top toast-end z-50 mt-14 pointer-events-none">
   {#if ctrl && ctrl.toastMsg}
     <div role="alert" class="alert {ctrl.toastError ? 'alert-error' : 'alert-success'} py-2 text-sm shadow-lg">
       <span>{ctrl.toastMsg}</span>

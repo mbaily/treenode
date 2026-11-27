@@ -406,6 +406,71 @@ def test_quick_add_keeps_focus_for_several_children(page):
     assert names(store, inbox) == ["one", "two", "three"]
 
 
+def test_quick_add_plus_button_and_no_top_level_toast(page):
+    pg, store, tui, base = page
+    # Adding a new top-level node should not show a toast
+    pg.fill("input[placeholder='New top-level node']", "todos")
+    pg.click("form:has(input[placeholder='New top-level node']) button")
+    wait_tree(pg, "todos")
+    assert pg.inner_text("#toast").strip() == ""
+
+    todos = nid(store, "todos")
+    # Clicking the '+' button on '#quick-add' must work on narrow/medium viewports
+    # (not be intercepted by the fixed '#toast' overlay at top-right)
+    for width, child_name in ((400, "buy milk"), (1000, "walk dog")):
+        pg.set_viewport_size({"width": width, "height": 700})
+        if not pg.is_checked(f"#row-{todos} input[aria-label=select]"):
+            pg.click(f"#row-{todos} input[aria-label=select]")
+        pg.wait_for_selector("#quick-add input[placeholder='child of todos']")
+        pg.fill("#quick-add input[name=name]", child_name)
+        pg.click("#quick-add button[aria-label='Add child']")
+        wait_tree(pg, child_name)
+    assert names(store, todos) == ["buy milk", "walk dog"]
+
+
+def test_tristate_checkbox_shows_cancelled_x_without_reload(page):
+    pg, store, tui, base = page
+    inbox = nid(store, "Inbox")
+    ops.add_field_def(store, "node", inbox, "done", "checkbox", allow_cancelled=True)
+    pg.reload()
+    cb_sel = f"#row-{inbox} input[aria-label='done']"
+    pg.wait_for_selector(cb_sel)
+
+    # unchecked -> checked
+    pg.click(cb_sel)
+    pg.wait_for_selector(f"{cb_sel}[data-state='checked']")
+    assert pg.is_checked(cb_sel) is True
+
+    # checked -> cancelled: DOM .checked must stay True so .tn-cancelled:checked draws the X
+    pg.click(cb_sel)
+    pg.wait_for_selector(f"{cb_sel}[data-state='cancelled']")
+    assert pg.is_checked(cb_sel) is True
+    bg = pg.eval_on_selector(cb_sel, "el => getComputedStyle(el).backgroundImage")
+    assert "41%" in bg and "59%" in bg, bg
+
+    # cancelled -> unchecked
+    pg.click(cb_sel)
+    pg.wait_for_selector(f"{cb_sel}[data-state='unchecked']")
+    assert pg.is_checked(cb_sel) is False
+
+    # Same tri-state cycle on the NodeDetails checkbox
+    open_node(pg, store, "Inbox")
+    dcb_sel = "#panel input[type='checkbox'][aria-label='done']"
+    pg.click(dcb_sel)
+    pg.wait_for_selector(f"{dcb_sel}[data-state='checked']")
+    assert pg.is_checked(dcb_sel) is True
+
+    pg.click(dcb_sel)
+    pg.wait_for_selector(f"{dcb_sel}[data-state='cancelled']")
+    assert pg.is_checked(dcb_sel) is True
+    bg_details = pg.eval_on_selector(dcb_sel, "el => getComputedStyle(el).backgroundImage")
+    assert "41%" in bg_details and "59%" in bg_details, bg_details
+
+    pg.click(dcb_sel)
+    pg.wait_for_selector(f"{dcb_sel}[data-state='unchecked']")
+    assert pg.is_checked(dcb_sel) is False
+
+
 def test_no_horizontal_scroll(page):
     pg, store, tui, base = page
     for width in (1300, 800, 400):

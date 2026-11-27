@@ -110,15 +110,16 @@ def test_csrf_protection(web):
 def test_create_rename_notes_tags(web):
     app, store = web
     c = client(app)
-    r = ok(post(c, "/node/new", {"name": "Top"}), "created")
+    r = ok(post(c, "/node/new", {"name": "Top"}))
+    assert "alert-success" not in r.text
     assert r.headers["HX-Trigger"] == "changed"
     assert 'id="poll"' in r.text and "hx-swap-oob" in r.text      # poll version refreshed
     top = node(store, "Top")
     r_kid = ok(post(c, "/node/new", {"name": "Kid", "ref": str(top), "where": "child"}))
     assert "alert-success" not in r_kid.text
     kid = node(store, "Kid")
-    ok(post(c, "/node/new", {"name": "Before", "ref": str(kid), "where": "before"}))
-    ok(post(c, "/node/new", {"name": "After", "ref": str(kid), "where": "after"}))
+    ok(post(c, "/node/new", {"name": "Before", "ref": str(kid), "where": "before"}), "created")
+    ok(post(c, "/node/new", {"name": "After", "ref": str(kid), "where": "after"}), "created")
     assert names(store, top) == ["Before", "Kid", "After"]
     ok(post(c, f"/node/{kid}/rename", {"name": "Kid #renamed"}))
     ok(post(c, f"/node/{kid}/notes", {"notes": "line1\r\nline2 #n"}))

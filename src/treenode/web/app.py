@@ -892,7 +892,7 @@ def build_routes(state: WebState) -> list[Route]:
         if parent is not None:
             ctx.ws.expanded.add(parent)
         ctx.ws.current = nid
-        if f.get("ref") and f.get("where", "child") == "child":
+        if f.get("where", "child") == "child":
             return toast(ctx, "")
         return toast(ctx, f"created {name!r}")
 

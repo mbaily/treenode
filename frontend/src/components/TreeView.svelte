@@ -191,11 +191,12 @@
     }
   });
 
-  async function handleToggleCheck(nid: number, did: number) {
-    await ctrl.mutate(
+  async function handleToggleCheck(nid: number, did: number, el?: HTMLInputElement) {
+    const res = await ctrl.mutate(
       'Set field',
       (ctx) => {
         const nxt = ops.toggleFieldValue(ctx, nid, did);
+        if (el) el.checked = Boolean(nxt);
         const raw = nxt === CANCELLED ? CANCELLED : nxt ? 'true' : 'false';
         return {
           result: nxt,
@@ -205,6 +206,9 @@
       },
       '',
     );
+    if (res === null && el) {
+      el.checked = !el.checked;
+    }
   }
 
   async function handleSelectQuery(e: SubmitEvent) {
@@ -231,18 +235,19 @@
       `Create '${name}'`,
       (ctx) => {
         const id = ops.createNode(ctx, name, parentId, null, null);
+        newNodeName = '';
+        if (parentId !== null) ctrl.ensureExpanded([parentId]);
+        ctrl.current = id;
         return {
           result: id,
           syncType: 'node.create',
           payload: { temp_id: id, name, parent_id: parentId },
         };
       },
-      parentId !== null ? '' : `created '${name}'`,
+      '',
     );
-    if (nid !== null) {
-      newNodeName = '';
-      if (parentId !== null) ctrl.ensureExpanded([parentId]);
-      ctrl.current = nid;
+    if (nid === null && !newNodeName) {
+      newNodeName = name;
     }
   }
 
@@ -258,6 +263,8 @@
       `Create '${name}'`,
       (ctx) => {
         const id = ops.createNode(ctx, name, parentId, null, null);
+        quickAddName = '';
+        ctrl.ensureExpanded([parentId]);
         return {
           result: id,
           syncType: 'node.create',
@@ -267,8 +274,6 @@
       '',
     );
     if (nid !== null) {
-      quickAddName = '';
-      ctrl.ensureExpanded([parentId]);
       await tick();
       quickAddInputEl?.focus({ preventScroll: true });
     }
@@ -516,7 +521,7 @@
               aria-label="add child under selected"
               autocomplete="off"
             />
-            <button class="btn btn-sm btn-primary btn-square" title="Add child" aria-label="Add child"><Icons name="plus" /></button>
+            <button type="submit" class="btn btn-sm btn-primary btn-square" title="Add child" aria-label="Add child"><Icons name="plus" /></button>
           </form>
         </div>
       {/if}
@@ -695,7 +700,7 @@
                   title="{fname}{st === CANCELLED ? ' (cancelled)' : ''}"
                   aria-label={fname}
                   data-state={st === CANCELLED ? 'cancelled' : st ? 'checked' : 'unchecked'}
-                  onchange={() => handleToggleCheck(r.id, did)}
+                  onchange={(e) => handleToggleCheck(r.id, did, e.currentTarget)}
                 />
               {/each}
             </span>

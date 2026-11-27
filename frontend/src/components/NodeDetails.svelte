@@ -560,14 +560,15 @@
     );
   }
 
-  async function handleFieldToggle(f: FieldRowVM) {
+  async function handleFieldToggle(f: FieldRowVM, el?: HTMLInputElement) {
     if (!node) return;
     const nid = node.id;
     const did = f.d.id;
-    await ctrl.mutate(
+    const res = await ctrl.mutate(
       'Set field',
       (ctx) => {
         const nxt = ops.toggleFieldValue(ctx, nid, did);
+        if (el) el.checked = Boolean(nxt);
         const raw = nxt === CANCELLED ? CANCELLED : nxt ? 'true' : 'false';
         return {
           result: nxt,
@@ -577,6 +578,9 @@
       },
       '',
     );
+    if (res === null && el) {
+      el.checked = !el.checked;
+    }
   }
 
   async function handleFieldClear(f: FieldRowVM) {
@@ -989,7 +993,7 @@
                       checked={Boolean(f.value)}
                       aria-label={f.d.name}
                       data-state={f.value === CANCELLED ? 'cancelled' : f.value ? 'checked' : 'unchecked'}
-                      onchange={() => handleFieldToggle(f)}
+                      onchange={(e) => handleFieldToggle(f, e.currentTarget)}
                     />
                     <div class="join">
                       <button type="button" class="btn btn-xs join-item {!f.value ? 'btn-active' : ''}" onclick={() => handleFieldSetDirect(f, 'false')}>Unchecked</button>
@@ -1005,7 +1009,7 @@
                     class="toggle toggle-sm"
                     checked={Boolean(f.value)}
                     aria-label={f.d.name}
-                    onchange={() => handleFieldToggle(f)}
+                    onchange={(e) => handleFieldToggle(f, e.currentTarget)}
                   />
                 {:else if f.kind === 'spreadsheet'}
                   <div class="flex flex-col gap-2">

@@ -117,7 +117,7 @@
   </main>
 
   {# top right, below the toolbar, so it never covers the selection bar #}
-  <div id="toast" class="toast toast-top toast-end z-50 mt-14"></div>
+  <div id="toast" class="toast toast-top toast-end z-50 mt-14 pointer-events-none"></div>
   {% set version = state.store.version if state.store else 0 %}{% set generation = state.generation %}
   {% include "poll.html" %}
   <script>
