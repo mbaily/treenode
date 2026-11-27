@@ -9,9 +9,9 @@
         {% if b.live %}
           <a class="link font-semibold" hx-post="reveal/{{ b.node_id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ b.name }}</a>
           <span class="text-xs opacity-50">{{ b.path }}</span>
-          <button class="btn btn-xs btn-ghost btn-square" hx-get="home?reveal={{ b.node_id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
+          <button class="btn btn-xs btn-ghost btn-square" hx-get="home?reveal={{ b.node_id }}" hx-target="#panel" hx-swap="outerHTML"
                   title="Show in tree" aria-label="Show in tree">{{ icon.tree() }}</button>
-          <button class="btn btn-xs btn-ghost btn-square" hx-get="home?hoist={{ b.node_id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
+          <button class="btn btn-xs btn-ghost btn-square" hx-get="home?hoist={{ b.node_id }}" hx-target="#panel" hx-swap="outerHTML"
                   title="Zoom into subtree" aria-label="Zoom into subtree">{{ icon.hoist() }}</button>
         {% else %}
           <span class="font-semibold opacity-50">{{ b.name }}</span>

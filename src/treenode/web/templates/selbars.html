@@ -30,7 +30,7 @@
         <button class="btn btn-xs btn-ghost btn-square" hx-post="select-clear" hx-target="#toast" title="Clear selection" aria-label="Clear selection">{{ icon.x_mark() }}</button>
         {% if only %}
         <button type="button" class="btn btn-xs btn-ghost btn-square"
-                hx-get="home?hoist={{ only.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
+                hx-get="home?hoist={{ only.id }}" hx-target="#panel" hx-swap="outerHTML"
                 title="Zoom into {{ only.name }}" aria-label="Zoom into {{ only.name }}">{{ icon.hoist() }}</button>
         <button type="button" class="btn btn-xs btn-ghost btn-square"
                 data-copy-text="{{ only.path }}"

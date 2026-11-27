@@ -555,3 +555,58 @@ def test_copy_path_buttons(page):
     pg.click("#panel button[aria-label='Copy path']")
     toast_has(pg, "Copied path: Projects/Alpha")
     assert pg.evaluate("() => navigator.clipboard.readText()") == "Projects/Alpha"
+
+
+def test_hoist_and_wrap_persisted_in_url_across_reload_and_back(page):
+    pg, store, tui, base = page
+    p = nid(store, "Projects")
+
+    # Toggle wrap on -> URL gains ?wrap=1 and survives a full browser reload
+    pg.click("button[aria-label='Toggle word wrap']")
+    pg.wait_for_selector("#tree ul.tn-wrap")
+    assert pg.url.endswith("?wrap=1")
+    pg.reload()
+    pg.wait_for_selector("#tree ul.tn-wrap")
+    assert pg.url.endswith("?wrap=1")
+
+    # Hoist into Projects -> URL becomes /home?hoist=<id>&wrap=1 and survives reload
+    pg.click(f"#row-{p} input[aria-label=select]")
+    pg.wait_for_selector("#selection-bar button[aria-label='Zoom into Projects']")
+    pg.click("#selection-bar button[aria-label='Zoom into Projects']")
+    pg.wait_for_selector("button[aria-label='Zoom out']")
+    assert pg.url == f"{base}/home?hoist={p}&wrap=1"
+    assert pg.query_selector("#tree ul.tn-wrap") is not None
+    assert pg.query_selector("#tree a:has-text('Inbox')") is None
+
+    # Full reload keeps both hoist and wrap
+    pg.reload()
+    pg.wait_for_selector("button[aria-label='Zoom out']")
+    assert pg.query_selector("#tree ul.tn-wrap") is not None
+    assert pg.query_selector("#tree a:has-text('Alpha')") is not None
+    assert pg.query_selector("#tree a:has-text('Inbox')") is None
+
+    # Browser Back unhoists while keeping wrap=1 from the previous URL
+    pg.go_back()
+    pg.wait_for_selector("button[aria-label='Zoom out']", state="detached")
+    wait_tree(pg, "Inbox")
+    assert pg.query_selector("#tree ul.tn-wrap") is not None
+
+    # Browser Forward re-hoists with wrap=1
+    pg.go_forward()
+    pg.wait_for_selector("button[aria-label='Zoom out']")
+    assert pg.url == f"{base}/home?hoist={p}&wrap=1"
+    assert pg.query_selector("#tree ul.tn-wrap") is not None
+
+    # Toggle wrap off while hoisted -> URL drops wrap=1, keeps hoist=<id>
+    pg.click("button[aria-label='Toggle word wrap']")
+    pg.wait_for_selector("#tree ul.tn-wrap", state="detached")
+    assert pg.url == f"{base}/home?hoist={p}"
+    pg.reload()
+    pg.wait_for_selector("button[aria-label='Zoom out']")
+    assert pg.query_selector("#tree ul.tn-wrap") is None
+
+    # Zoom out -> URL drops hoist, returns to /home
+    pg.click("button[aria-label='Zoom out']")
+    pg.wait_for_selector("button[aria-label='Zoom out']", state="detached")
+    wait_tree(pg, "Inbox")
+    assert pg.url == f"{base}/home"

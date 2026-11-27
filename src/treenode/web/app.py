@@ -380,6 +380,41 @@ def hoist_context(ctx: Ctx) -> dict | None:
     }
 
 
+def _parse_wrap_param(val: str) -> bool:
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _home_query(ctx: Ctx) -> str:
+    """Canonical query string for the current home view's hoist/wrap state."""
+    ws = ctx.ws
+    if ws.hoist is not None and (ctx.store is None or not ctx.store.index.is_live(ws.hoist)):
+        ws.hoist = None
+    params: list[str] = []
+    if ws.hoist is not None:
+        params.append(f"hoist={ws.hoist}")
+    if ws.wrap:
+        params.append("wrap=1")
+    return "&".join(params)
+
+
+def home_url(ctx: Ctx) -> str:
+    """Relative home URL (for <base href> links and HX-Location)."""
+    q = _home_query(ctx)
+    return f"home?{q}" if q else "home"
+
+
+def _abs_home_url(ctx: Ctx, *, keep_root_path: bool = False) -> str:
+    """Root-relative URL for HX-Push-Url / HX-Replace-Url (works under any mount prefix)."""
+    prefix = url_prefix(ctx.request)
+    path = f"{prefix}/home"
+    if keep_root_path:
+        cur = urlsplit(ctx.request.headers.get("hx-current-url", ""))
+        if cur.path in (f"{prefix}/", prefix or "/"):
+            path = f"{prefix}/"
+    q = _home_query(ctx)
+    return f"{path}?{q}" if q else path
+
+
 def tree_rows(ctx: Ctx) -> tuple[list[dict], int]:
     store, ws = ctx.store, ctx.ws
     idx = store.index
@@ -593,6 +628,12 @@ def build_routes(state: WebState) -> list[Route]:
     async def home(ctx: Ctx) -> Response:
         """The main view: the tree."""
         qp = ctx.request.query_params
+        h = ctx.request.headers
+        is_hx = h.get("hx-request") == "true"
+        is_history_restore = h.get("hx-history-restore-request") == "true"
+        is_panel_refresh = is_hx and not is_history_restore and h.get("hx-trigger") == "panel"
+        authoritative_url = (not is_hx) or is_history_restore
+
         idx = ctx.store.index
         if qp.get("unhoist") or qp.get("hoist") == "0":
             ctx.ws.hoist = None
@@ -603,6 +644,16 @@ def build_routes(state: WebState) -> list[Route]:
                 ctx.ws.expanded.add(hid)
                 ctx.ws.current = hid
                 ctx.ws.selection.discard(hid)
+            elif authoritative_url:
+                ctx.ws.hoist = None
+        elif authoritative_url:
+            ctx.ws.hoist = None
+
+        if "wrap" in qp:
+            ctx.ws.wrap = _parse_wrap_param(qp["wrap"])
+        elif authoritative_url:
+            ctx.ws.wrap = False
+
         rev = qp.get("reveal", "")
         if rev.isdigit():
             nid = int(rev)
@@ -612,9 +663,18 @@ def build_routes(state: WebState) -> list[Route]:
                 if (ctx.ws.hoist is not None and nid != ctx.ws.hoist
                         and ctx.ws.hoist not in idx.ancestors(nid)):
                     ctx.ws.hoist = None
+
         rows, total = tree_rows(ctx)
-        return panel(ctx, "home", "home.html", rows=rows, total=total, shown=len(rows),
+        resp = panel(ctx, "home", "home.html", rows=rows, total=total, shown=len(rows),
                      indent=1.25, hoist=hoist_context(ctx), wrap=ctx.ws.wrap, **bars_context(ctx))
+        if is_hx and not is_history_restore:
+            if is_panel_refresh:
+                cur = urlsplit(h.get("hx-current-url", ""))
+                if cur.query != _home_query(ctx):
+                    resp.headers["HX-Replace-Url"] = _abs_home_url(ctx, keep_root_path=True)
+            else:
+                resp.headers["HX-Push-Url"] = _abs_home_url(ctx)
+        return resp
 
     welcome = home  # old URL
 
@@ -1205,7 +1265,7 @@ def build_routes(state: WebState) -> list[Route]:
         if re.search(rf"/node/{nid}(?:[/?#]|$)", ctx.request.headers.get("hx-current-url", "")):
             # deleted the node being viewed: flip the main pane back to the tree
             resp.headers["HX-Location"] = json.dumps(
-                {"path": "home", "target": "#panel", "swap": "outerHTML"})
+                {"path": home_url(ctx), "target": "#panel", "swap": "outerHTML"})
             # no "changed" refresh as well: it would race the navigation and
             # re-show the deleted node's page
             del resp.headers["HX-Trigger"]

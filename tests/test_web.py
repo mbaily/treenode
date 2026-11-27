@@ -815,3 +815,81 @@ def test_tree_word_wrap_toggle(web):
     # Toggle off -> back to single-line truncate
     ok(post(c, "/toggle-wrap"))
     assert "tn-wrap" not in ok(c.get("/home", headers=HX)).text
+
+
+def test_home_url_persists_hoist_and_wrap(web):
+    app, store = web
+    c = client(app)
+    other = ops.create_node(store, "Outside")
+    proj = ops.create_node(store, "Project")
+    sub = ops.create_node(store, "Subtask", proj)
+
+    # Hoisting via HTMX pushes canonical ?hoist=<id> URL
+    r = ok(c.get(f"/home?hoist={proj}", headers=HX))
+    assert r.headers.get("hx-push-url") == f"/home?hoist={proj}"
+
+    # Toggling wrap and refreshing #panel replaces URL with ?hoist=<id>&wrap=1
+    ok(post(c, "/toggle-wrap"))
+    r_refresh = ok(c.get("/home", headers={
+        **HX, "HX-Trigger": "panel", "HX-Current-URL": f"http://test/home?hoist={proj}",
+    }))
+    assert r_refresh.headers.get("hx-replace-url") == f"/home?hoist={proj}&wrap=1"
+    assert "hx-push-url" not in r_refresh.headers
+
+    # A second panel refresh with matching query sends no URL header
+    r_same = ok(c.get("/home", headers={
+        **HX, "HX-Trigger": "panel", "HX-Current-URL": f"http://test/home?hoist={proj}&wrap=1",
+    }))
+    assert "hx-replace-url" not in r_same.headers
+    assert "hx-push-url" not in r_same.headers
+
+    # Unhoisting via HTMX drops hoist but keeps wrap=1 in pushed URL
+    r_un = ok(c.get("/home?unhoist=1", headers=HX))
+    assert r_un.headers.get("hx-push-url") == "/home?wrap=1"
+
+    # Full reload on a brand-new client (simulating server restart) restores hoist & wrap from URL
+    c2 = client(app)
+    r_full = c2.get(f"/home?hoist={proj}&wrap=1")
+    assert r_full.status_code == 200
+    full = r_full.text
+    assert 'aria-label="Zoom out"' in full
+    assert 'aria-pressed="true"' in full
+    assert '<ul class="text-sm tn-wrap">' in full
+    assert f'id="row-{sub}"' in full
+    assert "Outside" not in full
+
+    # Full reload of plain /home resets both hoist and wrap
+    r_plain = c2.get("/home")
+    assert r_plain.status_code == 200
+    plain = r_plain.text
+    assert 'aria-label="Zoom out"' not in plain
+    assert 'aria-pressed="false"' in plain
+    assert '<ul class="text-sm tn-wrap">' not in plain
+    assert f'id="row-{other}"' in plain
+
+    # History restore (browser Back/Forward) treats URL as authoritative
+    ok(c2.get(f"/home?hoist={proj}&wrap=1", headers=HX))
+    back = c2.get("/home", headers={**HX, "HX-History-Restore-Request": "true"})
+    assert back.status_code == 200
+    assert 'aria-label="Zoom out"' not in back.text
+    assert 'aria-pressed="false"' in back.text
+    assert '<ul class="text-sm tn-wrap">' not in back.text
+    assert "hx-push-url" not in back.headers
+
+    # Respects reverse-proxy X-Forwarded-Prefix
+    r_pref = ok(c2.get(f"/home?hoist={proj}&wrap=1", headers={**HX, "X-Forwarded-Prefix": "/treenode_web/work"}))
+    assert r_pref.headers.get("hx-push-url") == f"/treenode_web/work/home?hoist={proj}&wrap=1"
+
+    # On root path /, toggling wrap keeps root path (/?wrap=1) and toggling off restores /
+    c3 = client(app)
+    assert c3.get("/").status_code == 200
+    ok(post(c3, "/toggle-wrap"))
+    r_root_on = ok(c3.get("/home", headers={
+        **HX, "HX-Trigger": "panel", "HX-Current-URL": "http://test/",
+    }))
+    assert r_root_on.headers.get("hx-replace-url") == "/?wrap=1"
+    ok(post(c3, "/toggle-wrap"))
+    r_root_off = ok(c3.get("/home", headers={
+        **HX, "HX-Trigger": "panel", "HX-Current-URL": "http://test/?wrap=1",
+    }))
+    assert r_root_off.headers.get("hx-replace-url") == "/"

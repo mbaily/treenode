@@ -3,10 +3,10 @@
 <div class="flex flex-col gap-4 max-w-4xl">
   <div class="flex items-center gap-1">
     <button class="btn btn-sm btn-ghost btn-square shrink-0"
-            hx-get="home?reveal={{ nid }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
+            hx-get="home?reveal={{ nid }}" hx-target="#panel" hx-swap="outerHTML"
             title="Show in tree" aria-label="Show in tree">{{ icon.tree() }}</button>
     <button class="btn btn-sm btn-ghost btn-square shrink-0"
-            hx-get="home?hoist={{ nid }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
+            hx-get="home?hoist={{ nid }}" hx-target="#panel" hx-swap="outerHTML"
             title="Zoom into this subtree" aria-label="Zoom into this subtree">{{ icon.hoist() }}</button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0"
             data-copy-text="{{ full_path }}"

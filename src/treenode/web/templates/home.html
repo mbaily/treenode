@@ -5,16 +5,16 @@
     <span class="opacity-60">{{ icon.hoist() }}</span>
     <div class="text-sm breadcrumbs py-0 flex-1 min-w-0">
       <ul>
-        <li><a hx-get="home?unhoist=1" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home" class="opacity-70">Tree</a></li>
+        <li><a hx-get="home?unhoist=1" hx-target="#panel" hx-swap="outerHTML" class="opacity-70">Tree</a></li>
         {% for p in hoist.path %}
-        <li><a hx-get="home?hoist={{ p.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home">{{ p.name }}</a></li>
+        <li><a hx-get="home?hoist={{ p.id }}" hx-target="#panel" hx-swap="outerHTML">{{ p.name }}</a></li>
         {% endfor %}
         <li class="font-bold"><a hx-get="node/{{ hoist.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ hoist.name }}</a></li>
       </ul>
     </div>
     <button type="button" class="btn btn-xs btn-ghost btn-square" data-copy-text="{{ hoist.full_path }}"
             title="Copy path: {{ hoist.full_path }}" aria-label="Copy path">{{ icon.copy() }}</button>
-    <button class="btn btn-xs btn-ghost btn-square" hx-get="home?unhoist=1" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
+    <button class="btn btn-xs btn-ghost btn-square" hx-get="home?unhoist=1" hx-target="#panel" hx-swap="outerHTML"
             title="Zoom out (full tree)" aria-label="Zoom out">{{ icon.unhoist() }}</button>
   </div>
   {% endif %}
