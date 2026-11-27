@@ -523,3 +523,35 @@ def test_wikilink_navigation_and_backlinks_in_browser(page):
     pg.click("[data-backlinks] a:has-text('Alpha')")
     pg.wait_for_selector("[data-notes-preview] h1:has-text('Alpha')")
     assert pg.input_value("#panel input[aria-label=name]") == "Alpha"
+
+
+def test_copy_path_buttons(page):
+    pg, store, tui, base = page
+    pg.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=base)
+    p = nid(store, "Projects")
+    a = nid(store, "Alpha")
+    pg.click(f"#row-{p} button[aria-label=toggle]")
+    wait_tree(pg, "Alpha")
+
+    # 1. Selection bar copy-path button (single selected node)
+    pg.click(f"#row-{a} input[aria-label=select]")
+    pg.wait_for_selector("#selection-bar button[aria-label='Copy path']")
+    pg.click("#selection-bar button[aria-label='Copy path']")
+    toast_has(pg, "Copied path: Projects/Alpha")
+    assert pg.evaluate("() => navigator.clipboard.readText()") == "Projects/Alpha"
+
+    # 2. Hoist bar copy-path button
+    pg.click("#selection-bar button[aria-label='Zoom into Alpha']")
+    pg.wait_for_selector("button[aria-label='Zoom out']")
+    pg.evaluate("() => navigator.clipboard.writeText('')")
+    pg.click("#panel button[aria-label='Copy path']")
+    toast_has(pg, "Copied path: Projects/Alpha")
+    assert pg.evaluate("() => navigator.clipboard.readText()") == "Projects/Alpha"
+
+    # 3. Node details header copy-path button
+    pg.click(".breadcrumbs a:has-text('Alpha')")
+    pg.wait_for_selector("#panel input[aria-label=name]")
+    pg.evaluate("() => navigator.clipboard.writeText('')")
+    pg.click("#panel button[aria-label='Copy path']")
+    toast_has(pg, "Copied path: Projects/Alpha")
+    assert pg.evaluate("() => navigator.clipboard.readText()") == "Projects/Alpha"

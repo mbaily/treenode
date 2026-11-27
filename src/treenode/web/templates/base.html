@@ -254,11 +254,49 @@
         tnScrollToHeading(slug);
       }
     });
+    function tnShowToast(msg, error) {
+      if (!msg) return;
+      const t = document.getElementById("toast");
+      if (!t) return;
+      const cls = error ? "alert-error" : "alert-success";
+      t.innerHTML = `<div role="alert" class="alert ${cls} py-2 text-sm shadow-lg"><span></span></div>`;
+      t.querySelector("span").textContent = msg;
+      clearTimeout(t._timer);
+      t._timer = setTimeout(() => { t.innerHTML = ""; }, 3500);
+    }
+    async function tnCopyText(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch (_) {}
+      }
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch (_) {}
+      ta.remove();
+      return ok;
+    }
     // close search results after choosing one
     document.body.addEventListener("click", (e) => {
       if (e.target && e.target.closest && !e.target.closest("#search-results") && !e.target.closest("#search")) {
         const sr = document.getElementById("search-results");
         if (sr) sr.innerHTML = "";
+      }
+      const cp = e.target.closest && e.target.closest("[data-copy-text]");
+      if (cp) {
+        e.preventDefault();
+        const text = cp.dataset.copyText || "";
+        tnCopyText(text).then((ok) => {
+          tnShowToast(ok ? `Copied path: ${text}` : "Could not copy to clipboard", !ok);
+        });
+        return;
       }
       const mv = e.target.closest && e.target.closest("[data-field-move-toggle]");
       if (mv) {

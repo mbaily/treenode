@@ -8,6 +8,9 @@
     <button class="btn btn-sm btn-ghost btn-square shrink-0"
             hx-get="home?hoist={{ nid }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
             title="Zoom into this subtree" aria-label="Zoom into this subtree">{{ icon.hoist() }}</button>
+    <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0"
+            data-copy-text="{{ full_path }}"
+            title="Copy path: {{ full_path }}" aria-label="Copy path">{{ icon.copy() }}</button>
     {% if not readonly %}
       {% if bookmark_id %}
       <button class="btn btn-sm btn-ghost btn-square shrink-0 text-warning"

@@ -12,6 +12,8 @@
         <li class="font-bold"><a hx-get="node/{{ hoist.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ hoist.name }}</a></li>
       </ul>
     </div>
+    <button type="button" class="btn btn-xs btn-ghost btn-square" data-copy-text="{{ hoist.full_path }}"
+            title="Copy path: {{ hoist.full_path }}" aria-label="Copy path">{{ icon.copy() }}</button>
     <button class="btn btn-xs btn-ghost btn-square" hx-get="home?unhoist=1" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
             title="Zoom out (full tree)" aria-label="Zoom out">{{ icon.unhoist() }}</button>
   </div>

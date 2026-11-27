@@ -32,6 +32,9 @@
         <button type="button" class="btn btn-xs btn-ghost btn-square"
                 hx-get="home?hoist={{ only.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
                 title="Zoom into {{ only.name }}" aria-label="Zoom into {{ only.name }}">{{ icon.hoist() }}</button>
+        <button type="button" class="btn btn-xs btn-ghost btn-square"
+                data-copy-text="{{ only.path }}"
+                title="Copy path: {{ only.path }}" aria-label="Copy path">{{ icon.copy() }}</button>
         {% endif %}
         <button class="btn btn-xs btn-error btn-outline btn-square" hx-post="nodes/delete" hx-target="#toast" hx-confirm="Move {{ selected }} node(s) to trash?" title="Delete selected" aria-label="Delete selected">{{ icon.trash() }}</button>
         <input type="search" name="q" class="input input-xs input-bordered bg-black flex-1 min-w-[12rem]" placeholder="Move selected under… (type a name)"

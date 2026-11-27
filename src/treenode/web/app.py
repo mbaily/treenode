@@ -375,6 +375,7 @@ def hoist_context(ctx: Ctx) -> dict | None:
     return {
         "id": h,
         "name": idx.get(h).name,
+        "full_path": idx.path(h),
         "path": [{"id": a, "name": idx.get(a).name} for a in reversed(idx.ancestors(h))],
     }
 
@@ -522,7 +523,7 @@ def only_selected(ctx: "Ctx") -> dict | None:
     sel = [i for i in ctx.ws.selection if ctx.store.index.is_live(i)]
     if len(sel) != 1:
         return None
-    return {"id": sel[0], "name": ctx.store.index.get(sel[0]).name}
+    return {"id": sel[0], "name": ctx.store.index.get(sel[0]).name, "path": ctx.store.index.path(sel[0])}
 
 
 def bars_context(ctx: "Ctx") -> dict:
@@ -739,7 +740,7 @@ def build_routes(state: WebState) -> list[Route]:
         bm = store.read_one(
             "SELECT id FROM bookmark WHERE node_id = ? ORDER BY position, id LIMIT 1", (nid,)
         )
-        resp = panel(ctx, f"node/{nid}", "details.html", node=node, path=path,
+        resp = panel(ctx, f"node/{nid}", "details.html", node=node, path=path, full_path=idx.path(nid),
                      tags=sorted(tags.items()), manual=" ".join("#" + t for t in manual),
                      fields=field_rows(store, nid), types=type_options(store),
                      kinds=[k.value for k in Kind], rollups=ru, rollups_list=ROLLUP_OPTIONS,
