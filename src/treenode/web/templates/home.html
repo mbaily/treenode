@@ -33,4 +33,5 @@
            aria-label="{{ 'new child under ' ~ hoist.name if hoist else 'new top-level node' }}">
     <button class="btn btn-sm btn-primary btn-square" title="{{ 'Add child under ' ~ hoist.name if hoist else 'Add node' }}" aria-label="{{ 'Add child under ' ~ hoist.name if hoist else 'Add node' }}">{{ icon.plus() }}</button>
   </form>
+  <div class="h-40" aria-hidden="true"></div>{# room under the bottom bar #}
 </div>
