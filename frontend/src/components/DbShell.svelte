@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { DbController } from '../lib/controller.svelte';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
   import * as ops from '../lib/domain/ops';
   import { QueryError, runQuery } from '../lib/domain/query';
-  import { getOfflineOptIns } from '../lib/idb';
+  import { getOfflineOptIns, getOfflineOptInSync, hasOutboxSync } from '../lib/idb';
   import { remapUrlPath } from '../lib/lww';
   import BookmarksView from './BookmarksView.svelte';
   import GoneView from './GoneView.svelte';
@@ -330,49 +330,97 @@
     }
   }
 
+  function createController(mode: 'online' | 'synced' | 'local'): DbController {
+    return new DbController({
+      dbKey,
+      mode,
+      apiBase: cleanBase(),
+      title: initialTitle,
+      readonly: initialReadonly,
+      onRemap: (idMap) => {
+        const curUrl = window.location.pathname + window.location.search;
+        const nextUrl = remapUrlPath(curUrl, idMap);
+        if (nextUrl !== curUrl) {
+          window.history.replaceState(null, '', nextUrl);
+          if (view.kind === 'node' && idMap.node?.[String(view.id)] !== undefined) {
+            view = { kind: 'node', id: idMap.node[String(view.id)] };
+          } else if (view.kind === 'sheet') {
+            const nextNid = idMap.node?.[String(view.nid)] ?? view.nid;
+            const nextDid = idMap.field_def?.[String(view.did)] ?? view.did;
+            if (nextNid !== view.nid || nextDid !== view.did) {
+              view = { kind: 'sheet', nid: nextNid, did: nextDid };
+            }
+          }
+        }
+      },
+    });
+  }
+
+  function consumeInlineBootstrap() {
+    if (typeof document === 'undefined' || kind !== 'server') return null;
+    const el = document.getElementById('tn-bootstrap');
+    if (!el) return null;
+    const raw = el.textContent || '';
+    el.remove();
+    if (!raw) return null;
+    try {
+      const snap = JSON.parse(raw);
+      if (!snap || snap.db_key !== dbKey || !snap.tables) return null;
+      return snap;
+    } catch {
+      return null;
+    }
+  }
+
+  // Synchronous Frame-1 hydration from server-inlined snapshot (eliminates blank-tree flash on reload!)
+  untrack(() => {
+    const snap = consumeInlineBootstrap();
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+    if (snap && isOnline && !hasOutboxSync(dbKey)) {
+      const syncMode = getOfflineOptInSync(dbKey) ? 'synced' : 'online';
+      const c = createController(syncMode);
+      c.bootstrap(snap);
+      ctrl = c;
+      parseLocation();
+    } else {
+      parseLocation();
+    }
+  });
+
   onMount(() => {
     window.addEventListener('popstate', handlePopState);
     window.addEventListener('resize', alignSearchResults);
     document.addEventListener('click', handleGlobalClick);
 
-    // Parse initial route BEFORE init finishes so refreshing /node/N never flashes #tree
-    parseLocation();
-
-    // Only show "Loading…" if initial fetch takes >250ms (prevents flash on fast refresh)
-    loadingTimer = setTimeout(() => {
-      if (!ctrl || !ctrl.ready) showLoadingText = true;
-    }, 250);
+    if (!ctrl || !ctrl.ready) {
+      // Only show "Loading…" if async init takes >250ms (e.g. offline/SPA nav)
+      loadingTimer = setTimeout(() => {
+        if (!ctrl || !ctrl.ready) showLoadingText = true;
+      }, 250);
+    }
 
     void (async () => {
       const optIns = await getOfflineOptIns();
       const mode: 'online' | 'synced' | 'local' =
         kind === 'local' ? 'local' : optIns[dbKey] ? 'synced' : 'online';
-      const c = new DbController({
-        dbKey,
-        mode,
-        apiBase: cleanBase(),
-        title: initialTitle,
-        readonly: initialReadonly,
-        onRemap: (idMap) => {
-          const curUrl = window.location.pathname + window.location.search;
-          const nextUrl = remapUrlPath(curUrl, idMap);
-          if (nextUrl !== curUrl) {
-            window.history.replaceState(null, '', nextUrl);
-            if (view.kind === 'node' && idMap.node?.[String(view.id)] !== undefined) {
-              view = { kind: 'node', id: idMap.node[String(view.id)] };
-            } else if (view.kind === 'sheet') {
-              const nextNid = idMap.node?.[String(view.nid)] ?? view.nid;
-              const nextDid = idMap.field_def?.[String(view.did)] ?? view.did;
-              if (nextNid !== view.nid || nextDid !== view.did) {
-                view = { kind: 'sheet', nid: nextNid, did: nextDid };
-              }
-            }
-          }
-        },
-      });
-      ctrl = c;
-      await c.init();
-      parseLocation();
+      if (ctrl && ctrl.engine.mode === mode) {
+        await ctrl.init();
+      } else {
+        const c = createController(mode);
+        if (ctrl && ctrl.ready) {
+          // Preserve already-rendered tables while switching mode (e.g. IDB opt-in discovered)
+          c.engine.tables = ctrl.engine.tables;
+          c.engine.lww = ctrl.engine.lww;
+          c.engine.meta = ctrl.engine.meta;
+          c.engine.index.rebuild(c.engine.tables.node);
+          c.expanded = ctrl.expanded;
+          c.ready = true;
+        }
+        ctrl?.destroy();
+        ctrl = c;
+        await c.init();
+        parseLocation();
+      }
       showLoadingText = false;
       if (loadingTimer) {
         clearTimeout(loadingTimer);

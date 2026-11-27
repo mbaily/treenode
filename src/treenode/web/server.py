@@ -286,8 +286,30 @@ class Server:
                 self.registry.retry(e)
         return [e.describe(prefix) for e in self.registry.mounts.values()]
 
+    def _mounts_payload(self, prefix: str) -> list[dict[str, Any]]:
+        items = []
+        for e in self.registry.mounts.values():
+            if e.store is None:
+                self.registry.retry(e)
+            d = e.describe(prefix)
+            if e.store is not None:
+                d["file_uuid"] = e.store.file_uuid()
+                d["seq"] = e.store.sync_seq()
+                d["nodes"] = len(e.store.index.entries)
+            items.append(d)
+        return items
+
+    def _safe_json(self, obj: Any) -> str:
+        return (
+            json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+        )
+
     async def index(self, request: Request) -> Response:
         prefix = request.scope.get("tn_prefix", "")
+        mounts_items = self._mounts_payload(prefix)
         html = render(
             "spa.html",
             base=prefix + "/",
@@ -296,6 +318,7 @@ class Server:
             title="databases",
             readonly=False,
             mounts=self.listing(prefix),
+            bootstrap_mounts_json=self._safe_json(mounts_items),
             missing=None,
             error=None,
         )

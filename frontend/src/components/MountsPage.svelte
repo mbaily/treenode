@@ -23,13 +23,29 @@
 
   let { rootPrefix, missing = null, missingError = null, onOpenDb }: Props = $props();
 
-  let mounts = $state<MountInfo[]>([]);
+  function consumeInlineMounts(): MountInfo[] | null {
+    if (typeof document === 'undefined') return null;
+    const el = document.getElementById('tn-bootstrap-mounts');
+    if (!el) return null;
+    const raw = el.textContent || '';
+    el.remove();
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as MountInfo[]) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const initialMounts = consumeInlineMounts();
+  let mounts = $state<MountInfo[]>(initialMounts ?? []);
   let offlineOptIns = $state<Record<string, boolean>>({});
   let cachedMetas = $state<Record<string, DbMetaRecord>>({});
   let outboxCounts = $state<Record<string, number>>({});
   let localDbs = $state<{ meta: DbMetaRecord; nodeCount: number }[]>([]);
   let serverOffline = $state(false);
-  let loaded = $state(false);
+  let loaded = $state(initialMounts !== null);
   let newLocalName = $state('');
   let statusMsg = $state<string | null>(null);
   let statusError = $state(false);

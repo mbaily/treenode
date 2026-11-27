@@ -4,10 +4,10 @@
  */
 
 import * as ops from './domain/ops';
-import { getPref, setPref } from './idb';
+import { getExpandedSync, getPref, setExpandedSync, setPref } from './idb';
 import { monotonicUtcNow, remapTables } from './lww';
 import { SyncEngine, type SyncStatus } from './sync';
-import type { DbTables, IdMap, UndoHistoryItem } from './types';
+import type { DbTables, IdMap, LwwMap, UndoHistoryItem } from './types';
 
 export interface LocalUndoEntry {
   id: number;
@@ -128,19 +128,57 @@ export class DbController {
     return this.engine.undoHistory;
   }
 
-  async init(): Promise<void> {
-    await this.engine.init();
-    // Restore per-browser expanded state (or seed once from SQLite node.expanded=1 on first visit)
-    const savedExp = await getPref<number[] | null>(`expanded:${this.engine.dbKey}`, null);
+  /** Synchronously hydrate from server-inlined snapshot so Frame 1 renders the full view with zero flicker. */
+  bootstrap(snap: {
+    file_uuid: string;
+    seq: number;
+    readonly: boolean;
+    default_currency: string;
+    title?: string;
+    generation?: number;
+    tables: DbTables;
+    lww: LwwMap;
+    undo_history?: UndoHistoryItem[];
+  }): void {
+    this.engine.applyBootstrap(snap);
+    const savedExp = getExpandedSync(this.engine.dbKey);
     if (savedExp !== null) {
       this.expanded = new Set(savedExp);
     } else {
       this.expanded = new Set(
         this.engine.tables.node.filter((n) => n.expanded === 1).map((n) => n.id),
       );
-      await setPref(`expanded:${this.engine.dbKey}`, [...this.expanded]);
+      setExpandedSync(this.engine.dbKey, [...this.expanded]);
     }
     this.expandedInitialized = true;
+    this.pruneViewState();
+    this.ready = true;
+    this.rev += 1;
+  }
+
+  async init(): Promise<void> {
+    await this.engine.init();
+    if (!this.expandedInitialized) {
+      // Restore per-browser expanded state (sync mirror first, then IDB, else seed once from SQLite)
+      const syncExp = getExpandedSync(this.engine.dbKey);
+      const savedExp =
+        syncExp !== null ? syncExp : await getPref<number[] | null>(`expanded:${this.engine.dbKey}`, null);
+      if (savedExp !== null) {
+        this.expanded = new Set(savedExp);
+        if (syncExp === null) setExpandedSync(this.engine.dbKey, savedExp);
+      } else {
+        this.expanded = new Set(
+          this.engine.tables.node.filter((n) => n.expanded === 1).map((n) => n.id),
+        );
+        const arr = [...this.expanded];
+        setExpandedSync(this.engine.dbKey, arr);
+        await setPref(`expanded:${this.engine.dbKey}`, arr);
+      }
+      this.expandedInitialized = true;
+    } else {
+      // Already hydrated synchronously; keep IDB pref synced in background
+      void setPref(`expanded:${this.engine.dbKey}`, [...this.expanded]);
+    }
     this.pruneViewState();
     this.ready = true;
     this.rev += 1;
@@ -200,7 +238,9 @@ export class DbController {
 
   private persistExpanded(): void {
     if (!this.expandedInitialized) return;
-    void setPref(`expanded:${this.engine.dbKey}`, [...this.expanded]);
+    const arr = [...this.expanded];
+    setExpandedSync(this.engine.dbKey, arr);
+    void setPref(`expanded:${this.engine.dbKey}`, arr);
   }
 
   toggleExpand(nid: number): void {

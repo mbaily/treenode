@@ -12,6 +12,7 @@
   <link rel="apple-touch-icon" href="{{ root_prefix }}/static/icons/apple-touch-icon.png">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffa62b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='6' height='6' rx='1'/%3E%3Crect x='15' y='3' width='6' height='6' rx='1'/%3E%3Crect x='15' y='15' width='6' height='6' rx='1'/%3E%3Cpath d='M9 6h6M6 9v9h9'/%3E%3C/svg%3E">
   <style>html, body { background: #000; color: #e5e5e5; color-scheme: dark; }</style>
+  <link rel="modulepreload" href="{{ root_prefix }}/static/app/app.js">
   <link href="{{ root_prefix }}/static/daisyui.min.css" rel="stylesheet">
   <link href="{{ root_prefix }}/static/app.css" rel="stylesheet">
   <style>
@@ -115,6 +116,8 @@
       </noscript>
     {% endif %}
   </div>
+  {% if bootstrap_json %}<script type="application/json" id="tn-bootstrap">{{ bootstrap_json|safe }}</script>{% endif %}
+  {% if bootstrap_mounts_json %}<script type="application/json" id="tn-bootstrap-mounts">{{ bootstrap_mounts_json|safe }}</script>{% endif %}
   <script type="module" src="{{ root_prefix }}/static/app/app.js"></script>
 </body>
 </html>

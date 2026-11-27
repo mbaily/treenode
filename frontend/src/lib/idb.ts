@@ -172,6 +172,81 @@ export async function getOfflineOptIns(): Promise<Record<string, boolean>> {
   return getPref<Record<string, boolean>>('offline_opt_in', {});
 }
 
+// ---- Synchronous localStorage mirrors (for zero-flicker Frame 1 bootstrap) ---
+
+function safeLS(): Storage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getExpandedSync(dbKey: string): number[] | null {
+  const ls = safeLS();
+  if (!ls) return null;
+  try {
+    const raw = ls.getItem(`tn:expanded:${dbKey}`);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setExpandedSync(dbKey: string, ids: number[]): void {
+  const ls = safeLS();
+  if (!ls) return;
+  try {
+    ls.setItem(`tn:expanded:${dbKey}`, JSON.stringify(ids));
+  } catch {
+    // ignore quota / private mode
+  }
+}
+
+export function getOfflineOptInSync(dbKey: string): boolean {
+  const ls = safeLS();
+  if (!ls) return false;
+  try {
+    return ls.getItem(`tn:optIn:${dbKey}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setOfflineOptInSync(dbKey: string, enabled: boolean): void {
+  const ls = safeLS();
+  if (!ls) return;
+  try {
+    if (enabled) ls.setItem(`tn:optIn:${dbKey}`, '1');
+    else ls.removeItem(`tn:optIn:${dbKey}`);
+  } catch {
+    // ignore
+  }
+}
+
+export function hasOutboxSync(dbKey: string): boolean {
+  const ls = safeLS();
+  if (!ls) return false;
+  try {
+    return ls.getItem(`tn:hasOutbox:${dbKey}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setHasOutboxSync(dbKey: string, has: boolean): void {
+  const ls = safeLS();
+  if (!ls) return;
+  try {
+    if (has) ls.setItem(`tn:hasOutbox:${dbKey}`, '1');
+    else ls.removeItem(`tn:hasOutbox:${dbKey}`);
+  } catch {
+    // ignore
+  }
+}
+
 export async function setOfflineOptIn(dbKey: string, enabled: boolean): Promise<void> {
   const cur = await getOfflineOptIns();
   const next = { ...cur };
@@ -181,6 +256,7 @@ export async function setOfflineOptIn(dbKey: string, enabled: boolean): Promise<
   } else {
     delete next[dbKey];
   }
+  setOfflineOptInSync(dbKey, enabled);
   await setPref('offline_opt_in', next);
 }
 

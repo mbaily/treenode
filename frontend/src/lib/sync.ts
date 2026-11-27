@@ -12,6 +12,7 @@ import {
   getOrCreateClientId,
   loadDbBundle,
   saveDbBundle,
+  setHasOutboxSync,
   type CachedDbBundle,
 } from './idb';
 import { NodeIndex } from './index';
@@ -74,6 +75,7 @@ export class SyncEngine {
   private onlineHandler: (() => void) | null = null;
   private offlineHandler: (() => void) | null = null;
   private destroyed = false;
+  private bootstrapped = false;
 
   constructor(opts: {
     dbKey: string;
@@ -146,6 +148,33 @@ export class SyncEngine {
     return this.clientId;
   }
 
+  /** Synchronously hydrate engine state from a server-inlined snapshot (zero refresh flicker). */
+  applyBootstrap(snap: {
+    file_uuid: string;
+    seq: number;
+    readonly: boolean;
+    default_currency: string;
+    title?: string;
+    generation?: number;
+    tables: DbTables;
+    lww: LwwMap;
+    undo_history?: UndoHistoryItem[];
+  }): void {
+    if (snap.title) this.meta.title = snap.title;
+    this.meta.readonly = Boolean(snap.readonly);
+    this.meta.fileUuid = snap.file_uuid;
+    this.meta.defaultCurrency = snap.default_currency || this.meta.defaultCurrency;
+    this.meta.seq = snap.seq;
+    this.meta.lastSyncedAt = new Date().toISOString();
+    if (snap.generation !== undefined) this.generation = snap.generation;
+    this.tables = snap.tables;
+    this.lww = snap.lww || {};
+    if (snap.undo_history) this.undoHistory = snap.undo_history;
+    this.index.rebuild(this.tables.node);
+    this.bootstrapped = true;
+    this.status = 'idle';
+  }
+
   async init(): Promise<void> {
     this.clientId = await getOrCreateClientId();
     this.setupMultiTab();
@@ -162,14 +191,25 @@ export class SyncEngine {
       return;
     }
 
-    // Load cached bundle immediately if opted in (instant offline-first render!)
+    // Load cached bundle if opted in; prefer IDB if it has queued offline edits or newer seq
     let hadCached = false;
+    let hasPendingOutbox = false;
     if (this.mode === 'synced') {
       const cached = await loadDbBundle(this.dbKey);
       if (cached) {
-        this.applyBundle(cached);
-        this.emit({ type: 'updated' });
         hadCached = true;
+        hasPendingOutbox = cached.outbox.length > 0;
+        if (!this.bootstrapped || hasPendingOutbox || cached.meta.seq > this.meta.seq) {
+          this.applyBundle(cached);
+          this.emit({ type: 'updated' });
+        } else {
+          // Server bootstrap is at least as fresh and outbox is empty -> persist to IDB
+          this.meta.nextTempId = cached.meta.nextTempId;
+          this.idMap = cached.idMap;
+          await this.persist();
+        }
+      } else if (this.bootstrapped) {
+        await this.persist();
       }
     }
 
@@ -187,8 +227,11 @@ export class SyncEngine {
       window.addEventListener('offline', this.offlineHandler);
     }
 
-    // If we already rendered from IndexedDB cache, sync in background to avoid refresh flicker;
-    // otherwise (online-only or first sync) wait for the initial snapshot.
+    // If already hydrated from server bootstrap (with no pending outbox) or IDB cache,
+    // don't block paint on another full network fetch.
+    if (this.bootstrapped && !hasPendingOutbox) {
+      return;
+    }
     if (hadCached) {
       void this.syncNow();
     } else {
@@ -229,9 +272,11 @@ export class SyncEngine {
     this.lww = bundle.lww;
     this.idMap = bundle.idMap;
     this.index.rebuild(this.tables.node);
+    setHasOutboxSync(this.dbKey, this.outbox.length > 0);
   }
 
   async persist(): Promise<void> {
+    setHasOutboxSync(this.dbKey, this.outbox.length > 0);
     if (this.mode === 'online') return;
     await saveDbBundle({
       meta: this.meta,

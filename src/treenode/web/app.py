@@ -596,6 +596,15 @@ def type_options(store: Store) -> list[dict]:
     return out
 
 
+def _safe_inline_json(obj: Any) -> str:
+    return (
+        json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
 def panel(ctx: Ctx, url: str, template: str, **kw: Any) -> HTMLResponse:
     """A view in the main pane. Direct browser visits get the Svelte 5 PWA shell;
     htmx/legacy requests get the fragment."""
@@ -607,6 +616,15 @@ def panel(ctx: Ctx, url: str, template: str, **kw: Any) -> HTMLResponse:
         prefix = url_prefix(ctx.request)
         is_multi = bool(ctx.request.scope.get("tn_multi"))
         root_prefix = ctx.request.scope.get("tn_root_prefix", prefix) if is_multi else prefix
+        bootstrap_json: str | None = None
+        if store is not None and len(store.index.entries) <= 2000:
+            snap = S.get_full_snapshot(store, default_currency=ctx.state.default_currency)
+            snap["title"] = title
+            snap["generation"] = ctx.state.generation
+            snap["db_key"] = f"mount:{prefix.rsplit('/', 1)[-1]}" if is_multi else "single"
+            raw = _safe_inline_json(snap)
+            if len(raw) <= 524_288:
+                bootstrap_json = raw
         return HTMLResponse(
             render(
                 "spa.html",
@@ -617,6 +635,7 @@ def panel(ctx: Ctx, url: str, template: str, **kw: Any) -> HTMLResponse:
                 readonly=bool(store and store.readonly),
                 missing=None,
                 error=None,
+                bootstrap_json=bootstrap_json,
             )
         )
     inner = render(template, url=url, **kw)
