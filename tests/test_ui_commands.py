@@ -275,4 +275,31 @@ def test_empty_palette_enter_does_nothing(store):
         await ui.press("colon", "enter")
         assert ui.app.is_running
         assert ui.screen_name == "TreeScreen"
+        # Pressing up when already at row 0 (q) also shouldn't quit
+        await ui.press("colon", "up", "enter")
+        assert ui.app.is_running
+        assert ui.screen_name == "TreeScreen"
+    run_ui(store, s)
+
+
+def test_palette_arrow_keys_then_enter_runs_highlighted(store):
+    seed(store)
+
+    async def s(ui):
+        # Empty filter + arrow keys to highlight 'trash' + Enter -> opens TrashScreen
+        await ui.press("colon")
+        assert ui.screen_name == "CommandPalette"
+        trash_idx = next(i for i, it in enumerate(ui.screen.shown) if it.name == "trash")
+        for _ in range(trash_idx):
+            await ui.press("down")
+        await ui.press("enter")
+        assert ui.screen_name == "TrashScreen"
+        await ui.press("q")
+
+        # Typing an exact command ('type') then arrowing down to 'types' + Enter -> opens TypeTreeScreen
+        await ui.press("colon")
+        await ui.type("type")
+        assert [it.name for it in ui.screen.shown[:2]] == ["type", "types"]
+        await ui.press("down", "enter")
+        assert ui.screen_name == "TypeTreeScreen"
     run_ui(store, s)

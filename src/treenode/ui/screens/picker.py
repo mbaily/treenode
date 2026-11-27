@@ -232,13 +232,26 @@ COMMAND_NAMES = {c.name for c in COMMANDS}
 
 class CommandPalette(PickerScreen):
     """`:` — filter commands; Enter runs the typed command line (or the
-    highlighted command if the first word is not a command); Tab completes."""
+    highlighted command when navigated to or when the first word is not a
+    command); Tab completes."""
 
     def __init__(self, initial: str = ""):
         items = [PickItem(c.name, c.name, note=f"{c.args}  — {c.help}" if c.args else f"— {c.help}")
                  for c in COMMANDS]
         super().__init__("Command", items, allow_fuzzy=False, initial=initial,
                          placeholder="command [args]")
+        self._navigated = False
+
+    def refilter(self, text: str) -> None:
+        self._navigated = False
+        super().refilter(text)
+
+    async def on_key(self, event: events.Key) -> None:
+        nav = event.key in ("down", "ctrl+n", "ctrl+j", "up", "ctrl+p", "ctrl+k", "pagedown", "pageup")
+        before = self.results.cursor if nav else -1
+        await super().on_key(event)
+        if nav and self.results.cursor != before:
+            self._navigated = True
 
     def filter_items(self, text: str) -> list[PickItem]:
         word = text.strip().split(" ", 1)[0].casefold()
@@ -250,6 +263,11 @@ class CommandPalette(PickerScreen):
 
     def choose(self) -> None:
         text = self.query_one("#filter", Input).value.strip()
+        lst = self.results
+        if self._navigated and self.shown and 0 <= lst.cursor < len(self.shown):
+            rest = text.split(" ", 1)[1] if " " in text else ""
+            self.dismiss((self.shown[lst.cursor].value + " " + rest).strip())
+            return
         if not text:
             self.dismiss(None)  # like vim: ':' then Enter does nothing
             return
@@ -257,7 +275,6 @@ class CommandPalette(PickerScreen):
         if first in COMMAND_NAMES:
             self.dismiss(text)
             return
-        lst = self.results
         if self.shown and 0 <= lst.cursor < len(self.shown):
             rest = text.split(" ", 1)[1] if " " in text else ""
             self.dismiss((self.shown[lst.cursor].value + " " + rest).strip())
