@@ -324,6 +324,12 @@ def test_selection_bar_reachable_when_scrolled(page):
     pg.set_viewport_size({"width": 1000, "height": 600})
     pg.reload()
     pg.wait_for_selector("#tree a:has-text('row 119')")
+    # with nothing selected, there is no empty spacer under the new-node input bar
+    gap_idle = pg.evaluate("""() => {
+        const f = document.querySelector("form[hx-post='node/new']");
+        return document.documentElement.scrollHeight - (f.getBoundingClientRect().bottom + window.scrollY);
+    }""")
+    assert 0 <= gap_idle <= 24, gap_idle
     last = nid(store, "row 119")
     pg.eval_on_selector(f"#row-{last}", "e => e.scrollIntoView()")
     pg.click(f"#row-{last} input[aria-label=select]")
@@ -343,6 +349,14 @@ def test_selection_bar_reachable_when_scrolled(page):
     pg.press("#quick-add input[name=name]", "Enter")
     wait_tree(pg, "added from the top")
     assert names(store, last) == ["added from the top"]
+    # clearing selection removes the bottom-bar padding again
+    pg.click("#selection-bar button[aria-label='Clear selection']")
+    pg.wait_for_selector("#selection-bar", state="detached")
+    gap_after = pg.evaluate("""() => {
+        const f = document.querySelector("form[hx-post='node/new']");
+        return document.documentElement.scrollHeight - (f.getBoundingClientRect().bottom + window.scrollY);
+    }""")
+    assert 0 <= gap_after <= 24, gap_after
 
 
 def test_selection_bar_moves_siblings(page):
