@@ -601,6 +601,7 @@ def build_routes(state: WebState) -> list[Route]:
                 ctx.ws.hoist = hid
                 ctx.ws.expanded.add(hid)
                 ctx.ws.current = hid
+                ctx.ws.selection.discard(hid)
         rev = qp.get("reveal", "")
         if rev.isdigit():
             nid = int(rev)

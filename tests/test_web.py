@@ -640,9 +640,17 @@ def test_subtree_hoisting(web):
     sub = ops.create_node(store, "Subtask", proj)
     deep = ops.create_node(store, "DeepChild", sub)
 
-    # Hoist into Project: Outside disappears, Subtask appears at root level
+    # Tree rows don't show per-row hoist buttons; selecting a single node shows Zoom in on selection bar
+    t0 = ok(c.get("/home", headers=HX)).text
+    assert f'hx-get="home?hoist={proj}"' not in t0
+    sel_resp = ok(post(c, f"/select/{proj}")).text
+    assert f'hx-get="home?hoist={proj}"' in sel_resp
+    assert "Zoom in" in sel_resp
+
+    # Hoist into Project: Outside disappears, Subtask appears at root level, selection cleared for hoisted node
     h = ok(c.get(f"/home?hoist={proj}", headers=HX)).text
     assert "Zoom out" in h
+    assert "1 selected" not in h
     assert f'value="{proj}"' in h  # quick-add creates children under Project
     assert "Outside" not in h
     assert f'id="row-{sub}"' in h

@@ -1,4 +1,3 @@
-{% import "icons.html" as icon %}
 <div id="sel-zone">{% include "selbars.html" %}</div>
 {% if total == 0 %}<p class="opacity-60 p-2 text-sm">Empty — add a node below.</p>{% endif %}
 <ul class="text-sm{% if wrap %} tn-wrap{% endif %}">
@@ -28,9 +27,6 @@
          title="Open spreadsheet: {{ sname }}" aria-label="Open spreadsheet {{ sname }}">⊞</a>
     {% endfor %}
     {% for t in r.tags %}<span class="badge badge-ghost badge-xs shrink-0">#{{ t }}</span>{% endfor %}
-    <button class="btn btn-xs btn-ghost min-h-0 h-5 w-5 p-0 ml-auto opacity-25 hover:opacity-100 shrink-0"
-            hx-get="home?hoist={{ r.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
-            title="Zoom into {{ r.name }}" aria-label="Zoom into {{ r.name }}">{{ icon.hoist() }}</button>
   </li>
 {% endfor %}
 </ul>
