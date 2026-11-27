@@ -33,7 +33,7 @@ Keys for this screen (tree)
   g a                   select all visible
   g i                   invert selection
   escape                end visual / clear selection
-  d d                   delete to trash
+  d d                   delete to trash (d in visual; p/P to paste)
   x                     cut (for move)
   y                     yank (copy; also to clipboard)
   p                     paste as children

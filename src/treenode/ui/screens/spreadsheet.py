@@ -41,7 +41,7 @@ from treenode.core.sheet import (
 )
 from treenode.errors import ValidationError
 from treenode.ui.base import BaseScreen
-from treenode.ui.keymap import key_token
+from treenode.ui.keymap import Match, key_token
 
 SPREADSHEET_KEYS: dict[str, list[str]] = {
     "move_left": ["h", "left"],
@@ -469,6 +469,15 @@ class SpreadsheetScreen(BaseScreen):
     @property
     def text_input_active(self) -> bool:
         return self.editing or self.pointing
+
+    def lookup_key(self, pending: list[str]) -> Match | str | None:
+        if self.grid.anchor is not None and pending == ["d"]:
+            m = self.keymap.lookup(pending)
+            if isinstance(m, Match):
+                return m
+            if self.keymap.lookup(["d", "d"]) == Match("clear_cell"):
+                return Match("clear_cell")
+        return super().lookup_key(pending)
 
     def focus_main(self) -> None:
         if self.editing and not self.pointing:

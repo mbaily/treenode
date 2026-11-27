@@ -167,6 +167,9 @@ class BaseScreen(Screen[Any]):
         """True when a screen-owned Input (other than PromptBar) owns keystrokes."""
         return False
 
+    def lookup_key(self, pending: list[str]) -> Match | str | None:
+        return self.keymap.lookup(pending)
+
     async def on_key(self, event: events.Key) -> None:
         if self._confirm_future is not None:
             event.stop()
@@ -190,10 +193,10 @@ class BaseScreen(Screen[Any]):
             return
         tok = key_token(event)
         self._pending.append(tok)
-        m = self.keymap.lookup(self._pending)
+        m = self.lookup_key(self._pending)
         if m is None and len(self._pending) > 1:
             self._pending = [tok]
-            m = self.keymap.lookup(self._pending)
+            m = self.lookup_key(self._pending)
         if m is None:
             self._pending = []
             return

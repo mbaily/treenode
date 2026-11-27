@@ -301,7 +301,7 @@ All operations are undoable (§12) and act on selection-or-cursor where it makes
 | Move up/down among siblings | `K`/`J` |
 | Indent / outdent | `>` / `<` |
 | **Bulk move** | `x` cut then `p`/`P` paste as child/sibling of cursor; or `M` move-to via picker. Order of moved nodes preserved. |
-| **Bulk delete** | `dd` → moves to Trash (soft delete). Confirmation if > 1 node. |
+| **Bulk delete** | `dd` (or `d` in visual mode) → moves to Trash (soft delete). Confirmation if > 1 node. |
 | **Clone** | `y` yank then `p`/`P` → deep clone (node + subtree, fields, manual tags). `:clone shallow` clones the node only. Clones get new timestamps; name unchanged. |
 | Sort children | `:sort name|type|created|modified|FIELD [desc]` — reorders the cursor node's children. |
 | Fold | `za` toggle, `zo`/`zc` open/close, `zR`/`zM` open/close all; state persisted. |
@@ -376,7 +376,7 @@ Every action has a stable id; `keybindings` maps action id → list of keys, ove
 | `T` | change type |
 | `#` | edit manual tags |
 | `Space` `V` `*` `ga` `gi` `Esc` | selection (§8) |
-| `dd` | delete to trash |
+| `dd` (`d` in visual) | delete to trash |
 | `x` / `y` / `p` / `P` | cut / yank / paste child / paste sibling |
 | `gp` | paste clipboard text as nodes |
 | `M` | move to (picker) |

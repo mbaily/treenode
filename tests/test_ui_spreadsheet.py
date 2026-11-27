@@ -182,6 +182,21 @@ def test_visual_range_yank_paste_and_clear(store):
         assert sheet.get_raw(1, 1) == ""
         assert sheet.get_raw(1, 2) == ""
 
+        # Visual clear A1:B1 with a single 'd' (vim visual delete)
+        await ui.press("g", "g", "v", "l", "d")
+        assert scr.grid.anchor is None
+        sheet = ops.node_values(ui.store, n)[did]
+        assert sheet.get_raw(0, 0) == ""
+        assert sheet.get_raw(0, 1) == ""
+        assert sheet.get_raw(0, 2) == "=A1*B1"
+
+        # Normal mode still treats 'd' as a prefix ('d d' clears cell)
+        await ui.press("l", "d")
+        assert ui.status == "d …"
+        assert ops.node_values(ui.store, n)[did].get_raw(0, 2) == "=A1*B1"
+        await ui.press("d")
+        assert ops.node_values(ui.store, n)[did].get_raw(0, 2) == ""
+
     run_ui(store, s)
 
 

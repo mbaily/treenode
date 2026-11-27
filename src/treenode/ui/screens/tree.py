@@ -15,7 +15,7 @@ from treenode.db.connection import backup
 from treenode.errors import NotFoundError, TreenodeError, ValidationError
 from treenode.io import FORMATS, export_file, export_text, import_file, import_text
 from treenode.ui.base import BaseScreen
-from treenode.ui.keymap import TREE_KEYS
+from treenode.ui.keymap import TREE_KEYS, Match
 from treenode.ui.screens.picker import CommandPalette, PickerScreen, PickItem, node_items
 from treenode.ui.sources import NodeSource
 from treenode.ui.widgets import TreeView
@@ -33,6 +33,15 @@ class TreeScreen(BaseScreen):
         super().__init__()
         self.visual_anchor: int | None = None
         self.visual_base: set[int] = set()
+
+    def lookup_key(self, pending: list[str]) -> Match | str | None:
+        if self.visual_anchor is not None and pending == ["d"]:
+            m = self.keymap.lookup(pending)
+            if isinstance(m, Match):
+                return m
+            if self.keymap.lookup(["d", "d"]) == Match("delete"):
+                return Match("delete")
+        return super().lookup_key(pending)
 
     def compose_body(self) -> ComposeResult:
         yield TreeView(NodeSource(self.store, self.tapp.config), id="tree",
