@@ -182,7 +182,8 @@ def test_migrate_v1_file(tmp_path):
     with pytest.raises(TreenodeError, match="needs migrating"):
         Store.open(p, readonly=True)
     s = Store.open(p)        # TUI session: inherits the old history
-    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == "5"
+    from treenode.db.schema import SCHEMA_VERSION
+    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == str(SCHEMA_VERSION)
     assert s.undo() == "Create 'old'"
     s.close()
 

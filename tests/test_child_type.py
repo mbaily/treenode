@@ -76,7 +76,8 @@ def test_migrate_v2_file(tmp_path):
     c.commit()
     c.close()
     s = Store.open(p)
-    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == "5"
+    from treenode.db.schema import SCHEMA_VERSION
+    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == str(SCHEMA_VERSION)
     t = ops.create_type(s, "L")
     ops.set_type_child_type(s, t, 1)
     s.close()
@@ -91,7 +92,8 @@ def test_migrate_v4_file_adds_allow_cancelled(tmp_path):
     c.commit()
     c.close()
     s = Store.open(p)
-    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == "5"
+    from treenode.db.schema import SCHEMA_VERSION
+    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == str(SCHEMA_VERSION)
     t = ops.create_type(s, "Task")
     d = ops.add_field_def(s, "type", t, "done", "checkbox", allow_cancelled=True)
     assert ops.get_field_def(s, d).allow_cancelled is True

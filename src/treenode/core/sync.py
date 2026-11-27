@@ -1,0 +1,1221 @@
+"""Local-first sync protocol, field-level LWW conflict resolution, and ID remapping.
+
+Pure core module (never imports `ui` or `web`). Every mutation applied during a
+sync push flows through `Store.action()` and `treenode.core.{ops,versioning,tagops}`
+so SQLite remains the single source of truth, undo logs stay consistent, and
+live TUI sessions see edits via `PRAGMA data_version`.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime
+from typing import Any
+
+from treenode.core import fields as F
+from treenode.core import ops
+from treenode.core import tagops
+from treenode.core import typesys as T
+from treenode.core import versioning as V
+from treenode.core.fields import Kind
+from treenode.core.query import resolve_node_ref, run_query
+from treenode.core.store import Store
+from treenode.core.tags import normalize_tag
+from treenode.db.schema import ROOT_TYPE_ID, SCHEMA_VERSION, utc_now
+from treenode.errors import (
+    NameConflictError,
+    NotFoundError,
+    ReadOnlyError,
+    TreenodeError,
+    ValidationError,
+)
+
+SYNC_TABLES: tuple[str, ...] = (
+    "type",
+    "type_default_tag",
+    "node",
+    "node_tag",
+    "field_def",
+    "field_value",
+    "bookmark",
+    "saved_search",
+    "node_branch",
+    "node_snapshot",
+    "db_snapshot",
+)
+
+_TEMP_WIKILINK_RE = re.compile(r"\[\[#(-\d+)(?=[\]|#])")
+
+
+def normalize_ts(ts: str | None) -> str:
+    """Normalize any ISO-8601 UTC timestamp to fixed 27-char microsecond UTC form
+    (`YYYY-MM-DDTHH:MM:SS.ffffffZ`) so lexicographical comparison is exact."""
+    if not ts:
+        return utc_now()
+    try:
+        s = ts.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        else:
+            dt = dt.astimezone(UTC)
+        return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    except ValueError:
+        return utc_now()
+
+
+def lww_wins(store: Store, entity_key: str, ts: str, writer: str) -> bool:
+    """Field-level Last-Write-Wins comparison with deterministic tie-breaking.
+
+    Returns True if `(ts, writer)` wins over the current stored timestamp for
+    `entity_key` (or if none is stored yet). Same writer at same timestamp wins
+    so sequential ops from one client within the same microsecond apply."""
+    row = store.read_one("SELECT ts, writer FROM sync_lww WHERE entity_key = ?", (entity_key,))
+    if row is None:
+        return True
+    cur_ts, cur_writer = row["ts"], row["writer"]
+    if ts != cur_ts:
+        return ts > cur_ts
+    if writer == cur_writer:
+        return True
+    return writer > cur_writer
+
+
+def get_full_snapshot(store: Store, *, default_currency: str = ops.DEFAULT_CURRENCY) -> dict[str, Any]:
+    """Return a complete JSON-serializable snapshot of the database + LWW metadata."""
+    store.sync()
+    tables = {t: store.read(f'SELECT * FROM "{t}"') for t in SYNC_TABLES}
+    lww = {
+        r["entity_key"]: [r["ts"], r["writer"]]
+        for r in store.read("SELECT entity_key, ts, writer FROM sync_lww")
+    }
+    seq = store.sync_seq()
+    min_seq_raw = store.scalar("SELECT value FROM meta WHERE key = 'sync_min_seq'")
+    min_seq = int(min_seq_raw) if min_seq_raw is not None else 1
+    return {
+        "full": True,
+        "file_uuid": store.file_uuid(),
+        "schema_version": SCHEMA_VERSION,
+        "readonly": store.readonly,
+        "default_currency": default_currency,
+        "seq": seq,
+        "min_seq": min_seq,
+        "tables": tables,
+        "lww": lww,
+        "undo_history": store.undo_history(),
+    }
+
+
+def get_changes_since(
+    store: Store,
+    since: int,
+    *,
+    file_uuid: str | None = None,
+    default_currency: str = ops.DEFAULT_CURRENCY,
+) -> dict[str, Any]:
+    """Return incremental changes since `since`, or a full snapshot if needed."""
+    store.sync()
+    cur_uuid = store.file_uuid()
+    if file_uuid and file_uuid != cur_uuid:
+        return get_full_snapshot(store, default_currency=default_currency)
+
+    seq = store.sync_seq()
+    min_seq_raw = store.scalar("SELECT value FROM meta WHERE key = 'sync_min_seq'")
+    min_seq = int(min_seq_raw) if min_seq_raw is not None else 1
+
+    if since < 0 or (since > 0 and since < min_seq - 1):
+        return get_full_snapshot(store, default_currency=default_currency)
+
+    if since >= seq:
+        return {
+            "full": False,
+            "file_uuid": cur_uuid,
+            "readonly": store.readonly,
+            "seq": seq,
+            "changes": [],
+            "lww": {},
+            "undo_history": store.undo_history(),
+        }
+
+    rows = store.read(
+        "SELECT seq, table_name, op, pk_json, row_json, client_id, ts "
+        "FROM sync_change WHERE seq > ? ORDER BY seq",
+        (since,),
+    )
+    if any(r["table_name"] == "__full__" for r in rows):
+        return get_full_snapshot(store, default_currency=default_currency)
+
+    changes: list[dict[str, Any]] = []
+    lww_prefixes: set[str] = set()
+    for r in rows:
+        pk = json.loads(r["pk_json"])
+        row = json.loads(r["row_json"]) if r["row_json"] is not None else None
+        t = r["table_name"]
+        changes.append({
+            "seq": r["seq"],
+            "table": t,
+            "op": r["op"],
+            "pk": pk,
+            "row": row,
+            "client_id": r["client_id"],
+            "ts": r["ts"],
+        })
+        if t == "node" and "id" in pk:
+            lww_prefixes.add(f"node:{pk['id']}:")
+        elif t == "field_value" and "node_id" in pk and "field_def_id" in pk:
+            lww_prefixes.add(f"fv:{pk['node_id']}:{pk['field_def_id']}")
+        elif t == "node_tag" and pk.get("source") == "manual":
+            lww_prefixes.add(f"ntag:{pk['node_id']}:{pk['tag']}")
+        elif t == "type" and "id" in pk:
+            lww_prefixes.add(f"type:{pk['id']}:")
+        elif t == "type_default_tag" and "type_id" in pk:
+            lww_prefixes.add(f"ttag:{pk['type_id']}:{pk['tag']}")
+        elif t == "field_def" and "id" in pk:
+            lww_prefixes.add(f"fdef:{pk['id']}")
+        elif t == "bookmark" and "id" in pk:
+            lww_prefixes.add(f"bm:{pk['id']}")
+        elif t == "saved_search" and "id" in pk:
+            lww_prefixes.add(f"ss:{pk['id']}")
+
+    lww: dict[str, list[str]] = {}
+    if lww_prefixes:
+        exact_keys = [k for k in lww_prefixes if not k.endswith(":")]
+        prefix_keys = [k for k in lww_prefixes if k.endswith(":")]
+        if exact_keys:
+            placeholders = ",".join("?" * len(exact_keys))
+            for lr in store.read(
+                f"SELECT entity_key, ts, writer FROM sync_lww WHERE entity_key IN ({placeholders})",
+                exact_keys,
+            ):
+                lww[lr["entity_key"]] = [lr["ts"], lr["writer"]]
+        for pfx in prefix_keys:
+            for lr in store.read(
+                "SELECT entity_key, ts, writer FROM sync_lww "
+                "WHERE entity_key >= ? AND entity_key < ?",
+                (pfx, pfx[:-1] + ";"),  # ';' is ASCII 59, ':' is ASCII 58
+            ):
+                lww[lr["entity_key"]] = [lr["ts"], lr["writer"]]
+
+    return {
+        "full": False,
+        "file_uuid": cur_uuid,
+        "readonly": store.readonly,
+        "seq": seq,
+        "changes": changes,
+        "lww": lww,
+        "undo_history": store.undo_history(),
+    }
+
+
+def remap_wikilinks_text(text: str, node_map: dict[str, int]) -> str:
+    """Replace `[[#-123...]]` temp ID references in Markdown notes/text using `node_map`."""
+    if not text or not node_map or "[[#-" not in text:
+        return text
+
+    def _sub(m: re.Match[str]) -> str:
+        tid = m.group(1)
+        mapped = node_map.get(tid)
+        return f"[[#{mapped}" if mapped is not None else m.group(0)
+
+    return _TEMP_WIKILINK_RE.sub(_sub, text)
+
+
+class _IdMapper:
+    """Per-client persistent mapping from temporary offline IDs to server IDs."""
+
+    def __init__(self, store: Store, client_id: str):
+        self.store = store
+        self.client_id = client_id
+        self.maps: dict[str, dict[str, int]] = {}
+        self.new_mappings: dict[str, dict[str, int]] = {}
+        for r in store.read(
+            "SELECT entity_kind, client_uid, server_id FROM sync_id_map WHERE client_id = ?",
+            (client_id,),
+        ):
+            self.maps.setdefault(r["entity_kind"], {})[r["client_uid"]] = r["server_id"]
+
+    def resolve(self, kind: str, val: Any) -> int | None:
+        if val is None or val == "":
+            return None
+        s = str(val)
+        m = self.maps.get(kind)
+        if m and s in m:
+            return m[s]
+        try:
+            n = int(val)
+        except (TypeError, ValueError) as e:
+            raise ValidationError(f"invalid {kind} id: {val!r}") from e
+        if n < 0:
+            raise NotFoundError(f"unmapped temporary {kind} id: {n}")
+        return n
+
+    def resolve_list(self, kind: str, vals: list[Any]) -> list[int]:
+        out: list[int] = []
+        for v in vals:
+            rid = self.resolve(kind, v)
+            if rid is not None:
+                out.append(rid)
+        return out
+
+    def record(self, kind: str, temp_id: Any, server_id: int) -> None:
+        if temp_id is None:
+            return
+        uid = str(temp_id)
+        self.maps.setdefault(kind, {})[uid] = server_id
+        self.new_mappings.setdefault(kind, {})[uid] = server_id
+        self.store.conn.execute(
+            "INSERT INTO sync_id_map(client_id, entity_kind, client_uid, server_id) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(client_id, entity_kind, client_uid) DO UPDATE SET server_id = excluded.server_id",
+            (self.client_id, kind, uid, server_id),
+        )
+
+    def node_map(self) -> dict[str, int]:
+        return self.maps.get("node", {})
+
+
+def _save_client_op(store: Store, client_id: str, op_id: str, result: dict[str, Any]) -> None:
+    store.conn.execute(
+        "INSERT OR IGNORE INTO sync_client_op(client_id, op_id, applied_at, result_json) "
+        "VALUES (?, ?, ?, ?)",
+        (client_id, op_id, utc_now(), json.dumps(result, ensure_ascii=False, separators=(",", ":"))),
+    )
+
+
+def _extract_field_opts(p: dict[str, Any]) -> dict[str, Any]:
+    opts: dict[str, Any] = {}
+    for k in F.OPTION_KEYS:
+        if k in p:
+            opts[k] = p[k]
+    return opts
+
+
+def apply_sync_ops(
+    store: Store,
+    client_id: str,
+    ops_list: list[dict[str, Any]],
+    *,
+    default_currency: str = ops.DEFAULT_CURRENCY,
+) -> dict[str, Any]:
+    """Apply a batch of client operations idempotently with field-level LWW and ID remapping."""
+    if store.readonly:
+        raise ReadOnlyError()
+    if not client_id or not isinstance(client_id, str):
+        raise ValidationError("client_id is required")
+    if not isinstance(ops_list, list):
+        raise ValidationError("ops must be a list")
+
+    store.sync()
+    mapper = _IdMapper(store, client_id)
+    results: list[dict[str, Any]] = []
+
+    for raw_op in ops_list:
+        if not isinstance(raw_op, dict):
+            results.append({"op_id": None, "status": "error", "error": "op must be an object"})
+            continue
+        op_id = str(raw_op.get("op_id") or "")
+        op_type = str(raw_op.get("type") or "")
+        ts = normalize_ts(raw_op.get("ts"))
+        payload = raw_op.get("payload") if isinstance(raw_op.get("payload"), dict) else {}
+
+        if not op_id or not op_type:
+            results.append({"op_id": op_id or None, "status": "error", "error": "op_id and type required"})
+            continue
+
+        # 1. Idempotency check
+        prev = store.read_one(
+            "SELECT result_json FROM sync_client_op WHERE client_id = ? AND op_id = ?",
+            (client_id, op_id),
+        )
+        if prev is not None:
+            cached = json.loads(prev["result_json"])
+            cached["duplicate"] = True
+            # Include any id mappings produced by this op in response id_map
+            if isinstance(cached.get("created"), dict):
+                for k, mapping in cached["created"].items():
+                    if isinstance(mapping, dict):
+                        for uid, sid in mapping.items():
+                            mapper.new_mappings.setdefault(k, {})[uid] = sid
+            results.append(cached)
+            continue
+
+        # 2. Apply op
+        try:
+            res = _apply_one(store, mapper, client_id, op_id, op_type, ts, payload, default_currency)
+        except TreenodeError as e:
+            res = {"op_id": op_id, "status": "error", "error": str(e)}
+
+        # Record idempotency entry (even for lww_skipped; don't cache transient errors?)
+        # Actually caching applied + lww_skipped prevents retries from re-executing.
+        if res["status"] in ("applied", "lww_skipped"):
+            store.conn.execute("BEGIN IMMEDIATE")
+            try:
+                _save_client_op(store, client_id, op_id, res)
+                store.conn.execute("COMMIT")
+            except BaseException:
+                store.conn.execute("ROLLBACK")
+                raise
+
+        results.append(res)
+
+    return {
+        "ok": True,
+        "seq": store.sync_seq(),
+        "id_map": mapper.new_mappings,
+        "results": results,
+        "undo_history": store.undo_history(),
+    }
+
+
+def _apply_one(
+    store: Store,
+    mapper: _IdMapper,
+    client_id: str,
+    op_id: str,
+    op_type: str,
+    ts: str,
+    p: dict[str, Any],
+    default_currency: str,
+) -> dict[str, Any]:
+    """Execute one sync op inside `Store.action()` with LWW checks."""
+    writer = client_id
+    created: dict[str, dict[str, int]] = {}
+    notes_warn: list[str] = []
+
+    def _rec(kind: str, temp_id: Any, server_id: int) -> None:
+        if temp_id is not None:
+            mapper.record(kind, temp_id, server_id)
+            created.setdefault(kind, {})[str(temp_id)] = server_id
+
+    def _res(status: str = "applied", **extra: Any) -> dict[str, Any]:
+        out: dict[str, Any] = {"op_id": op_id, "status": status}
+        if created:
+            out["created"] = created
+        if notes_warn:
+            out["warnings"] = notes_warn
+        out.update(extra)
+        return out
+
+    def _action(label: str):
+        return store.action(label, lww_ts=ts, lww_writer=writer, client_id=client_id)
+
+    # ---- Nodes --------------------------------------------------------------
+    if op_type == "node.create":
+        name = str(p.get("name") or "")
+        parent_id = mapper.resolve("node", p.get("parent_id"))
+        if parent_id is not None and not store.index.is_live(parent_id):
+            parent_id = None
+            notes_warn.append("parent no longer live; created at top level")
+        pos = p.get("position")
+        if pos is not None:
+            pos = int(pos)
+        type_id = mapper.resolve("type", p.get("type_id"))
+        if type_id is not None and store.get("type", type_id) is None:
+            type_id = ROOT_TYPE_ID
+            notes_warn.append("type no longer exists; used Node")
+        notes = remap_wikilinks_text(str(p.get("notes") or ""), mapper.node_map())
+        with _action(f"Create {name!r}"):
+            nid = ops.create_node(store, name, parent_id, pos, type_id=type_id, notes=notes)
+            if p.get("tags"):
+                ops.add_manual_tags(store, [nid], list(p["tags"]))
+            _rec("node", p.get("temp_id"), nid)
+        return _res(id=nid)
+
+    if op_type == "node.rename":
+        nid = mapper.resolve("node", p.get("node_id"))
+        assert nid is not None
+        if not store.index.is_live(nid):
+            return _res("lww_skipped", reason="node not live")
+        if not lww_wins(store, f"node:{nid}:name", ts, writer):
+            return _res("lww_skipped", reason="stale name")
+        name = str(p.get("name") or "")
+        with _action(f"Rename to {name!r}"):
+            ops.rename_node(store, nid, name)
+        return _res()
+
+    if op_type == "node.set_notes":
+        nid = mapper.resolve("node", p.get("node_id"))
+        assert nid is not None
+        if not store.index.is_live(nid):
+            return _res("lww_skipped", reason="node not live")
+        if not lww_wins(store, f"node:{nid}:notes", ts, writer):
+            return _res("lww_skipped", reason="stale notes")
+        notes = remap_wikilinks_text(str(p.get("notes") or "").replace("\r\n", "\n"), mapper.node_map())
+        with _action("Edit notes"):
+            ops.set_notes(store, nid, notes)
+        return _res()
+
+    if op_type == "node.set_tags":
+        nid = mapper.resolve("node", p.get("node_id"))
+        assert nid is not None
+        if not store.index.is_live(nid):
+            return _res("lww_skipped", reason="node not live")
+        if "add" in p or "remove" in p:
+            to_add = [normalize_tag(t) for t in (p.get("add") or [])]
+            to_rem = [normalize_tag(t) for t in (p.get("remove") or [])]
+        else:
+            want = {normalize_tag(t) for t in (p.get("tags") or [])}
+            have = {
+                r["tag"]
+                for r in store.read(
+                    "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual'", (nid,)
+                )
+            }
+            to_add = sorted(want - have)
+            to_rem = sorted(have - want)
+        win_add = [t for t in to_add if lww_wins(store, f"ntag:{nid}:{t}", ts, writer)]
+        win_rem = [t for t in to_rem if lww_wins(store, f"ntag:{nid}:{t}", ts, writer)]
+        if not win_add and not win_rem:
+            return _res("lww_skipped", reason="stale tags")
+        with _action("Edit tags"):
+            if win_rem:
+                ops.remove_manual_tags(store, [nid], win_rem)
+            if win_add:
+                ops.add_manual_tags(store, [nid], win_add)
+        return _res()
+
+    if op_type == "node.change_type":
+        ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
+        tid = mapper.resolve("type", p.get("type_id"))
+        assert tid is not None
+        if store.get("type", tid) is None:
+            return _res("lww_skipped", reason="type deleted")
+        live_win = [
+            i for i in ids
+            if store.index.is_live(i) and lww_wins(store, f"node:{i}:type_id", ts, writer)
+        ]
+        if not live_win:
+            return _res("lww_skipped", reason="stale type change")
+        with _action(f"Change type of {len(live_win)} node(s)"):
+            ops.change_node_type(store, live_win, tid)
+        return _res()
+
+    if op_type == "node.move":
+        ids = mapper.resolve_list("node", p.get("ids") or [])
+        parent_id = mapper.resolve("node", p.get("parent_id"))
+        pos = int(p["position"]) if p.get("position") is not None else None
+        if parent_id is not None and not store.index.is_live(parent_id):
+            return _res("lww_skipped", reason="target parent not live")
+        live_win = [
+            i for i in ids
+            if store.index.is_live(i) and lww_wins(store, f"node:{i}:parent_id", ts, writer)
+        ]
+        if not live_win:
+            return _res("lww_skipped", reason="stale move")
+        with _action(f"Move {len(live_win)} node(s)"):
+            ops.move_nodes(store, live_win, parent_id, pos)
+        return _res()
+
+    if op_type == "node.shift":
+        ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
+        delta = int(p.get("delta", 0))
+        live_win = [
+            i for i in ids
+            if store.index.is_live(i) and lww_wins(store, f"node:{i}:position", ts, writer)
+        ]
+        if not live_win:
+            return _res("lww_skipped", reason="stale shift")
+        with _action("Move up" if delta < 0 else "Move down"):
+            ops.shift_nodes(store, live_win, delta)
+        return _res()
+
+    if op_type == "node.indent":
+        ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
+        live_win = [
+            i for i in ids
+            if store.index.is_live(i) and lww_wins(store, f"node:{i}:parent_id", ts, writer)
+        ]
+        if not live_win:
+            return _res("lww_skipped", reason="stale indent")
+        with _action(f"Indent {len(live_win)} node(s)"):
+            ops.indent_nodes(store, live_win)
+        return _res()
+
+    if op_type == "node.outdent":
+        ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
+        live_win = [
+            i for i in ids
+            if store.index.is_live(i) and lww_wins(store, f"node:{i}:parent_id", ts, writer)
+        ]
+        if not live_win:
+            return _res("lww_skipped", reason="stale outdent")
+        with _action(f"Outdent {len(live_win)} node(s)"):
+            ops.outdent_nodes(store, live_win)
+        return _res()
+
+    if op_type == "node.sort":
+        parent_id = mapper.resolve("node", p.get("parent_id"))
+        if parent_id is not None and not store.index.is_live(parent_id):
+            return _res("lww_skipped", reason="parent not live")
+        key = str(p.get("key") or "name")
+        desc = bool(p.get("descending", False))
+        with _action(f"Sort by {key}"):
+            ops.sort_children(store, parent_id, key=key, descending=desc)
+        return _res()
+
+    if op_type == "node.clone":
+        ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
+        live_ids = [i for i in ids if store.index.is_live(i)]
+        if not live_ids:
+            return _res("lww_skipped", reason="source node not live")
+        if "parent_id" in p:
+            parent_id = mapper.resolve("node", p.get("parent_id"))
+            pos = int(p["position"]) if p.get("position") is not None else None
+        else:
+            e = store.index.get(live_ids[0])
+            parent_id = e.parent_id
+            pos = e.position + 1
+        deep = bool(p.get("deep", True))
+        with _action(f"Clone {len(live_ids)} node(s)"):
+            new_ids = ops.clone_nodes(store, live_ids, parent_id, pos, deep=deep)
+            temp_ids = p.get("temp_ids")
+            if isinstance(temp_ids, list):
+                for tid_temp, sid in zip(temp_ids, new_ids):
+                    _rec("node", tid_temp, sid)
+            elif p.get("temp_id") is not None and len(new_ids) == 1:
+                _rec("node", p["temp_id"], new_ids[0])
+        return _res(ids=new_ids)
+
+    if op_type == "node.trash":
+        ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
+        live_win = [
+            i for i in ids
+            if store.index.is_live(i) and lww_wins(store, f"node:{i}:deleted_at", ts, writer)
+        ]
+        if not live_win:
+            return _res("lww_skipped", reason="already trashed or stale")
+        with _action(f"Delete {len(live_win)} node(s)"):
+            ops.trash_nodes(store, live_win)
+        return _res()
+
+    if op_type == "node.restore":
+        ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
+        win = [
+            i for i in ids
+            if store.get("node", i) is not None
+            and store.get("node", i)["deleted_at"] is not None  # type: ignore[index]
+            and lww_wins(store, f"node:{i}:deleted_at", ts, writer)
+        ]
+        if not win:
+            return _res("lww_skipped", reason="already restored or gone")
+        with _action(f"Restore {len(win)} node(s)"):
+            ops.restore_nodes(store, win)
+        return _res()
+
+    if op_type == "node.restore_to":
+        ids = mapper.resolve_list("node", p.get("ids") or [])
+        parent_id = mapper.resolve("node", p.get("parent_id"))
+        pos = int(p["position"]) if p.get("position") is not None else None
+        if parent_id is not None and not store.index.is_live(parent_id):
+            parent_id = None
+        win = [
+            i for i in ids
+            if store.get("node", i) is not None
+            and store.get("node", i)["deleted_at"] is not None  # type: ignore[index]
+            and lww_wins(store, f"node:{i}:deleted_at", ts, writer)
+        ]
+        if not win:
+            return _res("lww_skipped", reason="nothing to restore")
+        with _action(f"Paste {len(win)} node(s)"):
+            ops.restore_nodes_to(store, win, parent_id, pos)
+        return _res()
+
+    if op_type == "node.purge":
+        ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
+        trashed = [
+            i for i in ids
+            if (r := store.get("node", i)) is not None and r["deleted_at"] is not None
+            and lww_wins(store, f"node:{i}:deleted_at", ts, writer)
+        ]
+        if not trashed:
+            return _res("lww_skipped", reason="already purged or restored")
+        with _action(f"Purge {len(trashed)} node(s)"):
+            ops.purge_nodes(store, trashed)
+        return _res()
+
+    if op_type == "trash.empty":
+        with _action("Empty trash"):
+            n = ops.empty_trash(store)
+        return _res(purged=n)
+
+    # ---- Fields & Values ----------------------------------------------------
+    if op_type == "field_def.add":
+        owner_kind = str(p.get("owner_kind") or "node")
+        owner_id = mapper.resolve("type" if owner_kind == "type" else "node", p.get("owner_id"))
+        assert owner_id is not None
+        name = str(p.get("name") or "").strip()
+        kind = str(p.get("kind") or "string")
+        opts = _extract_field_opts(p)
+        cur = str(p.get("default_currency") or default_currency)
+        # Deduplicate concurrent offline creation of the exact same field name+kind
+        existing_def = None
+        if owner_kind == "node":
+            if not store.index.is_live(owner_id):
+                return _res("lww_skipped", reason="owner node not live")
+            existing_def = next(
+                (d for d in ops.node_fields(store, owner_id) if d.name.casefold() == name.casefold()),
+                None,
+            )
+        else:
+            if store.get("type", owner_id) is None:
+                return _res("lww_skipped", reason="owner type deleted")
+            existing_def = next(
+                (d for d in T.effective_type_fields(store, owner_id) if d.name.casefold() == name.casefold()),
+                None,
+            )
+
+        with _action(f"Add field {name!r}"):
+            if existing_def is not None and existing_def.kind.value == kind:
+                did = existing_def.id
+            else:
+                did = ops.add_field_def(store, owner_kind, owner_id, name, kind, default_currency=cur, **opts)
+            raw_val = p.get("value")
+            if owner_kind == "node" and raw_val is not None and str(raw_val).strip() != "":
+                val = _resolve_field_value_input(store, mapper, Kind(kind), raw_val)
+                if lww_wins(store, f"fv:{owner_id}:{did}", ts, writer):
+                    ops.set_field_value(store, owner_id, did, val, default_currency=cur)
+            _rec("field_def", p.get("temp_id"), did)
+        return _res(id=did)
+
+    if op_type == "field_def.update":
+        did = mapper.resolve("field_def", p.get("def_id"))
+        assert did is not None
+        if store.get("field_def", did) is None:
+            return _res("lww_skipped", reason="field_def deleted")
+        if not lww_wins(store, f"fdef:{did}", ts, writer):
+            return _res("lww_skipped", reason="stale field_def update")
+        opts = _extract_field_opts(p)
+        cur = str(p.get("default_currency") or default_currency)
+        with _action("Edit field"):
+            ops.update_field_def(
+                store,
+                did,
+                name=p.get("name"),
+                kind=p.get("kind"),
+                default_currency=cur,
+                **opts,
+            )
+        return _res()
+
+    if op_type == "field_def.delete":
+        did = mapper.resolve("field_def", p.get("def_id"))
+        assert did is not None
+        if store.get("field_def", did) is None:
+            return _res("lww_skipped", reason="already deleted")
+        if not lww_wins(store, f"fdef:{did}", ts, writer):
+            return _res("lww_skipped", reason="stale field_def delete")
+        with _action("Delete field"):
+            ops.delete_field_def(store, did)
+        return _res()
+
+    if op_type == "field_def.override":
+        tid = mapper.resolve("type", p.get("type_id"))
+        base_did = mapper.resolve("field_def", p.get("base_def_id"))
+        assert tid is not None and base_did is not None
+        if store.get("type", tid) is None or store.get("field_def", base_did) is None:
+            return _res("lww_skipped", reason="type or field deleted")
+        opts = {} if p.get("reset") else _extract_field_opts(p)
+        with _action("Override field"):
+            ops.set_field_override(store, tid, base_did, **opts)
+        return _res()
+
+    if op_type == "field_def.promote":
+        adhoc_did = mapper.resolve("field_def", p.get("adhoc_def_id"))
+        assert adhoc_did is not None
+        if store.get("field_def", adhoc_did) is None:
+            return _res("lww_skipped", reason="field deleted")
+        tid = mapper.resolve("type", p.get("type_id"))
+        with _action("Promote field"):
+            new_did = ops.promote_field(store, adhoc_did, tid)
+            _rec("field_def", p.get("temp_id"), new_did)
+        return _res(id=new_did)
+
+    if op_type == "field_def.move_to_node":
+        src = mapper.resolve("node", p.get("src_node_id"))
+        did = mapper.resolve("field_def", p.get("def_id"))
+        dst = mapper.resolve("node", p.get("dst_node_id"))
+        assert src is not None and did is not None and dst is not None
+        if not store.index.is_live(src) or not store.index.is_live(dst):
+            return _res("lww_skipped", reason="node not live")
+        with _action("Move field"):
+            new_did = ops.move_field_to_node(store, src, did, dst)
+            _rec("field_def", p.get("temp_id"), new_did)
+        return _res(id=new_did)
+
+    if op_type == "field_def.bulk_add":
+        ids = mapper.resolve_list("node", p.get("ids") or [])
+        live_ids = [i for i in ids if store.index.is_live(i)]
+        if not live_ids:
+            return _res("lww_skipped", reason="no live nodes")
+        name = str(p.get("name") or "")
+        kind = str(p.get("kind") or "string")
+        opts = _extract_field_opts(p)
+        cur = str(p.get("default_currency") or default_currency)
+        val = p.get("value")
+        with _action(f"Add field {name!r}"):
+            added, skipped = ops.add_adhoc_field_to_many(
+                store, live_ids, name, kind, val, default_currency=cur, **opts
+            )
+            # If client sent per-node temp_ids map {node_temp_or_id: def_temp_id}, record them
+            temp_ids = p.get("temp_ids")
+            if isinstance(temp_ids, dict):
+                for raw_nid, temp_did in temp_ids.items():
+                    rnid = mapper.resolve("node", raw_nid)
+                    if rnid is None:
+                        continue
+                    d_match = next(
+                        (d for d in T.own_field_defs(store, "node", rnid)
+                         if d.name.casefold() == name.strip().casefold()),
+                        None,
+                    )
+                    if d_match is not None:
+                        _rec("field_def", temp_did, d_match.id)
+        return _res(added=added, skipped=skipped)
+
+    if op_type == "field_def.bulk_delete":
+        ids = mapper.resolve_list("node", p.get("ids") or [])
+        live_ids = [i for i in ids if store.index.is_live(i)]
+        if not live_ids:
+            return _res("lww_skipped", reason="no live nodes")
+        name = str(p.get("name") or "")
+        with _action(f"Delete field {name!r}"):
+            try:
+                n = ops.delete_adhoc_field_from_many(store, live_ids, name)
+            except ValidationError:
+                return _res("lww_skipped", reason="field already absent")
+        return _res(deleted=n)
+
+    if op_type == "field_value.set":
+        nid = mapper.resolve("node", p.get("node_id"))
+        did = mapper.resolve("field_def", p.get("def_id"))
+        assert nid is not None and did is not None
+        if not store.index.is_live(nid):
+            return _res("lww_skipped", reason="node not live")
+        d = next((x for x in ops.node_fields(store, nid) if x.id == did), None)
+        if d is None:
+            return _res("lww_skipped", reason="field not on node")
+        if not lww_wins(store, f"fv:{nid}:{did}", ts, writer):
+            return _res("lww_skipped", reason="stale field value")
+        raw_val = p.get("value")
+        cur = str(p.get("default_currency") or default_currency)
+        val = _resolve_field_value_input(store, mapper, d.kind, raw_val)
+        with _action("Set field"):
+            ops.set_field_value(store, nid, did, val, default_currency=cur)
+        return _res()
+
+    if op_type == "field_value.clear":
+        nid = mapper.resolve("node", p.get("node_id"))
+        did = mapper.resolve("field_def", p.get("def_id"))
+        assert nid is not None and did is not None
+        if not store.index.is_live(nid):
+            return _res("lww_skipped", reason="node not live")
+        if not lww_wins(store, f"fv:{nid}:{did}", ts, writer):
+            return _res("lww_skipped", reason="stale field clear")
+        with _action("Clear field"):
+            ops.clear_field_value(store, nid, did)
+        return _res()
+
+    if op_type == "sheet.update":
+        nid = mapper.resolve("node", p.get("node_id"))
+        did = mapper.resolve("field_def", p.get("def_id"))
+        assert nid is not None and did is not None
+        if not store.index.is_live(nid):
+            return _res("lww_skipped", reason="node not live")
+        if not lww_wins(store, f"fv:{nid}:{did}", ts, writer):
+            return _res("lww_skipped", reason="stale sheet update")
+        raw = p.get("sheet_json")
+        if not isinstance(raw, str):
+            raw = json.dumps(raw, ensure_ascii=False, separators=(",", ":"))
+        label = str(p.get("label") or "Edit spreadsheet")
+        with _action(label):
+            ops.update_sheet(store, nid, did, raw, label=label)
+        return _res()
+
+    # ---- Types --------------------------------------------------------------
+    if op_type == "type.create":
+        name = str(p.get("name") or "").strip()
+        parent_id = mapper.resolve("type", p.get("parent_id"))
+        if parent_id is None or store.get("type", parent_id) is None:
+            parent_id = ROOT_TYPE_ID
+        pos = int(p["position"]) if p.get("position") is not None else None
+        # Deduplicate concurrent creation of same type name
+        existing = store.read_one("SELECT id FROM type WHERE name = ? COLLATE NOCASE", (name,))
+        if existing is not None:
+            _rec("type", p.get("temp_id"), existing["id"])
+            return _res(id=existing["id"])
+        with _action(f"Create type {name!r}"):
+            tid = ops.create_type(
+                store,
+                name,
+                parent_id,
+                position=pos,
+                icon=p.get("icon"),
+                color=p.get("color"),
+            )
+            _rec("type", p.get("temp_id"), tid)
+        return _res(id=tid)
+
+    if op_type == "type.rename":
+        tid = mapper.resolve("type", p.get("type_id"))
+        assert tid is not None
+        if store.get("type", tid) is None:
+            return _res("lww_skipped", reason="type deleted")
+        if not lww_wins(store, f"type:{tid}:name", ts, writer):
+            return _res("lww_skipped", reason="stale type rename")
+        with _action(f"Rename type to {p.get('name')!r}"):
+            ops.rename_type(store, tid, str(p.get("name") or ""))
+        return _res()
+
+    if op_type == "type.style":
+        tid = mapper.resolve("type", p.get("type_id"))
+        assert tid is not None
+        if store.get("type", tid) is None:
+            return _res("lww_skipped", reason="type deleted")
+        cur_t = T.get_type(store, tid)
+        new_icon = (p.get("icon") or None) if ("icon" in p and lww_wins(store, f"type:{tid}:icon", ts, writer)) else cur_t.icon
+        new_color = (p.get("color") or None) if ("color" in p and lww_wins(store, f"type:{tid}:color", ts, writer)) else cur_t.color
+        do_style = (new_icon != cur_t.icon) or (new_color != cur_t.color)
+        new_tags: list[str] | None = None
+        if "tags" in p:
+            want = {normalize_tag(t) for t in (p["tags"] or [])}
+            have = set(T.own_default_tags(store, tid))
+            final_tags = set(have)
+            for t in want - have:
+                if lww_wins(store, f"ttag:{tid}:{t}", ts, writer):
+                    final_tags.add(t)
+            for t in have - want:
+                if lww_wins(store, f"ttag:{tid}:{t}", ts, writer):
+                    final_tags.discard(t)
+            if final_tags != have:
+                new_tags = sorted(final_tags)
+        if not do_style and new_tags is None:
+            return _res("lww_skipped", reason="stale type style")
+        with _action("Edit type"):
+            if do_style:
+                ops.set_type_style(store, tid, icon=new_icon, color=new_color)
+            if new_tags is not None:
+                ops.set_type_default_tags(store, tid, new_tags)
+        return _res()
+
+    if op_type == "type.child_type":
+        tid = mapper.resolve("type", p.get("type_id"))
+        assert tid is not None
+        if store.get("type", tid) is None:
+            return _res("lww_skipped", reason="type deleted")
+        if not lww_wins(store, f"type:{tid}:child_type_id", ts, writer):
+            return _res("lww_skipped", reason="stale child_type")
+        ctid = mapper.resolve("type", p.get("child_type_id"))
+        if ctid is not None and store.get("type", ctid) is None:
+            ctid = None
+        with _action("Set child type"):
+            ops.set_type_child_type(store, tid, ctid)
+        return _res()
+
+    if op_type == "type.move":
+        tid = mapper.resolve("type", p.get("type_id"))
+        parent_id = mapper.resolve("type", p.get("parent_id"))
+        assert tid is not None and parent_id is not None
+        if store.get("type", tid) is None or store.get("type", parent_id) is None:
+            return _res("lww_skipped", reason="type deleted")
+        if not lww_wins(store, f"type:{tid}:parent_id", ts, writer):
+            return _res("lww_skipped", reason="stale type move")
+        pos = int(p["position"]) if p.get("position") is not None else None
+        with _action("Move type"):
+            ops.move_type(store, tid, parent_id, pos)
+        return _res()
+
+    if op_type == "type.shift":
+        tid = mapper.resolve("type", p.get("type_id"))
+        assert tid is not None
+        if store.get("type", tid) is None:
+            return _res("lww_skipped", reason="type deleted")
+        if not lww_wins(store, f"type:{tid}:position", ts, writer):
+            return _res("lww_skipped", reason="stale type shift")
+        t = T.get_type(store, tid)
+        if t.builtin or t.parent_id is None:
+            raise ValidationError("the built-in type cannot be moved")
+        sibs = [s.id for s in T.child_types(store, t.parent_id)]
+        pos = sibs.index(tid)
+        delta = -1 if p.get("direction") == "up" or int(p.get("delta", 0)) < 0 else 1
+        new_pos = max(0, min(len(sibs) - 1, pos + delta))
+        if new_pos != pos:
+            with _action("Move type"):
+                ops.move_type(store, tid, t.parent_id, new_pos)
+        return _res()
+
+    if op_type == "type.delete":
+        tid = mapper.resolve("type", p.get("type_id"))
+        assert tid is not None
+        if store.get("type", tid) is None:
+            return _res("lww_skipped", reason="already deleted")
+        with _action("Delete type"):
+            ops.delete_type(store, tid, reassign=bool(p.get("reassign", True)))
+        return _res()
+
+    # ---- Bookmarks & Saved Searches -----------------------------------------
+    if op_type == "bookmark.add":
+        nid = mapper.resolve("node", p.get("node_id"))
+        assert nid is not None
+        if store.get("node", nid) is None:
+            return _res("lww_skipped", reason="node deleted")
+        with _action("Set bookmark"):
+            bid = ops.set_bookmark(store, nid, letter=p.get("letter"), name=p.get("name"))
+            _rec("bookmark", p.get("temp_id"), bid)
+        return _res(id=bid)
+
+    if op_type == "bookmark.rename":
+        bid = mapper.resolve("bookmark", p.get("bookmark_id"))
+        assert bid is not None
+        if store.get("bookmark", bid) is None:
+            return _res("lww_skipped", reason="bookmark deleted")
+        if not lww_wins(store, f"bm:{bid}", ts, writer):
+            return _res("lww_skipped", reason="stale bookmark rename")
+        with _action("Rename bookmark"):
+            ops.rename_bookmark(store, bid, str(p.get("name") or ""))
+        return _res()
+
+    if op_type == "bookmark.shift":
+        bid = mapper.resolve("bookmark", p.get("bookmark_id"))
+        assert bid is not None
+        if store.get("bookmark", bid) is None:
+            return _res("lww_skipped", reason="bookmark deleted")
+        if not lww_wins(store, f"bm:{bid}", ts, writer):
+            return _res("lww_skipped", reason="stale bookmark shift")
+        delta = int(p.get("delta", 0))
+        with _action("Reorder bookmark"):
+            ops.shift_bookmark(store, bid, delta)
+        return _res()
+
+    if op_type == "bookmark.delete":
+        bid = mapper.resolve("bookmark", p.get("bookmark_id"))
+        assert bid is not None
+        if store.get("bookmark", bid) is None:
+            return _res("lww_skipped", reason="already deleted")
+        if not lww_wins(store, f"bm:{bid}", ts, writer):
+            return _res("lww_skipped", reason="stale bookmark delete")
+        with _action("Delete bookmark"):
+            ops.delete_bookmark(store, bid)
+        return _res()
+
+    if op_type == "saved_search.save":
+        name = str(p.get("name") or "").strip()
+        query = str(p.get("query") or "").strip()
+        if query.startswith("?"):
+            query = query[1:].strip()
+        if not query:
+            raise ValidationError("query cannot be empty")
+        run_query(store, query)
+        with _action(f"Save search {name!r}"):
+            sid = ops.save_search(store, name, query)
+            _rec("saved_search", p.get("temp_id"), sid)
+        return _res(id=sid)
+
+    if op_type == "saved_search.update":
+        sid = mapper.resolve("saved_search", p.get("search_id"))
+        assert sid is not None
+        row = store.get("saved_search", sid)
+        if row is None:
+            return _res("lww_skipped", reason="saved search deleted")
+        if not lww_wins(store, f"ss:{sid}", ts, writer):
+            return _res("lww_skipped", reason="stale saved search update")
+        name = str(p.get("name") or "").strip()
+        query = str(p.get("query") or "").strip()
+        if query.startswith("?"):
+            query = query[1:].strip()
+        if not query:
+            raise ValidationError("query cannot be empty")
+        run_query(store, query)
+        with _action("Edit saved search"):
+            if name and name != row["name"]:
+                ops.rename_search(store, sid, name)
+            ops.save_search(store, name or row["name"], query)
+        return _res()
+
+    if op_type == "saved_search.delete":
+        sid = mapper.resolve("saved_search", p.get("search_id"))
+        assert sid is not None
+        if store.get("saved_search", sid) is None:
+            return _res("lww_skipped", reason="already deleted")
+        if not lww_wins(store, f"ss:{sid}", ts, writer):
+            return _res("lww_skipped", reason="stale saved search delete")
+        with _action("Delete saved search"):
+            ops.delete_search(store, sid)
+        return _res()
+
+    # ---- Tags ---------------------------------------------------------------
+    if op_type == "tag.rename":
+        old = str(p.get("old") or "")
+        new = str(p.get("new") or "")
+        inc = bool(p.get("include_nested", True))
+        with _action(f"Rename #{old} to #{new}"):
+            n = tagops.rename_tag(store, old, new, include_nested=inc)
+        return _res(changed=n)
+
+    # ---- Versioning (Branches & Snapshots) ----------------------------------
+    if op_type == "branch.create":
+        nid = mapper.resolve("node", p.get("node_id"))
+        assert nid is not None
+        if not store.index.is_live(nid):
+            return _res("lww_skipped", reason="node not live")
+        from_snap = mapper.resolve("node_snapshot", p.get("from_snapshot_id"))
+        name = str(p.get("name") or "").strip()
+        switch = bool(p.get("switch", True))
+        with _action(f"Create branch {name!r}"):
+            bid = V.create_branch(store, nid, name, from_snapshot_id=from_snap, switch=switch)
+            _rec("node_branch", p.get("temp_id"), bid)
+        return _res(id=bid)
+
+    if op_type == "branch.switch":
+        nid = mapper.resolve("node", p.get("node_id"))
+        bid = mapper.resolve("node_branch", p.get("branch_id"))
+        assert nid is not None and bid is not None
+        if not store.index.is_live(nid) or store.get("node_branch", bid) is None:
+            return _res("lww_skipped", reason="node or branch missing")
+        with _action("Switch branch"):
+            bname = V.switch_branch(store, nid, bid)
+        return _res(branch_name=bname)
+
+    if op_type == "branch.rename":
+        bid = mapper.resolve("node_branch", p.get("branch_id"))
+        assert bid is not None
+        if store.get("node_branch", bid) is None:
+            return _res("lww_skipped", reason="branch missing")
+        name = str(p.get("name") or "").strip()
+        with _action(f"Rename branch to {name!r}"):
+            V.rename_branch(store, bid, name)
+        return _res()
+
+    if op_type == "branch.promote":
+        bid = mapper.resolve("node_branch", p.get("branch_id"))
+        assert bid is not None
+        if store.get("node_branch", bid) is None:
+            return _res("lww_skipped", reason="branch missing")
+        with _action("Promote branch to main"):
+            snap_id = V.promote_branch(store, bid)
+            _rec("node_snapshot", p.get("temp_snapshot_id"), snap_id)
+        return _res(snapshot_id=snap_id)
+
+    if op_type == "branch.fork":
+        bid = mapper.resolve("node_branch", p.get("branch_id"))
+        assert bid is not None
+        if store.get("node_branch", bid) is None:
+            return _res("lww_skipped", reason="branch missing")
+        with _action("Fork branch to sibling"):
+            new_id = V.fork_branch_to_sibling(store, bid, name=p.get("name"))
+            _rec("node", p.get("temp_id"), new_id)
+        return _res(id=new_id)
+
+    if op_type == "branch.delete":
+        bid = mapper.resolve("node_branch", p.get("branch_id"))
+        assert bid is not None
+        if store.get("node_branch", bid) is None:
+            return _res("lww_skipped", reason="already deleted")
+        with _action("Delete branch"):
+            V.delete_branch(store, bid)
+        return _res()
+
+    if op_type == "node_snapshot.create":
+        nid = mapper.resolve("node", p.get("node_id"))
+        assert nid is not None
+        if not store.index.is_live(nid):
+            return _res("lww_skipped", reason="node not live")
+        label = str(p.get("label") or "")
+        with _action(f"Snapshot {label!r}"):
+            sid = V.create_node_snapshot(store, nid, label)
+            _rec("node_snapshot", p.get("temp_id"), sid)
+        return _res(id=sid)
+
+    if op_type == "node_snapshot.restore":
+        sid = mapper.resolve("node_snapshot", p.get("snapshot_id"))
+        assert sid is not None
+        if store.get("node_snapshot", sid) is None:
+            return _res("lww_skipped", reason="snapshot missing")
+        mode = str(p.get("mode") or "inplace").strip()
+        bname = p.get("branch_name")
+        cname = p.get("copy_name")
+        with _action("Restore snapshot"):
+            res_id = V.restore_node_snapshot(store, sid, mode=mode, branch_name=bname, copy_name=cname)
+            if mode == "branch":
+                _rec("node_branch", p.get("temp_id"), res_id)
+            elif mode == "copy":
+                _rec("node", p.get("temp_id"), res_id)
+        return _res(id=res_id)
+
+    if op_type == "node_snapshot.delete":
+        sid = mapper.resolve("node_snapshot", p.get("snapshot_id"))
+        assert sid is not None
+        if store.get("node_snapshot", sid) is None:
+            return _res("lww_skipped", reason="already deleted")
+        with _action("Delete snapshot"):
+            V.delete_node_snapshot(store, sid)
+        return _res()
+
+    if op_type == "db_snapshot.create":
+        label = str(p.get("label") or "")
+        sid = V.create_db_snapshot(store, label)
+        _rec("db_snapshot", p.get("temp_id"), sid)
+        return _res(id=sid)
+
+    if op_type == "db_snapshot.restore":
+        sid = mapper.resolve("db_snapshot", p.get("snapshot_id"))
+        assert sid is not None
+        if store.read_one("SELECT 1 FROM db_snapshot WHERE id = ?", (sid,)) is None:
+            return _res("lww_skipped", reason="DB snapshot missing")
+        auto_snap = bool(p.get("auto_snapshot", True))
+        safety_id = V.restore_db_snapshot(store, sid, auto_snapshot=auto_snap)
+        return _res(safety_snapshot_id=safety_id)
+
+    if op_type == "db_snapshot.delete":
+        sid = mapper.resolve("db_snapshot", p.get("snapshot_id"))
+        assert sid is not None
+        if store.read_one("SELECT 1 FROM db_snapshot WHERE id = ?", (sid,)) is None:
+            return _res("lww_skipped", reason="already deleted")
+        V.delete_db_snapshot(store, sid)
+        return _res()
+
+    # ---- Undo / Redo --------------------------------------------------------
+    if op_type == "undo":
+        label = store.undo()
+        return _res(label=label)
+
+    if op_type == "redo":
+        label = store.redo()
+        return _res(label=label)
+
+    if op_type == "undo_to":
+        gid = int(p.get("group_id", 0))
+        steps = store.undo_to(gid)
+        return _res(steps=steps)
+
+    raise ValidationError(f"unknown sync op type: {op_type!r}")
+
+
+def _resolve_field_value_input(
+    store: Store, mapper: _IdMapper, kind: Kind, raw_val: Any
+) -> Any:
+    """Resolve temp IDs / wikilinks / node refs inside a field value input."""
+    if kind is Kind.NODE_LINK:
+        if isinstance(raw_val, int):
+            return mapper.resolve("node", raw_val)
+        text = str(raw_val).strip()
+        if text.startswith("#"):
+            num = text[1:]
+            if num.lstrip("-").isdigit():
+                return mapper.resolve("node", int(num))
+        if text.lstrip("-").isdigit():
+            return mapper.resolve("node", int(text))
+        hits = resolve_node_ref(store, text)
+        if len(hits) != 1:
+            raise ValidationError(
+                f"{'no' if not hits else len(hits)} node(s) named {text!r}"
+                " — use a path like A/B or #id"
+            )
+        return hits[0]
+    if kind is Kind.TEXT and isinstance(raw_val, str):
+        return remap_wikilinks_text(raw_val.replace("\r\n", "\n"), mapper.node_map())
+    if kind is Kind.STRING and isinstance(raw_val, str):
+        return raw_val
+    return raw_val

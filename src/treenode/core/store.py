@@ -20,6 +20,9 @@ from treenode.db.schema import TABLE_KEYS, ensure_schema, utc_now
 from treenode.errors import NotFoundError, ReadOnlyError, TreenodeError
 
 DEFAULT_UNDO_DEPTH = 1000
+MAX_SYNC_LOG = 50_000
+_NODE_LWW_COLS = ("name", "notes", "type_id", "parent_id", "position", "deleted_at")
+_TYPE_LWW_COLS = ("name", "icon", "color", "child_type_id", "parent_id", "position")
 
 
 def _q(name: str) -> str:
@@ -233,10 +236,18 @@ class Store(_Reader):
             case "d":
                 self.index.on_delete(data["id"])
 
+    def file_uuid(self) -> str:
+        return self.scalar("SELECT value FROM meta WHERE key = 'file_uuid'") or ""
+
+    def sync_seq(self) -> int:
+        return self.scalar("SELECT MAX(seq) FROM sync_change") or 0
+
     # ---- actions -----------------------------------------------------------
 
     @contextmanager
-    def action(self, label: str) -> Iterator[Tx]:
+    def action(self, label: str, *, lww_ts: str | None = None,
+               lww_writer: str | None = None, client_id: str | None = None,
+               full_sync_marker: bool = False) -> Iterator[Tx]:
         """Run a user action as one transaction and one undo group.
         Re-entrant: nested actions join the outer one."""
         if self.readonly:
@@ -252,6 +263,13 @@ class Store(_Reader):
             yield tx
             if tx.ops:
                 self._record(label, tx.ops)
+                self._record_sync(
+                    tx.ops,
+                    ts=lww_ts or tx.now,
+                    writer=lww_writer or self.session,
+                    client_id=client_id,
+                    full_sync_marker=full_sync_marker,
+                )
             self.conn.execute("COMMIT")
             if tx.ops:
                 self.version += 1
@@ -261,6 +279,145 @@ class Store(_Reader):
             raise
         finally:
             self._tx = None
+
+    def _record_sync_row(self, table: str, op: str, pk: dict, row: dict | None,
+                         *, ts: str | None = None, client_id: str | None = None) -> None:
+        """Append a single sync_change row (for non-undo tables like db_snapshot)."""
+        now = ts or utc_now()
+        pk_json = json.dumps(pk, sort_keys=True, separators=(",", ":"))
+        row_json = json.dumps(row, ensure_ascii=False, separators=(",", ":")) if row is not None else None
+        cur = self.conn.execute(
+            "INSERT INTO sync_change(table_name, op, pk_json, row_json, client_id, ts) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (table, op, pk_json, row_json, client_id, now),
+        )
+        self._maybe_prune_sync(cur.lastrowid or 0)
+
+    def _record_sync(self, ops: list[dict], *, ts: str, writer: str,
+                     client_id: str | None = None, full_sync_marker: bool = False,
+                     replaying: bool = False, reverse: bool = False) -> None:
+        """Record coalesced row deltas in `sync_change` and field-level timestamps in `sync_lww`."""
+        c = self.conn
+        if full_sync_marker:
+            # Whole-DB replace: clear stale LWW entries so restored state takes `ts`,
+            # and emit one marker telling pulling clients to do a clean full resync.
+            c.execute("DELETE FROM sync_lww")
+            cur = c.execute(
+                "INSERT INTO sync_change(table_name, op, pk_json, row_json, client_id, ts) "
+                "VALUES ('__full__', 'u', '{}', NULL, ?, ?)",
+                (client_id, ts),
+            )
+            self._maybe_prune_sync(cur.lastrowid or 0)
+        else:
+            touched: dict[tuple[str, str], tuple[str, dict]] = {}
+            for op in ops:
+                table = op["t"]
+                kind = op["op"]
+                if replaying and reverse:
+                    eff_kind = "d" if kind == "i" else ("i" if kind == "d" else "u")
+                else:
+                    eff_kind = kind
+                pk = op["pk"] if kind == "u" else _pk(table, op["row"])
+                pk_json = json.dumps(pk, sort_keys=True, separators=(",", ":"))
+                key = (table, pk_json)
+                if key not in touched:
+                    touched[key] = (eff_kind, pk)
+
+            change_rows: list[tuple] = []
+            for (table, pk_json), (first_op, pk) in touched.items():
+                cur_row = self.get(table, pk)
+                if cur_row is None:
+                    if first_op == "i":
+                        continue  # inserted and deleted within same tx
+                    change_rows.append((table, "d", pk_json, None, client_id, ts))
+                else:
+                    op_code = "i" if first_op == "i" else "u"
+                    row_json = json.dumps(cur_row, ensure_ascii=False, separators=(",", ":"))
+                    change_rows.append((table, op_code, pk_json, row_json, client_id, ts))
+
+            if change_rows:
+                c.executemany(
+                    "INSERT INTO sync_change(table_name, op, pk_json, row_json, client_id, ts) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    change_rows,
+                )
+                last_seq = self.scalar("SELECT MAX(seq) FROM sync_change") or 0
+                self._maybe_prune_sync(last_seq)
+
+        # Update field-level LWW timestamps
+        lww_keys: set[str] = set()
+        for op in ops:
+            table = op["t"]
+            kind = op["op"]
+            if table == "node":
+                if kind == "u":
+                    nid = op["pk"]["id"]
+                    cols = op["old"] if (replaying and reverse) else op["new"]
+                    for col in _NODE_LWW_COLS:
+                        if col in cols:
+                            lww_keys.add(f"node:{nid}:{col}")
+                else:
+                    nid = op["row"]["id"]
+                    eff_kind = ("d" if kind == "i" else "i") if (replaying and reverse) else kind
+                    if eff_kind == "d":
+                        lww_keys.add(f"node:{nid}:purged")
+                    else:
+                        for col in _NODE_LWW_COLS:
+                            lww_keys.add(f"node:{nid}:{col}")
+            elif table == "field_value":
+                d = op["pk"] if kind == "u" else op["row"]
+                lww_keys.add(f"fv:{d['node_id']}:{d['field_def_id']}")
+            elif table == "node_tag":
+                d = op["pk"] if kind == "u" else op["row"]
+                if d.get("source") == "manual":
+                    lww_keys.add(f"ntag:{d['node_id']}:{d['tag']}")
+            elif table == "type":
+                if kind == "u":
+                    tid = op["pk"]["id"]
+                    cols = op["old"] if (replaying and reverse) else op["new"]
+                    for col in _TYPE_LWW_COLS:
+                        if col in cols:
+                            lww_keys.add(f"type:{tid}:{col}")
+                else:
+                    tid = op["row"]["id"]
+                    eff_kind = ("d" if kind == "i" else "i") if (replaying and reverse) else kind
+                    if eff_kind == "d":
+                        lww_keys.add(f"type:{tid}:purged")
+                    else:
+                        for col in _TYPE_LWW_COLS:
+                            lww_keys.add(f"type:{tid}:{col}")
+            elif table == "type_default_tag":
+                d = op["pk"] if kind == "u" else op["row"]
+                lww_keys.add(f"ttag:{d['type_id']}:{d['tag']}")
+            elif table == "field_def":
+                did = op["pk"]["id"] if kind == "u" else op["row"]["id"]
+                lww_keys.add(f"fdef:{did}")
+            elif table == "bookmark":
+                bid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
+                lww_keys.add(f"bm:{bid}")
+            elif table == "saved_search":
+                sid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
+                lww_keys.add(f"ss:{sid}")
+
+        if lww_keys:
+            c.executemany(
+                "INSERT INTO sync_lww(entity_key, ts, writer) VALUES (?, ?, ?) "
+                "ON CONFLICT(entity_key) DO UPDATE SET ts = excluded.ts, writer = excluded.writer "
+                "WHERE excluded.ts > sync_lww.ts "
+                "   OR (excluded.ts = sync_lww.ts AND excluded.writer >= sync_lww.writer)",
+                [(k, ts, writer) for k in lww_keys],
+            )
+
+    def _maybe_prune_sync(self, last_seq: int) -> None:
+        if last_seq <= MAX_SYNC_LOG or last_seq % 500 != 0:
+            return
+        cutoff = last_seq - MAX_SYNC_LOG
+        self.conn.execute("DELETE FROM sync_change WHERE seq <= ?", (cutoff,))
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('sync_min_seq', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(cutoff + 1),),
+        )
 
     def set_untracked(self, table: str, pk: dict | int, values: dict) -> None:
         """Write that is deliberately NOT undoable (e.g. fold state)."""
@@ -403,6 +560,11 @@ class Store(_Reader):
                 raise ConflictError("changed by another session since — cannot "
                                     + ("undo" if reverse else "redo"))
             self.conn.execute("UPDATE undo_group SET undone = ? WHERE id = ?", (undone, group_id))
+            if ops:
+                self._record_sync(
+                    ops, ts=utc_now(), writer=self.session,
+                    client_id=None, replaying=True, reverse=reverse,
+                )
             self.conn.execute("COMMIT")
             self.version += 1
             return label

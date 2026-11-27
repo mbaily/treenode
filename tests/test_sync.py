@@ -1,0 +1,422 @@
+"""Milestone 1 tests: Schema v6 migration, JSON & delta sync API, field-level LWW,
+offline temp ID remapping, idempotency, readonly rejection, and live TUI concurrency."""
+
+import json
+import sqlite3
+from decimal import Decimal
+
+import pytest
+from starlette.testclient import TestClient
+
+from treenode.core import check as C
+from treenode.core import ops
+from treenode.core import sync as S
+from treenode.core import typesys as T
+from treenode.core import versioning as V
+from treenode.core.fields import Kind, Money
+from treenode.core.sheet import Sheet
+from treenode.core.store import Store
+from treenode.db.schema import SCHEMA_VERSION
+from treenode.errors import ReadOnlyError, SchemaError
+from treenode.web.app import create_app
+from treenode.web.server import create_server
+
+API_HDR = {"X-Requested-With": "treenode"}
+
+
+def _op(op_id: str, op_type: str, payload: dict, ts: str) -> dict:
+    return {"op_id": op_id, "type": op_type, "ts": ts, "payload": payload}
+
+
+# =============================================================================
+# Schema v5 -> v6 migration
+# =============================================================================
+
+def test_migrate_v5_to_v6_and_readonly_check(tmp_path):
+    p = tmp_path / "v5.db"
+    s = Store.open(p)
+    nid = ops.create_node(s, "Existing")
+    s.close()
+
+    # Roll back to v5 layout
+    c = sqlite3.connect(p)
+    c.executescript("""
+        DROP TABLE sync_change;
+        DROP TABLE sync_lww;
+        DROP TABLE sync_client_op;
+        DROP TABLE sync_id_map;
+        UPDATE meta SET value = '5' WHERE key = 'schema_version';
+    """)
+    c.commit()
+    c.close()
+
+    with pytest.raises(SchemaError, match="needs migrating"):
+        Store.open(p, readonly=True)
+
+    s2 = Store.open(p)
+    try:
+        assert s2.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == str(SCHEMA_VERSION)
+        assert s2.index.get(nid).name == "Existing"
+        assert s2.sync_seq() == 0
+        ops.rename_node(s2, nid, "Migrated")
+        assert s2.sync_seq() > 0
+        assert C.check(s2) == []
+    finally:
+        s2.close()
+
+    # Re-opening readonly after migration works cleanly
+    ro = Store.open(p, readonly=True)
+    try:
+        snap = S.get_full_snapshot(ro)
+        assert snap["readonly"] is True
+        assert any(n["name"] == "Migrated" for n in snap["tables"]["node"])
+    finally:
+        ro.close()
+
+
+# =============================================================================
+# Timestamp normalization & LWW convergence
+# =============================================================================
+
+def test_timestamp_normalization():
+    # JS 3-digit milliseconds must sort BEFORE Python 6-digit microseconds in same ms
+    t_js = S.normalize_ts("2026-11-27T10:00:00.123Z")
+    t_py = S.normalize_ts("2026-11-27T10:00:00.123456Z")
+    t_sec = S.normalize_ts("2026-11-27T10:00:00Z")
+    assert t_sec == "2026-11-27T10:00:00.000000Z"
+    assert t_js == "2026-11-27T10:00:00.123000Z"
+    assert t_sec < t_js < t_py
+
+
+@pytest.mark.parametrize("push_order", [("A", "B"), ("B", "A")])
+def test_lww_field_level_merge_and_conflict_convergence(tmp_path, push_order):
+    """Independent fields merge cleanly; conflicting fields converge deterministically
+    regardless of which offline client pushes first."""
+    p = tmp_path / "lww.db"
+    s = Store.open(p)
+    try:
+        nid = ops.create_node(s, "Original", notes="orig notes")
+        f_price = ops.add_field_def(s, "node", nid, "price", Kind.INTEGER)
+        f_note = ops.add_field_def(s, "node", nid, "memo", Kind.STRING)
+        ops.set_field_value(s, nid, f_price, "10")
+        ops.set_field_value(s, nid, f_note, "initial")
+
+        # Client A (offline): edits name at T1, notes at T3, price=100 at T1, memo="from A" at T2, adds #alpha
+        ops_a = [
+            _op("a1", "node.rename", {"node_id": nid, "name": "Name from A"}, "2030-01-01T00:00:01.000Z"),
+            _op("a2", "node.set_notes", {"node_id": nid, "notes": "Notes from A (newer)"}, "2030-01-01T00:00:03.000Z"),
+            _op("a3", "field_value.set", {"node_id": nid, "def_id": f_price, "value": "100"}, "2030-01-01T00:00:01.000Z"),
+            _op("a4", "field_value.set", {"node_id": nid, "def_id": f_note, "value": "from A"}, "2030-01-01T00:00:02.000Z"),
+            _op("a5", "node.set_tags", {"node_id": nid, "add": ["alpha"]}, "2030-01-01T00:00:01.000Z"),
+        ]
+        # Client B (offline): edits name at T2 (newer!), notes at T1 (older!), clears price at T4 (newer!), adds #beta
+        ops_b = [
+            _op("b1", "node.rename", {"node_id": nid, "name": "Name from B (newer)"}, "2030-01-01T00:00:02.000Z"),
+            _op("b2", "node.set_notes", {"node_id": nid, "notes": "Notes from B (older)"}, "2030-01-01T00:00:01.000Z"),
+            _op("b3", "field_value.clear", {"node_id": nid, "def_id": f_price}, "2030-01-01T00:00:04.000Z"),
+            _op("b4", "node.set_tags", {"node_id": nid, "add": ["beta"]}, "2030-01-01T00:00:01.000Z"),
+        ]
+
+        batches = {"A": ("client-a", ops_a), "B": ("client-b", ops_b)}
+        for who in push_order:
+            cid, batch = batches[who]
+            res = S.apply_sync_ops(s, cid, batch)
+            assert res["ok"] is True
+
+        row = s.get("node", nid)
+        assert row is not None
+        assert row["name"] == "Name from B (newer)"
+        assert row["notes"] == "Notes from A (newer)"
+        vals = ops.node_values(s, nid)
+        assert f_price not in vals  # T4 clear beat T1 set
+        assert vals[f_note] == "from A"
+        tags = ops.effective_tags(s, nid)
+        assert "alpha" in tags and "beta" in tags
+        assert C.check(s) == []
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("push_order", [("A", "B"), ("B", "A")])
+def test_lww_tie_breaking_is_deterministic(tmp_path, push_order):
+    p = tmp_path / "tie.db"
+    s = Store.open(p)
+    try:
+        nid = ops.create_node(s, "Init")
+        ts = "2030-05-05T12:00:00.500000Z"
+        batches = {
+            "A": ("client-a", [_op("a1", "node.rename", {"node_id": nid, "name": "Alpha"}, ts)]),
+            "B": ("client-b", [_op("b1", "node.rename", {"node_id": nid, "name": "Beta"}, ts)]),
+        }
+        for who in push_order:
+            S.apply_sync_ops(s, *batches[who])
+        # "client-b" > "client-a", so Beta always wins regardless of push order
+        assert s.get("node", nid)["name"] == "Beta"
+    finally:
+        s.close()
+
+
+# =============================================================================
+# Offline Temp ID Remapping & Idempotency
+# =============================================================================
+
+def test_temp_id_remapping_across_entities_and_multi_batch(tmp_path):
+    p = tmp_path / "remap.db"
+    s = Store.open(p)
+    try:
+        batch1 = [
+            _op("o1", "type.create", {"temp_id": -100, "name": "Project"}, "2030-01-01T00:00:01Z"),
+            _op("o2", "field_def.add", {
+                "temp_id": -200, "owner_kind": "type", "owner_id": -100,
+                "name": "Related", "kind": "node_link",
+            }, "2030-01-01T00:00:02Z"),
+            _op("o3", "node.create", {
+                "temp_id": -1, "name": "RootProj", "type_id": -100,
+            }, "2030-01-01T00:00:03Z"),
+            _op("o4", "node.create", {
+                "temp_id": -2, "name": "ChildTask", "parent_id": -1,
+                "notes": "See [[#-1]] and [[#-1#Overview|Proj]]!",
+            }, "2030-01-01T00:00:04Z"),
+            _op("o5", "field_value.set", {
+                "node_id": -1, "def_id": -200, "value": "#-2",
+            }, "2030-01-01T00:00:05Z"),
+            _op("o6", "field_def.add", {
+                "temp_id": -201, "owner_kind": "node", "owner_id": -2,
+                "name": "budget", "kind": "currency", "value": "50 USD",
+            }, "2030-01-01T00:00:06Z"),
+            _op("o7", "bookmark.add", {
+                "temp_id": -300, "node_id": -1, "letter": "p", "name": "My Proj",
+            }, "2030-01-01T00:00:07Z"),
+        ]
+        r1 = S.apply_sync_ops(s, "cid-1", batch1)
+        assert all(r["status"] == "applied" for r in r1["results"]), r1
+        nmap = r1["id_map"]["node"]
+        tmap = r1["id_map"]["type"]
+        fmap = r1["id_map"]["field_def"]
+        bmap = r1["id_map"]["bookmark"]
+
+        root_id = nmap["-1"]
+        child_id = nmap["-2"]
+        proj_tid = tmap["-100"]
+        rel_did = fmap["-200"]
+        bud_did = fmap["-201"]
+        bm_id = bmap["-300"]
+
+        assert root_id > 0 and child_id > 0
+        assert s.get("node", child_id)["parent_id"] == root_id
+        assert s.get("node", root_id)["type_id"] == proj_tid
+        assert s.get("node", child_id)["notes"] == f"See [[#{root_id}]] and [[#{root_id}#Overview|Proj]]!"
+        assert ops.node_values(s, root_id)[rel_did] == child_id
+        assert ops.node_values(s, child_id)[bud_did] == Money(Decimal("50"), "USD")
+        assert s.get("bookmark", bm_id)["node_id"] == root_id
+
+        # Retry exact same batch1 -> idempotent, no duplicates, returns same id_map!
+        r1_retry = S.apply_sync_ops(s, "cid-1", batch1)
+        assert all(r.get("duplicate") is True for r in r1_retry["results"])
+        assert r1_retry["id_map"]["node"]["-1"] == root_id
+        assert len(s.index.roots()) == 1
+
+        # Batch 2 referencing temp IDs created in Batch 1!
+        batch2 = [
+            _op("o8", "node.rename", {"node_id": -2, "name": "ChildTask Updated"}, "2030-01-01T00:00:08Z"),
+            _op("o9", "field_value.set", {"node_id": -2, "def_id": -201, "value": "75 USD"}, "2030-01-01T00:00:09Z"),
+            _op("o10", "bookmark.rename", {"bookmark_id": -300, "name": "Renamed Proj"}, "2030-01-01T00:00:10Z"),
+        ]
+        r2 = S.apply_sync_ops(s, "cid-1", batch2)
+        assert all(r["status"] == "applied" for r in r2["results"]), r2
+        assert s.get("node", child_id)["name"] == "ChildTask Updated"
+        assert ops.node_values(s, child_id)[bud_did] == Money(Decimal("75"), "USD")
+        assert s.get("bookmark", bm_id)["name"] == "Renamed Proj"
+        assert C.check(s) == []
+    finally:
+        s.close()
+
+
+# =============================================================================
+# Full Op Coverage (Sheets, Branches, Snapshots, Types, Searches, Undo/Redo)
+# =============================================================================
+
+def test_sync_all_domain_ops_and_delta_pull(tmp_path):
+    p = tmp_path / "all_ops.db"
+    s = Store.open(p)
+    try:
+        seq0 = s.sync_seq()
+        sheet = Sheet.empty().set_cell(0, 0, "10").set_cell(0, 1, "=A1*3")
+
+        batch = [
+            _op("1", "node.create", {"temp_id": -1, "name": "A #tag1"}, "2030-01-01T00:00:01Z"),
+            _op("2", "node.create", {"temp_id": -2, "name": "B"}, "2030-01-01T00:00:02Z"),
+            _op("3", "node.shift", {"ids": [-2], "delta": -1}, "2030-01-01T00:00:03Z"),
+            _op("4", "node.indent", {"ids": [-1]}, "2030-01-01T00:00:04Z"),
+            _op("5", "node.outdent", {"ids": [-1]}, "2030-01-01T00:00:05Z"),
+            _op("6", "field_def.add", {"temp_id": -10, "owner_kind": "node", "owner_id": -1, "name": "Calc", "kind": "spreadsheet"}, "2030-01-01T00:00:06Z"),
+            _op("7", "sheet.update", {"node_id": -1, "def_id": -10, "sheet_json": sheet.dumps(), "label": "Set sheet"}, "2030-01-01T00:00:07Z"),
+            _op("8", "saved_search.save", {"temp_id": -20, "name": "T1", "query": "#tag1"}, "2030-01-01T00:00:08Z"),
+            _op("9", "tag.rename", {"old": "tag1", "new": "tag2"}, "2030-01-01T00:00:09Z"),
+            _op("10", "node_snapshot.create", {"temp_id": -30, "node_id": -1, "label": "v1"}, "2030-01-01T00:00:10Z"),
+            _op("11", "branch.create", {"temp_id": -40, "node_id": -1, "name": "alt", "switch": True}, "2030-01-01T00:00:11Z"),
+            _op("12", "node.rename", {"node_id": -1, "name": "A on alt"}, "2030-01-01T00:00:12Z"),
+            _op("13", "branch.rename", {"branch_id": -40, "name": "alt2"}, "2030-01-01T00:00:13Z"),
+            _op("14", "branch.fork", {"temp_id": -3, "branch_id": -40, "name": "Forked A"}, "2030-01-01T00:00:14Z"),
+            _op("15", "branch.promote", {"branch_id": -40}, "2030-01-01T00:00:15Z"),
+            _op("16", "db_snapshot.create", {"temp_id": -50, "label": "snap-1"}, "2030-01-01T00:00:16Z"),
+        ]
+        res = S.apply_sync_ops(s, "cid-all", batch)
+        assert all(r["status"] == "applied" for r in res["results"]), res
+
+        a_id = res["id_map"]["node"]["-1"]
+        calc_did = res["id_map"]["field_def"]["-10"]
+        fork_id = res["id_map"]["node"]["-3"]
+        snap_id = res["id_map"]["db_snapshot"]["-50"]
+
+        assert s.get("node", a_id)["name"] == "A on alt"
+        assert s.get("node", fork_id)["name"] == "Forked A"
+        # After branch create+promote, the active ad-hoc Calc def has a fresh id
+        live_calc = ops.spreadsheet_fields(s, a_id)[0].id
+        assert ops.node_values(s, a_id)[live_calc].evaluate()["B1"].display == "30"
+        assert len(V.list_db_snapshots(s)) == 1
+
+        # Incremental pull from seq0 contains changes including db_snapshot
+        delta = S.get_changes_since(s, seq0)
+        assert delta["full"] is False
+        assert delta["seq"] == res["seq"]
+        tables_seen = {c["table"] for c in delta["changes"]}
+        assert {"node", "field_def", "field_value", "saved_search", "db_snapshot"} <= tables_seen
+
+        # Up-to-date pull returns empty changes
+        empty = S.get_changes_since(s, delta["seq"])
+        assert empty["full"] is False and empty["changes"] == []
+
+        # Wrong file_uuid forces full snapshot
+        wrong_uuid = S.get_changes_since(s, delta["seq"], file_uuid="00000000-0000-0000-0000-000000000000")
+        assert wrong_uuid["full"] is True
+
+        # Restoring DB snapshot emits __full__ marker so pulling clients get full snapshot
+        r_rest = S.apply_sync_ops(s, "cid-all", [
+            _op("17", "node.create", {"temp_id": -4, "name": "TempAfterSnap"}, "2030-01-01T00:00:17Z"),
+            _op("18", "db_snapshot.restore", {"snapshot_id": snap_id, "auto_snapshot": False}, "2030-01-01T00:00:18Z"),
+        ])
+        assert all(r["status"] == "applied" for r in r_rest["results"])
+        pull_after_restore = S.get_changes_since(s, delta["seq"])
+        assert pull_after_restore["full"] is True
+        assert all(n["name"] != "TempAfterSnap" for n in pull_after_restore["tables"]["node"])
+        assert C.check(s) == []
+    finally:
+        s.close()
+
+
+# =============================================================================
+# HTTP Endpoints, CSRF, Readonly, Subpaths, & Live TUI Concurrency
+# =============================================================================
+
+def test_http_sync_api_tui_concurrency_and_readonly(tmp_path):
+    db = tmp_path / "live.db"
+    tui = Store.open(db)
+    n0 = ops.create_node(tui, "From TUI")
+    web_store = Store.open(db, session="web")
+    app = create_app(web_store)
+
+    try:
+        with TestClient(app, base_url="http://testserver") as c:
+            # 1. Meta & Full sync
+            m = c.get("/api/meta")
+            assert m.status_code == 200 and m.json()["ok"] is True
+            file_uuid = m.json()["file_uuid"]
+
+            full = c.get("/api/sync/full")
+            assert full.status_code == 200
+            fd = full.json()
+            assert fd["full"] is True
+            assert fd["file_uuid"] == file_uuid
+            assert any(n["name"] == "From TUI" for n in fd["tables"]["node"])
+            seq = fd["seq"]
+
+            # 2. CSRF protection on push
+            assert c.post("/api/sync/push", json={"client_id": "c1", "ops": []}).status_code == 403
+            assert c.post(
+                "/api/sync/push",
+                json={"client_id": "c1", "ops": []},
+                headers=API_HDR | {"Origin": "http://evil.example"},
+            ).status_code == 403
+
+            # 3. Push from browser client -> TUI sees it live via sync()!
+            r = c.post(
+                "/api/sync/push",
+                json={
+                    "client_id": "pwa-1",
+                    "ops": [
+                        _op("p1", "node.create", {"temp_id": -1, "name": "From PWA", "parent_id": n0}, "2030-01-01T00:00:01Z"),
+                    ],
+                },
+                headers=API_HDR | {"Origin": "http://testserver"},
+            )
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["ok"] is True
+            pwa_nid = body["id_map"]["node"]["-1"]
+
+            assert tui.sync() is True
+            assert tui.index.get(pwa_nid).name == "From PWA"
+            assert tui.index.get(pwa_nid).parent_id == n0
+
+            # 4. TUI edits & undo -> browser sees deltas via /api/sync/pull!
+            ops.rename_node(tui, n0, "Renamed in TUI")
+            pull1 = c.get(f"/api/sync/pull?since={body['seq']}&file_uuid={file_uuid}").json()
+            assert pull1["full"] is False
+            assert any(ch["table"] == "node" and ch["row"] and ch["row"]["name"] == "Renamed in TUI"
+                       for ch in pull1["changes"])
+
+            assert tui.undo() == "Rename to 'Renamed in TUI'"
+            pull2 = c.get(f"/api/sync/pull?since={pull1['seq']}&file_uuid={file_uuid}").json()
+            assert any(ch["table"] == "node" and ch["row"] and ch["row"]["name"] == "From TUI"
+                       for ch in pull2["changes"])
+
+            # 5. Export JSON endpoint
+            exp = c.get("/api/export/json")
+            assert exp.status_code == 200
+            assert exp.json()["format"] == "treenode"
+    finally:
+        tui.close()
+        web_store.close()
+
+    # 6. Readonly mount rejects push with 403 while allowing pull/full
+    ro_store = Store.open(db, readonly=True, session="web")
+    try:
+        with TestClient(create_app(ro_store), base_url="http://testserver") as c:
+            assert c.get("/api/sync/full").status_code == 200
+            assert c.get("/api/sync/pull?since=0").status_code == 200
+            bad = c.post(
+                "/api/sync/push",
+                json={"client_id": "c1", "ops": [_op("x", "node.create", {"name": "Nope"}, "2030-01-01T00:00:01Z")]},
+                headers=API_HDR,
+            )
+            assert bad.status_code == 403
+            assert bad.json()["ok"] is False
+    finally:
+        ro_store.close()
+
+
+def test_multi_mount_api_and_forwarded_prefix(tmp_path):
+    db = tmp_path / "work.db"
+    s = Store.open(db)
+    ops.create_node(s, "Alpha")
+    s.close()
+
+    srv = create_server(token="tok", mounts_file=tmp_path / "mounts.json")
+    srv.registry.add(db, "work")
+    try:
+        c = TestClient(srv)
+        r = c.get("/api/mounts", headers={"X-Forwarded-Prefix": "/treenode_web"})
+        assert r.status_code == 200
+        data = r.json()
+        assert data["prefix"] == "/treenode_web"
+        assert len(data["mounts"]) == 1
+        assert data["mounts"][0]["name"] == "work"
+        assert data["mounts"][0]["url"] == "/treenode_web/work/"
+        assert data["mounts"][0]["file_uuid"]
+
+        full = c.get("/work/api/sync/full", headers={"X-Forwarded-Prefix": "/treenode_web"})
+        assert full.status_code == 200
+        assert any(n["name"] == "Alpha" for n in full.json()["tables"]["node"])
+    finally:
+        srv.registry.close_all()

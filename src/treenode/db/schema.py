@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -172,6 +172,39 @@ CREATE TABLE db_snapshot (
     created_at TEXT NOT NULL,
     payload_gz TEXT NOT NULL
 );
+
+CREATE TABLE sync_change (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_name TEXT NOT NULL,
+    op         TEXT NOT NULL CHECK (op IN ('i', 'u', 'd')),
+    pk_json    TEXT NOT NULL,
+    row_json   TEXT NULL,
+    client_id  TEXT NULL,
+    ts         TEXT NOT NULL
+);
+CREATE INDEX sync_change_table ON sync_change(table_name, seq);
+
+CREATE TABLE sync_lww (
+    entity_key TEXT PRIMARY KEY,
+    ts         TEXT NOT NULL,
+    writer     TEXT NOT NULL
+);
+
+CREATE TABLE sync_client_op (
+    client_id   TEXT NOT NULL,
+    op_id       TEXT NOT NULL,
+    applied_at  TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    PRIMARY KEY (client_id, op_id)
+);
+
+CREATE TABLE sync_id_map (
+    client_id   TEXT NOT NULL,
+    entity_kind TEXT NOT NULL,
+    client_uid  TEXT NOT NULL,
+    server_id   INTEGER NOT NULL,
+    PRIMARY KEY (client_id, entity_kind, client_uid)
+);
 """
 
 
@@ -325,8 +358,63 @@ def _migrate_4_to_5(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _migrate_5_to_6(conn: sqlite3.Connection) -> None:
+    """Offline PWA sync change log, field-level LWW timestamps, op idempotency, and ID map."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) >= 6:
+            conn.execute("COMMIT")
+            return
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sync_change (
+                seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+                table_name TEXT NOT NULL,
+                op         TEXT NOT NULL CHECK (op IN ('i', 'u', 'd')),
+                pk_json    TEXT NOT NULL,
+                row_json   TEXT NULL,
+                client_id  TEXT NULL,
+                ts         TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS sync_change_table ON sync_change(table_name, seq)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sync_lww (
+                entity_key TEXT PRIMARY KEY,
+                ts         TEXT NOT NULL,
+                writer     TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sync_client_op (
+                client_id   TEXT NOT NULL,
+                op_id       TEXT NOT NULL,
+                applied_at  TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                PRIMARY KEY (client_id, op_id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sync_id_map (
+                client_id   TEXT NOT NULL,
+                entity_kind TEXT NOT NULL,
+                client_uid  TEXT NOT NULL,
+                server_id   INTEGER NOT NULL,
+                PRIMARY KEY (client_id, entity_kind, client_uid)
+            )
+        """)
+        conn.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 MIGRATIONS: dict[int, object] = {
-    1: _migrate_1_to_2, 2: _migrate_2_to_3, 3: _migrate_3_to_4, 4: _migrate_4_to_5,
+    1: _migrate_1_to_2,
+    2: _migrate_2_to_3,
+    3: _migrate_3_to_4,
+    4: _migrate_4_to_5,
+    5: _migrate_5_to_6,
 }
 
 

@@ -205,6 +205,7 @@ class Server:
         self.token = token
         self.top = Starlette(routes=[
             Route("/", self.index, methods=["GET"]),
+            Route("/api/mounts", self.api_mounts, methods=["GET"]),
             Route("/admin/mounts", self.admin_list, methods=["GET"]),
             Route("/admin/mounts", self.admin_add, methods=["POST"]),
             Route("/admin/mounts/{name}", self.admin_remove, methods=["DELETE"]),
@@ -230,7 +231,7 @@ class Server:
         seg, slash, rest = path.lstrip("/").partition("/")
         prefix = self.public_prefix(scope)
         base = dict(scope, root_path="", tn_prefix=prefix)
-        if seg == "" or seg in RESERVED:
+        if seg == "" or seg in RESERVED or seg == "api":
             await self.top(dict(base, path=path, raw_path=path.encode()), receive, send)
             return
         entry = self.registry.mounts.get(seg)
@@ -267,6 +268,20 @@ class Server:
         prefix = request.scope.get("tn_prefix", "")
         return HTMLResponse(render("mounts.html", base=prefix + "/", mounts=self.listing(prefix),
                                    missing=None, error=None),
+                            headers={"Cache-Control": "no-store"})
+
+    async def api_mounts(self, request: Request) -> Response:
+        prefix = request.scope.get("tn_prefix", "")
+        items = []
+        for e in self.registry.mounts.values():
+            if e.store is None:
+                self.registry.retry(e)
+            d = e.describe(prefix)
+            if e.store is not None:
+                d["file_uuid"] = e.store.file_uuid()
+                d["seq"] = e.store.sync_seq()
+            items.append(d)
+        return JSONResponse({"prefix": prefix, "mounts": items},
                             headers={"Cache-Control": "no-store"})
 
     # ---- admin ------------------------------------------------------------------------

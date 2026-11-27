@@ -1218,12 +1218,18 @@ def create_db_snapshot(store: Store, label: str = "") -> int:
         store._sync()
         payload, live_count = _dump_db_payload(store)
         blob = _compress_json(payload)
+        now = utc_now()
         cur = store.conn.execute(
             "INSERT INTO db_snapshot(label, node_count, created_at, payload_gz) VALUES (?, ?, ?, ?)",
-            (label, live_count, utc_now(), blob),
+            (label, live_count, now, blob),
         )
         sid = cur.lastrowid
         assert sid is not None
+        store._record_sync_row(
+            "db_snapshot", "i", {"id": sid},
+            {"id": sid, "label": label, "node_count": live_count, "created_at": now, "payload_gz": blob},
+            ts=now,
+        )
         store.conn.execute("COMMIT")
         store.version += 1
         return sid
@@ -1258,6 +1264,7 @@ def delete_db_snapshot(store: Store, snapshot_id: int) -> None:
         cur = store.conn.execute("DELETE FROM db_snapshot WHERE id = ?", (snapshot_id,))
         if cur.rowcount == 0:
             raise NotFoundError("DB snapshot not found")
+        store._record_sync_row("db_snapshot", "d", {"id": snapshot_id}, None)
         store.conn.execute("COMMIT")
         store.version += 1
     except BaseException:
@@ -1300,7 +1307,7 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
     if auto_snapshot:
         safety_id = create_db_snapshot(store, f"Before restore: {snap_label}")
 
-    with store.action(f"Restore DB snapshot {snap_label!r}") as tx:
+    with store.action(f"Restore DB snapshot {snap_label!r}", full_sync_marker=True) as tx:
         # ---- 1. Clear current database in FK-safe, undo-reversible order ----
         for r in tx.read("SELECT * FROM bookmark"):
             tx.delete("bookmark", r["id"])

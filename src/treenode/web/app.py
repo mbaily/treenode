@@ -35,6 +35,7 @@ from starlette.staticfiles import StaticFiles
 
 from treenode.core import fields as F
 from treenode.core import ops
+from treenode.core import sync as S
 from treenode.core import typesys as T
 from treenode.core import versioning as V
 from treenode.core import wikilinks
@@ -46,7 +47,9 @@ from treenode.core.sheet import MAX_COLS, MAX_ROWS, Sheet, format_coord, index_t
 from treenode.core.store import Store
 from treenode.core.tagops import all_tags
 from treenode.core.tags import normalize_tag
-from treenode.errors import NotFoundError, TreenodeError, ValidationError
+from treenode.db.schema import SCHEMA_VERSION
+from treenode.errors import NotFoundError, ReadOnlyError, TreenodeError, ValidationError
+from treenode.io import json_io
 
 COOKIE = "tn_sid"
 MAX_TREE_ROWS = 3000
@@ -312,10 +315,20 @@ def endpoint(state: WebState, fn: Handler, *, mutating: bool = False) -> Callabl
         new_cookie = not sid or len(sid) > 64 or not sid.isalnum()
         if new_cookie:
             sid = secrets.token_hex(16)
+        wants_json = (
+            request.url.path.startswith("/api/")
+            or "application/json" in request.headers.get("accept", "")
+        )
         if request.method == "POST":
-            # CSRF: htmx sends HX-Request (a custom header needs a CORS
-            # preflight cross-site) and the origin must be this host
-            if request.headers.get("hx-request") != "true" or not same_origin(request):
+            # CSRF: htmx sends HX-Request, JSON PWA client sends X-Requested-With: treenode
+            # (both are custom headers requiring a CORS preflight cross-site) + same-origin check
+            has_csrf_hdr = (
+                request.headers.get("hx-request") == "true"
+                or request.headers.get("x-requested-with") == "treenode"
+            )
+            if not has_csrf_hdr or not same_origin(request):
+                if wants_json:
+                    return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
                 return HTMLResponse("forbidden", status_code=403)
         async with state.lock:
             ws = state.session(sid)
@@ -324,6 +337,8 @@ def endpoint(state: WebState, fn: Handler, *, mutating: bool = False) -> Callabl
             if store is None:
                 if getattr(fn, "no_db_ok", False):
                     response = await fn(ctx)
+                elif wants_json:
+                    response = JSONResponse({"ok": False, "error": "no database open"}, status_code=503)
                 else:
                     response = toast(ctx, "No database is open — run: treenode-ctl add PATH",
                                      error=True, changed=False)
@@ -333,8 +348,9 @@ def endpoint(state: WebState, fn: Handler, *, mutating: bool = False) -> Callabl
                     with store.as_session("web:" + sid):
                         response = await fn(ctx)
                 except TreenodeError as e:
-                    if "application/json" in request.headers.get("accept", ""):
-                        response = JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+                    if wants_json:
+                        code = 403 if isinstance(e, ReadOnlyError) and request.url.path.startswith("/api/") else 400
+                        response = JSONResponse({"ok": False, "error": str(e)}, status_code=code)
                     else:
                         response = toast(ctx, str(e), error=True)
         if new_cookie:
@@ -1787,6 +1803,87 @@ def build_routes(state: WebState) -> list[Route]:
             types_added=d.types_added, types_removed=d.types_removed,
         ))
 
+    # -- JSON & Offline Sync API --
+    def _db_title(store: Store | None) -> str:
+        if store is None:
+            return "no database"
+        return store.path.name if store.path else "memory"
+
+    async def api_meta(ctx: Ctx) -> Response:
+        store = ctx.store
+        if store is None:
+            return JSONResponse({
+                "ok": False,
+                "generation": ctx.state.generation,
+                "error": "no database open",
+            }, status_code=503)
+        return JSONResponse({
+            "ok": True,
+            "title": _db_title(store),
+            "file_uuid": store.file_uuid(),
+            "schema_version": SCHEMA_VERSION,
+            "seq": store.sync_seq(),
+            "version": store.version,
+            "generation": ctx.state.generation,
+            "readonly": store.readonly,
+            "default_currency": ctx.state.default_currency,
+        })
+
+    api_meta.no_db_ok = True  # type: ignore[attr-defined]
+
+    async def api_sync_full(ctx: Ctx) -> Response:
+        snap = S.get_full_snapshot(ctx.store, default_currency=ctx.state.default_currency)
+        snap["title"] = _db_title(ctx.store)
+        snap["generation"] = ctx.state.generation
+        return JSONResponse(snap)
+
+    async def api_sync_pull(ctx: Ctx) -> Response:
+        qp = ctx.request.query_params
+        try:
+            since = int(qp.get("since", "0"))
+        except ValueError:
+            raise ValidationError("since must be an integer") from None
+        file_uuid = qp.get("file_uuid") or None
+        data = S.get_changes_since(
+            ctx.store,
+            since,
+            file_uuid=file_uuid,
+            default_currency=ctx.state.default_currency,
+        )
+        data["title"] = _db_title(ctx.store)
+        data["generation"] = ctx.state.generation
+        return JSONResponse(data)
+
+    async def api_sync_push(ctx: Ctx) -> Response:
+        try:
+            body = await ctx.request.json()
+        except ValueError as e:
+            raise ValidationError(f"invalid JSON body: {e}") from e
+        if not isinstance(body, dict):
+            raise ValidationError("expected JSON object")
+        client_id = body.get("client_id")
+        ops_list = body.get("ops")
+        if not isinstance(client_id, str) or not client_id.strip():
+            raise ValidationError("client_id is required")
+        if not isinstance(ops_list, list):
+            raise ValidationError("ops must be a list")
+        res = S.apply_sync_ops(
+            ctx.store,
+            client_id.strip(),
+            ops_list,
+            default_currency=ctx.state.default_currency,
+        )
+        return JSONResponse(res)
+
+    async def api_export_json(ctx: Ctx) -> Response:
+        text = json_io.export(ctx.store)
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", _db_title(ctx.store).removesuffix(".db")).strip("_") or "treenode"
+        return Response(
+            text,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe}.json"'},
+        )
+
     # -- undo --
     async def history(ctx: Ctx) -> Response:
         items = list(reversed(ctx.store.undo_history()))
@@ -1801,6 +1898,11 @@ def build_routes(state: WebState) -> list[Route]:
         return toast(ctx, f"redid: {label}" if label else "nothing to redo", changed=bool(label))
 
     return [
+        get("/api/meta", api_meta),
+        get("/api/sync/full", api_sync_full),
+        get("/api/sync/pull", api_sync_pull),
+        post("/api/sync/push", api_sync_push),
+        get("/api/export/json", api_export_json),
         get("/", index), get("/nodb", nodb), get("/welcome", welcome), get("/home", home), get("/tree", tree), get("/poll", poll),
         post("/toggle/{id}", toggle), post("/toggle-wrap", toggle_wrap), post("/expand-all", expand_all),
         post("/collapse-all", collapse_all), post("/select/{id}", select),
