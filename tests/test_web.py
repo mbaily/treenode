@@ -649,7 +649,7 @@ def test_subtree_hoisting(web):
 
     # Hoist into Project: Outside disappears, Subtask appears at root level, selection cleared for hoisted node
     h = ok(c.get(f"/home?hoist={proj}", headers=HX)).text
-    assert "Zoom out" in h
+    assert 'aria-label="Zoom out"' in h
     assert "1 selected" not in h
     assert f'value="{proj}"' in h  # quick-add creates children under Project
     assert "Outside" not in h
@@ -669,14 +669,14 @@ def test_subtree_hoisting(web):
 
     # Revealing a node outside the hoisted subtree auto-unhoists
     rev = ok(c.get(f"/home?reveal={other}", headers=HX)).text
-    assert "Zoom out" not in rev
+    assert 'aria-label="Zoom out"' not in rev
     assert f'id="row-{other}"' in rev
 
     # Hoist then trash hoisted node -> gracefully unhoists
     ok(c.get(f"/home?hoist={proj}", headers=HX))
     ops.trash_nodes(store, [proj])
     after_trash = ok(c.get("/home", headers=HX)).text
-    assert "Zoom out" not in after_trash
+    assert 'aria-label="Zoom out"' not in after_trash
     assert f'id="row-{other}"' in after_trash
 
 
