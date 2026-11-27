@@ -341,6 +341,21 @@ class TreeScreen(BaseScreen):
     async def do_add_child(self) -> None:
         await self._add("child")
 
+    async def do_add_child_typed(self) -> None:
+        tid = await self.pick_type("Type for new child")
+        if tid is None:
+            return
+        name = await self.ask(f"New {T.get_type(self.store, tid).name}:")
+        if not name or not name.strip():
+            self.flash("cancelled")
+            return
+        parent = self.cursor if self.cursor is not None else self.tree.root
+        nid = ops.create_node(self.store, name, parent, type_id=tid)
+        if parent is not None:
+            ops.set_expanded(self.store, parent, True)
+        self.refresh_tree()
+        self.goto(nid, record=False)
+
     async def do_rename(self) -> None:
         cid = self.require_cursor()
         old = self.store.index.get(cid).name
@@ -835,7 +850,26 @@ class TreeScreen(BaseScreen):
     def cmd_select_bang(self, args: list[str], rest: str) -> None:
         self.cmd_select(args, rest, replace=True)
 
-    def cmd_field(self, args: list[str], rest: str) -> None:
+    async def do_delete_field(self) -> None:
+        targets = self.targets()
+        if not targets:
+            raise ValidationError("no node selected")
+        names = ops.adhoc_field_names(self.store, targets)
+        if not names:
+            self.flash("no custom fields on selection (use T to change node type)")
+            return
+        items = [PickItem(n, n, f"{cnt} of {len(targets)} selected") for n, cnt in names]
+        chosen = await self.app.push_screen_wait(
+            PickerScreen(f"Delete custom field on {_plural(len(targets), 'node')}", items))
+        if chosen is None:
+            return
+        cnt = dict(names)[chosen]
+        if not await self.confirm(f"Delete custom field {chosen!r} from {_plural(cnt, 'node')}?"):
+            return
+        n = ops.delete_adhoc_field_from_many(self.store, targets, chosen)
+        self.after_change(message=f"deleted field {chosen!r} from {n} node(s)")
+
+    async def cmd_field(self, args: list[str], rest: str) -> None:
         targets = self.targets()
         if not targets:
             raise ValidationError("no node selected")
@@ -850,11 +884,13 @@ class TreeScreen(BaseScreen):
                 default_currency=self.tapp.config["default_currency"])
             self.after_change(message=f"added field {args[1]!r} to {added} node(s)"
                               + (f"; {skipped} already had it" if skipped else ""))
+        elif args[0] in ("delete", "del", "rm") and len(args) == 1:
+            await self.do_delete_field()
         elif args[0] in ("delete", "del", "rm") and len(args) == 2:
             n = ops.delete_adhoc_field_from_many(self.store, targets, args[1])
             self.after_change(message=f"deleted field {args[1]!r} from {n} node(s)")
         else:
-            raise ValidationError("usage: field add NAME KIND [VALUE] | field delete NAME")
+            raise ValidationError("usage: field add NAME KIND [VALUE] | field delete [NAME]")
 
     def cmd_sort(self, args: list[str], rest: str) -> None:
         if not args:

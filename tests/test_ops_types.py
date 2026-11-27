@@ -187,6 +187,32 @@ def test_link_field_validation(store):
     assert ops.node_values(store, n) == {d: n}
 
 
+def test_change_type_drops_unchecked_checkbox_preserves_checked(store):
+    todo = ops.create_type(store, "Todo")
+    ops.set_type_child_type(store, todo, todo)
+    comp = ops.add_field_def(store, "type", todo, "Completed", "checkbox",
+                             default_value="false", allow_cancelled=True)
+
+    untouched = ops.create_node(store, "untouched", type_id=todo)
+    checked = ops.create_node(store, "checked", type_id=todo)
+    ops.set_field_value(store, checked, comp, "true")
+
+    # Changing Todo -> Node drops unchecked Completed=false without demoting it
+    # to an ad-hoc field, while preserving checked/cancelled values as ad-hoc.
+    assert_undo_roundtrip(store, lambda: ops.change_node_type(store, [untouched, checked], 1))
+    assert fields_by_name(store, untouched) == {}
+    assert fields_by_name(store, checked) == {"Completed": (True, True)}
+
+    # Even without a default_value, an unchecked checkbox (False) is not demoted to ad-hoc.
+    t2 = ops.create_type(store, "CheckOnly")
+    c2 = ops.add_field_def(store, "type", t2, "done", "checkbox")
+    n2 = ops.create_node(store, "n2", type_id=t2)
+    ops.set_field_value(store, n2, c2, "true")
+    ops.set_field_value(store, n2, c2, "false")  # writes 'false' row
+    ops.change_node_type(store, [n2], 1)
+    assert fields_by_name(store, n2) == {}
+
+
 def test_bookmarks_and_searches(store):
     n = ops.create_node(store, "n")
     m = ops.create_node(store, "m")

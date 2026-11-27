@@ -869,7 +869,8 @@ def _reconcile_fields(tx: Tx, node_id: int, cur: str = DEFAULT_CURRENCY,
                       defaults_for: set[int] | None = None) -> None:
     """Make a node's stored fields consistent with its current type:
     1. values of type fields no longer in its chain move to a same-named type
-       field if convertible, else become ad-hoc fields;
+       field if convertible; unchecked checkbox values are dropped, and other
+       values become ad-hoc fields;
     2. ad-hoc fields colliding with a type field are absorbed if convertible,
        else renamed 'name (old)';
     3. type fields with defaults but no value get the default (only defs in
@@ -912,6 +913,10 @@ def _reconcile_fields(tx: Tx, node_id: int, cur: str = DEFAULT_CURRENCY,
             if conv is not None:
                 move_value(row, src, dst, conv)
                 continue
+        if src.kind is Kind.CHECKBOX and value is False:
+            tx.delete("field_value", row)
+            values.pop(src.id, None)
+            continue
         name = src.name if src.name.casefold() not in taken() else _unique_adhoc_name(src.name, taken())
         move_value(row, src, new_adhoc(src, name), value)
 

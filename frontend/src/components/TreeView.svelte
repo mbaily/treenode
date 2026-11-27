@@ -31,9 +31,13 @@
   let selectQueryText = $state('');
   let newNodeName = $state('');
   let quickAddName = $state('');
+  let quickAddTypeId = $state('');
+  let bottomAddTypeId = $state('');
   let quickAddInputEl = $state<HTMLInputElement | null>(null);
   let movePickQuery = $state('');
   let bulkTypeId = $state('');
+  let lastQuickParentId: number | null | undefined = undefined;
+  let lastBottomParentId: number | null | undefined = undefined;
 
   interface TreeRowVM {
     id: number;
@@ -158,8 +162,59 @@
     const id = liveSel[0];
     return { id, name: ctrl.index.get(id)!.name, path: ctrl.index.path(id) };
   });
-  let allTypeOpts = $derived(liveSel.length > 0 ? typeOptions(ctrl.tables) : []);
-  let customFieldNames = $derived(liveSel.length > 0 ? ops.adhocFieldNames(ctrl.tables, liveSel) : []);
+  let allTypes = $derived(typeOptions(ctrl.tables));
+  let allTypeOpts = $derived(liveSel.length > 0 ? allTypes : []);
+  let customFieldInfos = $derived.by(() => {
+    if (liveSel.length === 0) return [] as { name: string; count: number; nonEmpty: number }[];
+    const tables = ctrl.tables;
+    const idSet = new Set(liveSel);
+    const valByDef = new Map<number, string>();
+    for (const fv of tables.field_value) {
+      if (idSet.has(fv.node_id)) valByDef.set(fv.field_def_id, fv.value_text);
+    }
+    const map = new Map<string, { name: string; owners: Set<number>; nonEmpty: Set<number> }>();
+    const defs = tables.field_def
+      .filter((d) => d.owner_kind === 'node' && idSet.has(d.owner_id))
+      .sort((a, b) => a.position - b.position || a.id - b.id);
+    for (const d of defs) {
+      const key = d.name.toLowerCase();
+      let entry = map.get(key);
+      if (!entry) {
+        entry = { name: d.name, owners: new Set(), nonEmpty: new Set() };
+        map.set(key, entry);
+      }
+      entry.owners.add(d.owner_id);
+      const raw = valByDef.get(d.id);
+      if (raw !== undefined && raw !== '' && !(d.kind === 'checkbox' && raw === 'false')) {
+        entry.nonEmpty.add(d.owner_id);
+      }
+    }
+    return [...map.values()]
+      .map((v) => ({ name: v.name, count: v.owners.size, nonEmpty: v.nonEmpty.size }))
+      .sort((a, b) => b.count - a.count || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  });
+
+  $effect(() => {
+    const pid = onlySel?.id ?? null;
+    const validIds = new Set(allTypes.map((t) => String(t.id)));
+    if (pid === null) {
+      lastQuickParentId = undefined;
+      return;
+    }
+    if (pid !== lastQuickParentId || !validIds.has(quickAddTypeId)) {
+      lastQuickParentId = pid;
+      quickAddTypeId = String(ops.defaultChildType(ctrl.tables, pid));
+    }
+  });
+
+  $effect(() => {
+    const pid = hoistInfo?.id ?? null;
+    const validIds = new Set(allTypes.map((t) => String(t.id)));
+    if (pid !== lastBottomParentId || !validIds.has(bottomAddTypeId)) {
+      lastBottomParentId = pid;
+      bottomAddTypeId = String(ops.defaultChildType(ctrl.tables, pid));
+    }
+  });
 
   let movePickHits = $derived.by(() => {
     const q = movePickQuery.trim();
@@ -231,17 +286,18 @@
     const name = newNodeName.trim();
     if (!name) return;
     const parentId = hoistInfo?.id ?? null;
+    const typeId = allTypes.length > 1 && bottomAddTypeId ? Number(bottomAddTypeId) : null;
     const nid = await ctrl.mutate(
       `Create '${name}'`,
       (ctx) => {
-        const id = ops.createNode(ctx, name, parentId, null, null);
+        const id = ops.createNode(ctx, name, parentId, null, typeId);
         newNodeName = '';
         if (parentId !== null) ctrl.ensureExpanded([parentId]);
         ctrl.current = id;
         return {
           result: id,
           syncType: 'node.create',
-          payload: { temp_id: id, name, parent_id: parentId },
+          payload: { temp_id: id, name, parent_id: parentId, ...(typeId !== null ? { type_id: typeId } : {}) },
         };
       },
       '',
@@ -259,16 +315,17 @@
     }
     const parentId = onlySel.id;
     const name = quickAddName.trim();
+    const typeId = allTypes.length > 1 && quickAddTypeId ? Number(quickAddTypeId) : null;
     const nid = await ctrl.mutate(
       `Create '${name}'`,
       (ctx) => {
-        const id = ops.createNode(ctx, name, parentId, null, null);
+        const id = ops.createNode(ctx, name, parentId, null, typeId);
         quickAddName = '';
         ctrl.ensureExpanded([parentId]);
         return {
           result: id,
           syncType: 'node.create',
-          payload: { temp_id: id, name, parent_id: parentId },
+          payload: { temp_id: id, name, parent_id: parentId, ...(typeId !== null ? { type_id: typeId } : {}) },
         };
       },
       '',
@@ -403,19 +460,19 @@
     }
   }
 
-  async function handleBulkFieldDelete(e: SubmitEvent) {
-    e.preventDefault();
+  async function handleBulkFieldDeleteName(name: string, count: number, nonEmpty: number) {
     if (liveSel.length === 0) {
       ctrl.showToast('nothing selected', true);
       return;
     }
-    const fd = new FormData(e.currentTarget as HTMLFormElement);
-    const name = String(fd.get('name') ?? '').trim();
-    if (!name) {
-      ctrl.showToast('choose a field', true);
+    const valNote = nonEmpty > 0 ? ` (${nonEmpty} with value${nonEmpty === 1 ? '' : 's'})` : '';
+    if (
+      !confirm(
+        `Delete custom field '${name}' from ${count} selected node${count === 1 ? '' : 's'}${valNote}?`,
+      )
+    ) {
       return;
     }
-    if (!confirm('Delete this field (and its values) from the selected nodes?')) return;
     const ids = [...liveSel];
     const n = await ctrl.mutate(
       `Delete field '${name}' from ${ids.length} node${ids.length === 1 ? '' : 's'}`,
@@ -521,6 +578,17 @@
               aria-label="add child under selected"
               autocomplete="off"
             />
+            {#if allTypes.length > 1}
+              <select
+                bind:value={quickAddTypeId}
+                name="type_id"
+                class="select select-sm select-bordered bg-black max-w-[8rem] shrink-0"
+                aria-label="type for new child"
+                title="Type for new child"
+              >
+                {#each allTypes as t (t.id)}<option value={String(t.id)}>{t.label}</option>{/each}
+              </select>
+            {/if}
             <button type="submit" class="btn btn-sm btn-primary btn-square" title="Add child" aria-label="Add child"><Icons name="plus" /></button>
           </form>
         </div>
@@ -633,6 +701,27 @@
               {/if}
             </div>
 
+            {#if customFieldInfos.length > 0}
+              <div class="flex flex-wrap gap-1.5 items-center text-xs" data-custom-fields-bar>
+                <span class="opacity-60 whitespace-nowrap">Custom fields:</span>
+                {#each customFieldInfos as cf (cf.name)}
+                  <button
+                    type="button"
+                    class="badge badge-sm gap-1 cursor-pointer hover:bg-neutral-800 {cf.count === liveSel.length ? 'badge-outline border-neutral-700' : 'badge-ghost opacity-75'}"
+                    onclick={() => handleBulkFieldDeleteName(cf.name, cf.count, cf.nonEmpty)}
+                    title="Delete custom field '{cf.name}' from {cf.count} of {liveSel.length} selected node(s)"
+                    aria-label="Delete field {cf.name}"
+                  >
+                    <span>{cf.name}</span>
+                    {#if liveSel.length > 1}
+                      <span class="opacity-60">{cf.count}/{liveSel.length}</span>
+                    {/if}
+                    <span class="text-error font-bold" aria-hidden="true">×</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+
             <div class="flex flex-wrap gap-2 items-center">
               <form class="flex flex-wrap gap-1 items-center flex-1 min-w-[16rem]" onsubmit={handleBulkFieldAdd}>
                 <input name="name" required class="input input-xs input-bordered bg-black w-32" placeholder="field name" aria-label="field name for selected" />
@@ -646,16 +735,6 @@
                 </label>
                 <button class="btn btn-xs btn-square" title="Add field to all" aria-label="Add field to all"><Icons name="plus" /></button>
               </form>
-              {#if customFieldNames.length > 0}
-                <form class="flex gap-1 items-center" onsubmit={handleBulkFieldDelete}>
-                  <select name="name" class="select select-xs select-bordered bg-black" aria-label="custom field to delete">
-                    {#each customFieldNames as [fname, cnt]}
-                      <option value={fname}>{fname} ({cnt} of {liveSel.length})</option>
-                    {/each}
-                  </select>
-                  <button class="btn btn-xs btn-error btn-outline">Delete field</button>
-                </form>
-              {/if}
             </div>
           </div>
         </div>
@@ -756,6 +835,17 @@
       placeholder={hoistInfo ? `New child under ${hoistInfo.name}` : 'New top-level node'}
       aria-label={hoistInfo ? `new child under ${hoistInfo.name}` : 'new top-level node'}
     />
+    {#if allTypes.length > 1}
+      <select
+        bind:value={bottomAddTypeId}
+        name="type_id"
+        class="select select-sm select-bordered bg-black max-w-[8rem] shrink-0"
+        aria-label="type for new node"
+        title="Type for new node"
+      >
+        {#each allTypes as t (t.id)}<option value={String(t.id)}>{t.label}</option>{/each}
+      </select>
+    {/if}
     <button
       class="btn btn-sm btn-primary btn-square"
       title={hoistInfo ? `Add child under ${hoistInfo.name}` : 'Add node'}

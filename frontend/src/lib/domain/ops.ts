@@ -476,6 +476,13 @@ export function reconcileFields(
         continue;
       }
     }
+    if (src.kind === 'checkbox' && val === false) {
+      tables.field_value = tables.field_value.filter(
+        (v) => !(v.node_id === nodeId && v.field_def_id === src.id),
+      );
+      values.delete(src.id);
+      continue;
+    }
     const t = taken();
     const nm = t.has(src.name.toLowerCase()) ? uniqueAdhocName(src.name, t) : src.name;
     moveValue(row, src.id, newAdhoc(src, nm), val);

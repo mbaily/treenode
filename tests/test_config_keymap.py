@@ -69,7 +69,8 @@ def test_keymap_overrides_scope():
     km = Keymap.build(TREE_KEYS, "tree", {"tree.delete": ["D"], "details.edit": ["x"],
                                           "undo": ["U"], "nonexistent": ["k"], "redo": "bad"})
     assert km.lookup(["D"]) == Match("delete")
-    assert km.lookup(["d"]) is None
+    assert km.lookup(["d", "d"]) is None
+    assert km.lookup(["d", "f"]) == Match("delete_field")
     assert km.lookup(["U"]) == Match("undo")
     assert km.lookup(["u"]) is None
     assert km.lookup(["ctrl+r"]) == Match("redo")   # invalid override ignored

@@ -203,7 +203,7 @@ COMMANDS: list[CommandSpec] = [
     CommandSpec("search", "QUERY | save NAME QUERY", "run a query / save it"),
     CommandSpec("select", "QUERY", "add query matches to selection"),
     CommandSpec("select!", "QUERY", "replace selection with query matches"),
-    CommandSpec("field", "add NAME KIND [VALUE] | delete NAME",
+    CommandSpec("field", "add NAME KIND [VALUE] | delete [NAME]",
                 "add/delete a custom field on the selection (or cursor node)"),
     CommandSpec("sheet", "", "open (or add) a spreadsheet on the cursor node"),
     CommandSpec("branch", "[NAME]", "open branches (or create & switch to NAME) on cursor node"),

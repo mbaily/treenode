@@ -1334,7 +1334,8 @@ def build_routes(state: WebState) -> list[Route]:
         only = only_selected(ctx)
         if only is None:
             raise ValidationError("select exactly one node to add a child under it")
-        ops.create_node(ctx.store, f.get("name") or "", only["id"])
+        tid = _parse_int(f["type_id"], "type") if f.get("type_id") else None
+        ops.create_node(ctx.store, f.get("name") or "", only["id"], type_id=tid)
         ctx.ws.expanded.add(only["id"])
         return toast(ctx, "")
 

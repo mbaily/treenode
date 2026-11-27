@@ -471,6 +471,64 @@ def test_tristate_checkbox_shows_cancelled_x_without_reload(page):
     assert pg.is_checked(dcb_sel) is False
 
 
+def test_todo_type_picker_and_custom_field_delete_chips(page):
+    pg, store, tui, base = page
+    todo = ops.create_type(store, "Todo")
+    ops.set_type_child_type(store, todo, todo)
+    comp = ops.add_field_def(store, "type", todo, "Completed", "checkbox",
+                             default_value="false", allow_cancelled=True)
+    vote = ops.create_node(store, "Vote", type_id=todo)
+    pg.reload()
+    pg.wait_for_selector(f"#row-{vote}")
+
+    # Select Vote: quick-add type picker defaults to parent's child_type (Todo)
+    pg.click(f"#row-{vote} input[aria-label=select]")
+    pg.wait_for_selector("#quick-add select[aria-label='type for new child']")
+    assert pg.input_value("#quick-add select[aria-label='type for new child']") == str(todo)
+
+    # Add a default child (Todo) -> gets checkbox
+    pg.fill("#quick-add input[name=name]", "Do task")
+    pg.click("#quick-add button[aria-label='Add child']")
+    wait_tree(pg, "Do task")
+    do_task = nid(store, "Do task")
+    assert pg.query_selector(f"#row-{do_task} input[aria-label='Completed']") is not None
+
+    # Switch type picker to Node -> add a plain note without checkbox
+    pg.select_option("#quick-add select[aria-label='type for new child']", "1")
+    pg.fill("#quick-add input[name=name]", "Polling hours")
+    pg.click("#quick-add button[aria-label='Add child']")
+    wait_tree(pg, "Polling hours")
+    note_id = nid(store, "Polling hours")
+    assert pg.query_selector(f"#row-{note_id} input[aria-label='Completed']") is None
+
+    # Add another Todo child and check it so one is unchecked and one is checked
+    pg.select_option("#quick-add select[aria-label='type for new child']", str(todo))
+    pg.fill("#quick-add input[name=name]", "Checked task")
+    pg.click("#quick-add button[aria-label='Add child']")
+    wait_tree(pg, "Checked task")
+    checked_id = nid(store, "Checked task")
+    pg.click(f"#row-{checked_id} input[aria-label='Completed']")
+    pg.wait_for_selector(f"#row-{checked_id} input[aria-label='Completed'][data-state='checked']")
+
+    # Select both Todo children and change type to Node:
+    # - unchecked 'Do task' loses its checkbox cleanly (default 'false' dropped)
+    # - checked 'Checked task' preserves Completed as custom field, shown as delete chip
+    pg.click("#selection-bar button[aria-label='Clear selection']")
+    pg.click(f"#row-{do_task} input[aria-label=select]")
+    pg.click(f"#row-{checked_id} input[aria-label=select]")
+    pg.select_option("#selection-bar select[aria-label='type for selected']", "1")
+    pg.click("#selection-bar button[aria-label='Set type']")
+    pg.wait_for_selector(f"#row-{do_task} input[aria-label='Completed']", state="detached")
+    pg.wait_for_selector("#selection-bar [data-custom-fields-bar] button[aria-label='Delete field Completed']")
+
+    # Click the Completed delete chip (accept confirm) -> removes remaining custom checkbox
+    pg.once("dialog", lambda d: d.accept())
+    pg.click("#selection-bar [data-custom-fields-bar] button[aria-label='Delete field Completed']")
+    pg.wait_for_selector(f"#row-{checked_id} input[aria-label='Completed']", state="detached")
+    assert ops.node_fields(store, do_task) == []
+    assert ops.node_fields(store, checked_id) == []
+
+
 def test_no_horizontal_scroll(page):
     pg, store, tui, base = page
     for width in (1300, 800, 400):

@@ -622,3 +622,47 @@ def test_vim_marks_set_jump_and_persist(store):
         assert ui.cursor_name == "B"
     run_ui(store, s)
     assert [r["letter"] for r in store.read("SELECT letter FROM bookmark ORDER BY letter")] == ["a", "b"]
+
+
+def test_tui_add_child_typed_and_delete_field_picker(store):
+    todo = ops.create_type(store, "Todo")
+    ops.set_type_child_type(store, todo, todo)
+    ops.add_field_def(store, "type", todo, "Completed", "checkbox",
+                      default_value="false", allow_cancelled=True)
+    vote = ops.create_node(store, "Vote", type_id=todo)
+    t1 = ops.create_node(store, "Item 1", vote)  # inherits Todo
+    t2 = ops.create_node(store, "Item 2", vote)  # inherits Todo
+    ops.add_field_def(store, "node", t1, "extra", "string")
+    ops.add_field_def(store, "node", t2, "extra", "string")
+    ops.set_expanded(store, vote, True)
+
+    async def s(ui):
+        # Press 'A' on Vote (Todo) -> pick 'Node' -> create plain note without checkbox
+        await ui.goto("Vote")
+        await ui.press("A")
+        assert ui.screen_name == "PickerScreen"
+        await ui.enter_text("Node")
+        await ui.enter_text("Plain note")
+        assert ui.cursor_name == "Plain note"
+        note_id = ui.screen.cursor
+        assert ui.store.get("node", note_id)["type_id"] == 1
+        assert ops.node_fields(ui.store, note_id) == []
+
+        # Select Item 1 and Item 2 -> press 'd f' -> pick 'extra' -> confirm -> deleted from both
+        await ui.goto("Item 1")
+        await ui.press("space", "space")
+        await ui.press("d", "f")
+        assert ui.screen_name == "PickerScreen"
+        await ui.enter_text("extra")
+        await ui.press("y")
+        assert ops.adhoc_field_names(ui.store, [t1, t2]) == []
+        assert "deleted field 'extra' from 2 node(s)" in ui.status
+
+        # 'T' -> Node on Item 1 & Item 2 (both unchecked Completed=false) drops Completed cleanly
+        await ui.press("T")
+        assert ui.screen_name == "PickerScreen"
+        await ui.enter_text("Node")
+        assert ops.node_fields(ui.store, t1) == []
+        assert ops.node_fields(ui.store, t2) == []
+
+    run_ui(store, s)
