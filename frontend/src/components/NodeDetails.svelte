@@ -15,6 +15,7 @@
   import { renderMarkdown } from '../lib/domain/markdown';
   import * as ops from '../lib/domain/ops';
   import { rollups } from '../lib/domain/rollup';
+  import { Sheet, sheetPreview, type SheetPreview } from '../lib/domain/sheet';
   import { getType, safeUrl, typeOptions } from '../lib/domain/typesys';
   import { backlinks } from '../lib/domain/wikilinks';
   import type { FieldKind } from '../lib/types';
@@ -162,6 +163,7 @@
     source: string;
     safeUrl: string | null;
     linkLive: boolean;
+    sheetPreview: SheetPreview | null;
   }
 
   const INPUT_TYPES: Partial<Record<FieldKind, string>> = {
@@ -204,6 +206,15 @@
         shown = has ? formatFieldValue(d.kind, v) : '';
       }
 
+      let preview: SheetPreview | null = null;
+      if (has && d.kind === 'spreadsheet') {
+        try {
+          preview = sheetPreview(Sheet.loads(String(v)));
+        } catch {
+          preview = null;
+        }
+      }
+
       return {
         d,
         kind: d.kind,
@@ -217,6 +228,7 @@
         source: d.is_adhoc ? 'ad-hoc' : getType(tables, d.owner_id).name,
         safeUrl: has && d.kind === 'url' ? safeUrl(raw) : null,
         linkLive: has && d.kind === 'node_link' && idx.isLive(Number(v)),
+        sheetPreview: preview,
       };
     });
   });
@@ -1010,6 +1022,36 @@
                       >⊞ Open spreadsheet</a>
                       <span class="text-xs opacity-60">{f.shown}</span>
                     </div>
+                    {#if f.sheetPreview}
+                      <div class="overflow-x-auto max-w-xl">
+                        <table class="tn-sheet-preview">
+                          <thead>
+                            <tr>
+                              <th></th>
+                              {#each f.sheetPreview.cols as col}<th>{col}</th>{/each}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {#each f.sheetPreview.rows as row, rIdx}
+                              <tr>
+                                <th>{rIdx + 1}</th>
+                                {#each row as cell}
+                                  <td
+                                    class:tn-cell-err={cell.is_error}
+                                    class:tn-cell-formula={!cell.is_error && cell.is_formula}
+                                    class:tn-cell-num={!cell.is_error && !cell.is_formula && cell.is_number}
+                                    class:tn-align-r={cell.is_number}
+                                  >{cell.display}</td>
+                                {/each}
+                              </tr>
+                            {/each}
+                          </tbody>
+                        </table>
+                        {#if f.sheetPreview.truncated}
+                          <div class="text-xs opacity-50 mt-0.5">Preview truncated — open spreadsheet to view all cells.</div>
+                        {/if}
+                      </div>
+                    {/if}
                   </div>
                 {:else}
                   <form class="flex gap-1 items-start" onsubmit={(e) => handleFieldSave(f, e)}>

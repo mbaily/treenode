@@ -597,11 +597,11 @@ def type_options(store: Store) -> list[dict]:
 
 
 def panel(ctx: Ctx, url: str, template: str, **kw: Any) -> HTMLResponse:
-    """A view in the main pane. Direct browser visits get the Svelte 5 PWA shell
-    (except sheet.html until Milestone 4); htmx/legacy requests get the fragment."""
+    """A view in the main pane. Direct browser visits get the Svelte 5 PWA shell;
+    htmx/legacy requests get the fragment."""
     h = ctx.request.headers
     is_hx = h.get("hx-request") == "true" and h.get("hx-history-restore-request") != "true"
-    if not is_hx and template != "sheet.html" and "text/html" in h.get("accept", ""):
+    if not is_hx and "text/html" in h.get("accept", ""):
         store = ctx.store
         title = "no database" if store is None else (store.path.name if store.path else "memory")
         prefix = url_prefix(ctx.request)

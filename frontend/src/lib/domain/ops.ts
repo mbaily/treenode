@@ -1561,3 +1561,10 @@ export function updateSavedSearch(
 export function deleteSavedSearch(ctx: OpContext, searchId: number): void {
   ctx.tables.saved_search = ctx.tables.saved_search.filter((s) => s.id !== searchId);
 }
+
+export function updateSheet(ctx: OpContext, nodeId: number, defId: number, sheetJson: string): void {
+  const def = nodeFields(ctx.tables, nodeId).find((d) => d.id === defId);
+  if (!def) throw new Error('field does not belong to this node');
+  if (def.kind !== 'spreadsheet') throw new Error('field is not a spreadsheet');
+  setFieldValue(ctx, nodeId, defId, sheetJson);
+}

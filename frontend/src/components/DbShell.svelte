@@ -11,6 +11,7 @@
   import HistoryView from './HistoryView.svelte';
   import Icons from './Icons.svelte';
   import NodeDetails from './NodeDetails.svelte';
+  import SheetView from './SheetView.svelte';
   import TagsView from './TagsView.svelte';
   import TrashView from './TrashView.svelte';
   import TreeView from './TreeView.svelte';
@@ -190,9 +191,8 @@
   }
 
   function goSheet(nid: number, did: number) {
-    // Until Milestone 4 ports SheetView.svelte, navigate natively for server DBs
-    const url = `${cleanBase()}/node/${nid}/sheet/${did}`;
-    window.location.href = url;
+    view = { kind: 'sheet', nid, did };
+    pushUrl(`${cleanBase()}/node/${nid}/sheet/${did}`);
   }
 
   function goRevealInTree(id: number) {
@@ -347,6 +347,12 @@
             window.history.replaceState(null, '', nextUrl);
             if (view.kind === 'node' && idMap.node?.[String(view.id)] !== undefined) {
               view = { kind: 'node', id: idMap.node[String(view.id)] };
+            } else if (view.kind === 'sheet') {
+              const nextNid = idMap.node?.[String(view.nid)] ?? view.nid;
+              const nextDid = idMap.field_def?.[String(view.did)] ?? view.did;
+              if (nextNid !== view.nid || nextDid !== view.did) {
+                view = { kind: 'sheet', nid: nextNid, did: nextDid };
+              }
             }
           }
         },
@@ -503,6 +509,14 @@
         onHome={() => goHome(true)}
         onRevealInTree={goRevealInTree}
         onHoist={goHoist}
+      />
+    {:else if view.kind === 'sheet'}
+      <SheetView
+        {ctrl}
+        nodeId={view.nid}
+        defId={view.did}
+        onHome={() => goHome(true)}
+        onOpenNode={(id) => goNode(id)}
       />
     {:else if view.kind === 'trash'}
       <TrashView {ctrl} />

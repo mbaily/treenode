@@ -5,6 +5,7 @@
 
 import Decimal from 'decimal.js';
 import type { FieldDefRow, FieldKind } from '../types';
+import { Sheet } from './sheet';
 
 export const ALL_KINDS: FieldKind[] = [
   'string',
@@ -373,10 +374,7 @@ export function formatFieldValue(kind: FieldKind, value: unknown): string {
 
 export function sheetSummaryFromRaw(raw: string): string {
   try {
-    const obj = JSON.parse(raw) as { cells?: Record<string, string> };
-    const count = obj && obj.cells ? Object.keys(obj.cells).length : 0;
-    if (count === 0) return 'empty sheet';
-    return `${count} cell${count === 1 ? '' : 's'}`;
+    return Sheet.loads(raw).summary();
   } catch {
     return 'empty sheet';
   }
