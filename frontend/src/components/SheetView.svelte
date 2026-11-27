@@ -435,11 +435,12 @@
     editing = false;
     directEntry = false;
     const old = sheet.cells[coord] ?? '';
-    if (commit && val !== old) {
-      await commitSheet(sheet.setCell(r, c, val), `Set ${coord}`);
-    }
+    const nextSheet = commit && val !== old ? sheet.setCell(r, c, val) : null;
     if (dR || dC) moveTo(r + dR, c + dC, false);
     if (!keepFocus) wrapEl?.focus({ preventScroll: true });
+    if (nextSheet) {
+      await commitSheet(nextSheet, `Set ${coord}`);
+    }
   }
 
   async function handleInlineKeydown(ev: KeyboardEvent) {
@@ -510,11 +511,14 @@
         return;
       }
       formulaFocused = false;
+      const r = curR;
+      const c = curC;
       const val = closeUnmatchedParens(formulaText);
-      const coord = formatCoord(curR, curC);
-      await commitSheet(sheet.setCell(curR, curC, val), `Set ${coord}`);
-      moveTo(curR + 1, curC, false);
+      const coord = formatCoord(r, c);
+      const nextSheet = sheet.setCell(r, c, val);
+      moveTo(r + 1, c, false);
       wrapEl?.focus({ preventScroll: true });
+      await commitSheet(nextSheet, `Set ${coord}`);
     } else if (e.key === 'Tab') {
       e.preventDefault();
       exitPoint(false);
@@ -523,11 +527,14 @@
         return;
       }
       formulaFocused = false;
+      const r = curR;
+      const c = curC;
       const val = closeUnmatchedParens(formulaText);
-      const coord = formatCoord(curR, curC);
-      await commitSheet(sheet.setCell(curR, curC, val), `Set ${coord}`);
-      moveTo(curR, curC + (e.shiftKey ? -1 : 1), false);
+      const coord = formatCoord(r, c);
+      const nextSheet = sheet.setCell(r, c, val);
+      moveTo(r, c + (e.shiftKey ? -1 : 1), false);
       wrapEl?.focus({ preventScroll: true });
+      await commitSheet(nextSheet, `Set ${coord}`);
     } else if (
       !e.shiftKey &&
       !e.ctrlKey &&
@@ -543,11 +550,14 @@
         return;
       }
       formulaFocused = false;
+      const r = curR;
+      const c = curC;
       const val = closeUnmatchedParens(formulaText);
-      const coord = formatCoord(curR, curC);
-      await commitSheet(sheet.setCell(curR, curC, val), `Set ${coord}`);
-      moveTo(curR + dR, curC, false);
+      const coord = formatCoord(r, c);
+      const nextSheet = sheet.setCell(r, c, val);
+      moveTo(r + dR, c, false);
       wrapEl?.focus({ preventScroll: true });
+      await commitSheet(nextSheet, `Set ${coord}`);
     } else if (e.key === 'Escape') {
       e.preventDefault();
       exitPoint(false);

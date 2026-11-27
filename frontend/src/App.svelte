@@ -71,6 +71,15 @@
 
   let route = $state<RouteTarget>(resolveRoute());
 
+  $effect(() => {
+    const baseEl = document.querySelector('base');
+    if (!baseEl) return;
+    const href = route.kind === 'mounts' ? `${cleanRoot()}/` : `${route.dbBase.replace(/\/+$/, '')}/`;
+    if (baseEl.getAttribute('href') !== href) {
+      baseEl.setAttribute('href', href);
+    }
+  });
+
   function onPopState() {
     route = resolveRoute();
   }

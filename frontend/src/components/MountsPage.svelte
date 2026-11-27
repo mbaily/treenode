@@ -346,7 +346,7 @@
       <h2 class="text-sm font-semibold uppercase tracking-wide opacity-60">Local Browser Databases (Offline-Only)</h2>
       <label class="btn btn-xs btn-ghost">
         Import JSON
-        <input type="file" accept=".json,application/json" class="hidden" onchange={handleImportLocal} />
+        <input type="file" accept=".json,application/json" class="hidden" aria-label="Import JSON into browser database" onchange={handleImportLocal} />
       </label>
     </div>
 

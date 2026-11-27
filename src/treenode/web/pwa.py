@@ -99,7 +99,8 @@ self.addEventListener("install", (event) => {{
     const cache = await caches.open(CACHE_NAME);
     await Promise.all(PRECACHE.map(async (url) => {{
       try {{
-        const req = new Request(url, {{ credentials: "same-origin", cache: "reload" }});
+        const headers = url === SCOPE ? {{ Accept: "text/html,application/xhtml+xml,*/*;q=0.8" }} : undefined;
+        const req = new Request(url, {{ credentials: "same-origin", cache: "reload", headers }});
         const resp = await fetch(req);
         if (resp && resp.ok) {{
           await cache.put(url, resp.clone());

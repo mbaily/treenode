@@ -54,6 +54,9 @@ run_as_user rsync -a --delete \
     --exclude="treenode_tui/" \
     --exclude="frontend/" \
     --exclude="node_modules/" \
+    --exclude="tools/" \
+    --exclude="src/treenode/web/static/tailwind.js" \
+    --exclude="AGENTS.md" \
     "$SOURCE_DIR/" "$TARGET_DIR/"
 
 echo "== Syncing production Python environment ($TARGET_DIR/.venv)"

@@ -9,6 +9,7 @@ export default defineConfig({
     outDir: resolve(__dirname, '../src/treenode/web/static/app'),
     emptyOutDir: true,
     sourcemap: false,
+    chunkSizeWarningLimit: 700,
     target: ['es2022', 'safari16', 'chrome110', 'firefox115'],
     rollupOptions: {
       input: resolve(__dirname, 'src/main.ts'),
