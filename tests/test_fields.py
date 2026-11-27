@@ -107,3 +107,42 @@ def test_numeric_edge_values():
     assert F.format_value("currency", F.parse("currency", "1E+2 usd")) == "100 USD"
     with pytest.raises(ValidationError):
         F.parse("currency", "1e40")
+
+
+def test_checkbox_cancelled_state():
+    assert F.parse("checkbox", "cancelled") == F.CANCELLED
+    assert F.parse("checkbox", "CANCELED") == F.CANCELLED
+    with pytest.raises(ValidationError):
+        F.parse("boolean", "cancelled")
+
+    t, num, code = F.to_storage("checkbox", F.CANCELLED)
+    assert (t, num, code) == ("cancelled", 2.0, None)
+    assert F.from_storage("checkbox", t, code) == F.CANCELLED
+    assert F.format_value("checkbox", False) == "☐"
+    assert F.format_value("checkbox", True) == "☑"
+    assert F.format_value("checkbox", F.CANCELLED) == "☒"
+
+    # Disabled by default
+    d_default = fdef("checkbox")
+    assert d_default.allow_cancelled is False
+    F.validate(d_default, True)
+    F.validate(d_default, False)
+    with pytest.raises(ValidationError, match="cancelled"):
+        F.validate(d_default, F.CANCELLED)
+
+    # Enabled explicitly
+    d_tri = fdef("checkbox", allow_cancelled=True)
+    F.validate(d_tri, F.CANCELLED)
+    F.check_options(Kind.CHECKBOX, {"allow_cancelled": True})
+    with pytest.raises(ValidationError, match="checkbox"):
+        F.check_options(Kind.BOOLEAN, {"allow_cancelled": True})
+    with pytest.raises(ValidationError, match="checkbox"):
+        F.check_options(Kind.STRING, {"allow_cancelled": True})
+
+    # State cycling
+    assert F.next_checkbox_state(False, False) is True
+    assert F.next_checkbox_state(True, False) is False
+    assert F.next_checkbox_state(F.CANCELLED, False) is False
+    assert F.next_checkbox_state(False, True) is True
+    assert F.next_checkbox_state(True, True) == F.CANCELLED
+    assert F.next_checkbox_state(F.CANCELLED, True) is False

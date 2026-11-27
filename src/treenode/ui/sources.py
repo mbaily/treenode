@@ -92,8 +92,13 @@ class NodeSource:
         t = Text()
         boxes = ops.checkbox_states(store, item_id, self.checkbox_cache)
         t.append("  " * max(0, self.check_slots - len(boxes)))   # keep names aligned
-        for _, on in boxes:
-            t.append("☑ " if on else "☐ ", style="bold green" if on else "")
+        for _, state in boxes:
+            if state == F.CANCELLED:
+                t.append("☒ ", style="bold red")
+            elif state:
+                t.append("☑ ", style="bold green")
+            else:
+                t.append("☐ ")
         if icon:
             t.append(icon + " ", style=style)
         t.append(e.name, style=style)

@@ -421,6 +421,8 @@ def _def_summary(d: FieldDef) -> Text:
         parts.append("{" + ",".join(d.enum_values) + "}")
     if d.rollup and d.rollup != "none":
         parts.append(f"rollup={d.rollup}")
+    if d.allow_cancelled:
+        parts.append("allow_cancelled")
     return Text("  ".join(parts))
 
 
@@ -431,7 +433,8 @@ FIELD_KEYS = LIST_KEYS | {"edit": ["enter", "i", "e"], "clear": ["d d", "x"],
 
 OPTION_LABELS = [("name", "Name"), ("kind", "Kind"), ("required", "Required"),
                  ("default_value", "Default"), ("min_value", "Min"), ("max_value", "Max"),
-                 ("regex", "Regex"), ("enum_values", "Enum values"), ("rollup", "Rollup")]
+                 ("regex", "Regex"), ("enum_values", "Enum values"), ("rollup", "Rollup"),
+                 ("allow_cancelled", "Allow cancelled")]
 
 
 class FieldDefScreen(BaseScreen):
@@ -486,14 +489,16 @@ class FieldDefScreen(BaseScreen):
             self.set_title(f"Field {d.name!r} of {owner}  (enter: edit · dd: clear option)")
         rows, self.keys = [], []
         for key, label in OPTION_LABELS:
+            if key == "allow_cancelled" and d.kind is not Kind.CHECKBOX:
+                continue
             v = getattr(d, key)
             if key == "kind":
                 v = d.kind.value
             elif key == "enum_values":
                 v = ", ".join(v) if v else None
-            elif key == "required":
+            elif key in ("required", "allow_cancelled"):
                 v = "yes" if v else "no"
-            t = Text.assemble((f"{label:<14}", "bold"))
+            t = Text.assemble((f"{label:<16}", "bold"))
             locked = self.override_type is not None and key in ("name", "kind")
             t.append("—" if v is None else str(v), style="dim" if v is None or locked else "")
             if locked:
@@ -531,6 +536,8 @@ class FieldDefScreen(BaseScreen):
                                      default_currency=self.tapp.config["default_currency"])
         elif key == "required":
             self._apply(required=not d.required)
+        elif key == "allow_cancelled":
+            self._apply(allow_cancelled=not d.allow_cancelled)
         elif key == "rollup":
             r = await self.app.push_screen_wait(PickerScreen(
                 "Rollup", [PickItem(x, x) for x in ("none", "sum", "count", "avg", "min", "max")],
@@ -555,7 +562,7 @@ class FieldDefScreen(BaseScreen):
         key = self.keys[i]
         if key in ("name", "kind"):
             raise ValidationError(f"{key} cannot be cleared")
-        self._apply(**{key: False if key == "required" else None})
+        self._apply(**{key: False if key in ("required", "allow_cancelled") else None})
         self.reload()
 
     def do_undo(self) -> None:

@@ -6,6 +6,7 @@ from textual.app import ComposeResult
 
 from treenode import clipboard
 from treenode.core import check as checkmod
+from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
 from treenode.core.query import run_query
@@ -354,16 +355,15 @@ class TreeScreen(BaseScreen):
         if len(boxes) == 1:
             field, _ = boxes[0]
         else:
-            items = [PickItem(field, field.name, note="checked" if checked else "unchecked")
-                     for field, checked in boxes]
+            items = [PickItem(field, field.name, note=F.checkbox_label(st))
+                     for field, st in boxes]
             picker = PickerScreen("Toggle checkbox", items, allow_fuzzy=False)
             field = await self.app.push_screen_wait(picker)
             if field is None:
                 return
 
-        checked = ops.toggle_checkbox(self.store, [cid], field.name, def_id=field.id)
-        state = "checked" if checked else "unchecked"
-        self.after_change(cid, f"{field.name}: {state}")
+        new_state = ops.toggle_checkbox(self.store, [cid], field.name, def_id=field.id)
+        self.after_change(cid, f"{field.name}: {F.checkbox_label(new_state)}")
 
     def do_view_notes(self) -> None:
         from treenode.ui.screens.markdown import MarkdownScreen

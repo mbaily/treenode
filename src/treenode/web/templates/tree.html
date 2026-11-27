@@ -12,8 +12,9 @@
     {% else %}<span class="w-4 shrink-0"></span>{% endif %}
     {% if r.slots %}
     <span class="tn-checks shrink-0 flex justify-end gap-1" style="width: {{ r.slots * 1.5 }}rem">
-      {% for did, fname, on in r.checks %}
-        <input type="checkbox" class="checkbox checkbox-sm checkbox-success shrink-0" {{ 'checked' if on }} title="{{ fname }}" aria-label="{{ fname }}"
+      {% for did, fname, state in r.checks %}
+        <input type="checkbox" class="checkbox checkbox-sm {{ 'checkbox-error tn-cancelled' if state == 'cancelled' else 'checkbox-success' }} shrink-0" {{ 'checked' if state }} title="{{ fname }}{{ ' (cancelled)' if state == 'cancelled' else '' }}" aria-label="{{ fname }}"
+               data-state="{{ 'cancelled' if state == 'cancelled' else ('checked' if state else 'unchecked') }}"
                hx-post="node/{{ r.id }}/field/{{ did }}/toggle" hx-target="#toast">
       {% endfor %}
     </span>

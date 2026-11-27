@@ -59,6 +59,7 @@
         </select>
         <input name="value" class="input input-xs input-bordered bg-black w-28" placeholder="value (optional)" aria-label="field value for selected">
         <input name="enum_values" class="input input-xs input-bordered bg-black w-24" placeholder="enum: a, b" aria-label="enum values for selected">
+        <label class="label cursor-pointer gap-1 text-xs"><input type="checkbox" name="allow_cancelled" class="checkbox checkbox-xs" aria-label="allow cancelled for selected"> cancelled</label>
         <button class="btn btn-xs btn-square" title="Add field to all" aria-label="Add field to all">{{ icon.plus() }}</button>
       </form>
       {% if custom %}

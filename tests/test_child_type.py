@@ -76,9 +76,25 @@ def test_migrate_v2_file(tmp_path):
     c.commit()
     c.close()
     s = Store.open(p)
-    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == "4"
+    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == "5"
     t = ops.create_type(s, "L")
     ops.set_type_child_type(s, t, 1)
+    s.close()
+
+
+def test_migrate_v4_file_adds_allow_cancelled(tmp_path):
+    p = tmp_path / "v4.db"
+    Store.open(p).close()
+    c = sqlite3.connect(p)
+    c.executescript("ALTER TABLE field_def DROP COLUMN allow_cancelled;"
+                    "UPDATE meta SET value = '4' WHERE key = 'schema_version';")
+    c.commit()
+    c.close()
+    s = Store.open(p)
+    assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == "5"
+    t = ops.create_type(s, "Task")
+    d = ops.add_field_def(s, "type", t, "done", "checkbox", allow_cancelled=True)
+    assert ops.get_field_def(s, d).allow_cancelled is True
     s.close()
 
 
@@ -200,3 +216,72 @@ def test_tui_checkbox_picker_rejects_a_replaced_field(store, todo):
         assert ui.status == "checkbox field 'urgent' is no longer available"
         assert ops.node_values(store, milk) == {}
     run_ui(store, s)
+
+
+def test_checkbox_cancelled_state_core_tui_query_and_json(store, todo):
+    from treenode.core import fields as F
+    from treenode.core.query import run_query
+
+    milk = ops.create_node(store, "milk", todo["top"])
+    ops.set_expanded(store, todo["top"], True)
+
+    # Disabled by default
+    assert ops.get_field_def(store, todo["done"]).allow_cancelled is False
+    with pytest.raises(Exception, match="cancelled"):
+        ops.set_field_value(store, milk, todo["done"], "cancelled")
+
+    # Enable via TUI FieldDefScreen and cycle unchecked -> checked (green) -> cancelled (red) -> unchecked
+    async def s(ui):
+        await ui.press("g", "t")
+        ui.screen.tree.move_cursor(ui.screen.tree.index_of(todo["item"]))
+        await ui.press("e")
+        i = next(k for k, r in enumerate(ui.screen.rows) if r.kind == "own")
+        ui.screen.lst.move_cursor(i)
+        await ui.press("enter")
+        assert ui.screen_name == "FieldDefScreen"
+        assert "allow_cancelled" in ui.screen.keys
+        ui.screen.lst.move_cursor(ui.screen.keys.index("allow_cancelled"))
+        await ui.press("enter")
+        assert ops.get_field_def(ui.store, todo["done"]).allow_cancelled is True
+        await ui.press("q", "q", "q")
+        assert ui.screen_name == "TreeScreen"
+
+        await ui.press("j")
+        assert ui.cursor_name == "milk"
+        await ui.press("c")
+        assert ops.checkbox_states(ui.store, milk)[0][1] is True
+        row_checked = ui.screen.tree.get_row(ui.screen.tree.cursor)
+        assert "☑ milk" in row_checked.plain
+        assert any("green" in str(sp.style) for sp in row_checked.spans)
+
+        await ui.press("c")
+        assert ops.checkbox_states(ui.store, milk)[0][1] == F.CANCELLED
+        assert ui.status == "completed: cancelled"
+        row_cancelled = ui.screen.tree.get_row(ui.screen.tree.cursor)
+        assert "☒ milk" in row_cancelled.plain
+        assert any("red" in str(sp.style) for sp in row_cancelled.spans)
+
+        # Details screen displays red cancelled state and cycles back to unchecked
+        await ui.press("e")
+        det_row = next(r for r in ui.screen.rows if r.field is not None and r.field.id == todo["done"])
+        assert "☒ cancelled" in det_row.text.plain
+        assert any("red" in str(sp.style) for sp in det_row.text.spans)
+        ui.screen.lst.move_cursor(ui.screen.rows.index(det_row))
+        await ui.press("enter")
+        assert ops.checkbox_states(ui.store, milk)[0][1] is False
+        await ui.press("q")
+    run_ui(store, s)
+
+    # Query and JSON round-trip
+    ops.set_field_value(store, milk, todo["done"], "cancelled")
+    assert run_query(store, "completed=cancelled") == [milk]
+    assert run_query(store, "completed=true") == []
+    assert run_query(store, "completed=false") == []
+
+    fresh = Store.memory()
+    import_text(fresh, "json", export_text(store, "json"))
+    t_fresh = T.find_type(fresh, "Todo")
+    d_fresh = [d for d in T.effective_type_fields(fresh, t_fresh.id) if d.name == "completed"][0]
+    assert d_fresh.allow_cancelled is True
+    m_fresh = [i for i in fresh.index.walk() if fresh.index.get(i).name == "milk"][0]
+    assert ops.checkbox_states(fresh, m_fresh)[0][1] == F.CANCELLED

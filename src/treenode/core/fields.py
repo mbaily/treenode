@@ -61,6 +61,7 @@ class FieldDef:
     enum_values: list[str] | None
     rollup: str | None
     overrides_def_id: int | None
+    allow_cancelled: bool = False
 
     @classmethod
     def from_row(cls, r: dict) -> "FieldDef":
@@ -71,6 +72,7 @@ class FieldDef:
             max_value=r["max_value"], regex=r["regex"],
             enum_values=json.loads(r["enum_values"]) if r["enum_values"] else None,
             rollup=r["rollup"], overrides_def_id=r["overrides_def_id"],
+            allow_cancelled=bool(r.get("allow_cancelled", 0)),
         )
 
     @property
@@ -80,11 +82,29 @@ class FieldDef:
 
 # Option columns that a subtype override may change, and that ad-hoc/type defs carry.
 OPTION_KEYS = ("required", "default_value", "min_value", "max_value", "regex",
-               "enum_values", "rollup")
+               "enum_values", "rollup", "allow_cancelled")
+
+CANCELLED = "cancelled"
 
 _CODE_RE = re.compile(r"^[A-Za-z]{3}$")
 _TRUE = {"true", "yes", "y", "1", "on"}
 _FALSE = {"false", "no", "n", "0", "off"}
+_CANCELLED = {"cancelled", "canceled"}
+
+
+def next_checkbox_state(current: Any, allow_cancelled: bool) -> bool | str:
+    """Cycle a checkbox value: False -> True -> ('cancelled' if enabled) -> False."""
+    if current == CANCELLED:
+        return False
+    if current:
+        return CANCELLED if allow_cancelled else False
+    return True
+
+
+def checkbox_label(state: Any) -> str:
+    if state == CANCELLED:
+        return "cancelled"
+    return "checked" if state else "unchecked"
 
 
 def parse(kind: Kind | str, text: str, *, default_currency: str = "AUD") -> Any:
@@ -123,12 +143,21 @@ def _parse(kind: Kind, text: str, default_currency: str) -> Any:
             return v
         case Kind.CURRENCY:
             return _parse_money(text, default_currency)
-        case Kind.BOOLEAN | Kind.CHECKBOX:
+        case Kind.BOOLEAN:
             t = text.strip().lower()
             if t in _TRUE:
                 return True
             if t in _FALSE:
                 return False
+            raise ValueError(text)
+        case Kind.CHECKBOX:
+            t = text.strip().lower()
+            if t in _TRUE:
+                return True
+            if t in _FALSE:
+                return False
+            if t in _CANCELLED:
+                return CANCELLED
             raise ValueError(text)
         case Kind.DATE:
             return date.fromisoformat(text.strip())
@@ -182,7 +211,11 @@ def to_storage(kind: Kind | str, value: Any) -> tuple[str, float | None, str | N
             return repr(float(value)), float(value), None
         case Kind.CURRENCY:
             return str(value.amount), float(value.amount), value.code
-        case Kind.BOOLEAN | Kind.CHECKBOX:
+        case Kind.BOOLEAN:
+            return ("true" if value else "false"), (1.0 if value else 0.0), None
+        case Kind.CHECKBOX:
+            if value == CANCELLED:
+                return CANCELLED, 2.0, None
             return ("true" if value else "false"), (1.0 if value else 0.0), None
         case Kind.DATE:
             return value.isoformat(), float(value.toordinal()), None
@@ -219,6 +252,8 @@ def format_value(kind: Kind | str, value: Any, *, date_format: str = "%Y-%m-%d",
         case Kind.BOOLEAN:
             return "yes" if value else "no"
         case Kind.CHECKBOX:
+            if value == CANCELLED:
+                return "☒"
             return "☑" if value else "☐"
         case Kind.DATE:
             return value.strftime(date_format)
@@ -280,6 +315,8 @@ def _measure(kind: Kind, value: Any) -> Any:
 def validate(defn: FieldDef, value: Any) -> None:
     """Check a parsed value against the def's constraints (not `required`)."""
     kind = defn.kind
+    if kind is Kind.CHECKBOX and value == CANCELLED and not defn.allow_cancelled:
+        raise ValidationError(f"{defn.name}: cancelled state is not enabled for this checkbox")
     if kind is Kind.ENUM and defn.enum_values is not None and value not in defn.enum_values:
         raise ValidationError(f"{defn.name}: must be one of {', '.join(defn.enum_values)}")
     if defn.min_value is not None or defn.max_value is not None:
@@ -317,3 +354,5 @@ def check_options(kind: Kind, opts: dict, *, default_currency: str = "AUD") -> N
     ev = opts.get("enum_values")
     if ev is not None and (not isinstance(ev, list) or not all(isinstance(x, str) for x in ev)):
         raise ValidationError("enum_values must be a list of strings")
+    if opts.get("allow_cancelled") and kind is not Kind.CHECKBOX:
+        raise ValidationError("allow_cancelled is only supported for checkbox fields")

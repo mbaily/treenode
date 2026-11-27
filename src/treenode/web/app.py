@@ -776,6 +776,8 @@ def build_routes(state: WebState) -> list[Route]:
         if parent is not None:
             ctx.ws.expanded.add(parent)
         ctx.ws.current = nid
+        if f.get("ref") and f.get("where", "child") == "child":
+            return toast(ctx, "")
         return toast(ctx, f"created {name!r}")
 
     async def node_rename(ctx: Ctx) -> Response:
@@ -846,7 +848,8 @@ def build_routes(state: WebState) -> list[Route]:
         if d.kind not in F.YES_NO_KINDS:
             raise ValidationError("not a yes/no field")
         cur = ops.node_values(ctx.store, nid).get(did)
-        ops.set_field_value(ctx.store, nid, did, not bool(cur))
+        nxt = F.next_checkbox_state(cur, d.allow_cancelled) if d.kind is Kind.CHECKBOX else not bool(cur)
+        ops.set_field_value(ctx.store, nid, did, nxt)
         return toast(ctx, "")
 
     async def field_clear(ctx: Ctx) -> Response:
@@ -899,6 +902,7 @@ def build_routes(state: WebState) -> list[Route]:
             "max_value": (f.get("max_value") or "").strip() or None,
             "regex": (f.get("regex") or "").strip() or None,
             "rollup": rl if rl and rl != "none" else None,
+            "allow_cancelled": bool(f.get("allow_cancelled")) if kind == "checkbox" else False,
         }
         if kind == "enum":
             vals = [v.strip() for v in (f.get("enum_values") or "").split(",") if v.strip()]
@@ -930,6 +934,8 @@ def build_routes(state: WebState) -> list[Route]:
             if not vals:
                 raise ValidationError("enum fields need allowed values (comma-separated)")
             opts["enum_values"] = vals
+        elif kind == "checkbox" and f.get("allow_cancelled"):
+            opts["allow_cancelled"] = True
         store = ctx.store
         with store.action(f"Add field {f.get('name')!r}"):
             did = ops.add_field_def(store, "node", nid, f.get("name") or "", kind, **opts)
@@ -1212,9 +1218,9 @@ def build_routes(state: WebState) -> list[Route]:
         only = only_selected(ctx)
         if only is None:
             raise ValidationError("select exactly one node to add a child under it")
-        nid = ops.create_node(ctx.store, f.get("name") or "", only["id"])
+        ops.create_node(ctx.store, f.get("name") or "", only["id"])
         ctx.ws.expanded.add(only["id"])
-        return toast(ctx, f"added {ctx.store.index.get(nid).name!r} under {only['name']!r}")
+        return toast(ctx, "")
 
     async def nodes_type(ctx: Ctx) -> Response:
         """Change the type of every selected node (one undo step)."""
@@ -1241,6 +1247,8 @@ def build_routes(state: WebState) -> list[Route]:
             opts["enum_values"] = [v.strip() for v in (f.get("enum_values") or "").split(",") if v.strip()]
             if not opts["enum_values"]:
                 raise ValidationError("enum fields need allowed values (comma-separated)")
+        elif kind == "checkbox" and f.get("allow_cancelled"):
+            opts["allow_cancelled"] = True
         added, skipped = ops.add_adhoc_field_to_many(
             ctx.store, ids, name, kind, f.get("value") or None,
             default_currency=ctx.state.default_currency, **opts)

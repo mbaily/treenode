@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -95,7 +95,8 @@ CREATE TABLE field_def (
     regex            TEXT NULL,
     enum_values      TEXT NULL,
     rollup           TEXT NULL,
-    overrides_def_id INTEGER NULL REFERENCES field_def(id)
+    overrides_def_id INTEGER NULL REFERENCES field_def(id),
+    allow_cancelled  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX field_def_owner ON field_def(owner_kind, owner_id);
 
@@ -307,7 +308,26 @@ def _migrate_3_to_4(conn: sqlite3.Connection) -> None:
         raise
 
 
-MIGRATIONS: dict[int, object] = {1: _migrate_1_to_2, 2: _migrate_2_to_3, 3: _migrate_3_to_4}
+def _migrate_4_to_5(conn: sqlite3.Connection) -> None:
+    """Optional 'cancelled' state for checkbox fields."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) >= 5:
+            conn.execute("COMMIT")
+            return
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(field_def)")}
+        if "allow_cancelled" not in cols:
+            conn.execute("ALTER TABLE field_def ADD COLUMN allow_cancelled INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE meta SET value = '5' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+MIGRATIONS: dict[int, object] = {
+    1: _migrate_1_to_2, 2: _migrate_2_to_3, 3: _migrate_3_to_4, 4: _migrate_4_to_5,
+}
 
 
 def ensure_schema(conn: sqlite3.Connection, readonly: bool) -> None:

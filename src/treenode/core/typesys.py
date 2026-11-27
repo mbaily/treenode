@@ -149,7 +149,7 @@ def def_options_row(opts: dict) -> dict:
             v = opts[k]
             if k == "enum_values" and v is not None:
                 v = json.dumps(v)
-            if k == "required":
+            if k in ("required", "allow_cancelled"):
                 v = int(bool(v))
             row[k] = v
     return row

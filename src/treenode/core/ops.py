@@ -642,7 +642,8 @@ def _prepare_def(kind: Kind | str, opts: dict, default_currency: str) -> tuple[K
     if opts.get("default_value") is not None:
         probe = FieldDef(0, "", 0, "default", kind, 0, False, None,
                          opts.get("min_value"), opts.get("max_value"), opts.get("regex"),
-                         opts.get("enum_values"), None, None)
+                         opts.get("enum_values"), None, None,
+                         bool(opts.get("allow_cancelled", False)))
         val = F.parse(kind, opts["default_value"], default_currency=default_currency)
         F.validate(probe, val)
         opts = opts | {"default_value": F.canonical_text(kind, val)}
@@ -696,6 +697,8 @@ def update_field_def(store: Store, def_id: int, *, name: str | None = None,
             raise ValidationError("edit overrides with set_field_override")
         new_kind = _parse_kind(kind) if kind is not None else d.kind
         merged = {k: getattr(d, k) for k in F.OPTION_KEYS} | opts
+        if new_kind is not Kind.CHECKBOX and "allow_cancelled" not in opts:
+            merged["allow_cancelled"] = False
         new_kind, merged = _prepare_def(new_kind, merged, default_currency)
         changes: dict[str, Any] = T.def_options_row(merged) | {"kind": new_kind.value}
         if name is not None and name.strip().casefold() != d.name.casefold():
@@ -1205,9 +1208,10 @@ def shift_nodes(store: Store, ids: Iterable[int], delta: int) -> bool:
 # =============================================================================
 
 def checkbox_states(db: Store | Tx, node_id: int,
-                    type_cache: dict[int, list[FieldDef]] | None = None) -> list[tuple[FieldDef, bool]]:
-    """The node's checkbox fields in field order, with checked state (no
-    value = unchecked). Pass a dict as type_cache when rendering many rows."""
+                    type_cache: dict[int, list[FieldDef]] | None = None) -> list[tuple[FieldDef, bool | str]]:
+    """The node's checkbox fields in field order, with state (False = unchecked,
+    True = checked, 'cancelled' = cancelled; no value = unchecked). Pass a dict
+    as type_cache when rendering many rows."""
     row = db.read_one("SELECT type_id FROM node WHERE id = ?", (node_id,))
     if row is None:
         return []
@@ -1224,33 +1228,48 @@ def checkbox_states(db: Store | Tx, node_id: int,
     defs = tdefs + adhoc
     if not defs:
         return []
-    checked = {r["field_def_id"] for r in db.read(
-        f"SELECT field_def_id FROM field_value WHERE node_id = ? AND value_text = 'true' "
+    raw = {r["field_def_id"]: r["value_text"] for r in db.read(
+        f"SELECT field_def_id, value_text FROM field_value WHERE node_id = ? "
         f"AND field_def_id IN ({','.join('?' * len(defs))})", (node_id, *[d.id for d in defs]))}
-    return [(d, d.id in checked) for d in defs]
+
+    def _state(d: FieldDef) -> bool | str:
+        v = raw.get(d.id)
+        if v == "true":
+            return True
+        if v == F.CANCELLED:
+            return F.CANCELLED
+        return False
+
+    return [(d, _state(d)) for d in defs]
 
 
-def toggle_checkbox(store: Store, ids: Iterable[int], name: str, *, def_id: int | None = None) -> bool:
-    """Toggle the checkbox field `name` on the given nodes (those that have
-    it) as one undo step: if any is unchecked all become checked, otherwise
-    all become unchecked. Pass `def_id` to require a specific definition,
+def toggle_checkbox(store: Store, ids: Iterable[int], name: str, *, def_id: int | None = None) -> bool | str:
+    """Toggle/cycle the checkbox field `name` on the given nodes (those that have
+    it) as one undo step. When `allow_cancelled` is enabled on all targets,
+    cycles unchecked -> checked -> cancelled -> unchecked; otherwise toggles
+    unchecked <-> checked. Pass `def_id` to require a specific definition,
     such as one chosen in a picker. Returns the new state."""
     ids = list(ids)
     key = name.casefold()
     with store.action(f"Toggle {name}") as tx:
-        targets: list[tuple[int, FieldDef, bool]] = []
+        targets: list[tuple[int, FieldDef, bool | str]] = []
         for nid in ids:
             _require_live(tx, nid)
-            for d, on in checkbox_states(tx, nid):
+            for d, st in checkbox_states(tx, nid):
                 if d.name.casefold() == key and (def_id is None or d.id == def_id):
-                    targets.append((nid, d, on))
+                    targets.append((nid, d, st))
         if not targets:
             if def_id is not None:
                 raise ValidationError(f"checkbox field {name!r} is no longer available")
             raise ValidationError(f"no checkbox field named {name!r} here")
-        new = not all(on for _, _, on in targets)
-        for nid, d, on in targets:
-            if on != new:
+        if all(st is True for _, _, st in targets):
+            new: bool | str = F.CANCELLED if all(d.allow_cancelled for _, d, _ in targets) else False
+        elif any(st is False for _, _, st in targets):
+            new = True
+        else:
+            new = False
+        for nid, d, st in targets:
+            if st != new:
                 _write_value(tx, nid, d, new)
                 _touch(tx, nid)
         return new

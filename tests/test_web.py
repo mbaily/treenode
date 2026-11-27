@@ -114,7 +114,8 @@ def test_create_rename_notes_tags(web):
     assert r.headers["HX-Trigger"] == "changed"
     assert 'id="poll"' in r.text and "hx-swap-oob" in r.text      # poll version refreshed
     top = node(store, "Top")
-    ok(post(c, "/node/new", {"name": "Kid", "ref": str(top), "where": "child"}))
+    r_kid = ok(post(c, "/node/new", {"name": "Kid", "ref": str(top), "where": "child"}))
+    assert "alert-success" not in r_kid.text
     kid = node(store, "Kid")
     ok(post(c, "/node/new", {"name": "Before", "ref": str(kid), "where": "before"}))
     ok(post(c, "/node/new", {"name": "After", "ref": str(kid), "where": "after"}))
@@ -397,6 +398,61 @@ def test_checkbox_fields_in_tree(web):
     assert "checked" in c.get("/tree").text.split('aria-label="completed"')[0].rsplit("<input", 1)[1]
 
 
+def test_checkbox_cancelled_state_in_web(web):
+    app, store = web
+    c = client(app)
+    t = ops.create_type(store, "Task")
+    # Default checkbox: allow_cancelled is disabled -> 2-state toggle only
+    ok(post(c, f"/types/{t}/field", {"name": "basic", "kind": "checkbox"}))
+    # Checkbox with allow_cancelled enabled
+    ok(post(c, f"/types/{t}/field", {"name": "status", "kind": "checkbox", "allow_cancelled": "on"}))
+    defs = {d.name: d for d in T.effective_type_fields(store, t)}
+    assert defs["basic"].allow_cancelled is False
+    assert defs["status"].allow_cancelled is True
+    assert "allow cancelled" in c.get("/types").text
+
+    n = ops.create_node(store, "item", type_id=t)
+    # Cannot set cancelled on default checkbox
+    err(post(c, f"/node/{n}/field/{defs['basic'].id}", {"value": "cancelled"}), "cancelled")
+    # Default checkbox toggles False -> True -> False
+    ok(post(c, f"/node/{n}/field/{defs['basic'].id}/toggle"))
+    assert ops.node_values(store, n)[defs["basic"].id] is True
+    ok(post(c, f"/node/{n}/field/{defs['basic'].id}/toggle"))
+    assert ops.node_values(store, n)[defs["basic"].id] is False
+
+    # Tri-state checkbox cycles False -> True (green) -> cancelled (red) -> False
+    ok(post(c, f"/node/{n}/field/{defs['status'].id}/toggle"))
+    assert ops.node_values(store, n)[defs["status"].id] is True
+    tree_checked = c.get("/tree").text
+    box_checked = tree_checked.split('aria-label="status"')[0].rsplit("<input", 1)[1]
+    assert "checkbox-success" in box_checked and "checkbox-error" not in box_checked and "checked" in box_checked
+
+    ok(post(c, f"/node/{n}/field/{defs['status'].id}/toggle"))
+    assert ops.node_values(store, n)[defs["status"].id] == "cancelled"
+    tree_cancelled = c.get("/tree").text
+    box_cancelled = tree_cancelled.split('aria-label="status"')[0].rsplit("<input", 1)[1]
+    assert "checkbox-error" in box_cancelled and "tn-cancelled" in box_cancelled and "checked" in box_cancelled
+    assert 'title="status (cancelled)"' in box_cancelled
+
+    # Details page shows 3-state controls and red active button
+    det = c.get(f"/node/{n}").text
+    assert "Cancelled" in det and "btn-error" in det and "checkbox-error" in det
+
+    # Next toggle cycles back to unchecked
+    ok(post(c, f"/node/{n}/field/{defs['status'].id}/toggle"))
+    assert ops.node_values(store, n)[defs["status"].id] is False
+
+    # Direct set to cancelled via details button endpoint
+    ok(post(c, f"/node/{n}/field/{defs['status'].id}", {"value": "cancelled"}))
+    assert ops.node_values(store, n)[defs["status"].id] == "cancelled"
+
+    # Editing basic field to enable allow_cancelled works
+    ok(post(c, f"/types/{t}/field/{defs['basic'].id}/edit", {
+        "name": "basic", "kind": "checkbox", "allow_cancelled": "on",
+    }))
+    assert ops.get_field_def(store, defs["basic"].id).allow_cancelled is True
+
+
 def test_add_child_under_single_selection(web):
     app, store = web
     c = client(app)
@@ -406,7 +462,8 @@ def test_add_child_under_single_selection(web):
     ok(post(c, f"/select/{a}"))
     tree = c.get("/tree").text
     assert 'placeholder="child of A"' in tree
-    ok(post(c, "/selection/add-child", {"name": "kid 1"}), "under &#39;A&#39;")
+    r = ok(post(c, "/selection/add-child", {"name": "kid 1"}))
+    assert "alert-success" not in r.text
     ok(post(c, "/selection/add-child", {"name": "kid 2"}))
     assert names(store, a) == ["kid 1", "kid 2"]
     assert "kid 1" in c.get("/tree").text                 # parent expanded; selection kept
@@ -663,8 +720,9 @@ def test_subtree_hoisting(web):
     assert f'id="row-{sub}"' in collapsed
     assert f'id="row-{deep}"' not in collapsed
 
-    # Adding a node with ref=proj adds under Project
-    ok(post(c, "/node/new", {"name": "AddedInHoist", "ref": str(proj)}))
+    # Adding a node with ref=proj adds under Project without a toast
+    r_hoist = ok(post(c, "/node/new", {"name": "AddedInHoist", "ref": str(proj)}))
+    assert "alert-success" not in r_hoist.text
     assert "AddedInHoist" in names(store, proj)
 
     # Revealing a node outside the hoisted subtree auto-unhoists

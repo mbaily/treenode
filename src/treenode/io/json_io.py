@@ -20,7 +20,7 @@ def _opts(d: F.FieldDef) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k in F.OPTION_KEYS:
         v = getattr(d, k)
-        if k == "required":
+        if k in ("required", "allow_cancelled"):
             if v:
                 out[k] = True
         elif v is not None:

@@ -93,7 +93,23 @@
             <div class="text-xs opacity-50">{{ f.kind }} · {{ f.source }}</div>
           </td>
           <td>
-            {% if f.kind in ('boolean', 'checkbox') %}
+            {% if f.kind == 'checkbox' and (f.d.allow_cancelled or f.value == 'cancelled') %}
+              <div class="flex items-center gap-2">
+                <input type="checkbox" class="checkbox checkbox-sm {{ 'checkbox-error tn-cancelled' if f.value == 'cancelled' else 'checkbox-success' }}" {{ 'checked' if f.value }} aria-label="{{ f.d.name }}"
+                       data-state="{{ 'cancelled' if f.value == 'cancelled' else ('checked' if f.value else 'unchecked') }}"
+                       hx-post="node/{{ nid }}/field/{{ f.d.id }}/toggle" hx-target="#toast">
+                <div class="join">
+                  <button type="button" class="btn btn-xs join-item {{ 'btn-active' if not f.value }}"
+                          hx-post="node/{{ nid }}/field/{{ f.d.id }}" hx-vals='{"value": "false"}' hx-target="#toast">Unchecked</button>
+                  <button type="button" class="btn btn-xs join-item {{ 'btn-success' if f.value is sameas true }}"
+                          hx-post="node/{{ nid }}/field/{{ f.d.id }}" hx-vals='{"value": "true"}' hx-target="#toast">Checked</button>
+                  {% if f.d.allow_cancelled %}
+                  <button type="button" class="btn btn-xs join-item {{ 'btn-error' if f.value == 'cancelled' }}"
+                          hx-post="node/{{ nid }}/field/{{ f.d.id }}" hx-vals='{"value": "cancelled"}' hx-target="#toast">Cancelled</button>
+                  {% endif %}
+                </div>
+              </div>
+            {% elif f.kind in ('boolean', 'checkbox') %}
               <input type="checkbox" class="toggle toggle-sm" {{ 'checked' if f.value }} hx-post="node/{{ nid }}/field/{{ f.d.id }}/toggle" hx-target="#toast" aria-label="{{ f.d.name }}">
             {% elif f.kind == 'spreadsheet' %}
               <div class="flex flex-col gap-2">
@@ -176,6 +192,7 @@
                   {% for r in rollups_list %}<option value="{{ r }}" {{ 'selected' if (f.d.rollup or 'none') == r }}>rollup: {{ r }}</option>{% endfor %}
                 </select>
                 <label class="label cursor-pointer gap-1"><input type="checkbox" name="required" class="checkbox checkbox-xs" {{ 'checked' if f.d.required }}> req</label>
+                <label class="label cursor-pointer gap-1"><input type="checkbox" name="allow_cancelled" class="checkbox checkbox-xs" {{ 'checked' if f.d.allow_cancelled }}> allow cancelled</label>
                 <button class="btn btn-xs btn-primary">Save def</button>
               </form>
             </div>
@@ -205,6 +222,7 @@
       </select>
       <input name="value" class="input input-sm input-bordered bg-black w-40" placeholder="value (optional)">
       <input name="enum_values" class="input input-sm input-bordered bg-black w-40" placeholder="enum: a, b, c">
+      <label class="label cursor-pointer gap-1 text-xs"><input type="checkbox" name="allow_cancelled" class="checkbox checkbox-xs"> allow cancelled</label>
       <button class="btn btn-sm">Add field</button>
     </form>
   </div>

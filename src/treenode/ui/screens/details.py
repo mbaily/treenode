@@ -144,10 +144,19 @@ class DetailsScreen(BaseScreen):
                         shown = f"#{v} (in trash)"
                     else:
                         shown = f"#{v} (missing)"
+                elif d.kind is Kind.CHECKBOX:
+                    if v == F.CANCELLED:
+                        vt = Text("☒ cancelled", style="bold red")
+                    elif v:
+                        vt = Text("☑", style="bold green")
+                    else:
+                        vt = Text("☐")
                 else:
                     shown = F.format_value(d.kind, v, date_format=cfg["date_format"],
                                            datetime_format=cfg["datetime_format"])
-                vt = Text(shown.split("\n")[0] + (" …" if "\n" in shown else ""))
+                    vt = Text(shown.split("\n")[0] + (" …" if "\n" in shown else ""))
+                if d.kind is Kind.NODE_LINK:
+                    vt = Text(shown.split("\n")[0] + (" …" if "\n" in shown else ""))
             else:
                 vt = Text("—", style="dim")
             if d.id in missing:
@@ -216,7 +225,9 @@ class DetailsScreen(BaseScreen):
     async def edit_value(self, d: FieldDef, current: Any) -> None:
         store = self.store
         nid = self.node_id
-        if d.kind in F.YES_NO_KINDS:
+        if d.kind is Kind.CHECKBOX:
+            ops.set_field_value(store, nid, d.id, F.next_checkbox_state(current, d.allow_cancelled))
+        elif d.kind is Kind.BOOLEAN:
             ops.set_field_value(store, nid, d.id, not bool(current))
         elif d.kind is Kind.ENUM and d.enum_values:
             items = [PickItem(v, v) for v in d.enum_values]

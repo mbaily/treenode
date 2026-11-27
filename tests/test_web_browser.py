@@ -146,8 +146,8 @@ def test_edit_in_details_and_undo(page):
     open_node(pg, store, "Inbox")
     pg.fill("#panel input[placeholder='New child']", "Grandchild")
     pg.click("#panel button:has-text('Add child')")
-    toast_has(pg, "created")
     pg.wait_for_selector("#panel a:has-text('Grandchild')")        # children list
+    assert pg.inner_text("#toast").strip() == ""
     pg.fill("#panel input[placeholder='new field name']", "price")
     pg.select_option("#panel select[name=kind]", "currency")
     pg.fill("#panel input[placeholder='value (optional)']", "12.50 EUR")
