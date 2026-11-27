@@ -550,9 +550,10 @@ class TreeScreen(BaseScreen):
                 keep = tree.items[i][0]
                 break
         ops.trash_nodes(self.store, roots)
+        self.tapp.register = ("deleted", roots)
         self.visual_anchor = None
         self.tapp.selection.clear()
-        self.after_change(keep, f"deleted {_plural(n, 'node')} to trash (u to undo)")
+        self.after_change(keep, f"deleted {_plural(n, 'node')} to trash (p/P to paste, u to undo)")
 
     def do_cut(self) -> None:
         targets = self.targets()
@@ -579,10 +580,20 @@ class TreeScreen(BaseScreen):
         if not reg:
             raise ValidationError("nothing cut or yanked")
         kind, ids = reg
-        ids = [i for i in ids if self.store.index.is_live(i)]
-        if not ids:
-            self.tapp.register = None
-            raise ValidationError("the cut/yanked nodes no longer exist")
+        if kind == "deleted":
+            ids = [
+                i for i in ids
+                if (r := self.store.get("node", i)) is not None
+                and r["deleted_at"] is not None and r["branch_id"] is None
+            ]
+            if not ids:
+                self.tapp.register = None
+                raise ValidationError("the deleted nodes are no longer in trash")
+        else:
+            ids = [i for i in ids if self.store.index.is_live(i)]
+            if not ids:
+                self.tapp.register = None
+                raise ValidationError("the cut/yanked nodes no longer exist")
         cid = self.cursor
         if cid is None:
             parent, pos = self.tree.root, None
@@ -591,7 +602,11 @@ class TreeScreen(BaseScreen):
         else:
             e = self.store.index.get(cid)
             parent, pos = e.parent_id, e.position + 1
-        if kind == "cut":
+        if kind == "deleted":
+            restored = ops.restore_nodes_to(self.store, ids, parent, pos)
+            self.tapp.register = None
+            first, msg = restored[0], f"pasted {_plural(len(restored), 'node')} from trash"
+        elif kind == "cut":
             moved = ops.move_nodes(self.store, ids, parent, pos)
             self.tapp.register = None
             first, msg = moved[0], f"moved {_plural(len(moved), 'node')}"

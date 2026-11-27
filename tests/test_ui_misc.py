@@ -212,12 +212,13 @@ def test_yank_then_delete_source_then_paste_errors(store):
     ops.create_node(store, "B")
 
     async def s(ui):
-        await ui.press("y", "d", "d")
+        await ui.press("y")
+        ops.trash_nodes(ui.store, [a])
+        ui.screen.refresh_tree()
         assert ui.visible() == ["B"]
         await ui.press("p")
         assert "no longer exist" in ui.status
     run_ui(store, s)
-    del a
 
 
 def test_jump_list_back_forward_skips_deleted(store):

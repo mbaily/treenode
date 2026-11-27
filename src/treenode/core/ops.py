@@ -340,6 +340,34 @@ def restore_batch(store: Store, batch: int) -> list[int]:
     return restore_nodes(store, ids)
 
 
+def restore_nodes_to(store: Store, ids: Iterable[int], parent_id: int | None,
+                     position: int | None = None) -> list[int]:
+    """Restore trashed roots directly to `parent_id` at `position` (one undoable
+    action). Preserves node IDs, links, bookmarks, and subtrees; removes them
+    from trash. Returns restored root IDs."""
+    ids = list(ids)
+    with store.action(f"Paste {_plural(len(ids), 'node')}") as tx:
+        if parent_id is not None:
+            _require_live(tx, parent_id)
+        rows = []
+        for i in ids:
+            r = tx.get("node", i)
+            if r is not None and r["deleted_at"] is not None and r["branch_id"] is None:
+                rows.append(r)
+        if not rows:
+            return []
+        restored: list[int] = []
+        pos = position
+        for r in rows:
+            tx.update("node", r["id"], {"deleted_at": None, "deleted_batch": None,
+                                        "orig_parent_id": None, "orig_position": None})
+            _attach(tx, "node", r["id"], parent_id, pos)
+            if pos is not None:
+                pos += 1
+            restored.append(r["id"])
+        return restored
+
+
 def purge_nodes(store: Store, ids: Iterable[int]) -> None:
     """Hard-delete trashed roots and their subtrees (undoable)."""
     from treenode.core.versioning import hard_delete_subtrees

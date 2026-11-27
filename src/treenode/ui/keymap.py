@@ -200,7 +200,7 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "edit_tags": "edit manual tags", "toggle_select": "toggle selection",
     "visual": "visual (range) select", "select_subtree": "select subtree",
     "select_all": "select all visible", "invert_selection": "invert selection",
-    "escape": "end visual / clear selection", "delete": "delete to trash",
+    "escape": "end visual / clear selection", "delete": "delete to trash (p/P to paste)",
     "cut": "cut (for move)", "yank": "yank (copy; also to clipboard)",
     "paste_child": "paste as children", "paste_sibling": "paste as siblings below",
     "paste_clipboard": "paste clipboard text as nodes", "move_to": "move to (picker)",

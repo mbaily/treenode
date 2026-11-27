@@ -176,6 +176,49 @@ def test_cut_paste_sibling_position(store):
     run_ui(store, s)
 
 
+def test_delete_then_paste_restores_from_trash_and_preserves_id(store):
+    seed(store)
+
+    async def s(ui):
+        c_id = next(i for i in ui.store.index.walk() if ui.store.index.get(i).name == "C")
+        await ui.goto("C")
+        await ui.press("d", "d")
+        assert ui.children(None) == ["A", "B"]
+        assert len(ops.trash_items(ui.store)) == 1
+        assert "deleted: 1" in ui.screen.status.info
+
+        # Paste as sibling after A1 -> removed from trash, same ID preserved
+        await ui.goto("A1")
+        await ui.press("P")
+        assert ui.children("A") == ["A1", "C", "A2"]
+        assert ops.trash_items(ui.store) == []
+        assert ui.app.register is None
+        assert ui.screen.cursor == c_id
+
+        # Undo paste -> back in trash; undo delete -> back at top level
+        await ui.press("u")
+        assert len(ops.trash_items(ui.store)) == 1
+        assert ui.children("A") == ["A1", "A2"]
+        await ui.press("u")
+        assert ui.children(None) == ["A", "B", "C"]
+        assert ops.trash_items(ui.store) == []
+    run_ui(store, s)
+
+
+def test_delete_register_stale_after_undo(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.goto("C")
+        await ui.press("d", "d")
+        await ui.press("u")                 # C is live again, no longer in trash
+        await ui.goto("B")
+        await ui.press("p")
+        assert "no longer in trash" in ui.status
+        assert ui.app.register is None
+    run_ui(store, s)
+
+
 def test_cut_into_own_subtree_errors(store):
     seed(store)
 
