@@ -576,7 +576,7 @@ def test_browser_branches_and_snapshots_e2e(tmp_path):
             pg.click("button[aria-label='Tree']")
             pg.wait_for_selector("#tree")
             pg.fill("input[aria-label='new top-level node']", "Temporary Node")
-            pg.click("button:has-text('Add')")
+            pg.click("button[aria-label='Add node']")
             pg.wait_for_selector("#tree a:has-text('Temporary Node')")
 
             pg.click("button[aria-label='Snapshots']")

@@ -645,7 +645,7 @@ def test_subtree_hoisting(web):
     assert f'hx-get="home?hoist={proj}"' not in t0
     sel_resp = ok(post(c, f"/select/{proj}")).text
     assert f'hx-get="home?hoist={proj}"' in sel_resp
-    assert "Zoom in" in sel_resp
+    assert 'aria-label="Zoom into Project"' in sel_resp
 
     # Hoist into Project: Outside disappears, Subtask appears at root level, selection cleared for hoisted node
     h = ok(c.get(f"/home?hoist={proj}", headers=HX)).text

@@ -234,7 +234,7 @@ def test_bulk_select_move_and_delete(page):
         # known rare race: the tree may not redraw right after this submit
         to_tree(pg)
     pg.wait_for_selector("#tree:has-text('selected')")
-    pg.click("#tree button:has-text('Delete')")
+    pg.click("#tree button[aria-label='Delete selected']")
     wait_tree(pg, "Projects", present=False)
     store.sync()
     assert store.index.roots() == []
@@ -402,7 +402,7 @@ def test_no_horizontal_scroll(page):
         assert pg.query_selector("#quick-add button svg") is not None
         overflow = pg.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
         assert overflow <= 0, (width, overflow)
-        pg.click("#selection-bar button:has-text('Clear')")
+        pg.click("#selection-bar button[aria-label='Clear selection']")
         pg.wait_for_selector("#quick-add", state="detached")
 
 
@@ -454,7 +454,7 @@ def test_ticking_boxes_never_scrolls_to_the_last_opened_node(page):
         pg.click(f"#row-{nid(store, n)} input[aria-label=select]")
         pg.wait_for_load_state("networkidle")
         assert pg.evaluate("() => window.scrollY") == y0, n
-    pg.click("#selection-bar button:has-text('Clear')")   # a full refresh: still no jump
+    pg.click("#selection-bar button[aria-label='Clear selection']")   # a full refresh: still no jump
     pg.wait_for_selector("#selection-bar", state="detached")
     pg.wait_for_load_state("networkidle")
     assert abs(pg.evaluate("() => window.scrollY") - y0) < 2

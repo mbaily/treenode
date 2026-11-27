@@ -27,13 +27,13 @@
           <button type="button" id="selection-move-down" class="btn btn-xs btn-square join-item"
                   hx-post="selection/shift/down" hx-target="#toast" title="Move selected down" aria-label="Move selected down">{{ icon.arrow_down() }}</button>
         </div>
-        <button class="btn btn-xs btn-ghost" hx-post="select-clear" hx-target="#toast">Clear</button>
+        <button class="btn btn-xs btn-ghost btn-square" hx-post="select-clear" hx-target="#toast" title="Clear selection" aria-label="Clear selection">{{ icon.x_mark() }}</button>
         {% if only %}
-        <button type="button" class="btn btn-xs btn-ghost"
+        <button type="button" class="btn btn-xs btn-ghost btn-square"
                 hx-get="home?hoist={{ only.id }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="home"
-                title="Zoom into {{ only.name }}">Zoom in</button>
+                title="Zoom into {{ only.name }}" aria-label="Zoom into {{ only.name }}">{{ icon.hoist() }}</button>
         {% endif %}
-        <button class="btn btn-xs btn-error btn-outline" hx-post="nodes/delete" hx-target="#toast" hx-confirm="Move {{ selected }} node(s) to trash?">Delete</button>
+        <button class="btn btn-xs btn-error btn-outline btn-square" hx-post="nodes/delete" hx-target="#toast" hx-confirm="Move {{ selected }} node(s) to trash?" title="Delete selected" aria-label="Delete selected">{{ icon.trash() }}</button>
         <input type="search" name="q" class="input input-xs input-bordered bg-black flex-1 min-w-[12rem]" placeholder="Move selected under… (type a name)"
                hx-get="pick" hx-trigger="input changed delay:200ms" hx-target="#pick-results" hx-swap="innerHTML" autocomplete="off">
       </div>
@@ -44,7 +44,7 @@
           <option value="">Change type of selected to…</option>
           {% for t in types %}<option value="{{ t.id }}">{{ t.label }}</option>{% endfor %}
         </select>
-        <button class="btn btn-xs">Set type</button>
+        <button class="btn btn-xs btn-square" title="Set type" aria-label="Set type">{{ icon.check() }}</button>
       </form>
       {% if not only %}
       <div class="text-xs opacity-60 flex-1">Select just one node to add children under it quickly.</div>
@@ -59,7 +59,7 @@
         </select>
         <input name="value" class="input input-xs input-bordered bg-black w-28" placeholder="value (optional)" aria-label="field value for selected">
         <input name="enum_values" class="input input-xs input-bordered bg-black w-24" placeholder="enum: a, b" aria-label="enum values for selected">
-        <button class="btn btn-xs">Add field to all</button>
+        <button class="btn btn-xs btn-square" title="Add field to all" aria-label="Add field to all">{{ icon.plus() }}</button>
       </form>
       {% if custom %}
       <form class="flex gap-1 items-center" hx-post="nodes/field-delete" hx-target="#toast"
