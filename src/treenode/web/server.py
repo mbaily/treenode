@@ -206,6 +206,8 @@ class Server:
         self.token = token
         self.top = Starlette(routes=[
             Route("/", self.index, methods=["GET"]),
+            Route("/local", self.local_page, methods=["GET"]),
+            Route("/local/{rest:path}", self.local_page, methods=["GET"]),
             Route("/manifest.webmanifest", self.manifest, methods=["GET"]),
             Route("/sw.js", self.service_worker, methods=["GET"]),
             Route("/api/mounts", self.api_mounts, methods=["GET"]),
@@ -250,15 +252,32 @@ class Server:
             return
         sub = "/" + rest
         await entry.app(dict(base, path=sub, raw_path=sub.encode(),
-                             tn_prefix=f"{prefix}/{seg}"), receive, send)
+                             tn_prefix=f"{prefix}/{seg}",
+                             tn_root_prefix=prefix,
+                             tn_multi=True), receive, send)
 
     def missing(self, scope: dict, entry: MountEntry | None, prefix: str) -> Response:
         if _header(scope, b"hx-request") == "true":
             # an open page whose database was removed: reload to this message
             return Response(status_code=204, headers={"HX-Refresh": "true"})
+        accept = _header(scope, b"accept") or ""
+        if "/api/" in scope["path"] or "application/json" in accept:
+            return JSONResponse(
+                {"ok": False, "error": entry.error if entry else "not mounted"},
+                status_code=404 if entry is None else 503,
+            )
         name = scope["path"].lstrip("/").split("/")[0]
-        html = render("mounts.html", base=prefix + "/", mounts=self.listing(prefix),
-                      missing=name, error=entry.error if entry else None)
+        html = render(
+            "spa.html",
+            base=prefix + "/",
+            root_prefix=prefix,
+            mode="multi",
+            title="databases",
+            readonly=False,
+            mounts=self.listing(prefix),
+            missing=name,
+            error=entry.error if entry else None,
+        )
         return HTMLResponse(html, status_code=404 if entry is None else 503)
 
     def listing(self, prefix: str) -> list[dict[str, Any]]:
@@ -269,9 +288,32 @@ class Server:
 
     async def index(self, request: Request) -> Response:
         prefix = request.scope.get("tn_prefix", "")
-        return HTMLResponse(render("mounts.html", base=prefix + "/", mounts=self.listing(prefix),
-                                   missing=None, error=None),
-                            headers={"Cache-Control": "no-store"})
+        html = render(
+            "spa.html",
+            base=prefix + "/",
+            root_prefix=prefix,
+            mode="multi",
+            title="databases",
+            readonly=False,
+            mounts=self.listing(prefix),
+            missing=None,
+            error=None,
+        )
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    async def local_page(self, request: Request) -> Response:
+        prefix = request.scope.get("tn_prefix", "")
+        html = render(
+            "spa.html",
+            base=prefix + "/",
+            root_prefix=prefix,
+            mode="multi",
+            title="local",
+            readonly=False,
+            missing=None,
+            error=None,
+        )
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     async def manifest(self, request: Request) -> Response:
         prefix = request.scope.get("tn_prefix", "")

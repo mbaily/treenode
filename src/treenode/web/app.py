@@ -597,12 +597,31 @@ def type_options(store: Store) -> list[dict]:
 
 
 def panel(ctx: Ctx, url: str, template: str, **kw: Any) -> HTMLResponse:
-    """A view in the main pane. htmx navigation gets just the pane; a direct
-    visit, reload or history restore of the same URL gets the whole page."""
+    """A view in the main pane. Direct browser visits get the Svelte 5 PWA shell
+    (except sheet.html until Milestone 4); htmx/legacy requests get the fragment."""
+    h = ctx.request.headers
+    is_hx = h.get("hx-request") == "true" and h.get("hx-history-restore-request") != "true"
+    if not is_hx and template != "sheet.html" and "text/html" in h.get("accept", ""):
+        store = ctx.store
+        title = "no database" if store is None else (store.path.name if store.path else "memory")
+        prefix = url_prefix(ctx.request)
+        is_multi = bool(ctx.request.scope.get("tn_multi"))
+        root_prefix = ctx.request.scope.get("tn_root_prefix", prefix) if is_multi else prefix
+        return HTMLResponse(
+            render(
+                "spa.html",
+                base=prefix + "/",
+                root_prefix=root_prefix,
+                mode="multi" if is_multi else "single",
+                title=title,
+                readonly=bool(store and store.readonly),
+                missing=None,
+                error=None,
+            )
+        )
     inner = render(template, url=url, **kw)
     wrapper = Markup(render("panel.html", url=url, inner=Markup(inner)))
-    h = ctx.request.headers
-    if h.get("hx-request") == "true" and h.get("hx-history-restore-request") != "true":
+    if is_hx:
         return HTMLResponse(wrapper)
     store = ctx.store
     if store is None:

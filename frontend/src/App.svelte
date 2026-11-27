@@ -1,16 +1,119 @@
 <script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
+  import DbShell from './components/DbShell.svelte';
   import MountsPage from './components/MountsPage.svelte';
 
   interface Props {
-    rootPrefix: string;
+    rootPrefix: string; // e.g. "" or "/treenode_web"
     mode: 'single' | 'multi';
+    initialTitle?: string;
+    initialReadonly?: boolean;
+    missing?: string | null;
+    missingError?: string | null;
   }
 
-  let { rootPrefix, mode }: Props = $props();
+  let {
+    rootPrefix,
+    mode,
+    initialTitle = 'treenode',
+    initialReadonly = false,
+    missing = null,
+    missingError = null,
+  }: Props = $props();
+
+  type RouteTarget =
+    | { kind: 'mounts' }
+    | { kind: 'db'; dbKind: 'server' | 'local'; dbBase: string; dbKey: string; title: string };
+
+  function cleanRoot(): string {
+    return rootPrefix.replace(/\/+$/, '');
+  }
+
+  function resolveRoute(): RouteTarget {
+    if (mode === 'single') {
+      return {
+        kind: 'db',
+        dbKind: 'server',
+        dbBase: cleanRoot(),
+        dbKey: 'single',
+        title: initialTitle,
+      };
+    }
+    const root = cleanRoot();
+    let rel = window.location.pathname;
+    if (root && rel.startsWith(root)) {
+      rel = rel.slice(root.length);
+    }
+    rel = rel.replace(/^\/+/, '');
+    if (!rel) return { kind: 'mounts' };
+    const [seg, ...rest] = rel.split('/');
+    if (!seg) return { kind: 'mounts' };
+    if (seg === 'local') {
+      const localId = rest[0];
+      if (!localId) return { kind: 'mounts' };
+      return {
+        kind: 'db',
+        dbKind: 'local',
+        dbBase: `${root}/local/${localId}`,
+        dbKey: `local:${localId}`,
+        title: localId,
+      };
+    }
+    if (missing) return { kind: 'mounts' };
+    return {
+      kind: 'db',
+      dbKind: 'server',
+      dbBase: `${root}/${seg}`,
+      dbKey: `mount:${seg}`,
+      title: seg,
+    };
+  }
+
+  let route = $state<RouteTarget>(resolveRoute());
+
+  function onPopState() {
+    route = resolveRoute();
+  }
+
+  function navigateTo(url: string) {
+    window.history.pushState(null, '', url);
+    route = resolveRoute();
+  }
+
+  function goMounts() {
+    if (mode === 'single') {
+      window.location.href = `${cleanRoot()}/`;
+      return;
+    }
+    navigateTo(`${cleanRoot()}/`);
+  }
+
+  onMount(() => {
+    window.addEventListener('popstate', onPopState);
+  });
+
+  onDestroy(() => {
+    window.removeEventListener('popstate', onPopState);
+  });
 </script>
 
-{#if mode === 'multi'}
-  <MountsPage {rootPrefix} />
+{#if route.kind === 'mounts'}
+  <MountsPage
+    {rootPrefix}
+    {missing}
+    {missingError}
+    onOpenDb={(url) => navigateTo(url)}
+  />
 {:else}
-  <div class="p-4 text-sm opacity-70">treenode Svelte 5 PWA shell ready.</div>
+  {#key route.dbKey}
+    <DbShell
+      {rootPrefix}
+      dbBase={route.dbBase}
+      dbKey={route.dbKey}
+      kind={route.dbKind}
+      initialTitle={route.title}
+      {initialReadonly}
+      onGoMounts={goMounts}
+    />
+  {/key}
 {/if}

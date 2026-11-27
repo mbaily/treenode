@@ -1,0 +1,1563 @@
+/**
+ * Complete local domain queries & optimistic mutation engine.
+ * Mirrors `src/treenode/core/ops.py` so online, offline-synced, and local-only
+ * IndexedDB databases execute identical validation, reconciliation, tag parsing,
+ * and sibling ordering locally.
+ */
+
+import { NodeIndex } from '../index';
+import { monotonicUtcNow } from '../lww';
+import {
+  ROOT_TYPE_ID,
+  type DbTables,
+  type FieldDefRow,
+  type FieldKind,
+  type FieldValueRow,
+  type NodeRow,
+  type TypeRow,
+} from '../types';
+import {
+  CANCELLED,
+  checkFieldOptions,
+  convertFieldValue,
+  DEFAULT_CURRENCY,
+  fieldDefFromRow,
+  fromStorage,
+  nextCheckboxState,
+  OPTION_KEYS,
+  parseFieldValue,
+  TAG_PARSED_KINDS,
+  toStorage,
+  validateFieldValue,
+  YES_NO_KINDS,
+  type ParsedFieldDef,
+} from './fields';
+import { resolveNodeRef, runQuery } from './query';
+import { normalizeTag, parseTags } from './tags';
+import {
+  childTypes,
+  defaultTags,
+  effectiveChildType,
+  effectiveTypeFields,
+  getType,
+  ownDefaultTags,
+  ownFieldDefs,
+  typeChain,
+  typeSubtree,
+} from './typesys';
+
+export interface OpContext {
+  tables: DbTables;
+  index: NodeIndex;
+  allocId: () => number;
+  defaultCurrency: string;
+}
+
+// =============================================================================
+// Read Helpers
+// =============================================================================
+
+export function defaultChildType(tables: DbTables, parentId: number | null): number {
+  if (parentId === null) return ROOT_TYPE_ID;
+  const row = tables.node.find((n) => n.id === parentId);
+  if (!row) return ROOT_TYPE_ID;
+  return effectiveChildType(tables, row.type_id) ?? ROOT_TYPE_ID;
+}
+
+export function nodeFields(
+  tables: DbTables,
+  nodeId: number,
+  typeCache?: Map<number, ParsedFieldDef[]>,
+): ParsedFieldDef[] {
+  const node = tables.node.find((n) => n.id === nodeId);
+  if (!node) throw new Error(`node ${nodeId} not found`);
+  let typeDefs = typeCache?.get(node.type_id);
+  if (!typeDefs) {
+    typeDefs = effectiveTypeFields(tables, node.type_id);
+    typeCache?.set(node.type_id, typeDefs);
+  }
+  return [...typeDefs, ...ownFieldDefs(tables, 'node', nodeId)];
+}
+
+export function nodeValues(tables: DbTables, nodeId: number): Map<number, unknown> {
+  const out = new Map<number, unknown>();
+  const defById = new Map(tables.field_def.map((d) => [d.id, d]));
+  for (const fv of tables.field_value) {
+    if (fv.node_id !== nodeId) continue;
+    const fd = defById.get(fv.field_def_id);
+    if (!fd) continue;
+    try {
+      out.set(fv.field_def_id, fromStorage(fd.kind, fv.value_text, fv.currency_code));
+    } catch {
+      out.set(fv.field_def_id, fv.value_text);
+    }
+  }
+  return out;
+}
+
+export function missingRequired(
+  tables: DbTables,
+  nodeId: number,
+  typeCache?: Map<number, ParsedFieldDef[]>,
+): ParsedFieldDef[] {
+  const have = new Set(
+    tables.field_value.filter((fv) => fv.node_id === nodeId).map((fv) => fv.field_def_id),
+  );
+  return nodeFields(tables, nodeId, typeCache).filter((d) => d.required && !have.has(d.id));
+}
+
+export function effectiveTags(tables: DbTables, nodeId: number): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const r of tables.node_tag) {
+    if (r.node_id !== nodeId) continue;
+    let s = out.get(r.tag);
+    if (!s) {
+      s = new Set();
+      out.set(r.tag, s);
+    }
+    s.add(r.source);
+  }
+  const node = tables.node.find((n) => n.id === nodeId);
+  if (!node) throw new Error(`node ${nodeId} not found`);
+  for (const t of defaultTags(tables, node.type_id)) {
+    let s = out.get(t);
+    if (!s) {
+      s = new Set();
+      out.set(t, s);
+    }
+    s.add('type');
+  }
+  return out;
+}
+
+export function checkboxStates(
+  tables: DbTables,
+  nodeId: number,
+  typeCache?: Map<number, ParsedFieldDef[]>,
+): [ParsedFieldDef, boolean | 'cancelled'][] {
+  const node = tables.node.find((n) => n.id === nodeId);
+  if (!node) return [];
+  let tdefs = typeCache?.get(node.type_id);
+  if (!tdefs) {
+    tdefs = effectiveTypeFields(tables, node.type_id).filter((d) => d.kind === 'checkbox');
+    typeCache?.set(node.type_id, tdefs);
+  }
+  const adhoc = ownFieldDefs(tables, 'node', nodeId).filter((d) => d.kind === 'checkbox');
+  const defs = [...tdefs, ...adhoc];
+  if (defs.length === 0) return [];
+  const rawMap = new Map<number, string>();
+  for (const fv of tables.field_value) {
+    if (fv.node_id === nodeId) rawMap.set(fv.field_def_id, fv.value_text);
+  }
+  return defs.map((d) => {
+    const v = rawMap.get(d.id);
+    if (v === 'true') return [d, true];
+    if (v === CANCELLED) return [d, CANCELLED];
+    return [d, false];
+  });
+}
+
+export function spreadsheetFields(
+  tables: DbTables,
+  nodeId: number,
+  typeCache?: Map<number, ParsedFieldDef[]>,
+): ParsedFieldDef[] {
+  const node = tables.node.find((n) => n.id === nodeId);
+  if (!node) return [];
+  let tdefs = typeCache?.get(node.type_id);
+  if (!tdefs) {
+    tdefs = effectiveTypeFields(tables, node.type_id).filter((d) => d.kind === 'spreadsheet');
+    typeCache?.set(node.type_id, tdefs);
+  }
+  const adhoc = ownFieldDefs(tables, 'node', nodeId).filter((d) => d.kind === 'spreadsheet');
+  return [...tdefs, ...adhoc];
+}
+
+export function adhocFieldNames(tables: DbTables, ids: number[]): [string, number][] {
+  if (ids.length === 0) return [];
+  const idSet = new Set(ids);
+  const counts = new Map<string, { name: string; owners: Set<number> }>();
+  const defs = tables.field_def
+    .filter((d) => d.owner_kind === 'node' && idSet.has(d.owner_id))
+    .sort((a, b) => a.position - b.position || a.id - b.id);
+  for (const d of defs) {
+    const key = d.name.toLowerCase();
+    let e = counts.get(key);
+    if (!e) {
+      e = { name: d.name, owners: new Set() };
+      counts.set(key, e);
+    }
+    e.owners.add(d.owner_id);
+  }
+  return [...counts.values()]
+    .map((v): [string, number] => [v.name, v.owners.size])
+    .sort((a, b) => b[1] - a[1] || a[0].toLowerCase().localeCompare(b[0].toLowerCase()));
+}
+
+export function trashItems(tables: DbTables): NodeRow[] {
+  return tables.node
+    .filter((n) => n.deleted_at !== null && n.branch_id === null)
+    .sort(
+      (a, b) =>
+        (b.deleted_batch ?? 0) - (a.deleted_batch ?? 0) ||
+        (a.orig_position ?? 0) - (b.orig_position ?? 0),
+    );
+}
+
+// =============================================================================
+// Internal Mutation Helpers
+// =============================================================================
+
+function checkName(name: string): string {
+  if (!name.trim()) throw new Error('name cannot be empty');
+  if (name.includes('\n')) throw new Error('name must be a single line');
+  return name;
+}
+
+function getNode(tables: DbTables, nodeId: number): NodeRow {
+  const n = tables.node.find((r) => r.id === nodeId);
+  if (!n) throw new Error(`node ${nodeId} not found`);
+  return n;
+}
+
+function requireLive(index: NodeIndex, nodeId: number): void {
+  if (!index.isLive(nodeId)) throw new Error(`node ${nodeId} is not in the tree`);
+}
+
+function liveSiblings(tables: DbTables, parentId: number | null): NodeRow[] {
+  return tables.node
+    .filter(
+      (n) =>
+        n.parent_id === parentId &&
+        n.deleted_at === null &&
+        n.branch_id === null &&
+        n.position >= 0,
+    )
+    .sort((a, b) => a.position - b.position || a.id - b.id);
+}
+
+function detachNode(tables: DbTables, nodeId: number): [number | null, number] {
+  const row = getNode(tables, nodeId);
+  const parent = row.parent_id;
+  const pos = row.position;
+  row.position = -1;
+  liveSiblings(tables, parent).forEach((s, i) => {
+    s.position = i;
+  });
+  return [parent, pos];
+}
+
+function attachNode(
+  tables: DbTables,
+  nodeId: number,
+  parentId: number | null,
+  index: number | null,
+): number {
+  const row = getNode(tables, nodeId);
+  const sibs = liveSiblings(tables, parentId).filter((s) => s.id !== nodeId);
+  const at =
+    index === null || index > sibs.length ? sibs.length : Math.max(0, index);
+  for (let i = sibs.length - 1; i >= at; i--) {
+    sibs[i].position = i + 1;
+  }
+  row.parent_id = parentId;
+  row.position = at;
+  return at;
+}
+
+function typeSiblings(tables: DbTables, parentId: number | null): TypeRow[] {
+  return tables.type
+    .filter((t) => t.parent_id === parentId && t.position >= 0)
+    .sort((a, b) => a.position - b.position || a.id - b.id);
+}
+
+function detachType(tables: DbTables, typeId: number): [number | null, number] {
+  const row = getType(tables, typeId);
+  const parent = row.parent_id;
+  const pos = row.position;
+  row.position = -1;
+  typeSiblings(tables, parent).forEach((s, i) => {
+    s.position = i;
+  });
+  return [parent, pos];
+}
+
+function attachType(
+  tables: DbTables,
+  typeId: number,
+  parentId: number | null,
+  index: number | null,
+): number {
+  const row = getType(tables, typeId);
+  const sibs = typeSiblings(tables, parentId).filter((s) => s.id !== typeId);
+  const at = index === null || index > sibs.length ? sibs.length : Math.max(0, index);
+  for (let i = sibs.length - 1; i >= at; i--) {
+    sibs[i].position = i + 1;
+  }
+  row.parent_id = parentId;
+  row.position = at;
+  return at;
+}
+
+export function recomputeParsedTags(tables: DbTables, nodeId: number): void {
+  const node = getNode(tables, nodeId);
+  const texts = [node.name, node.notes];
+  const defById = new Map(tables.field_def.map((d) => [d.id, d]));
+  for (const fv of tables.field_value) {
+    if (fv.node_id !== nodeId) continue;
+    const fd = defById.get(fv.field_def_id);
+    if (fd && TAG_PARSED_KINDS.has(fd.kind)) texts.push(fv.value_text);
+  }
+  const want = new Set<string>();
+  for (const t of texts) {
+    for (const tag of parseTags(t)) want.add(tag);
+  }
+  tables.node_tag = tables.node_tag.filter(
+    (r) => !(r.node_id === nodeId && r.source === 'parsed' && !want.has(r.tag)),
+  );
+  const have = new Set(
+    tables.node_tag
+      .filter((r) => r.node_id === nodeId && r.source === 'parsed')
+      .map((r) => r.tag),
+  );
+  for (const t of [...want].sort()) {
+    if (!have.has(t)) {
+      tables.node_tag.push({ node_id: nodeId, tag: t, source: 'parsed' });
+    }
+  }
+}
+
+function writeFieldValueRow(
+  tables: DbTables,
+  nodeId: number,
+  d: ParsedFieldDef,
+  value: unknown,
+): boolean {
+  const [value_text, value_num, currency_code] = toStorage(d.kind, value);
+  const existing = tables.field_value.find(
+    (v) => v.node_id === nodeId && v.field_def_id === d.id,
+  );
+  if (!existing) {
+    tables.field_value.push({
+      node_id: nodeId,
+      field_def_id: d.id,
+      value_text,
+      value_num,
+      currency_code,
+    });
+    return true;
+  }
+  if (
+    existing.value_text === value_text &&
+    existing.value_num === value_num &&
+    existing.currency_code === currency_code
+  ) {
+    return false;
+  }
+  existing.value_text = value_text;
+  existing.value_num = value_num;
+  existing.currency_code = currency_code;
+  return true;
+}
+
+function defOptionsToRowCols(opts: Record<string, unknown>): Partial<FieldDefRow> {
+  const out: Partial<FieldDefRow> = {};
+  for (const k of OPTION_KEYS) {
+    if (!(k in opts)) continue;
+    const v = opts[k];
+    if (k === 'required' || k === 'allow_cancelled') {
+      out[k] = v ? 1 : 0;
+    } else if (k === 'enum_values') {
+      out.enum_values = Array.isArray(v) && v.length > 0 ? JSON.stringify(v) : null;
+    } else {
+      (out as Record<string, unknown>)[k] = v ?? null;
+    }
+  }
+  return out;
+}
+
+function uniqueAdhocName(base: string, taken: Set<string>): string {
+  let cand = `${base} (old)`;
+  let n = 2;
+  while (taken.has(cand.toLowerCase())) {
+    cand = `${base} (old ${n})`;
+    n++;
+  }
+  return cand;
+}
+
+function tryConvert(
+  val: unknown,
+  srcKind: FieldKind,
+  dst: ParsedFieldDef,
+  cur: string,
+): unknown | null {
+  try {
+    const conv = convertFieldValue(val, srcKind, dst.kind, cur);
+    validateFieldValue(dst, conv);
+    return conv;
+  } catch {
+    return null;
+  }
+}
+
+export function reconcileFields(
+  ctx: OpContext,
+  nodeId: number,
+  defaultsFor: Set<number> | null = null,
+): void {
+  const { tables, defaultCurrency } = ctx;
+  const node = getNode(tables, nodeId);
+  const typeDefs = effectiveTypeFields(tables, node.type_id);
+  const byName = new Map(typeDefs.map((d) => [d.name.toLowerCase(), d]));
+  const effIds = new Set(typeDefs.map((d) => d.id));
+  const values = new Map<number, FieldValueRow>(
+    tables.field_value.filter((v) => v.node_id === nodeId).map((v) => [v.field_def_id, v]),
+  );
+
+  const taken = () =>
+    new Set([
+      ...byName.keys(),
+      ...ownFieldDefs(tables, 'node', nodeId).map((d) => d.name.toLowerCase()),
+    ]);
+
+  const moveValue = (row: FieldValueRow, srcId: number, dst: ParsedFieldDef, val: unknown) => {
+    tables.field_value = tables.field_value.filter(
+      (v) => !(v.node_id === nodeId && v.field_def_id === srcId),
+    );
+    const [value_text, value_num, currency_code] = toStorage(dst.kind, val);
+    const nr: FieldValueRow = {
+      node_id: nodeId,
+      field_def_id: dst.id,
+      value_text,
+      value_num,
+      currency_code,
+    };
+    tables.field_value.push(nr);
+    values.delete(srcId);
+    values.set(dst.id, nr);
+  };
+
+  const newAdhoc = (src: ParsedFieldDef, name: string): ParsedFieldDef => {
+    const pos = ownFieldDefs(tables, 'node', nodeId).length;
+    const row: FieldDefRow = {
+      id: ctx.allocId(),
+      owner_kind: 'node',
+      owner_id: nodeId,
+      name,
+      kind: src.kind,
+      position: pos,
+      required: src.required ? 1 : 0,
+      default_value: src.default_value,
+      min_value: src.min_value,
+      max_value: src.max_value,
+      regex: src.regex,
+      enum_values: src.enum_values ? JSON.stringify(src.enum_values) : null,
+      rollup: src.rollup,
+      overrides_def_id: null,
+      allow_cancelled: src.allow_cancelled ? 1 : 0,
+    };
+    tables.field_def.push(row);
+    return fieldDefFromRow(row);
+  };
+
+  // 1. Orphaned type-field values
+  for (const [defId, row] of [...values.entries()]) {
+    const srcRow = tables.field_def.find((d) => d.id === defId);
+    if (!srcRow) continue;
+    const src = fieldDefFromRow(srcRow);
+    if (src.owner_kind !== 'type' || effIds.has(defId)) continue;
+    const val = fromStorage(src.kind, row.value_text, row.currency_code);
+    const dst = byName.get(src.name.toLowerCase());
+    if (dst && !values.has(dst.id)) {
+      const conv = tryConvert(val, src.kind, dst, defaultCurrency);
+      if (conv !== null) {
+        moveValue(row, src.id, dst, conv);
+        continue;
+      }
+    }
+    const t = taken();
+    const nm = t.has(src.name.toLowerCase()) ? uniqueAdhocName(src.name, t) : src.name;
+    moveValue(row, src.id, newAdhoc(src, nm), val);
+  }
+
+  // 2. Ad-hoc fields colliding with type fields
+  for (const a of ownFieldDefs(tables, 'node', nodeId)) {
+    const dst = byName.get(a.name.toLowerCase());
+    if (!dst) continue;
+    const row = values.get(a.id);
+    if (!row) {
+      tables.field_def = tables.field_def.filter((d) => d.id !== a.id);
+      continue;
+    }
+    const val = fromStorage(a.kind, row.value_text, row.currency_code);
+    if (!values.has(dst.id)) {
+      const conv = tryConvert(val, a.kind, dst, defaultCurrency);
+      if (conv !== null) {
+        moveValue(row, a.id, dst, conv);
+        tables.field_def = tables.field_def.filter((d) => d.id !== a.id);
+        continue;
+      }
+    }
+    const fdRow = tables.field_def.find((d) => d.id === a.id);
+    if (fdRow) fdRow.name = uniqueAdhocName(a.name, taken());
+  }
+
+  // 3. Defaults
+  for (const d of typeDefs) {
+    if (
+      !values.has(d.id) &&
+      d.default_value !== null &&
+      (defaultsFor === null || defaultsFor.has(d.id))
+    ) {
+      const parsed = parseFieldValue(d.kind, d.default_value, defaultCurrency);
+      writeFieldValueRow(tables, nodeId, d, parsed);
+      values.set(d.id, tables.field_value[tables.field_value.length - 1]);
+    }
+  }
+}
+
+function reconcileTypeSubtree(
+  ctx: OpContext,
+  typeId: number,
+  defaultsFor: Set<number> | null = new Set(),
+): void {
+  const sub = new Set(typeSubtree(ctx.tables, typeId));
+  for (const n of ctx.tables.node) {
+    if (sub.has(n.type_id)) {
+      reconcileFields(ctx, n.id, defaultsFor);
+      recomputeParsedTags(ctx.tables, n.id);
+    }
+  }
+}
+
+function prepareDefOptions(
+  kind: FieldKind,
+  opts: Record<string, unknown>,
+  defaultCurrency: string,
+): Record<string, unknown> {
+  checkFieldOptions(kind, opts);
+  const out = { ...opts };
+  if (out.default_value != null && out.default_value !== '') {
+    const probe: ParsedFieldDef = {
+      id: 0,
+      owner_kind: 'node',
+      owner_id: 0,
+      name: 'default',
+      kind,
+      position: 0,
+      required: false,
+      default_value: null,
+      min_value: (out.min_value as string | null) ?? null,
+      max_value: (out.max_value as string | null) ?? null,
+      regex: (out.regex as string | null) ?? null,
+      enum_values: (out.enum_values as string[] | null) ?? null,
+      rollup: null,
+      overrides_def_id: null,
+      allow_cancelled: Boolean(out.allow_cancelled),
+      is_adhoc: true,
+    };
+    const val = parseFieldValue(kind, String(out.default_value), defaultCurrency);
+    validateFieldValue(probe, val);
+    out.default_value = toStorage(kind, val)[0];
+    if (kind === 'currency') {
+      const m = val as { amount: string; code: string };
+      out.default_value = `${m.amount} ${m.code}`;
+    }
+  }
+  return out;
+}
+
+// =============================================================================
+// Public Mutations (all rebuild index cleanly)
+// =============================================================================
+
+export function createNode(
+  ctx: OpContext,
+  name: string,
+  parentId: number | null = null,
+  position: number | null = null,
+  typeId: number | null = null,
+  notes = '',
+): number {
+  checkName(name);
+  if (parentId !== null) requireLive(ctx.index, parentId);
+  const tid = typeId ?? defaultChildType(ctx.tables, parentId);
+  getType(ctx.tables, tid);
+  const now = monotonicUtcNow();
+  const nid = ctx.allocId();
+  ctx.tables.node.push({
+    id: nid,
+    parent_id: parentId,
+    position: -1,
+    type_id: tid,
+    name,
+    notes,
+    expanded: 0,
+    created_at: now,
+    modified_at: now,
+    deleted_at: null,
+    deleted_batch: null,
+    orig_parent_id: null,
+    orig_position: null,
+    branch_id: null,
+  });
+  attachNode(ctx.tables, nid, parentId, position);
+  reconcileFields(ctx, nid, null);
+  recomputeParsedTags(ctx.tables, nid);
+  ctx.index.rebuild(ctx.tables.node);
+  return nid;
+}
+
+export function renameNode(ctx: OpContext, nodeId: number, name: string): void {
+  checkName(name);
+  requireLive(ctx.index, nodeId);
+  const row = getNode(ctx.tables, nodeId);
+  if (row.name !== name) {
+    row.name = name;
+    row.modified_at = monotonicUtcNow();
+    recomputeParsedTags(ctx.tables, nodeId);
+    ctx.index.rebuild(ctx.tables.node);
+  }
+}
+
+export function setNotes(ctx: OpContext, nodeId: number, notes: string): void {
+  requireLive(ctx.index, nodeId);
+  const clean = notes.replace(/\r\n/g, '\n');
+  const row = getNode(ctx.tables, nodeId);
+  if (row.notes !== clean) {
+    row.notes = clean;
+    row.modified_at = monotonicUtcNow();
+    recomputeParsedTags(ctx.tables, nodeId);
+  }
+}
+
+export function setManualTags(
+  ctx: OpContext,
+  nodeId: number,
+  rawTags: string[],
+): { add: string[]; remove: string[] } {
+  requireLive(ctx.index, nodeId);
+  const want = new Set(rawTags.filter(Boolean).map((t) => normalizeTag(t)));
+  const have = new Set(
+    ctx.tables.node_tag
+      .filter((r) => r.node_id === nodeId && r.source === 'manual')
+      .map((r) => r.tag),
+  );
+  const add = [...want].filter((t) => !have.has(t)).sort();
+  const remove = [...have].filter((t) => !want.has(t)).sort();
+  if (remove.length > 0) {
+    const remSet = new Set(remove);
+    ctx.tables.node_tag = ctx.tables.node_tag.filter(
+      (r) => !(r.node_id === nodeId && r.source === 'manual' && remSet.has(r.tag)),
+    );
+  }
+  for (const t of add) {
+    ctx.tables.node_tag.push({ node_id: nodeId, tag: t, source: 'manual' });
+  }
+  return { add, remove };
+}
+
+export function changeNodeType(ctx: OpContext, ids: number[], typeId: number): void {
+  getType(ctx.tables, typeId);
+  const now = monotonicUtcNow();
+  for (const nid of ids) {
+    requireLive(ctx.index, nid);
+    const row = getNode(ctx.tables, nid);
+    if (row.type_id !== typeId) {
+      row.type_id = typeId;
+      row.modified_at = now;
+      reconcileFields(ctx, nid, null);
+      recomputeParsedTags(ctx.tables, nid);
+    }
+  }
+  ctx.index.rebuild(ctx.tables.node);
+}
+
+export function moveNodes(
+  ctx: OpContext,
+  ids: number[],
+  parentId: number | null,
+  position: number | null = null,
+): number[] {
+  for (const i of ids) requireLive(ctx.index, i);
+  const roots = ctx.index.topmost(ids);
+  if (parentId !== null) {
+    requireLive(ctx.index, parentId);
+    const blocked = new Set([parentId, ...ctx.index.ancestors(parentId)]);
+    if (roots.some((r) => blocked.has(r))) {
+      throw new Error('cannot move a node into itself or its own descendant');
+    }
+  }
+  const current = liveSiblings(ctx.tables, parentId).map((s) => s.id);
+  const rootSet = new Set(roots);
+  const anchor =
+    position !== null ? current.slice(position).find((s) => !rootSet.has(s)) ?? null : null;
+  for (const r of roots) detachNode(ctx.tables, r);
+  let idx: number | null = anchor !== null ? getNode(ctx.tables, anchor).position : null;
+  const now = monotonicUtcNow();
+  roots.forEach((r, k) => {
+    const at = attachNode(ctx.tables, r, parentId, idx === null ? null : idx + k);
+    if (idx === null) idx = at - k;
+    getNode(ctx.tables, r).modified_at = now;
+  });
+  ctx.index.rebuild(ctx.tables.node);
+  return roots;
+}
+
+export function shiftNodes(ctx: OpContext, ids: number[], delta: number): boolean {
+  for (const i of ids) requireLive(ctx.index, i);
+  const step = delta < 0 ? -1 : 1;
+  const roots = ctx.index.topmost(ids);
+  const ordered = step < 0 ? roots : [...roots].reverse();
+  const blocked = new Set<number>();
+  let moved = false;
+  for (const r of ordered) {
+    const row = getNode(ctx.tables, r);
+    const sibs = liveSiblings(ctx.tables, row.parent_id).map((s) => s.id);
+    const j = sibs.indexOf(r) + step;
+    if (j < 0 || j >= sibs.length || blocked.has(sibs[j])) {
+      blocked.add(r);
+      continue;
+    }
+    detachNode(ctx.tables, r);
+    attachNode(ctx.tables, r, row.parent_id, j);
+    moved = true;
+  }
+  ctx.index.rebuild(ctx.tables.node);
+  return moved;
+}
+
+export function indentNodes(ctx: OpContext, ids: number[]): void {
+  for (const i of ids) requireLive(ctx.index, i);
+  for (const r of ctx.index.topmost(ids)) {
+    const row = getNode(ctx.tables, r);
+    const sibs = liveSiblings(ctx.tables, row.parent_id).map((s) => s.id);
+    const i = sibs.indexOf(r);
+    if (i <= 0) continue;
+    const newParent = sibs[i - 1];
+    detachNode(ctx.tables, r);
+    attachNode(ctx.tables, r, newParent, null);
+    getNode(ctx.tables, newParent).expanded = 1;
+  }
+  ctx.index.rebuild(ctx.tables.node);
+}
+
+export function outdentNodes(ctx: OpContext, ids: number[]): void {
+  for (const i of ids) requireLive(ctx.index, i);
+  for (const r of [...ctx.index.topmost(ids)].reverse()) {
+    const row = getNode(ctx.tables, r);
+    if (row.parent_id === null) continue;
+    const parent = getNode(ctx.tables, row.parent_id);
+    detachNode(ctx.tables, r);
+    attachNode(ctx.tables, r, parent.parent_id, parent.position + 1);
+  }
+  ctx.index.rebuild(ctx.tables.node);
+}
+
+export function cloneNodes(
+  ctx: OpContext,
+  ids: number[],
+  parentId: number | null,
+  position: number | null = null,
+  deep = true,
+): number[] {
+  if (parentId !== null) requireLive(ctx.index, parentId);
+  for (const i of ids) requireLive(ctx.index, i);
+  const roots = ctx.index.topmost(ids);
+  const kidsMap = new Map<number, number[]>();
+  if (deep) {
+    const stack = [...roots];
+    while (stack.length > 0) {
+      const n = stack.pop()!;
+      const k = ctx.index.children(n);
+      kidsMap.set(n, k);
+      stack.push(...k);
+    }
+  }
+  const now = monotonicUtcNow();
+  const cloneOne = (srcId: number, parId: number | null, pos: number | null): number => {
+    const src = getNode(ctx.tables, srcId);
+    const nid = ctx.allocId();
+    ctx.tables.node.push({
+      ...src,
+      id: nid,
+      parent_id: parId,
+      position: -1,
+      created_at: now,
+      modified_at: now,
+      deleted_at: null,
+      deleted_batch: null,
+      orig_parent_id: null,
+      orig_position: null,
+      branch_id: null,
+    });
+    attachNode(ctx.tables, nid, parId, pos);
+    const defMap = new Map<number, number>();
+    for (const d of ctx.tables.field_def.filter((x) => x.owner_kind === 'node' && x.owner_id === srcId)) {
+      const ndid = ctx.allocId();
+      defMap.set(d.id, ndid);
+      ctx.tables.field_def.push({ ...d, id: ndid, owner_id: nid });
+    }
+    for (const v of ctx.tables.field_value.filter((x) => x.node_id === srcId)) {
+      ctx.tables.field_value.push({
+        ...v,
+        node_id: nid,
+        field_def_id: defMap.get(v.field_def_id) ?? v.field_def_id,
+      });
+    }
+    for (const t of ctx.tables.node_tag.filter((x) => x.node_id === srcId)) {
+      ctx.tables.node_tag.push({ ...t, node_id: nid });
+    }
+    return nid;
+  };
+
+  const out: number[] = [];
+  roots.forEach((r, k) => {
+    const pos = position === null ? null : position + k;
+    const newRoot = cloneOne(r, parentId, pos);
+    out.push(newRoot);
+    const stack: [number, number][] = (kidsMap.get(r) ?? [])
+      .slice()
+      .reverse()
+      .map((c) => [c, newRoot]);
+    while (stack.length > 0) {
+      const [src, par] = stack.pop()!;
+      const nid = cloneOne(src, par, null);
+      for (const c of (kidsMap.get(src) ?? []).slice().reverse()) {
+        stack.push([c, nid]);
+      }
+    }
+  });
+  ctx.index.rebuild(ctx.tables.node);
+  return out;
+}
+
+export function trashNodes(ctx: OpContext, ids: number[]): number | null {
+  for (const i of ids) requireLive(ctx.index, i);
+  const roots = ctx.index.topmost(ids);
+  if (roots.length === 0) return null;
+  const maxBatch = ctx.tables.node.reduce((m, n) => Math.max(m, n.deleted_batch ?? 0), 0);
+  const batch = maxBatch + 1;
+  const origPos = new Map(roots.map((r) => [r, getNode(ctx.tables, r).position]));
+  const now = monotonicUtcNow();
+  for (const r of roots) {
+    const [parent] = detachNode(ctx.tables, r);
+    const row = getNode(ctx.tables, r);
+    row.deleted_at = now;
+    row.deleted_batch = batch;
+    row.orig_parent_id = parent;
+    row.orig_position = origPos.get(r) ?? 0;
+    row.parent_id = null;
+  }
+  ctx.index.rebuild(ctx.tables.node);
+  return batch;
+}
+
+export function restoreNodes(ctx: OpContext, ids: number[]): number[] {
+  const rows = ids
+    .map((i) => getNode(ctx.tables, i))
+    .sort((a, b) => (a.orig_position ?? 0) - (b.orig_position ?? 0));
+  const fallback: number[] = [];
+  for (const r of rows) {
+    if (r.deleted_at === null) continue;
+    let parent = r.orig_parent_id;
+    const origParent = parent;
+    const origPos = r.orig_position;
+    if (parent !== null && !ctx.index.isLive(parent)) {
+      parent = null;
+      fallback.push(r.id);
+    }
+    r.deleted_at = null;
+    r.deleted_batch = null;
+    r.orig_parent_id = null;
+    r.orig_position = null;
+    attachNode(ctx.tables, r.id, parent, parent === origParent ? origPos : null);
+  }
+  ctx.index.rebuild(ctx.tables.node);
+  return fallback;
+}
+
+export function purgeNodes(ctx: OpContext, ids: number[]): void {
+  for (const i of ids) {
+    const r = getNode(ctx.tables, i);
+    if (r.deleted_at === null) throw new Error('only trashed nodes can be purged');
+  }
+  const doomed = new Set<number>();
+  const stack = [...ids];
+  while (stack.length > 0) {
+    const nid = stack.pop()!;
+    if (doomed.has(nid)) continue;
+    doomed.add(nid);
+    for (const n of ctx.tables.node) {
+      if (n.parent_id === nid && !doomed.has(n.id)) stack.push(n.id);
+    }
+    for (const br of ctx.tables.node_branch) {
+      if (br.node_id === nid && br.stash_node_id !== null && !doomed.has(br.stash_node_id)) {
+        stack.push(br.stash_node_id);
+      }
+    }
+  }
+  const doomedStrs = new Set([...doomed].map(String));
+  const linkDefIds = new Set(
+    ctx.tables.field_def.filter((d) => d.kind === 'node_link').map((d) => d.id),
+  );
+  ctx.tables.field_value = ctx.tables.field_value.filter(
+    (v) =>
+      !doomed.has(v.node_id) &&
+      !(linkDefIds.has(v.field_def_id) && doomedStrs.has(v.value_text)),
+  );
+  ctx.tables.node_tag = ctx.tables.node_tag.filter((r) => !doomed.has(r.node_id));
+  ctx.tables.field_def = ctx.tables.field_def.filter(
+    (d) => !(d.owner_kind === 'node' && doomed.has(d.owner_id)),
+  );
+  ctx.tables.bookmark = ctx.tables.bookmark.filter((b) => !doomed.has(b.node_id));
+  ctx.tables.node_branch = ctx.tables.node_branch.filter((b) => !doomed.has(b.node_id));
+  ctx.tables.node_snapshot = ctx.tables.node_snapshot.filter((s) => !doomed.has(s.node_id));
+  ctx.tables.node = ctx.tables.node.filter((n) => !doomed.has(n.id));
+  ctx.index.rebuild(ctx.tables.node);
+}
+
+export function emptyTrash(ctx: OpContext): number {
+  const ids = trashItems(ctx.tables).map((r) => r.id);
+  if (ids.length > 0) purgeNodes(ctx, ids);
+  return ids.length;
+}
+
+// ---- Fields -----------------------------------------------------------------
+
+export function setFieldValue(
+  ctx: OpContext,
+  nodeId: number,
+  defId: number,
+  rawValue: unknown,
+): void {
+  requireLive(ctx.index, nodeId);
+  const d = nodeFields(ctx.tables, nodeId).find((x) => x.id === defId);
+  if (!d) throw new Error(`field ${defId} is not a field of this node`);
+
+  let value: unknown = rawValue;
+  if (d.kind === 'node_link' && typeof rawValue === 'string') {
+    const text = rawValue.trim();
+    if (text.startsWith('#') && /^-?\d+$/.test(text.slice(1))) {
+      value = Number(text.slice(1));
+    } else if (/^-?\d+$/.test(text)) {
+      value = Number(text);
+    } else {
+      const hits = resolveNodeRef(ctx.index, text);
+      if (hits.length !== 1) {
+        throw new Error(
+          `${hits.length === 0 ? 'no' : hits.length} node(s) named ${JSON.stringify(text)} — use a path like A/B or #id`,
+        );
+      }
+      value = hits[0];
+    }
+  } else if (typeof rawValue === 'string') {
+    value = parseFieldValue(d.kind, rawValue, ctx.defaultCurrency);
+  }
+  validateFieldValue(d, value);
+  if (d.kind === 'node_link' && !ctx.index.has(Number(value))) {
+    throw new Error(`no node #${value}`);
+  }
+  if (writeFieldValueRow(ctx.tables, nodeId, d, value)) {
+    getNode(ctx.tables, nodeId).modified_at = monotonicUtcNow();
+    if (TAG_PARSED_KINDS.has(d.kind)) recomputeParsedTags(ctx.tables, nodeId);
+  }
+}
+
+export function clearFieldValue(ctx: OpContext, nodeId: number, defId: number): void {
+  requireLive(ctx.index, nodeId);
+  const d = nodeFields(ctx.tables, nodeId).find((x) => x.id === defId);
+  if (!d) throw new Error(`field ${defId} is not a field of this node`);
+  if (d.required) throw new Error(`${d.name} is required`);
+  const before = ctx.tables.field_value.length;
+  ctx.tables.field_value = ctx.tables.field_value.filter(
+    (v) => !(v.node_id === nodeId && v.field_def_id === defId),
+  );
+  if (ctx.tables.field_value.length !== before) {
+    getNode(ctx.tables, nodeId).modified_at = monotonicUtcNow();
+    if (TAG_PARSED_KINDS.has(d.kind)) recomputeParsedTags(ctx.tables, nodeId);
+  }
+}
+
+export function toggleFieldValue(
+  ctx: OpContext,
+  nodeId: number,
+  defId: number,
+): boolean | 'cancelled' {
+  requireLive(ctx.index, nodeId);
+  const d = nodeFields(ctx.tables, nodeId).find((x) => x.id === defId);
+  if (!d) throw new Error(`field ${defId} is not a field of this node`);
+  if (!YES_NO_KINDS.has(d.kind)) throw new Error('not a yes/no field');
+  const cur = nodeValues(ctx.tables, nodeId).get(defId);
+  const nxt =
+    d.kind === 'checkbox'
+      ? nextCheckboxState(cur, d.allow_cancelled)
+      : !Boolean(cur);
+  setFieldValue(ctx, nodeId, defId, nxt);
+  return nxt;
+}
+
+function typeNamesInScope(tables: DbTables, typeId: number): Set<string> {
+  const names = new Set(effectiveTypeFields(tables, typeId).map((d) => d.name.toLowerCase()));
+  for (const t of typeSubtree(tables, typeId).slice(1)) {
+    for (const d of ownFieldDefs(tables, 'type', t)) {
+      if (d.overrides_def_id === null) names.add(d.name.toLowerCase());
+    }
+  }
+  return names;
+}
+
+export function addFieldDef(
+  ctx: OpContext,
+  ownerKind: 'type' | 'node',
+  ownerId: number,
+  name: string,
+  kind: FieldKind,
+  opts: Record<string, unknown> = {},
+): number {
+  const cleanName = name.trim();
+  if (!cleanName) throw new Error('field name cannot be empty');
+  const prepared = prepareDefOptions(kind, opts, ctx.defaultCurrency);
+  let taken: Set<string>;
+  if (ownerKind === 'type') {
+    getType(ctx.tables, ownerId);
+    taken = typeNamesInScope(ctx.tables, ownerId);
+  } else {
+    requireLive(ctx.index, ownerId);
+    taken = new Set(nodeFields(ctx.tables, ownerId).map((d) => d.name.toLowerCase()));
+  }
+  if (taken.has(cleanName.toLowerCase())) {
+    throw new Error(`a field named ${JSON.stringify(cleanName)} already exists here`);
+  }
+  const pos = ownFieldDefs(ctx.tables, ownerKind, ownerId).length;
+  const did = ctx.allocId();
+  ctx.tables.field_def.push({
+    id: did,
+    owner_kind: ownerKind,
+    owner_id: ownerId,
+    name: cleanName,
+    kind,
+    position: pos,
+    required: 0,
+    default_value: null,
+    min_value: null,
+    max_value: null,
+    regex: null,
+    enum_values: null,
+    rollup: null,
+    overrides_def_id: null,
+    allow_cancelled: 0,
+    ...defOptionsToRowCols(prepared),
+  });
+  if (ownerKind === 'type') {
+    reconcileTypeSubtree(ctx, ownerId, new Set([did]));
+  } else {
+    reconcileFields(ctx, ownerId, new Set([did]));
+  }
+  return did;
+}
+
+export function updateFieldDef(
+  ctx: OpContext,
+  defId: number,
+  changes: { name?: string; kind?: FieldKind; opts?: Record<string, unknown> },
+): void {
+  const row = ctx.tables.field_def.find((d) => d.id === defId);
+  if (!row) throw new Error(`field ${defId} not found`);
+  const d = fieldDefFromRow(row);
+  if (d.overrides_def_id !== null) throw new Error('edit overrides with set_field_override');
+  const newKind = changes.kind ?? d.kind;
+  const merged: Record<string, unknown> = {};
+  for (const k of OPTION_KEYS) merged[k] = d[k];
+  Object.assign(merged, changes.opts ?? {});
+  if (newKind !== 'checkbox' && !('allow_cancelled' in (changes.opts ?? {}))) {
+    merged.allow_cancelled = false;
+  }
+  const prepared = prepareDefOptions(newKind, merged, ctx.defaultCurrency);
+  const newName = changes.name !== undefined ? changes.name.trim() : d.name;
+  if (!newName) throw new Error('field name cannot be empty');
+  if (newName.toLowerCase() !== d.name.toLowerCase()) {
+    const taken =
+      d.owner_kind === 'type'
+        ? typeNamesInScope(ctx.tables, d.owner_id)
+        : new Set(nodeFields(ctx.tables, d.owner_id).map((x) => x.name.toLowerCase()));
+    if (taken.has(newName.toLowerCase())) {
+      throw new Error(`a field named ${JSON.stringify(newName)} already exists here`);
+    }
+  }
+  if (newKind !== d.kind) {
+    for (const fv of ctx.tables.field_value.filter((v) => v.field_def_id === defId)) {
+      const oldVal = fromStorage(d.kind, fv.value_text, fv.currency_code);
+      const newVal = convertFieldValue(oldVal, d.kind, newKind, ctx.defaultCurrency);
+      const [vt, vn, cc] = toStorage(newKind, newVal);
+      fv.value_text = vt;
+      fv.value_num = vn;
+      fv.currency_code = cc;
+    }
+  }
+  row.name = newName;
+  row.kind = newKind;
+  Object.assign(row, defOptionsToRowCols(prepared));
+  if (d.owner_kind === 'type' && newName !== d.name) {
+    reconcileTypeSubtree(ctx, d.owner_id, new Set());
+  }
+  const affected = new Set(
+    ctx.tables.field_value.filter((v) => v.field_def_id === defId).map((v) => v.node_id),
+  );
+  for (const nid of affected) recomputeParsedTags(ctx.tables, nid);
+}
+
+export function deleteFieldDef(ctx: OpContext, defId: number): void {
+  const row = ctx.tables.field_def.find((d) => d.id === defId);
+  if (!row) throw new Error(`field ${defId} not found`);
+  const affected = ctx.tables.field_value
+    .filter((v) => v.field_def_id === defId)
+    .map((v) => v.node_id);
+  ctx.tables.field_def = ctx.tables.field_def.filter(
+    (d) => d.id !== defId && d.overrides_def_id !== defId,
+  );
+  ctx.tables.field_value = ctx.tables.field_value.filter((v) => v.field_def_id !== defId);
+  if (TAG_PARSED_KINDS.has(row.kind)) {
+    for (const nid of affected) recomputeParsedTags(ctx.tables, nid);
+  }
+}
+
+export function setFieldOverride(
+  ctx: OpContext,
+  typeId: number,
+  baseDefId: number,
+  opts: Record<string, unknown> | null,
+): void {
+  const baseRow = ctx.tables.field_def.find((d) => d.id === baseDefId);
+  if (!baseRow) throw new Error(`field ${baseDefId} not found`);
+  const base = fieldDefFromRow(baseRow);
+  const chainIds = typeChain(ctx.tables, typeId).map((t) => t.id);
+  if (base.owner_kind !== 'type' || !chainIds.slice(0, -1).includes(base.owner_id)) {
+    throw new Error('can only override a field inherited from an ancestor type');
+  }
+  ctx.tables.field_def = ctx.tables.field_def.filter(
+    (d) => !(d.owner_kind === 'type' && d.owner_id === typeId && d.overrides_def_id === baseDefId),
+  );
+  if (!opts || Object.keys(opts).length === 0) return;
+  const merged: Record<string, unknown> = {};
+  for (const k of OPTION_KEYS) merged[k] = base[k];
+  Object.assign(merged, opts);
+  const prepared = prepareDefOptions(base.kind, merged, ctx.defaultCurrency);
+  ctx.tables.field_def.push({
+    id: ctx.allocId(),
+    owner_kind: 'type',
+    owner_id: typeId,
+    name: base.name,
+    kind: base.kind,
+    position: -1,
+    required: 0,
+    default_value: null,
+    min_value: null,
+    max_value: null,
+    regex: null,
+    enum_values: null,
+    rollup: null,
+    overrides_def_id: baseDefId,
+    allow_cancelled: 0,
+    ...defOptionsToRowCols(prepared),
+  });
+  reconcileTypeSubtree(ctx, typeId, new Set());
+}
+
+export function promoteField(ctx: OpContext, adhocDefId: number, typeId?: number): number {
+  const row = ctx.tables.field_def.find((d) => d.id === adhocDefId);
+  if (!row) throw new Error(`field ${adhocDefId} not found`);
+  const a = fieldDefFromRow(row);
+  if (!a.is_adhoc) throw new Error('field is not an ad-hoc field');
+  const nodeType = getNode(ctx.tables, a.owner_id).type_id;
+  const target = typeId ?? nodeType;
+  if (!typeChain(ctx.tables, nodeType).some((t) => t.id === target)) {
+    throw new Error("target type must be the node's type or an ancestor");
+  }
+  const opts: Record<string, unknown> = {};
+  for (const k of OPTION_KEYS) opts[k] = a[k];
+  return addFieldDef(ctx, 'type', target, a.name, a.kind, opts);
+}
+
+export function moveFieldToNode(
+  ctx: OpContext,
+  srcNodeId: number,
+  defId: number,
+  dstNodeId: number,
+): number {
+  requireLive(ctx.index, srcNodeId);
+  requireLive(ctx.index, dstNodeId);
+  if (srcNodeId === dstNodeId) throw new Error('source and target node are the same');
+  const d = nodeFields(ctx.tables, srcNodeId).find((x) => x.id === defId);
+  if (!d) throw new Error(`field ${defId} is not a field of this node`);
+  const valRow = ctx.tables.field_value.find(
+    (v) => v.node_id === srcNodeId && v.field_def_id === d.id,
+  );
+  if (!d.is_adhoc) {
+    if (!valRow) throw new Error(`${JSON.stringify(d.name)} has no value to move`);
+    if (d.required) throw new Error(`${JSON.stringify(d.name)} is required on this node`);
+  }
+  const dstDefs = nodeFields(ctx.tables, dstNodeId);
+  const existing = dstDefs.find((x) => x.name.toLowerCase() === d.name.toLowerCase());
+  let dstDef: ParsedFieldDef;
+  if (existing) {
+    if (existing.kind !== d.kind) {
+      throw new Error(
+        `target node already has a ${existing.kind} field named ${JSON.stringify(existing.name)}`,
+      );
+    }
+    if (
+      valRow &&
+      ctx.tables.field_value.some((v) => v.node_id === dstNodeId && v.field_def_id === existing.id)
+    ) {
+      throw new Error(`target node already has a value for ${JSON.stringify(existing.name)}`);
+    }
+    dstDef = existing;
+  } else {
+    const opts: Record<string, unknown> = {};
+    for (const k of OPTION_KEYS) opts[k] = d[k];
+    if (!d.is_adhoc) opts.required = false;
+    const newDid = addFieldDef(ctx, 'node', dstNodeId, d.name, d.kind, opts);
+    dstDef = fieldDefFromRow(ctx.tables.field_def.find((x) => x.id === newDid)!);
+  }
+  if (valRow) {
+    const parsed = fromStorage(d.kind, valRow.value_text, valRow.currency_code);
+    validateFieldValue(dstDef, parsed);
+    writeFieldValueRow(ctx.tables, dstNodeId, dstDef, parsed);
+    ctx.tables.field_value = ctx.tables.field_value.filter(
+      (v) => !(v.node_id === srcNodeId && v.field_def_id === d.id),
+    );
+  }
+  if (d.is_adhoc) {
+    ctx.tables.field_def = ctx.tables.field_def.filter((x) => x.id !== d.id);
+  }
+  const now = monotonicUtcNow();
+  getNode(ctx.tables, srcNodeId).modified_at = now;
+  getNode(ctx.tables, dstNodeId).modified_at = now;
+  if (TAG_PARSED_KINDS.has(d.kind)) {
+    recomputeParsedTags(ctx.tables, srcNodeId);
+    recomputeParsedTags(ctx.tables, dstNodeId);
+  }
+  return dstDef.id;
+}
+
+export function addAdhocFieldToMany(
+  ctx: OpContext,
+  ids: number[],
+  name: string,
+  kind: FieldKind,
+  value: string | null,
+  opts: Record<string, unknown> = {},
+): { added: number; skipped: number; tempIds: Record<string, number> } {
+  let added = 0;
+  let skipped = 0;
+  const tempIds: Record<string, number> = {};
+  const clean = name.trim().toLowerCase();
+  const now = monotonicUtcNow();
+  for (const nid of ids) {
+    requireLive(ctx.index, nid);
+    if (nodeFields(ctx.tables, nid).some((d) => d.name.toLowerCase() === clean)) {
+      skipped++;
+      continue;
+    }
+    const did = addFieldDef(ctx, 'node', nid, name, kind, opts);
+    tempIds[String(nid)] = did;
+    if (value !== null && value.trim() !== '') {
+      setFieldValue(ctx, nid, did, value);
+    }
+    getNode(ctx.tables, nid).modified_at = now;
+    added++;
+  }
+  if (added === 0) {
+    throw new Error(`every selected node already has a field named ${JSON.stringify(name)}`);
+  }
+  return { added, skipped, tempIds };
+}
+
+export function deleteAdhocFieldFromMany(ctx: OpContext, ids: number[], name: string): number {
+  const key = name.trim().toLowerCase();
+  let count = 0;
+  const now = monotonicUtcNow();
+  for (const nid of ids) {
+    requireLive(ctx.index, nid);
+    for (const d of ownFieldDefs(ctx.tables, 'node', nid)) {
+      if (d.name.toLowerCase() === key) {
+        deleteFieldDef(ctx, d.id);
+        getNode(ctx.tables, nid).modified_at = now;
+        count++;
+      }
+    }
+  }
+  if (count === 0) {
+    throw new Error(`no selected node has a custom field named ${JSON.stringify(name)}`);
+  }
+  return count;
+}
+
+export function updateSheetRaw(ctx: OpContext, nodeId: number, defId: number, sheetJson: string): void {
+  requireLive(ctx.index, nodeId);
+  const d = nodeFields(ctx.tables, nodeId).find((x) => x.id === defId);
+  if (!d) throw new Error(`field ${defId} is not a field of this node`);
+  if (d.kind !== 'spreadsheet') throw new Error(`${JSON.stringify(d.name)} is not a spreadsheet field`);
+  if (writeFieldValueRow(ctx.tables, nodeId, d, sheetJson)) {
+    getNode(ctx.tables, nodeId).modified_at = monotonicUtcNow();
+  }
+}
+
+// ---- Types ------------------------------------------------------------------
+
+function checkTypeName(tables: DbTables, name: string, excludeId?: number): string {
+  const clean = name.trim();
+  if (!clean) throw new Error('type name cannot be empty');
+  const clash = tables.type.find(
+    (t) => t.name.toLowerCase() === clean.toLowerCase() && t.id !== excludeId,
+  );
+  if (clash) throw new Error(`a type named ${JSON.stringify(clean)} already exists`);
+  return clean;
+}
+
+export function createType(
+  ctx: OpContext,
+  name: string,
+  parentId = ROOT_TYPE_ID,
+  position: number | null = null,
+): number {
+  const clean = checkTypeName(ctx.tables, name);
+  getType(ctx.tables, parentId);
+  const tid = ctx.allocId();
+  ctx.tables.type.push({
+    id: tid,
+    parent_id: parentId,
+    position: -1,
+    name: clean,
+    icon: null,
+    color: null,
+    builtin: 0,
+    child_type_id: null,
+  });
+  attachType(ctx.tables, tid, parentId, position);
+  return tid;
+}
+
+export function renameType(ctx: OpContext, typeId: number, name: string): void {
+  const t = getType(ctx.tables, typeId);
+  if (t.builtin) throw new Error('the built-in type cannot be renamed');
+  t.name = checkTypeName(ctx.tables, name, typeId);
+}
+
+export function setTypeStyle(
+  ctx: OpContext,
+  typeId: number,
+  icon: string | null,
+  color: string | null,
+  tags: string[],
+): void {
+  const t = getType(ctx.tables, typeId);
+  t.icon = icon?.trim() || null;
+  t.color = color?.trim() || null;
+  const norm = new Set(tags.filter(Boolean).map((x) => normalizeTag(x)));
+  ctx.tables.type_default_tag = ctx.tables.type_default_tag.filter((r) => r.type_id !== typeId);
+  for (const tag of [...norm].sort()) {
+    ctx.tables.type_default_tag.push({ type_id: typeId, tag });
+  }
+}
+
+export function setTypeChildType(
+  ctx: OpContext,
+  typeId: number,
+  childTypeId: number | null,
+): void {
+  const t = getType(ctx.tables, typeId);
+  if (childTypeId !== null) getType(ctx.tables, childTypeId);
+  t.child_type_id = childTypeId;
+}
+
+export function moveType(
+  ctx: OpContext,
+  typeId: number,
+  parentId: number,
+  position: number | null = null,
+): void {
+  const t = getType(ctx.tables, typeId);
+  if (t.builtin) throw new Error('the built-in type cannot be moved');
+  const sub = typeSubtree(ctx.tables, typeId);
+  if (sub.includes(parentId)) throw new Error('cannot move a type under itself');
+  getType(ctx.tables, parentId);
+  const oldParent = t.parent_id;
+  if (parentId !== oldParent) {
+    const chainNames = new Set(effectiveTypeFields(ctx.tables, parentId).map((d) => d.name.toLowerCase()));
+    const clash: string[] = [];
+    for (const s of sub) {
+      for (const d of ownFieldDefs(ctx.tables, 'type', s)) {
+        if (d.overrides_def_id === null && chainNames.has(d.name.toLowerCase())) {
+          clash.push(d.name.toLowerCase());
+        }
+      }
+    }
+    if (clash.length > 0) {
+      throw new Error(`field name conflict: ${[...new Set(clash)].sort().join(', ')}`);
+    }
+  }
+  detachType(ctx.tables, typeId);
+  attachType(ctx.tables, typeId, parentId, position);
+  if (parentId !== oldParent) {
+    for (const s of sub) {
+      const inherited = new Set(effectiveTypeFields(ctx.tables, s).map((d) => d.id));
+      ctx.tables.field_def = ctx.tables.field_def.filter(
+        (d) =>
+          !(
+            d.owner_kind === 'type' &&
+            d.owner_id === s &&
+            d.overrides_def_id !== null &&
+            !inherited.has(d.overrides_def_id)
+          ),
+      );
+    }
+    reconcileTypeSubtree(ctx, typeId, null);
+  }
+}
+
+export function shiftType(ctx: OpContext, typeId: number, direction: 'up' | 'down'): boolean {
+  const t = getType(ctx.tables, typeId);
+  if (t.builtin || t.parent_id === null) throw new Error('the built-in type cannot be moved');
+  const sibs = childTypes(ctx.tables, t.parent_id).map((s) => s.id);
+  const pos = sibs.indexOf(typeId);
+  const newPos = direction === 'up' ? pos - 1 : pos + 1;
+  if (newPos < 0 || newPos >= sibs.length) return false;
+  moveType(ctx, typeId, t.parent_id, newPos);
+  return true;
+}
+
+export function deleteType(ctx: OpContext, typeId: number): void {
+  const t = getType(ctx.tables, typeId);
+  if (t.builtin) throw new Error('the built-in type cannot be deleted');
+  const parent = t.parent_id!;
+  const affectedTypes = typeSubtree(ctx.tables, typeId).slice(1);
+  for (const c of childTypes(ctx.tables, typeId)) {
+    detachType(ctx.tables, c.id);
+    attachType(ctx.tables, c.id, parent, null);
+  }
+  const now = monotonicUtcNow();
+  const affectedNodes = new Set<number>();
+  for (const n of ctx.tables.node) {
+    if (n.type_id === typeId) {
+      n.type_id = parent;
+      n.modified_at = now;
+      affectedNodes.add(n.id);
+    } else if (affectedTypes.includes(n.type_id)) {
+      affectedNodes.add(n.id);
+    }
+  }
+  for (const nid of affectedNodes) reconcileFields(ctx, nid, new Set());
+  for (const d of ownFieldDefs(ctx.tables, 'type', typeId)) {
+    deleteFieldDef(ctx, d.id);
+  }
+  ctx.tables.type_default_tag = ctx.tables.type_default_tag.filter((r) => r.type_id !== typeId);
+  for (const other of ctx.tables.type) {
+    if (other.child_type_id === typeId) other.child_type_id = null;
+  }
+  detachType(ctx.tables, typeId);
+  ctx.tables.type = ctx.tables.type.filter((x) => x.id !== typeId);
+  for (const nid of affectedNodes) recomputeParsedTags(ctx.tables, nid);
+  ctx.index.rebuild(ctx.tables.node);
+}
+
+// ---- Bookmarks & Saved Searches ---------------------------------------------
+
+export function setBookmark(
+  ctx: OpContext,
+  nodeId: number,
+  opts?: { letter?: string | null; name?: string | null },
+): number {
+  const node = getNode(ctx.tables, nodeId);
+  const letter = opts?.letter ?? null;
+  if (letter !== null) {
+    if (letter.length !== 1 || !/^[A-Za-z]$/.test(letter)) {
+      throw new Error('bookmark letter must be a single letter');
+    }
+    ctx.tables.bookmark = ctx.tables.bookmark.filter((b) => b.letter !== letter);
+  }
+  const bid = ctx.allocId();
+  ctx.tables.bookmark.push({
+    id: bid,
+    letter,
+    name: opts?.name || node.name,
+    node_id: nodeId,
+    position: ctx.tables.bookmark.length,
+  });
+  return bid;
+}
+
+export function renameBookmark(ctx: OpContext, bookmarkId: number, name: string): void {
+  const clean = name.trim();
+  if (!clean) throw new Error('bookmark name cannot be empty');
+  const b = ctx.tables.bookmark.find((x) => x.id === bookmarkId);
+  if (!b) throw new Error('bookmark not found');
+  b.name = clean;
+}
+
+export function shiftBookmark(ctx: OpContext, bookmarkId: number, delta: number): boolean {
+  const ordered = ctx.tables.bookmark
+    .slice()
+    .sort((a, b) => a.position - b.position || a.id - b.id);
+  const i = ordered.findIndex((b) => b.id === bookmarkId);
+  if (i < 0) throw new Error('bookmark not found');
+  const j = Math.max(0, Math.min(ordered.length - 1, i + delta));
+  if (i === j) return false;
+  const [item] = ordered.splice(i, 1);
+  ordered.splice(j, 0, item);
+  ordered.forEach((b, pos) => {
+    b.position = pos;
+  });
+  return true;
+}
+
+export function deleteBookmark(ctx: OpContext, bookmarkId: number): void {
+  ctx.tables.bookmark = ctx.tables.bookmark.filter((b) => b.id !== bookmarkId);
+}
+
+export function saveSearch(ctx: OpContext, name: string, query: string): { id: number; hits: number[] } {
+  const cleanName = name.trim();
+  if (!cleanName) throw new Error('search name cannot be empty');
+  let cleanQ = query.trim();
+  if (cleanQ.startsWith('?')) cleanQ = cleanQ.slice(1).trim();
+  if (!cleanQ) throw new Error('query cannot be empty');
+  const hits = runQuery(ctx.tables, cleanQ, { index: ctx.index });
+  const existing = ctx.tables.saved_search.find((s) => s.name === cleanName);
+  if (existing) {
+    existing.query = cleanQ;
+    return { id: existing.id, hits };
+  }
+  const sid = ctx.allocId();
+  ctx.tables.saved_search.push({
+    id: sid,
+    name: cleanName,
+    query: cleanQ,
+    position: ctx.tables.saved_search.length,
+  });
+  return { id: sid, hits };
+}
+
+export function updateSavedSearch(
+  ctx: OpContext,
+  searchId: number,
+  name: string,
+  query: string,
+): void {
+  const row = ctx.tables.saved_search.find((s) => s.id === searchId);
+  if (!row) throw new Error('saved search not found');
+  const cleanName = name.trim() || row.name;
+  let cleanQ = query.trim();
+  if (cleanQ.startsWith('?')) cleanQ = cleanQ.slice(1).trim();
+  if (!cleanQ) throw new Error('query cannot be empty');
+  runQuery(ctx.tables, cleanQ, { index: ctx.index });
+  const clash = ctx.tables.saved_search.find((s) => s.name === cleanName && s.id !== searchId);
+  if (clash) throw new Error(`a saved search named ${JSON.stringify(cleanName)} exists`);
+  row.name = cleanName;
+  row.query = cleanQ;
+}
+
+export function deleteSavedSearch(ctx: OpContext, searchId: number): void {
+  ctx.tables.saved_search = ctx.tables.saved_search.filter((s) => s.id !== searchId);
+}

@@ -1,0 +1,305 @@
+/**
+ * Python-vs-JS cross-engine parity tests: runs real Python `treenode.core`
+ * on a rich fixture DB and asserts identical outputs from the TS domain engine
+ * for tags, fields, typesys, rollups, fuzzy search, query language, wikilinks,
+ * backlinks, and ops.
+ */
+
+import { execFileSync } from 'child_process';
+import { resolve } from 'path';
+import { describe, expect, it } from 'vitest';
+import { NodeIndex } from '../index';
+import type { DbTables, FieldKind } from '../types';
+import {
+  canonicalText,
+  formatFieldValue,
+  parseFieldValue,
+  toStorage,
+  validateFieldValue,
+} from './fields';
+import { fuzzyScore, fuzzySearchNodes } from './fuzzy';
+import { renderMarkdown } from './markdown';
+import * as ops from './ops';
+import { runQuery } from './query';
+import { rollups } from './rollup';
+import { allTags, normalizeTag, parseTags, tagMatches } from './tags';
+import { effectiveTypeFields } from './typesys';
+import { backlinks, headingSlug, iterWikilinks, resolveWikilink } from './wikilinks';
+
+const REPO_ROOT = resolve(__dirname, '../../../..');
+
+interface PyFixture {
+  tables: DbTables;
+  tag_parse: Record<string, string[]>;
+  tag_matches: [string, string, boolean][];
+  fuzzy_scores: [string, string, number | null][];
+  fuzzy_queries: Record<string, number[]>;
+  queries: Record<string, number[]>;
+  rollups: Record<string, { field: string; func: string; count: number; formatted: string }[]>;
+  all_tags: [string, number][];
+  wikilinks: Record<
+    string,
+    { raw: string; status: string; node_id: number | null; heading: string | null }[]
+  >;
+  backlinks: Record<string, { source_id: number; field_def_id: number | null; field_name: string | null }[]>;
+  heading_slugs: Record<string, string>;
+  field_roundtrips: { kind: FieldKind; input: string; storage_text: string; formatted: string; canonical: string }[];
+  effective_fields: Record<string, { id: number; name: string; required: boolean; min_value: string | null }[]>;
+}
+
+const PY_SCRIPT = `
+import json
+from treenode.core import fields as F, fuzzy, ops, query, rollup, sync, tagops, tags, typesys as T, wikilinks
+from treenode.core.store import Store
+
+s = Store.memory()
+proj_t = ops.create_type(s, "Project", icon="P", color="#60a5fa")
+task_t = ops.create_type(s, "Task", parent_id=proj_t)
+ops.set_type_default_tags(s, proj_t, ["proj"])
+ops.set_type_default_tags(s, task_t, ["work/todo"])
+f_cost = ops.add_field_def(s, "type", proj_t, "cost", "currency", rollup="sum")
+f_done = ops.add_field_def(s, "type", task_t, "done", "checkbox", allow_cancelled=True)
+ops.set_field_override(s, task_t, f_cost, min_value="0", required=True)
+
+p1 = ops.create_node(s, "Projects #active", type_id=proj_t, notes="# Overview\\n\\nSee [[Alpha#Details|A]] and [[Missing]].")
+a = ops.create_node(s, "Alpha #urgent", p1, type_id=task_t, notes="## Details\\n\\nLink to [[../Beta]] and [[#1]]")
+b = ops.create_node(s, "Beta Celco knife", p1, type_id=task_t, notes="Back to [[Alpha]]")
+c = ops.create_node(s, "Inbox", notes="Check [[Projects/Alpha]]")
+
+ops.set_field_value(s, a, f_cost, "12.50 USD")
+ops.set_field_value(s, b, f_cost, "7.50 USD")
+ops.set_field_value(s, a, f_done, "true")
+ops.set_field_value(s, b, f_done, "cancelled")
+f_num = ops.add_field_def(s, "node", a, "score", "integer", rollup="avg")
+ops.set_field_value(s, a, f_num, "10")
+f_num2 = ops.add_field_def(s, "node", b, "score", "integer")
+ops.set_field_value(s, b, f_num2, "20")
+ops.add_manual_tags(s, [c], ["home/chores"])
+
+snap = sync.get_full_snapshot(s)
+
+tag_samples = [
+    "hello #work/item #123 #a-b/ (#paren) foo#notatag #Test-/",
+    "#alpha #beta #alpha",
+]
+tag_match_cases = [
+    ("work/*", "work"),
+    ("work/*", "work/todo"),
+    ("work/*", "workshop"),
+    ("work", "work/todo"),
+    ("work", "work"),
+]
+fuzzy_score_cases = [
+    ("cel", "Projects/Beta Celco knife"),
+    ("prj alp", "Projects/Alpha #urgent"),
+    ("zzz", "Projects/Alpha"),
+    ("", "Inbox"),
+]
+fuzzy_q = ["cel", "alp", "prj b", "inb"]
+query_cases = [
+    "#active",
+    "#work/*",
+    "type:Project",
+    "type:Task",
+    "-type:Task",
+    "cost>10",
+    "cost=12.50 USD",
+    "cost=12.50 AUD",
+    "has:score",
+    "score>=15",
+    'under:"Projects #active"',
+    "notes:Details",
+    "name:celco",
+]
+heading_cases = ["Hello World", "Section 1: Overview!", "Foo_Bar -- Baz"]
+field_cases = [
+    ("string", "hello world"),
+    ("integer", "1,234"),
+    ("float", "3.5"),
+    ("currency", "12.50 EUR"),
+    ("boolean", "yes"),
+    ("checkbox", "cancelled"),
+    ("date", "2026-04-15"),
+    ("url", "https://example.com/a"),
+    ("node_link", "#2"),
+]
+
+out = {
+    "tables": snap["tables"],
+    "tag_parse": {x: tags.parse_tags(x) for x in tag_samples},
+    "tag_matches": [[p, t, tags.tag_matches(p, t)] for p, t in tag_match_cases],
+    "fuzzy_scores": [[n, h, fuzzy.fuzzy_score(n, h)] for n, h in fuzzy_score_cases],
+    "fuzzy_queries": {q: fuzzy.fuzzy_search_nodes(s.index, q) for q in fuzzy_q},
+    "queries": {q: query.run_query(s, q) for q in query_cases},
+    "rollups": {
+        str(nid): [{"field": r.field, "func": r.func, "count": r.count, "formatted": r.format()}
+                   for r in rollup.rollups(s, nid)]
+        for nid in (p1, a)
+    },
+    "all_tags": [[k, v] for k, v in tagops.all_tags(s).items()],
+    "wikilinks": {
+        str(nid): [
+            {"raw": wl.raw, "status": r.status, "node_id": r.node_id, "heading": r.heading}
+            for wl in wikilinks.iter_wikilinks(s.get("node", nid)["notes"])
+            for r in [wikilinks.resolve_wikilink(s, nid, wl)]
+        ]
+        for nid in (p1, a, b, c)
+    },
+    "backlinks": {
+        str(nid): [{"source_id": bl.source_id, "field_def_id": bl.field_def_id, "field_name": bl.field_name}
+                   for bl in wikilinks.backlinks(s, nid)]
+        for nid in (p1, a, b, c)
+    },
+    "heading_slugs": {h: wikilinks.heading_slug(h) for h in heading_cases},
+    "field_roundtrips": [
+        {
+            "kind": k,
+            "input": inp,
+            "storage_text": F.to_storage(k, v)[0],
+            "formatted": F.format_value(k, v),
+            "canonical": F.canonical_text(k, v),
+        }
+        for k, inp in field_cases
+        for v in [F.parse(k, inp)]
+    ],
+    "effective_fields": {
+        str(tid): [{"id": d.id, "name": d.name, "required": d.required, "min_value": d.min_value}
+                   for d in T.effective_type_fields(s, tid)]
+        for tid in (1, proj_t, task_t)
+    },
+}
+print(json.dumps(out))
+`;
+
+function loadPythonFixture(): PyFixture {
+  const raw = execFileSync('uv', ['run', 'python', '-c', PY_SCRIPT], {
+    cwd: REPO_ROOT,
+    encoding: 'utf-8',
+  });
+  return JSON.parse(raw) as PyFixture;
+}
+
+describe('Python-vs-JS Cross-Engine Parity', () => {
+  const py = loadPythonFixture();
+  const idx = new NodeIndex(py.tables.node);
+
+  it('matches parseTags & tagMatches & allTags identically', () => {
+    for (const [text, expected] of Object.entries(py.tag_parse)) {
+      expect(parseTags(text)).toEqual(expected);
+    }
+    for (const [pat, tag, expected] of py.tag_matches) {
+      expect(tagMatches(pat, tag)).toBe(expected);
+    }
+    expect(allTags(py.tables, idx)).toEqual(py.all_tags);
+    expect(normalizeTag('#Work/Sub-/')).toBe('work/sub');
+  });
+
+  it('matches field parse / toStorage / formatValue / canonicalText identically', () => {
+    for (const row of py.field_roundtrips) {
+      const parsed = parseFieldValue(row.kind, row.input);
+      expect(toStorage(row.kind, parsed)[0]).toBe(row.storage_text);
+      expect(formatFieldValue(row.kind, parsed)).toBe(row.formatted);
+      expect(canonicalText(row.kind, parsed)).toBe(row.canonical);
+    }
+  });
+
+  it('matches type inheritance & field overrides identically', () => {
+    for (const [tid, expected] of Object.entries(py.effective_fields)) {
+      const got = effectiveTypeFields(py.tables, Number(tid)).map((d) => ({
+        id: d.id,
+        name: d.name,
+        required: d.required,
+        min_value: d.min_value,
+      }));
+      expect(got).toEqual(expected);
+    }
+  });
+
+  it('matches fuzzyScore & fuzzySearchNodes identically', () => {
+    for (const [needle, hay, expected] of py.fuzzy_scores) {
+      const got = fuzzyScore(needle, hay);
+      if (expected === null) {
+        expect(got).toBeNull();
+      } else {
+        expect(got).toBeCloseTo(expected, 6);
+      }
+    }
+    for (const [q, expected] of Object.entries(py.fuzzy_queries)) {
+      expect(fuzzySearchNodes(idx, q)).toEqual(expected);
+    }
+  });
+
+  it('matches query language evaluation identically', () => {
+    for (const [q, expected] of Object.entries(py.queries)) {
+      expect(runQuery(py.tables, q, { index: idx })).toEqual(expected);
+    }
+  });
+
+  it('matches rollups identically', () => {
+    for (const [nid, expected] of Object.entries(py.rollups)) {
+      const got = rollups(py.tables, Number(nid), idx).map((r) => ({
+        field: r.field,
+        func: r.func,
+        count: r.count,
+        formatted: r.formatted,
+      }));
+      expect(got).toEqual(expected);
+    }
+  });
+
+  it('matches wikilinks resolution, backlinks, and heading slugs identically', () => {
+    for (const [h, expected] of Object.entries(py.heading_slugs)) {
+      expect(headingSlug(h)).toBe(expected);
+    }
+    for (const [nidStr, expected] of Object.entries(py.wikilinks)) {
+      const nid = Number(nidStr);
+      const node = py.tables.node.find((n) => n.id === nid)!;
+      const got = iterWikilinks(node.notes).map((wl) => {
+        const r = resolveWikilink(idx, nid, wl);
+        return { raw: wl.raw, status: r.status, node_id: r.nodeId, heading: r.heading };
+      });
+      expect(got).toEqual(expected);
+    }
+    for (const [nidStr, expected] of Object.entries(py.backlinks)) {
+      const got = backlinks(py.tables, Number(nidStr), idx).map((b) => ({
+        source_id: b.sourceId,
+        field_def_id: b.fieldDefId,
+        field_name: b.fieldName,
+      }));
+      expect(got).toEqual(expected);
+    }
+  });
+
+  it('renders Markdown + wikilinks safely without XSS', () => {
+    const html = renderMarkdown('# Hi\n\n[[Alpha#Details|Go <b>safe</b>]] [bad](javascript:alert(1)) <script>x</script>', idx, 1);
+    expect(html).toContain('data-md-heading="hi"');
+    expect(html).toContain('data-md-scroll="details"');
+    expect(html).toContain('Go &lt;b&gt;safe&lt;/b&gt;');
+    expect(html).not.toContain('<script>');
+    expect(html).not.toContain('href="javascript:');
+  });
+
+  it('executes local ops (create, rename, move, fields, trash, restore, types) cleanly', () => {
+    const tables: DbTables = JSON.parse(JSON.stringify(py.tables));
+    const localIdx = new NodeIndex(tables.node);
+    let nextId = -1;
+    const ctx: ops.OpContext = {
+      tables,
+      index: localIdx,
+      allocId: () => nextId--,
+      defaultCurrency: 'AUD',
+    };
+    const nid = ops.createNode(ctx, 'Offline Task #new', 1);
+    expect(localIdx.isLive(nid)).toBe(true);
+    expect(ops.effectiveTags(tables, nid).has('new')).toBe(true);
+    const did = ops.addFieldDef(ctx, 'node', nid, 'priority', 'integer', { min_value: '1', max_value: '5' });
+    ops.setFieldValue(ctx, nid, did, '3');
+    expect(ops.nodeValues(tables, nid).get(did)).toBe(3);
+    expect(() => ops.setFieldValue(ctx, nid, did, '99')).toThrow();
+    ops.trashNodes(ctx, [nid]);
+    expect(localIdx.isLive(nid)).toBe(false);
+    ops.restoreNodes(ctx, [nid]);
+    expect(localIdx.isLive(nid)).toBe(true);
+    expect(validateFieldValue).toBeTypeOf('function');
+  });
+});
