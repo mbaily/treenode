@@ -163,16 +163,15 @@ export class SyncEngine {
     }
 
     // Load cached bundle immediately if opted in (instant offline-first render!)
+    let hadCached = false;
     if (this.mode === 'synced') {
       const cached = await loadDbBundle(this.dbKey);
       if (cached) {
         this.applyBundle(cached);
         this.emit({ type: 'updated' });
+        hadCached = true;
       }
     }
-
-    // Try initial sync with server
-    await this.syncNow();
 
     // Listen for browser online/offline transitions
     if (typeof window !== 'undefined') {
@@ -186,6 +185,14 @@ export class SyncEngine {
       };
       window.addEventListener('online', this.onlineHandler);
       window.addEventListener('offline', this.offlineHandler);
+    }
+
+    // If we already rendered from IndexedDB cache, sync in background to avoid refresh flicker;
+    // otherwise (online-only or first sync) wait for the initial snapshot.
+    if (hadCached) {
+      void this.syncNow();
+    } else {
+      await this.syncNow();
     }
   }
 

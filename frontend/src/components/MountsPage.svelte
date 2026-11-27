@@ -29,6 +29,7 @@
   let outboxCounts = $state<Record<string, number>>({});
   let localDbs = $state<{ meta: DbMetaRecord; nodeCount: number }[]>([]);
   let serverOffline = $state(false);
+  let loaded = $state(false);
   let newLocalName = $state('');
   let statusMsg = $state<string | null>(null);
   let statusError = $state(false);
@@ -98,6 +99,8 @@
         }
       }
       mounts = cachedMounts;
+    } finally {
+      loaded = true;
     }
   }
 
@@ -334,7 +337,9 @@
               </td>
             </tr>
           {:else}
-            <tr><td colspan="4" class="opacity-60">No databases mounted yet.</td></tr>
+            {#if loaded}
+              <tr><td colspan="4" class="opacity-60">No databases mounted yet.</td></tr>
+            {/if}
           {/each}
         </tbody>
       </table>
@@ -376,7 +381,7 @@
           </tbody>
         </table>
       </div>
-    {:else}
+    {:else if loaded}
       <p class="text-sm opacity-60">No local browser-only databases yet.</p>
     {/if}
 

@@ -53,6 +53,10 @@
 
   let ctrl = $state<DbController | null>(null);
   let view = $state<ViewState>({ kind: 'home' });
+  let showLoadingText = $state(false);
+  let showPendingBadge = $state(false);
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadingTimer: ReturnType<typeof setTimeout> | null = null;
   let searchQuery = $state('');
   let searchOpen = $state(false);
   let saveSearchName = $state('');
@@ -331,6 +335,14 @@
     window.addEventListener('resize', alignSearchResults);
     document.addEventListener('click', handleGlobalClick);
 
+    // Parse initial route BEFORE init finishes so refreshing /node/N never flashes #tree
+    parseLocation();
+
+    // Only show "Loading…" if initial fetch takes >250ms (prevents flash on fast refresh)
+    loadingTimer = setTimeout(() => {
+      if (!ctrl || !ctrl.ready) showLoadingText = true;
+    }, 250);
+
     void (async () => {
       const optIns = await getOfflineOptIns();
       const mode: 'online' | 'synced' | 'local' =
@@ -361,6 +373,11 @@
       ctrl = c;
       await c.init();
       parseLocation();
+      showLoadingText = false;
+      if (loadingTimer) {
+        clearTimeout(loadingTimer);
+        loadingTimer = null;
+      }
     })();
   });
 
@@ -368,7 +385,28 @@
     window.removeEventListener('popstate', handlePopState);
     window.removeEventListener('resize', alignSearchResults);
     document.removeEventListener('click', handleGlobalClick);
+    if (pendingTimer) clearTimeout(pendingTimer);
+    if (loadingTimer) clearTimeout(loadingTimer);
     ctrl?.destroy();
+  });
+
+  // Debounce the blue "syncing" badge by 600ms so fast online edits never flicker the navbar
+  $effect(() => {
+    const isPendingOnline = Boolean(ctrl && ctrl.status !== 'offline' && ctrl.pendingCount > 0);
+    if (!isPendingOnline) {
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+      showPendingBadge = false;
+    } else if (!showPendingBadge && !pendingTimer) {
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        if (ctrl && ctrl.status !== 'offline' && ctrl.pendingCount > 0) {
+          showPendingBadge = true;
+        }
+      }, 600);
+    }
   });
 
   // Redirect cleanly if a mounted DB was removed on the server
@@ -422,9 +460,9 @@
       <span class="badge badge-warning badge-xs shrink-0" title="Offline — edits queued locally" data-sync-status="offline">
         offline{#if ctrl.pendingCount > 0} ({ctrl.pendingCount}){/if}
       </span>
-    {:else if ctrl && ctrl.pendingCount > 0}
-      <span class="badge badge-info badge-xs shrink-0" title="Syncing changes" data-sync-status="pending">
-        {ctrl.pendingCount}
+    {:else if ctrl && showPendingBadge && ctrl.pendingCount > 0}
+      <span class="badge badge-info badge-xs shrink-0" title="Syncing {ctrl.pendingCount} pending change(s) to server" data-sync-status="pending">
+        syncing {ctrl.pendingCount}
       </span>
     {:else if ctrl && ctrl.status === 'local'}
       <span class="badge badge-ghost badge-xs shrink-0" title="Local browser-only database" data-sync-status="local">local</span>
@@ -492,7 +530,9 @@
 <main class="p-3 max-w-6xl mx-auto">
   <div id="panel">
     {#if !ctrl || !ctrl.ready}
-      <p class="opacity-60 p-2 text-sm">Loading…</p>
+      {#if showLoadingText}
+        <p class="opacity-60 p-2 text-sm">Loading…</p>
+      {/if}
     {:else if view.kind === 'home'}
       <TreeView
         {ctrl}

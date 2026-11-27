@@ -29,7 +29,7 @@
     return rootPrefix.replace(/\/+$/, '');
   }
 
-  function resolveRoute(): RouteTarget {
+  function resolveRoute(isInitial = false): RouteTarget {
     if (mode === 'single') {
       return {
         kind: 'db',
@@ -60,16 +60,17 @@
       };
     }
     if (missing) return { kind: 'mounts' };
+    const useInitialTitle = isInitial && initialTitle && initialTitle !== 'treenode';
     return {
       kind: 'db',
       dbKind: 'server',
       dbBase: `${root}/${seg}`,
       dbKey: `mount:${seg}`,
-      title: seg,
+      title: useInitialTitle ? initialTitle : seg,
     };
   }
 
-  let route = $state<RouteTarget>(resolveRoute());
+  let route = $state<RouteTarget>(resolveRoute(true));
 
   $effect(() => {
     const baseEl = document.querySelector('base');
