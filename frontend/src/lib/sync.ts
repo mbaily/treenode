@@ -289,8 +289,20 @@ export class SyncEngine {
 
     try {
       // 1. Push pending outbox in order
+      let forceFullPull = false;
       if (this.outbox.length > 0) {
         const batch = this.outbox.slice();
+        const structuralPrefixes = [
+          'branch.',
+          'node_snapshot.',
+          'db_snapshot.',
+          'node.clone',
+          'field_def.move_to_node',
+          'field_def.promote',
+        ];
+        if (batch.some((o) => structuralPrefixes.some((p) => o.type.startsWith(p)))) {
+          forceFullPull = true;
+        }
         const resp = await this.fetchFn(`${this.apiBase}/api/sync/push`, {
           method: 'POST',
           credentials: 'same-origin',
@@ -346,9 +358,9 @@ export class SyncEngine {
         }
       }
 
-      // 2. Pull server state (full if first load, else incremental delta since seq)
+      // 2. Pull server state (full if first load or after structural/versioning push, else incremental delta)
       const url =
-        !this.meta.fileUuid
+        !this.meta.fileUuid || forceFullPull
           ? `${this.apiBase}/api/sync/full`
           : `${this.apiBase}/api/sync/pull?since=${this.meta.seq}&file_uuid=${encodeURIComponent(this.meta.fileUuid)}`;
 

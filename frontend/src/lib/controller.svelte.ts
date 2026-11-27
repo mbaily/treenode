@@ -334,6 +334,7 @@ export class DbController {
     label: string,
     localFn: (ctx: ops.OpContext) => { result: T; syncType: string; payload: Record<string, unknown> },
     toastText?: string,
+    recordUndo = true,
   ): Promise<T | null> {
     if (this.engine.meta.readonly) {
       this.showToast('database is read-only', true);
@@ -349,19 +350,21 @@ export class DbController {
         this.showToast(toastText);
       }
       const op = await this.engine.enqueueOp(syncType, payload, ts);
-      // Record in local undo stack (discarding redo branch)
-      this.localUndo = [
-        ...this.localUndo.filter((g) => g.undone === 0),
-        {
-          id: this.nextUndoId++,
-          label,
-          created_at: ts,
-          undone: 0,
-          before,
-          after,
-          opId: op.op_id,
-        },
-      ];
+      if (recordUndo) {
+        // Record in local undo stack (discarding redo branch)
+        this.localUndo = [
+          ...this.localUndo.filter((g) => g.undone === 0),
+          {
+            id: this.nextUndoId++,
+            label,
+            created_at: ts,
+            undone: 0,
+            before,
+            after,
+            opId: op.op_id,
+          },
+        ];
+      }
       this.pendingCount = this.engine.outbox.length;
       this.rev += 1;
       return result;

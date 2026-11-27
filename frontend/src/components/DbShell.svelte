@@ -12,6 +12,7 @@
   import Icons from './Icons.svelte';
   import NodeDetails from './NodeDetails.svelte';
   import SheetView from './SheetView.svelte';
+  import SnapshotsView from './SnapshotsView.svelte';
   import TagsView from './TagsView.svelte';
   import TrashView from './TrashView.svelte';
   import TreeView from './TreeView.svelte';
@@ -535,10 +536,7 @@
     {:else if view.kind === 'history'}
       <HistoryView {ctrl} />
     {:else if view.kind === 'snapshots'}
-      <div class="flex flex-col gap-3 max-w-4xl">
-        <h2 class="text-xl font-bold">Database Snapshots</h2>
-        <p class="text-sm opacity-60">Snapshots view will be enabled in Milestone 5.</p>
-      </div>
+      <SnapshotsView {ctrl} onHome={() => goHome(true)} />
     {:else}
       <GoneView onHome={() => goHome(true)} />
     {/if}

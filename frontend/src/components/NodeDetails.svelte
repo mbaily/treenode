@@ -21,6 +21,7 @@
   import type { FieldKind } from '../lib/types';
   import GoneView from './GoneView.svelte';
   import Icons from './Icons.svelte';
+  import NodeVersioningSection from './NodeVersioningSection.svelte';
 
   interface Props {
     ctrl: DbController;
@@ -1292,5 +1293,7 @@
         </ul>
       </div>
     {/if}
+
+    <NodeVersioningSection {ctrl} nodeId={node.id} />
   </div>
 {/if}
