@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate src/treenode/web/static/app.css: the Tailwind utility classes the
-templates use, compiled once with the vendored Tailwind (play) build in
-headless Chrome — so pages need no runtime CSS compiler (which re-scanned the
-page on every htmx swap and made it flash).
+"""Generate src/treenode/web/static/app.css: the Tailwind utility classes used by
+the Svelte 5 frontend (`frontend/src/`) and Jinja templates (`web/templates/`),
+compiled once with the vendored Tailwind (play) build in headless Chrome so
+pages need no runtime CSS compiler.
 
-Run after changing classes in templates:  uv run python tools/build_css.py
+Run after changing classes:  uv run python tools/build_css.py
 """
 
 import re
@@ -41,6 +41,8 @@ def class_tokens() -> set[str]:
                 for lit in re.findall(r"class=\{[^}]*\}", text):
                     for s in re.findall(r"['\"`]([^'\"`]*)['\"`]", lit):
                         tokens.update(s.split())
+                for directive in re.findall(r"class:([A-Za-z0-9_-]+)", text):
+                    tokens.add(directive)
     return {t for t in tokens if re.fullmatch(r"[A-Za-z0-9:/\[\]._%#-]+", t)}
 
 

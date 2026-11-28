@@ -7,9 +7,11 @@ import MarkdownIt from 'markdown-it';
 import type { NodeIndex } from '../index';
 import {
   headingSlug,
+  iterWikilinks,
   parseWikilinkInner,
   resolvedLinkLabel,
   resolveWikilink,
+  type LinkStatus,
   type WikiLink,
 } from './wikilinks';
 
@@ -69,13 +71,14 @@ md.renderer.rules.wikilink = (tokens, idx, _options, env: MdEnv) => {
     return `<a class="tn-wikilink" href="#${sl}" data-md-jump="${sl}">${label}</a>`;
   }
   if (res.status === 'ambiguous') {
-    const paths = res.candidates
-      .filter((c) => env.index!.isLive(c))
-      .map((c) => env.index!.path(c))
-      .join(', ');
-    return `<span class="tn-wikilink-ambiguous" title="${escapeHtml(`Ambiguous link: ${paths}`)}">${label}</span>`;
+    const liveCands = res.candidates.filter((c) => env.index!.isLive(c));
+    const paths = liveCands.map((c) => env.index!.path(c)).join(', ');
+    const scrollAttr = res.heading
+      ? ` data-md-scroll="${escapeHtml(headingSlug(res.heading))}"`
+      : '';
+    return `<span class="tn-wikilink-ambiguous" role="button" tabindex="0" data-wiki-candidates="${liveCands.join(',')}"${scrollAttr} title="${escapeHtml(`Ambiguous link — click to choose: ${paths}`)}">${label}</span>`;
   }
-  return `<span class="tn-wikilink-broken" title="${escapeHtml(`Unresolved link: ${wl.raw}`)}">${label}</span>`;
+  return `<span class="tn-wikilink-broken" role="button" tabindex="0" data-wiki-broken="${escapeHtml(wl.target)}" data-wiki-raw="${escapeHtml(wl.raw)}" title="${escapeHtml(`Unresolved link: ${wl.raw} — click to create node`)}">${label}</span>`;
 };
 
 const origHeadingOpen = md.renderer.rules.heading_open;
@@ -129,4 +132,91 @@ export function renderMarkdown(
     env.nodeId = nodeId;
   }
   return md.render(text, env);
+}
+
+export interface MdHeading {
+  level: number;
+  text: string;
+  slug: string;
+}
+
+export interface MdLinkEntry {
+  kind: 'wiki' | 'url' | 'anchor';
+  label: string;
+  status?: LinkStatus;
+  nodeId?: number | null;
+  heading?: string | null;
+  target?: string;
+  candidates?: number[];
+  href?: string;
+}
+
+export function extractMarkdownOutline(
+  text: string | null | undefined,
+  index?: NodeIndex,
+  nodeId?: number,
+): { headings: MdHeading[]; links: MdLinkEntry[] } {
+  if (!text) return { headings: [], links: [] };
+  const tokens = md.parse(text, {});
+  const headings: MdHeading[] = [];
+  const usedSlugs: Record<string, number> = {};
+  const links: MdLinkEntry[] = [];
+  const seenHref = new Set<string>();
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type === 'heading_open' && i + 1 < tokens.length && tokens[i + 1].type === 'inline') {
+      const level = Number(tok.tag.slice(1)) || 1;
+      const inl = tokens[i + 1];
+      const hText = inl.children
+        ? inl.children
+            .filter((c) => c.type === 'text' || c.type === 'code_inline' || c.type === 'softbreak')
+            .map((c) => (c.type === 'softbreak' ? ' ' : c.content))
+            .join('')
+        : inl.content;
+      const base = headingSlug(hText);
+      if (base) {
+        const count = usedSlugs[base] ?? 0;
+        usedSlugs[base] = count + 1;
+        headings.push({ level, text: hText.trim(), slug: count ? `${base}-${count}` : base });
+      }
+    } else if (tok.type === 'inline' && tok.children) {
+      for (let j = 0; j < tok.children.length; j++) {
+        const c = tok.children[j];
+        if (c.type === 'link_open') {
+          const href = c.attrGet('href') || '';
+          const nextTok = tok.children[j + 1];
+          const label = nextTok && nextTok.type === 'text' ? nextTok.content : href;
+          if (href && !seenHref.has(href)) {
+            seenHref.add(href);
+            if (href.startsWith('#') && href.length > 1) {
+              links.push({ kind: 'anchor', label, heading: headingSlug(href.slice(1)), href });
+            } else if (href.startsWith('http://') || href.startsWith('https://')) {
+              links.push({ kind: 'url', label, href });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (index && nodeId !== undefined) {
+    const seenWiki = new Set<string>();
+    for (const wl of iterWikilinks(text)) {
+      if (seenWiki.has(wl.raw)) continue;
+      seenWiki.add(wl.raw);
+      const res = resolveWikilink(index, nodeId, wl);
+      links.push({
+        kind: 'wiki',
+        label: resolvedLinkLabel(res, index),
+        status: res.status,
+        nodeId: res.nodeId,
+        heading: res.heading ? headingSlug(res.heading) : null,
+        target: wl.target,
+        candidates: res.candidates.filter((c) => index.isLive(c)),
+      });
+    }
+  }
+
+  return { headings, links };
 }

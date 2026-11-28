@@ -24,6 +24,14 @@
     });
   });
 
+  let batchCounts = $derived.by(() => {
+    const m = new Map<number, number>();
+    for (const it of items) {
+      m.set(it.batch, (m.get(it.batch) ?? 0) + 1);
+    }
+    return m;
+  });
+
   async function restore(id: number) {
     let fbCount = 0;
     await ctrl.mutate(
@@ -36,6 +44,21 @@
       'restored',
     );
     if (fbCount > 0) ctrl.showToast('restored to top level');
+  }
+
+  async function restoreBatch(batch: number) {
+    const res = await ctrl.mutate(
+      `Restore batch ${batch}`,
+      (ctx) => {
+        const r = ops.restoreBatch(ctx, batch);
+        return { result: r, syncType: 'trash.restore_batch', payload: { batch } };
+      },
+      '',
+    );
+    if (res) {
+      const fbNote = res.fallback.length > 0 ? `; ${res.fallback.length} to top level` : '';
+      ctrl.showToast(`restored batch [${batch}] (${res.ids.length} item(s)${fbNote})`);
+    }
   }
 
   async function purge(id: number, name: string) {
@@ -76,6 +99,7 @@
   <table class="table table-sm">
     <tbody>
       {#each items as it (it.id)}
+        {@const bCount = batchCounts.get(it.batch) ?? 1}
         <tr>
           <td>
             <span class="opacity-50">[{it.batch}]</span>
@@ -85,13 +109,23 @@
           <td class="opacity-60 text-xs">
             from {it.where}<br />{formatLocalDateTime(it.when)}
           </td>
-          <td class="text-right">
-            <button type="button" class="btn btn-xs" onclick={() => restore(it.id)}>Restore</button>
-            <button
-              type="button"
-              class="btn btn-xs btn-error btn-outline"
-              onclick={() => purge(it.id, it.name)}
-            >Purge</button>
+          <td class="text-right whitespace-nowrap">
+            {#if !ctrl.readonly}
+              <button type="button" class="btn btn-xs" onclick={() => restore(it.id)}>Restore</button>
+              {#if bCount > 1}
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost"
+                  onclick={() => restoreBatch(it.batch)}
+                  title="Restore all {bCount} items deleted together in batch [{it.batch}]"
+                >Restore batch [{it.batch}]</button>
+              {/if}
+              <button
+                type="button"
+                class="btn btn-xs btn-error btn-outline"
+                onclick={() => purge(it.id, it.name)}
+              >Purge</button>
+            {/if}
           </td>
         </tr>
       {:else}

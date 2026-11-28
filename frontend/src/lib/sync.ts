@@ -349,6 +349,9 @@ export class SyncEngine {
           'node_snapshot.',
           'db_snapshot.',
           'node.clone',
+          'node.paste_outline',
+          'node.sort',
+          'tag.rename',
           'field_def.move_to_node',
           'field_def.promote',
         ];

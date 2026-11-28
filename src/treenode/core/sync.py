@@ -477,6 +477,41 @@ def _apply_one(
                 ops.add_manual_tags(store, [nid], win_add)
         return _res()
 
+    if op_type == "node.bulk_tags":
+        ids = mapper.resolve_list("node", p.get("ids") or [])
+        live_ids = [i for i in ids if store.index.is_live(i)]
+        if not live_ids:
+            return _res("lww_skipped", reason="no live nodes")
+        to_add = [normalize_tag(t) for t in (p.get("add") or [])]
+        to_rem = [normalize_tag(t) for t in (p.get("remove") or [])]
+        if not to_add and not to_rem:
+            return _res("lww_skipped", reason="no tag changes")
+        changed = False
+        with _action("Edit tags"):
+            for nid in live_ids:
+                win_rem = [t for t in to_rem if lww_wins(store, f"ntag:{nid}:{t}", ts, writer)]
+                win_add = [t for t in to_add if lww_wins(store, f"ntag:{nid}:{t}", ts, writer)]
+                if win_rem:
+                    ops.remove_manual_tags(store, [nid], win_rem)
+                    changed = True
+                if win_add:
+                    ops.add_manual_tags(store, [nid], win_add)
+                    changed = True
+        if not changed:
+            return _res("lww_skipped", reason="stale tags")
+        return _res()
+
+    if op_type == "node.paste_outline":
+        from treenode.io import import_text
+        parent_id = mapper.resolve("node", p.get("parent_id"))
+        if parent_id is not None and not store.index.is_live(parent_id):
+            parent_id = None
+        text = str(p.get("text") or "")
+        if not text.strip():
+            return _res("lww_skipped", reason="empty outline")
+        new_ids = import_text(store, "txt", text, parent_id=parent_id)
+        return _res(ids=new_ids)
+
     if op_type == "node.change_type":
         ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
         tid = mapper.resolve("type", p.get("type_id"))
@@ -640,6 +675,16 @@ def _apply_one(
         with _action("Empty trash"):
             n = ops.empty_trash(store)
         return _res(purged=n)
+
+    if op_type == "trash.restore_batch":
+        batch = int(p.get("batch", 0))
+        ids = [r["id"] for r in store.read("SELECT id FROM node WHERE deleted_batch = ? AND deleted_at IS NOT NULL", (batch,))]
+        win = [i for i in ids if lww_wins(store, f"node:{i}:deleted_at", ts, writer)]
+        if not win:
+            return _res("lww_skipped", reason="batch already restored or gone")
+        with _action(f"Restore batch {batch}"):
+            ops.restore_nodes(store, win)
+        return _res(restored=len(win))
 
     # ---- Fields & Values ----------------------------------------------------
     if op_type == "field_def.add":
@@ -977,6 +1022,24 @@ def _apply_one(
             ops.rename_bookmark(store, bid, str(p.get("name") or ""))
         return _res()
 
+    if op_type == "bookmark.set_letter":
+        bid = mapper.resolve("bookmark", p.get("bookmark_id"))
+        assert bid is not None
+        row = store.get("bookmark", bid)
+        if row is None:
+            return _res("lww_skipped", reason="bookmark deleted")
+        if not lww_wins(store, f"bm:{bid}", ts, writer):
+            return _res("lww_skipped", reason="stale bookmark letter")
+        letter = (str(p.get("letter") or "").strip()) or None
+        if letter is not None and (len(letter) != 1 or not letter.isalpha() or not letter.isascii()):
+            raise ValidationError("bookmark letter must be a single ASCII letter")
+        with _action("Set bookmark letter") as tx:
+            if letter is not None:
+                for other in tx.read("SELECT id FROM bookmark WHERE letter = ? AND id != ?", (letter, bid)):
+                    tx.update("bookmark", other["id"], {"letter": None})
+            tx.update("bookmark", bid, {"letter": letter})
+        return _res()
+
     if op_type == "bookmark.shift":
         bid = mapper.resolve("bookmark", p.get("bookmark_id"))
         assert bid is not None
@@ -1189,6 +1252,10 @@ def _apply_one(
         gid = int(p.get("group_id", 0))
         steps = store.undo_to(gid)
         return _res(steps=steps)
+
+    if op_type == "undo.clear":
+        store.clear_undo()
+        return _res()
 
     raise ValidationError(f"unknown sync op type: {op_type!r}")
 

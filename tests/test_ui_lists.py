@@ -267,3 +267,42 @@ def test_many_nodes_scroll(store):
         await ui.press("g", "g")
         assert tree.scroll_offset.y == 0
     run_ui(store, s, size=(80, 20))
+
+
+def test_tui_results_refine_and_tags_pivot(store):
+    t = ops.create_type(store, "Task")
+    d = ops.add_field_def(store, "type", t, "completed", "checkbox")
+    n1 = ops.create_node(store, "Open #work #urgent", type_id=t)
+    n2 = ops.create_node(store, "Done #work #archived", type_id=t)
+    ops.set_field_value(store, n2, d, True)
+    ops.save_search(store, "Open", "completed=false")
+
+    async def s(ui):
+        await ui.cmd("search #work")
+        assert ui.screen.SCREEN_NAME == "results"
+        assert len(ui.screen.items) == 2
+
+        # Press f to refine query in-place (pre-filled with '#work')
+        await ui.press("f")
+        await ui.enter_text(" completed=false")
+        assert ui.screen.SCREEN_NAME == "results"
+        assert ui.screen.items == [n1]
+
+        # Press T to pivot to query-scoped Tags browser
+        await ui.press("T")
+        assert ui.screen.SCREEN_NAME == "tags"
+        assert "urgent" in ui.screen.items
+        assert "archived" not in ui.screen.items
+        await ui.press("q")
+        await ui.press("q")
+
+        # From SavedSearchesScreen, press t to open Tags browser scoped to saved search
+        await ui.cmd("searches")
+        assert ui.screen.SCREEN_NAME == "searches"
+        await ui.press("t")
+        assert ui.screen.SCREEN_NAME == "tags"
+        assert ui.screen.node_query == "completed=false"
+        assert "urgent" in ui.screen.items
+        assert "archived" not in ui.screen.items
+
+    run_ui(store, s)

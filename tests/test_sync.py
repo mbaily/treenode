@@ -420,3 +420,94 @@ def test_multi_mount_api_and_forwarded_prefix(tmp_path):
         assert any(n["name"] == "Alpha" for n in full.json()["tables"]["node"])
     finally:
         srv.registry.close_all()
+
+
+def test_phase2_sync_ops_tools_api_and_mounts_live_count(tmp_path):
+    """Verify Phase 2 sync ops, Tools API (import/export/check/repair/backup),
+    and Phase 3 live-node count consistency on mounts."""
+    db = tmp_path / "tools.db"
+    st = Store.open(db, session="web")
+    a = ops.create_node(st, "Alpha")
+    b = ops.create_node(st, "Beta")
+    st.close()
+
+    srv = create_server(token="tok", mounts_file=tmp_path / "mounts.json")
+    srv.registry.add(db, "tools")
+    try:
+        c = TestClient(srv, base_url="http://testserver")
+        hdr = API_HDR | {"Origin": "http://testserver"}
+
+        # 1. Sync ops: bulk_tags, paste_outline, trash + restore_batch, bookmark.set_letter, undo.clear
+        r = c.post(
+            "/tools/api/sync/push",
+            json={
+                "client_id": "c1",
+                "ops": [
+                    _op("op-bt", "node.bulk_tags", {"ids": [a, b], "add": ["work", "home"], "remove": ["home"]}, "2030-01-01T00:00:01Z"),
+                    _op("op-po", "node.paste_outline", {"parent_id": a, "text": "Child1\n  Grand1\nChild2\n"}, "2030-01-01T00:00:02Z"),
+                    _op("op-bm", "bookmark.add", {"temp_id": -1, "node_id": a, "name": "Alpha"}, "2030-01-01T00:00:03Z"),
+                    _op("op-bml", "bookmark.set_letter", {"bookmark_id": -1, "letter": "k"}, "2030-01-01T00:00:04Z"),
+                ],
+            },
+            headers=hdr,
+        )
+        assert r.status_code == 200 and r.json()["ok"] is True
+        snap = c.get("/tools/api/sync/full").json()
+        assert any(t["node_id"] == a and t["tag"] == "work" for t in snap["tables"]["node_tag"])
+        assert any(t["node_id"] == b and t["tag"] == "work" for t in snap["tables"]["node_tag"])
+        assert any(n["name"] == "Grand1" for n in snap["tables"]["node"])
+        assert any(bm["letter"] == "k" and bm["node_id"] == a for bm in snap["tables"]["bookmark"])
+
+        # Trash Beta and check that mounts HTML bootstrap & /api/mounts agree on live node count!
+        r2 = c.post(
+            "/tools/api/sync/push",
+            json={"client_id": "c1", "ops": [_op("op-tr", "node.trash", {"ids": [b]}, "2030-01-01T00:00:05Z")]},
+            headers=hdr,
+        )
+        assert r2.status_code == 200
+        mounts_api = c.get("/api/mounts").json()["mounts"]
+        root_html = c.get("/").text
+        assert f'"nodes":{mounts_api[0]["nodes"]}' in root_html
+
+        # Restore batch via trash.restore_batch
+        snap2 = c.get("/tools/api/sync/full").json()
+        batch_num = next(n["deleted_batch"] for n in snap2["tables"]["node"] if n["id"] == b)
+        r3 = c.post(
+            "/tools/api/sync/push",
+            json={"client_id": "c1", "ops": [_op("op-rb", "trash.restore_batch", {"batch": batch_num}, "2030-01-01T00:00:06Z")]},
+            headers=hdr,
+        )
+        assert r3.status_code == 200 and r3.json()["results"][0]["status"] == "applied"
+
+        # undo.clear
+        r4 = c.post(
+            "/tools/api/sync/push",
+            json={"client_id": "c1", "ops": [_op("op-uc", "undo.clear", {}, "2030-01-01T00:00:07Z")]},
+            headers=hdr,
+        )
+        assert r4.status_code == 200 and r4.json()["undo_history"] == []
+
+        # 2. Export all 5 formats + Import + Check + Repair + Backup
+        for fmt in ("json", "opml", "md", "csv", "txt"):
+            exp = c.get(f"/tools/api/export/{fmt}")
+            assert exp.status_code == 200, fmt
+            assert len(exp.text) > 0
+
+        imp = c.post(
+            "/tools/api/import/txt",
+            json={"text": "ImportedRoot\n  ImportedChild\n", "parent_id": None},
+            headers=hdr,
+        )
+        assert imp.status_code == 200 and imp.json()["count"] == 1
+
+        chk = c.get("/tools/api/check")
+        assert chk.status_code == 200 and chk.json()["ok"] is True
+
+        rep = c.post("/tools/api/repair", json={}, headers=hdr)
+        assert rep.status_code == 200 and rep.json()["ok"] is True
+
+        bak = c.post("/tools/api/backup", json={}, headers=hdr)
+        assert bak.status_code == 200 and bak.json()["ok"] is True
+        assert (tmp_path / bak.json()["filename"]).exists()
+    finally:
+        srv.registry.close_all()

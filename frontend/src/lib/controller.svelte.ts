@@ -33,6 +33,8 @@ export class DbController {
   current = $state<number | null>(null);
   hoist = $state<number | null>(null);
   wrap = $state(false);
+  treeFilter = $state('');
+  rowFields = $state<string[]>([]);
 
   // Notifications & scroll helpers
   toastMsg = $state('');
@@ -180,6 +182,10 @@ export class DbController {
       void setPref(`expanded:${this.engine.dbKey}`, [...this.expanded]);
     }
     this.pruneViewState();
+    const savedRowFields = await getPref<string[]>(`rowFields:${this.engine.dbKey}`, []);
+    if (Array.isArray(savedRowFields)) {
+      this.rowFields = savedRowFields.filter((s) => typeof s === 'string' && s.trim() !== '');
+    }
     this.ready = true;
     this.rev += 1;
     this.engine.startPolling(1500);
@@ -299,6 +305,72 @@ export class DbController {
     this.showToast('collapsed all');
   }
 
+  expandSubtree(ids: number[]): void {
+    const idx = this.engine.index;
+    const next = new Set(this.expanded);
+    for (const id of ids) {
+      if (!idx.isLive(id)) continue;
+      if (idx.hasChildren(id)) next.add(id);
+      for (const d of idx.descendants(id)) {
+        if (idx.hasChildren(d)) next.add(d);
+      }
+    }
+    this.expanded = next;
+    this.persistExpanded();
+    this.showToast('expanded subtree');
+  }
+
+  collapseSubtree(ids: number[]): void {
+    const idx = this.engine.index;
+    const next = new Set(this.expanded);
+    for (const id of ids) {
+      if (!idx.isLive(id)) continue;
+      next.delete(id);
+      for (const d of idx.descendants(id)) next.delete(d);
+    }
+    this.expanded = next;
+    this.persistExpanded();
+    this.showToast('collapsed subtree');
+  }
+
+  selectSubtree(ids: number[]): void {
+    const idx = this.engine.index;
+    const next = new Set(this.selection);
+    let added = 0;
+    for (const id of ids) {
+      if (!idx.isLive(id)) continue;
+      if (!next.has(id)) { next.add(id); added++; }
+      for (const d of idx.descendants(id)) {
+        if (!next.has(d)) { next.add(d); added++; }
+      }
+    }
+    this.selection = next;
+    this.showToast(`selected subtree (${this.selection.size} total, +${added})`);
+  }
+
+  selectAllVisible(visibleIds: number[]): void {
+    const live = visibleIds.filter((i) => this.engine.index.isLive(i));
+    this.selection = new Set(live);
+    this.showToast(`selected ${live.length} visible node(s)`);
+  }
+
+  invertSelection(visibleIds: number[]): void {
+    const next = new Set(this.selection);
+    for (const id of visibleIds) {
+      if (!this.engine.index.isLive(id)) continue;
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+    }
+    this.selection = next;
+    this.showToast(`inverted selection (${next.size} selected)`);
+  }
+
+  setRowFields(fields: string[]): void {
+    const clean = [...new Set(fields.map((f) => f.trim()).filter(Boolean))];
+    this.rowFields = clean;
+    void setPref(`rowFields:${this.engine.dbKey}`, clean);
+  }
+
   toggleSelect(nid: number): void {
     if (!this.engine.index.isLive(nid)) {
       this.showToast('node is not in the tree', true);
@@ -319,6 +391,11 @@ export class DbController {
     const next = new Set(this.selection);
     for (const i of ids) next.add(i);
     this.selection = next;
+    if (msg) this.showToast(msg);
+  }
+
+  replaceSelection(ids: number[], msg?: string): void {
+    this.selection = new Set(ids);
     if (msg) this.showToast(msg);
   }
 
@@ -364,6 +441,11 @@ export class DbController {
       allocId: () => this.engine.allocId(),
       defaultCurrency: this.engine.meta.defaultCurrency,
     };
+  }
+
+  /** Resolve a temporary local ID to its remapped server ID (if already synced). */
+  resolveId(kind: string, id: number): number {
+    return this.engine.idMap[kind]?.[String(id)] ?? id;
   }
 
   /**
@@ -517,5 +599,110 @@ export class DbController {
     await this.engine.persist();
     this.rev += 1;
     this.showToast(`redid: ${undone.label}`);
+  }
+
+  async undoTo(groupId: number): Promise<void> {
+    if (this.engine.meta.readonly) {
+      this.showToast('database is read-only', true);
+      return;
+    }
+    if (this.engine.mode !== 'local' && this.status !== 'offline' && this.engine.outbox.length === 0) {
+      try {
+        const resp = await fetch(`${this.engine.apiBase}/api/sync/push`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-Requested-With': 'treenode',
+          },
+          body: JSON.stringify({
+            client_id: this.engine.getClientId(),
+            ops: [{ op_id: this.engine.newOpId(), type: 'undo_to', ts: monotonicUtcNow(), payload: { group_id: groupId } }],
+          }),
+        });
+        const data = await resp.json();
+        const r0 = data?.results?.[0];
+        if (!resp.ok || !data?.ok || r0?.status === 'error') {
+          this.showToast(r0?.error || data?.error || 'Jump failed', true);
+          return;
+        }
+        await this.engine.syncNow();
+        const steps = r0?.steps ?? 0;
+        this.showToast(steps ? `jumped ${steps} step(s)` : 'already at that point');
+        return;
+      } catch {
+        // Fall through to local undoTo
+      }
+    }
+
+    const idx = this.localUndo.findIndex((g) => g.id === groupId);
+    if (idx < 0) {
+      this.showToast('history entry not found', true);
+      return;
+    }
+    const target = this.localUndo[idx];
+    let steps = 0;
+    if (target.undone === 0) {
+      for (let i = this.localUndo.length - 1; i > idx; i--) {
+        if (this.localUndo[i].undone === 0) {
+          this.localUndo[i].undone = 1;
+          steps++;
+        }
+      }
+    } else {
+      for (let i = 0; i <= idx; i++) {
+        if (this.localUndo[i].undone === 1) {
+          this.localUndo[i].undone = 0;
+          steps++;
+        }
+      }
+    }
+    if (steps > 0) {
+      this.engine.tables = JSON.parse(JSON.stringify(target.after)) as DbTables;
+      this.engine.index.rebuild(this.engine.tables.node);
+      await this.engine.persist();
+      this.rev += 1;
+    }
+    this.showToast(steps ? `jumped ${steps} step(s)` : 'already at that point');
+  }
+
+  async clearUndo(): Promise<void> {
+    if (this.engine.meta.readonly) {
+      this.showToast('database is read-only', true);
+      return;
+    }
+    if (this.engine.mode !== 'local' && this.status !== 'offline' && this.engine.outbox.length === 0) {
+      try {
+        const resp = await fetch(`${this.engine.apiBase}/api/sync/push`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-Requested-With': 'treenode',
+          },
+          body: JSON.stringify({
+            client_id: this.engine.getClientId(),
+            ops: [{ op_id: this.engine.newOpId(), type: 'undo.clear', ts: monotonicUtcNow(), payload: {} }],
+          }),
+        });
+        const data = await resp.json();
+        const r0 = data?.results?.[0];
+        if (!resp.ok || !data?.ok || r0?.status === 'error') {
+          this.showToast(r0?.error || data?.error || 'Clear history failed', true);
+          return;
+        }
+        this.localUndo = [];
+        await this.engine.syncNow();
+        this.showToast('history cleared');
+        return;
+      } catch {
+        // Fall through to local clear
+      }
+    }
+    this.localUndo = [];
+    this.rev += 1;
+    this.showToast('history cleared');
   }
 }

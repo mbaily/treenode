@@ -1,10 +1,15 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
-  import { ALL_KINDS, CANCELLED, type ParsedFieldDef } from '../lib/domain/fields';
+  import {
+    ALL_KINDS,
+    CANCELLED,
+    formatFieldValue,
+    type ParsedFieldDef,
+  } from '../lib/domain/fields';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
   import * as ops from '../lib/domain/ops';
-  import { runQuery } from '../lib/domain/query';
+  import { parseQuery, QueryError, runQuery } from '../lib/domain/query';
   import {
     defaultTags,
     effectiveColor,
@@ -24,11 +29,24 @@
     onOpenSheet: (nid: number, did: number) => void;
     onHoist: (id: number | null) => void;
     onToggleWrap: () => void;
+    onSearchQuery?: (q: string) => void;
+    onTreeFilterChange?: (q: string) => void;
+    onOpenTags?: (q: string) => void;
   }
 
-  let { ctrl, onOpenNode, onOpenSheet, onHoist, onToggleWrap }: Props = $props();
+  let {
+    ctrl,
+    onOpenNode,
+    onOpenSheet,
+    onHoist,
+    onToggleWrap,
+    onSearchQuery,
+    onTreeFilterChange,
+    onOpenTags,
+  }: Props = $props();
 
   let selectQueryText = $state('');
+  let saveFilterName = $state('');
   let newNodeName = $state('');
   let quickAddName = $state('');
   let quickAddTypeId = $state('');
@@ -36,6 +54,13 @@
   let quickAddInputEl = $state<HTMLInputElement | null>(null);
   let movePickQuery = $state('');
   let bulkTypeId = $state('');
+  let bulkTagsInput = $state('');
+  let sortOpen = $state(false);
+  let sortKey = $state('name');
+  let sortDesc = $state(false);
+  let rowFieldsOpen = $state(false);
+  let pasteOutlineOpen = $state(false);
+  let pasteOutlineText = $state('');
   let lastQuickParentId: number | null | undefined = undefined;
   let lastBottomParentId: number | null | undefined = undefined;
 
@@ -43,6 +68,8 @@
     id: number;
     depth: number;
     name: string;
+    pathHint: string | null;
+    isContext: boolean;
     hasKids: boolean;
     open: boolean;
     icon: string | null;
@@ -52,6 +79,8 @@
     checks: [number, string, boolean | 'cancelled'][];
     sheets: [number, string][];
     branch: string | null;
+    missingReq: string[];
+    inlineFields: [string, string][];
     current: boolean;
   }
 
@@ -68,6 +97,54 @@
         .reverse()
         .map((a) => ({ id: a, name: idx.get(a)!.name })),
     };
+  });
+
+  let filterState = $derived.by(() => {
+    const q = ctrl.treeFilter.trim();
+    if (!q) {
+      return {
+        active: false,
+        ids: [] as number[],
+        matchSet: null as Set<number> | null,
+        ancestorSet: null as Set<number> | null,
+        sorted: false,
+        error: null as string | null,
+      };
+    }
+    const hoistId = hoistInfo?.id ?? null;
+    try {
+      const parsed = parseQuery(q);
+      const ids = runQuery(ctrl.tables, q, { index: ctrl.index, root: hoistId }).filter((i) =>
+        ctrl.index.isLive(i),
+      );
+      const matchSet = new Set(ids);
+      const ancestorSet = new Set<number>();
+      if (parsed.sorts.length === 0) {
+        for (const id of ids) {
+          for (const a of ctrl.index.ancestors(id)) {
+            if (a === hoistId) break;
+            ancestorSet.add(a);
+          }
+        }
+      }
+      return {
+        active: true,
+        ids,
+        matchSet,
+        ancestorSet,
+        sorted: parsed.sorts.length > 0,
+        error: null as string | null,
+      };
+    } catch (e) {
+      return {
+        active: true,
+        ids: [] as number[],
+        matchSet: new Set<number>(),
+        ancestorSet: new Set<number>(),
+        sorted: false,
+        error: e instanceof QueryError ? e.message : (e as Error).message,
+      };
+    }
   });
 
   let treeData = $derived.by(() => {
@@ -99,55 +176,143 @@
     const styles = new Map<number, [string | null, string | null, Set<string>]>();
     const cbCache = new Map<number, ParsedFieldDef[]>();
     const shCache = new Map<number, ParsedFieldDef[]>();
+    const allFieldsCache = new Map<number, ParsedFieldDef[]>();
+    const wantedRowFields = ctrl.rowFields.map((s) => s.toLowerCase());
+    const fvByNode = new Map<number, Map<number, typeof tables.field_value[number]>>();
+    for (const fv of tables.field_value) {
+      let m = fvByNode.get(fv.node_id);
+      if (!m) {
+        m = new Map();
+        fvByNode.set(fv.node_id, m);
+      }
+      m.set(fv.field_def_id, fv);
+    }
+
+    const makeRow = (
+      nid: number,
+      depth: number,
+      hasKids: boolean,
+      open: boolean,
+      isContext: boolean,
+      pathHint: string | null,
+    ): TreeRowVM => {
+      const e = idx.get(nid)!;
+      let st = styles.get(e.type_id);
+      if (!st) {
+        st = [
+          effectiveIcon(tables, e.type_id),
+          safeColor(effectiveColor(tables, e.type_id)),
+          defaultTags(tables, e.type_id),
+        ];
+        styles.set(e.type_id, st);
+      }
+      const [icon, color, ttags] = st;
+      const tagSet = new Set<string>(ttags);
+      for (const mt of manualTagsByNode.get(nid) ?? []) tagSet.add(mt);
+
+      const nDefs = ops.nodeFields(tables, nid, allFieldsCache);
+      const nVals = fvByNode.get(nid);
+      const missingReq: string[] = [];
+      for (const d of nDefs) {
+        if (d.required && (!nVals || !nVals.has(d.id))) missingReq.push(d.name);
+      }
+      const inlineFields: [string, string][] = [];
+      if (wantedRowFields.length > 0 && nVals) {
+        for (const want of wantedRowFields) {
+          const d = nDefs.find((x) => x.name.toLowerCase() === want);
+          if (!d) continue;
+          const fv = nVals.get(d.id);
+          if (!fv) continue;
+          let shown = fv.value_text;
+          if (d.kind === 'node_link') {
+            const lid = Number(fv.value_text);
+            shown = idx.isLive(lid) ? idx.get(lid)!.name : `#${lid}`;
+          } else if (d.kind === 'currency') {
+            shown = fv.currency_code ? `${fv.value_text} ${fv.currency_code}` : fv.value_text;
+          } else {
+            shown = formatFieldValue(d.kind, ops.nodeValues(tables, nid).get(d.id));
+          }
+          if (shown) inlineFields.push([d.name, shown]);
+        }
+      }
+
+      return {
+        id: nid,
+        depth,
+        name: e.name,
+        pathHint,
+        isContext,
+        hasKids,
+        open,
+        icon,
+        color,
+        tags: [...tagSet].sort(),
+        selected: sel.has(nid),
+        checks: ops.checkboxStates(tables, nid, cbCache).map(([d, on]) => [d.id, d.name, on]),
+        sheets: ops.spreadsheetFields(tables, nid, shCache).map((d) => [d.id, d.name]),
+        branch: activeBranches.get(nid) ?? null,
+        missingReq,
+        inlineFields,
+        current: nid === cur,
+      };
+    };
 
     const rows: TreeRowVM[] = [];
     let total = 0;
-    const stack: [number, number][] = idx
-      .children(hoistId)
-      .slice()
-      .reverse()
-      .map((c) => [c, 0]);
 
-    while (stack.length > 0) {
-      const [nid, depth] = stack.pop()!;
-      total += 1;
-      const e = idx.get(nid)!;
-      const hasKids = idx.hasChildren(nid);
-      const open = hasKids && exp.has(nid);
-      if (rows.length < MAX_TREE_ROWS) {
-        let st = styles.get(e.type_id);
-        if (!st) {
-          st = [
-            effectiveIcon(tables, e.type_id),
-            safeColor(effectiveColor(tables, e.type_id)),
-            defaultTags(tables, e.type_id),
-          ];
-          styles.set(e.type_id, st);
+    if (filterState.active && filterState.sorted) {
+      for (const nid of filterState.ids) {
+        total += 1;
+        if (rows.length < MAX_TREE_ROWS) {
+          const parentId = idx.get(nid)?.parent_id ?? null;
+          const hint = parentId !== null && idx.isLive(parentId) ? idx.path(parentId) : null;
+          rows.push(makeRow(nid, 0, false, false, false, hint));
         }
-        const [icon, color, ttags] = st;
-        const tagSet = new Set<string>(ttags);
-        for (const mt of manualTagsByNode.get(nid) ?? []) tagSet.add(mt);
-
-        rows.push({
-          id: nid,
-          depth,
-          name: e.name,
-          hasKids,
-          open,
-          icon,
-          color,
-          tags: [...tagSet].sort(),
-          selected: sel.has(nid),
-          checks: ops.checkboxStates(tables, nid, cbCache).map(([d, on]) => [d.id, d.name, on]),
-          sheets: ops.spreadsheetFields(tables, nid, shCache).map((d) => [d.id, d.name]),
-          branch: activeBranches.get(nid) ?? null,
-          current: nid === cur,
-        });
       }
-      if (open) {
-        const kids = idx.children(nid);
-        for (let k = kids.length - 1; k >= 0; k--) {
-          stack.push([kids[k], depth + 1]);
+    } else if (filterState.active && !filterState.error) {
+      const mSet = filterState.matchSet!;
+      const aSet = filterState.ancestorSet!;
+      const visible = (id: number) => mSet.has(id) || aSet.has(id);
+      const stack: [number, number][] = idx
+        .children(hoistId)
+        .filter(visible)
+        .reverse()
+        .map((c) => [c, 0]);
+      while (stack.length > 0) {
+        const [nid, depth] = stack.pop()!;
+        total += 1;
+        const visKids = idx.children(nid).filter(visible);
+        const hasKids = visKids.length > 0;
+        const open = hasKids;
+        if (rows.length < MAX_TREE_ROWS) {
+          rows.push(makeRow(nid, depth, hasKids, open, !mSet.has(nid), null));
+        }
+        if (open) {
+          for (let k = visKids.length - 1; k >= 0; k--) {
+            stack.push([visKids[k], depth + 1]);
+          }
+        }
+      }
+    } else if (!filterState.active) {
+      const stack: [number, number][] = idx
+        .children(hoistId)
+        .slice()
+        .reverse()
+        .map((c) => [c, 0]);
+
+      while (stack.length > 0) {
+        const [nid, depth] = stack.pop()!;
+        total += 1;
+        const hasKids = idx.hasChildren(nid);
+        const open = hasKids && exp.has(nid);
+        if (rows.length < MAX_TREE_ROWS) {
+          rows.push(makeRow(nid, depth, hasKids, open, false, null));
+        }
+        if (open) {
+          const kids = idx.children(nid);
+          for (let k = kids.length - 1; k >= 0; k--) {
+            stack.push([kids[k], depth + 1]);
+          }
         }
       }
     }
@@ -164,6 +329,15 @@
   });
   let allTypes = $derived(typeOptions(ctrl.tables));
   let allTypeOpts = $derived(liveSel.length > 0 ? allTypes : []);
+  let availableFieldNames = $derived.by(() => {
+    const names = new Map<string, string>();
+    for (const d of ctrl.tables.field_def) {
+      if (d.overrides_def_id !== null || d.kind === 'checkbox' || d.kind === 'spreadsheet') continue;
+      const k = d.name.toLowerCase();
+      if (!names.has(k)) names.set(k, d.name);
+    }
+    return [...names.values()].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  });
   let customFieldInfos = $derived.by(() => {
     if (liveSel.length === 0) return [] as { name: string; count: number; nonEmpty: number }[];
     const tables = ctrl.tables;
@@ -266,7 +440,7 @@
     }
   }
 
-  async function handleSelectQuery(e: SubmitEvent) {
+  async function handleSelectQuery(e: SubmitEvent, replace = false) {
     e.preventDefault();
     const q = selectQueryText.trim();
     if (!q) {
@@ -274,10 +448,42 @@
       return;
     }
     try {
-      const ids = runQuery(ctrl.tables, q, { index: ctrl.index });
-      ctrl.addToSelection(ids, `selected ${ids.length} node(s)`);
+      const ids = runQuery(ctrl.tables, q, { index: ctrl.index, root: hoistInfo?.id ?? null });
+      if (replace) {
+        ctrl.replaceSelection(ids, `selected ${ids.length} node(s)`);
+      } else {
+        ctrl.addToSelection(ids, `selected ${ids.length} node(s)`);
+      }
     } catch (err) {
       ctrl.showToast((err as Error).message, true);
+    }
+  }
+
+  function applyToolbarQueryAsFilter() {
+    const q = selectQueryText.trim();
+    if (!q) {
+      ctrl.showToast('enter a query to filter the tree', true);
+      return;
+    }
+    onTreeFilterChange?.(q);
+  }
+
+  async function handleSaveTreeFilter(e: SubmitEvent) {
+    e.preventDefault();
+    const name = saveFilterName.trim();
+    const query = ctrl.treeFilter.trim();
+    if (!name || !query) return;
+    const res = await ctrl.mutate(
+      `Save search '${name}'`,
+      (ctx) => {
+        const r = ops.saveSearch(ctx, name, query);
+        return { result: r, syncType: 'saved_search.save', payload: { temp_id: r.id, name, query } };
+      },
+      '',
+    );
+    if (res) {
+      saveFilterName = '';
+      ctrl.showToast(`saved search '${name}' (${res.hits.length} match(es))`);
     }
   }
 
@@ -352,6 +558,150 @@
       '',
     );
     ctrl.showToast(moved ? `moved ${delta < 0 ? 'up' : 'down'}` : "can't move further");
+  }
+
+  async function handleIndentSelected(outdent = false) {
+    if (liveSel.length === 0) return;
+    const ids = [...liveSel];
+    await ctrl.mutate(
+      `${outdent ? 'Outdent' : 'Indent'} ${ids.length} node(s)`,
+      (ctx) => {
+        if (outdent) ops.outdentNodes(ctx, ids);
+        else ops.indentNodes(ctx, ids);
+        return {
+          result: undefined,
+          syncType: outdent ? 'node.outdent' : 'node.indent',
+          payload: { ids },
+        };
+      },
+      outdent ? 'outdented selected' : 'indented selected',
+    );
+    if (!outdent) {
+      const parents = ids
+        .map((id) => ctrl.index.get(id)?.parent_id)
+        .filter((p): p is number => p !== null && p !== undefined);
+      ctrl.ensureExpanded(parents);
+    }
+  }
+
+  async function handleCloneSelected(deep = true) {
+    if (liveSel.length === 0) return;
+    const roots = ctrl.index.topmost(liveSel);
+    if (roots.length === 0) return;
+    const first = ctrl.index.get(roots[0])!;
+    const created = await ctrl.mutate(
+      `Clone ${roots.length} node(s)`,
+      (ctx) => {
+        const ids = ops.cloneNodes(ctx, roots, first.parent_id, first.position + 1, deep);
+        return {
+          result: ids,
+          syncType: 'node.clone',
+          payload: {
+            ids: roots,
+            parent_id: first.parent_id,
+            position: first.position + 1,
+            deep,
+            temp_ids: ids,
+          },
+        };
+      },
+      '',
+    );
+    if (created) {
+      ctrl.showToast(`cloned ${created.length} node(s)${deep ? '' : ' (shallow)'}`);
+    }
+  }
+
+  async function handleBulkTags(e: SubmitEvent) {
+    e.preventDefault();
+    if (liveSel.length === 0) return;
+    const toks = bulkTagsInput.trim().split(/\s+/).filter(Boolean);
+    if (toks.length === 0) {
+      ctrl.showToast('enter +tag or -tag (e.g. +urgent -later)', true);
+      return;
+    }
+    const add: string[] = [];
+    const remove: string[] = [];
+    for (const tok of toks) {
+      if (tok.startsWith('-')) remove.push(tok.slice(1));
+      else if (tok.startsWith('+')) add.push(tok.slice(1));
+      else add.push(tok);
+    }
+    const ids = [...liveSel];
+    const ok = await ctrl.mutate(
+      'Edit tags',
+      (ctx) => {
+        const res = ops.bulkEditManualTags(ctx, ids, add, remove);
+        return {
+          result: res,
+          syncType: 'node.bulk_tags',
+          payload: { ids, add: res.add, remove: res.remove },
+        };
+      },
+      '',
+    );
+    if (ok) {
+      bulkTagsInput = '';
+      ctrl.showToast(`updated tags on ${ids.length} node(s)`);
+    }
+  }
+
+  async function handleSortChildren(e: SubmitEvent) {
+    e.preventDefault();
+    const targetParent = onlySel ? onlySel.id : hoistInfo?.id ?? null;
+    const key = sortKey.trim() || 'name';
+    const desc = sortDesc;
+    const ok = await ctrl.mutate(
+      `Sort by ${key}`,
+      (ctx) => {
+        ops.sortChildren(ctx, targetParent, key, desc);
+        return {
+          result: true,
+          syncType: 'node.sort',
+          payload: { parent_id: targetParent, key, descending: desc },
+        };
+      },
+      `sorted children by ${key}${desc ? ' (desc)' : ''}`,
+    );
+    if (ok) sortOpen = false;
+  }
+
+  async function handlePasteOutline(e: SubmitEvent) {
+    e.preventDefault();
+    const text = pasteOutlineText;
+    if (!text.trim()) {
+      ctrl.showToast('paste indented lines first', true);
+      return;
+    }
+    const targetParent = onlySel ? onlySel.id : hoistInfo?.id ?? null;
+    const created = await ctrl.mutate(
+      'Paste outline',
+      (ctx) => {
+        const ids = ops.pasteOutline(ctx, text, targetParent);
+        return {
+          result: ids,
+          syncType: 'node.paste_outline',
+          payload: { parent_id: targetParent, text },
+        };
+      },
+      '',
+    );
+    if (created) {
+      if (targetParent !== null) ctrl.ensureExpanded([targetParent]);
+      pasteOutlineText = '';
+      pasteOutlineOpen = false;
+      ctrl.showToast(`pasted ${created.length} top-level node(s)`);
+    }
+  }
+
+  function toggleRowField(name: string) {
+    const cur = ctrl.rowFields;
+    const exists = cur.some((f) => f.toLowerCase() === name.toLowerCase());
+    if (exists) {
+      ctrl.setRowFields(cur.filter((f) => f.toLowerCase() !== name.toLowerCase()));
+    } else {
+      ctrl.setRowFields([...cur, name]);
+    }
   }
 
   async function handleDeleteSelected() {
@@ -552,16 +902,202 @@
       aria-label="Toggle word wrap"
       aria-pressed={ctrl.wrap ? 'true' : 'false'}
     ><Icons name="wrap" /></button>
-    <form class="flex gap-1" onsubmit={handleSelectQuery}>
+    <button
+      type="button"
+      class="btn btn-xs btn-ghost"
+      onclick={() => ctrl.selectAllVisible(treeData.rows.map((r) => r.id))}
+      title="Select all visible rows"
+    >All</button>
+    <button
+      type="button"
+      class="btn btn-xs btn-ghost"
+      onclick={() => ctrl.invertSelection(treeData.rows.map((r) => r.id))}
+      title="Invert selection among visible rows"
+    >Inv</button>
+    {#if !ctrl.readonly}
+      <button
+        type="button"
+        class="btn btn-xs {sortOpen ? 'btn-active' : 'btn-ghost'}"
+        onclick={() => { sortOpen = !sortOpen; }}
+        title="Sort children of {onlySel ? onlySel.name : hoistInfo ? hoistInfo.name : 'top level'}"
+      >Sort</button>
+      <button
+        type="button"
+        class="btn btn-xs {pasteOutlineOpen ? 'btn-active' : 'btn-ghost'}"
+        onclick={() => { pasteOutlineOpen = !pasteOutlineOpen; }}
+        title="Paste indented text outline as nodes"
+      >Paste</button>
+    {/if}
+    {#if availableFieldNames.length > 0}
+      <button
+        type="button"
+        class="btn btn-xs {rowFieldsOpen || ctrl.rowFields.length > 0 ? 'btn-active' : 'btn-ghost'}"
+        onclick={() => { rowFieldsOpen = !rowFieldsOpen; }}
+        title="Choose inline fields to show on tree rows"
+      >Fields{#if ctrl.rowFields.length > 0} ({ctrl.rowFields.length}){/if}</button>
+    {/if}
+    <form class="flex gap-1 items-center" onsubmit={(e) => handleSelectQuery(e, false)}>
       <input
         bind:value={selectQueryText}
         name="q"
-        class="input input-xs input-bordered bg-black w-44"
+        class="input input-xs input-bordered bg-black w-44 sm:w-52"
         placeholder="select by query"
         aria-label="select by query"
       />
+      <button type="submit" class="btn btn-xs btn-ghost" title="Add query matches to selection">+Sel</button>
+      <button
+        type="button"
+        class="btn btn-xs btn-ghost"
+        onclick={() => {
+          const q = selectQueryText.trim();
+          if (!q) { ctrl.showToast('enter a query', true); return; }
+          try {
+            const ids = runQuery(ctrl.tables, q, { index: ctrl.index, root: hoistInfo?.id ?? null });
+            ctrl.replaceSelection(ids, `selected ${ids.length} node(s)`);
+          } catch (err) {
+            ctrl.showToast((err as Error).message, true);
+          }
+        }}
+        title="Replace selection with query matches"
+      >=Sel</button>
+      <button
+        type="button"
+        class="btn btn-xs btn-ghost"
+        onclick={applyToolbarQueryAsFilter}
+        title="Filter tree view to matching nodes"
+      >Filter</button>
     </form>
   </div>
+
+  {#if sortOpen && !onlySel && !ctrl.readonly}
+    <form
+      class="flex flex-wrap items-center gap-1.5 bg-neutral-950 border border-neutral-800 rounded px-2.5 py-1.5 text-xs"
+      onsubmit={handleSortChildren}
+      data-sort-children-bar
+    >
+      <span class="opacity-70">Sort children of <b>{hoistInfo ? hoistInfo.name : 'top level'}</b> by:</span>
+      <select bind:value={sortKey} class="select select-xs select-bordered bg-black" aria-label="Sort key">
+        <option value="name">name</option>
+        <option value="type">type</option>
+        <option value="created">created</option>
+        <option value="modified">modified</option>
+        {#each availableFieldNames as fn (fn)}
+          <option value={fn}>field: {fn}</option>
+        {/each}
+      </select>
+      <label class="label cursor-pointer gap-1 py-0">
+        <input type="checkbox" bind:checked={sortDesc} class="checkbox checkbox-xs" />
+        <span>descending</span>
+      </label>
+      <button type="submit" class="btn btn-xs btn-primary">Sort</button>
+      <button type="button" class="btn btn-xs btn-ghost" onclick={() => { sortOpen = false; }}>Close</button>
+    </form>
+  {/if}
+
+  {#if rowFieldsOpen && availableFieldNames.length > 0}
+    <div
+      class="flex flex-wrap items-center gap-1.5 bg-neutral-950 border border-neutral-800 rounded px-2.5 py-1.5 text-xs"
+      data-row-fields-bar
+    >
+      <span class="opacity-70">Inline row fields:</span>
+      {#each availableFieldNames as fn (fn)}
+        {@const on = ctrl.rowFields.some((f) => f.toLowerCase() === fn.toLowerCase())}
+        <button
+          type="button"
+          class="badge badge-sm cursor-pointer {on ? 'badge-primary' : 'badge-ghost opacity-70 hover:opacity-100'}"
+          onclick={() => toggleRowField(fn)}
+        >{fn}</button>
+      {/each}
+      {#if ctrl.rowFields.length > 0}
+        <button type="button" class="btn btn-xs btn-ghost" onclick={() => ctrl.setRowFields([])}>Clear</button>
+      {/if}
+      <button type="button" class="btn btn-xs btn-ghost ml-auto" onclick={() => { rowFieldsOpen = false; }}>Done</button>
+    </div>
+  {/if}
+
+  {#if pasteOutlineOpen && !ctrl.readonly}
+    <form
+      class="flex flex-col gap-1.5 bg-neutral-950 border border-neutral-800 rounded p-2.5 text-xs"
+      onsubmit={handlePasteOutline}
+      data-paste-outline-bar
+    >
+      <div class="opacity-70">
+        Paste indented outline text (2 spaces per level) under <b>{onlySel ? onlySel.name : hoistInfo ? hoistInfo.name : 'top level'}</b>:
+      </div>
+      <textarea
+        bind:value={pasteOutlineText}
+        rows="4"
+        class="textarea textarea-xs textarea-bordered bg-black font-mono"
+        placeholder={'Parent item\n  Child 1\n  Child 2'}
+        aria-label="Paste outline text"
+      ></textarea>
+      <div class="flex gap-1.5">
+        <button type="submit" class="btn btn-xs btn-primary">Paste as nodes</button>
+        <button type="button" class="btn btn-xs btn-ghost" onclick={() => { pasteOutlineOpen = false; }}>Cancel</button>
+      </div>
+    </form>
+  {/if}
+
+  {#if filterState.active}
+    <div
+      class="flex flex-col gap-1.5 bg-neutral-950 border border-info/40 rounded px-2.5 py-2 text-xs"
+      data-tree-filter-bar
+    >
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="badge badge-info badge-xs shrink-0">Filter</span>
+        <input
+          id="tree-filter-input"
+          type="search"
+          value={ctrl.treeFilter}
+          oninput={(e) => onTreeFilterChange?.((e.currentTarget as HTMLInputElement).value)}
+          class="input input-xs input-bordered bg-black font-mono flex-1 min-w-[12rem]"
+          placeholder="Filter query… e.g. (#work OR #home) completed=false"
+          aria-label="Tree filter query"
+          autocomplete="off"
+        />
+        {#if !filterState.error}
+          <span class="opacity-70 whitespace-nowrap" data-tree-filter-count>
+            {filterState.ids.length} match(es){#if filterState.sorted} · sorted{/if}
+          </span>
+          {#if filterState.ids.length > 0}
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost"
+              onclick={() => ctrl.addToSelection(filterState.ids, `selected ${filterState.ids.length} node(s)`)}
+            >Select all</button>
+          {/if}
+          {#if onOpenTags}
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost"
+              onclick={() => onOpenTags(ctrl.treeFilter.trim())}
+            >Tags</button>
+          {/if}
+        {/if}
+        <button
+          type="button"
+          class="btn btn-xs btn-ghost"
+          onclick={() => onTreeFilterChange?.('')}
+          title="Clear tree filter"
+        >Clear</button>
+      </div>
+      {#if filterState.error}
+        <div class="text-error" role="alert" data-tree-filter-error>{filterState.error}</div>
+      {:else if !ctrl.readonly}
+        <form class="flex flex-wrap items-center gap-1.5" onsubmit={handleSaveTreeFilter}>
+          <input
+            bind:value={saveFilterName}
+            name="name"
+            required
+            class="input input-xs input-bordered bg-black w-48"
+            placeholder="Save this filter as…"
+            aria-label="Save tree filter name"
+          />
+          <button type="submit" class="btn btn-xs">Save filter</button>
+        </form>
+      {/if}
+    </div>
+  {/if}
 
   <div id="tree">
     <div id="sel-zone">
@@ -646,7 +1182,61 @@
                     title="Move selected down"
                     aria-label="Move selected down"
                   ><Icons name="arrow_down" /></button>
+                  <button
+                    type="button"
+                    class="btn btn-xs join-item"
+                    onclick={() => handleIndentSelected(true)}
+                    title="Outdent selected"
+                    aria-label="Outdent selected"
+                  >⇤</button>
+                  <button
+                    type="button"
+                    class="btn btn-xs join-item"
+                    onclick={() => handleIndentSelected(false)}
+                    title="Indent selected"
+                    aria-label="Indent selected"
+                  >⇥</button>
                 </div>
+                <div class="join">
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-ghost join-item"
+                    onclick={() => ctrl.selectSubtree(liveSel)}
+                    title="Include descendants of selected nodes"
+                  >Subtree</button>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-ghost join-item"
+                    onclick={() => ctrl.expandSubtree(liveSel)}
+                    title="Expand selected subtrees"
+                  >Expand</button>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-ghost join-item"
+                    onclick={() => ctrl.collapseSubtree(liveSel)}
+                    title="Collapse selected subtrees"
+                  >Collapse</button>
+                </div>
+                <div class="join">
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-ghost join-item"
+                    onclick={() => handleCloneSelected(true)}
+                    title="Deep clone selected (with children)"
+                  >Clone</button>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-ghost join-item"
+                    onclick={() => handleCloneSelected(false)}
+                    title="Shallow clone selected (without children)"
+                  >Shallow</button>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost"
+                  onclick={() => ctrl.copyText(ops.exportSubtreeText(ctrl.index, liveSel))}
+                  title="Copy selected subtree(s) as indented text"
+                >Copy txt</button>
                 <button
                   type="button"
                   class="btn btn-xs btn-ghost btn-square"
@@ -669,6 +1259,14 @@
                     title="Copy path: {onlySel.path}"
                     aria-label="Copy path"
                   ><Icons name="copy" /></button>
+                  {#if !ctrl.readonly}
+                    <button
+                      type="button"
+                      class="btn btn-xs {sortOpen ? 'btn-active' : 'btn-ghost'}"
+                      onclick={() => { sortOpen = !sortOpen; }}
+                      title="Sort children of {onlySel.name}"
+                    >Sort</button>
+                  {/if}
                 {/if}
                 <button
                   type="button"
@@ -688,6 +1286,31 @@
               </div>
             </form>
 
+            {#if sortOpen && onlySel && !ctrl.readonly}
+              <form
+                class="flex flex-wrap items-center gap-1.5 border-t border-neutral-800 pt-1.5 text-xs"
+                onsubmit={handleSortChildren}
+                data-sort-children-bar
+              >
+                <span class="opacity-70">Sort children of <b>{onlySel.name}</b> by:</span>
+                <select bind:value={sortKey} class="select select-xs select-bordered bg-black" aria-label="Sort key">
+                  <option value="name">name</option>
+                  <option value="type">type</option>
+                  <option value="created">created</option>
+                  <option value="modified">modified</option>
+                  {#each availableFieldNames as fn (fn)}
+                    <option value={fn}>field: {fn}</option>
+                  {/each}
+                </select>
+                <label class="label cursor-pointer gap-1 py-0">
+                  <input type="checkbox" bind:checked={sortDesc} class="checkbox checkbox-xs" />
+                  <span>descending</span>
+                </label>
+                <button type="submit" class="btn btn-xs btn-primary">Sort</button>
+                <button type="button" class="btn btn-xs btn-ghost" onclick={() => { sortOpen = false; }}>Close</button>
+              </form>
+            {/if}
+
             <div class="flex flex-wrap gap-2 items-center">
               <form class="flex gap-1 items-center flex-1 min-w-[14rem]" onsubmit={handleBulkType}>
                 <select bind:value={bulkTypeId} name="type_id" class="select select-xs select-bordered bg-black flex-1" aria-label="type for selected">
@@ -696,8 +1319,17 @@
                 </select>
                 <button class="btn btn-xs btn-square" title="Set type" aria-label="Set type"><Icons name="check" /></button>
               </form>
+              <form class="flex gap-1 items-center flex-1 min-w-[13rem]" onsubmit={handleBulkTags}>
+                <input
+                  bind:value={bulkTagsInput}
+                  class="input input-xs input-bordered bg-black flex-1"
+                  placeholder="Bulk tags: +work -later"
+                  aria-label="Bulk tags for selected"
+                />
+                <button type="submit" class="btn btn-xs" title="Apply bulk tags">Tag</button>
+              </form>
               {#if !onlySel}
-                <div class="text-xs opacity-60 flex-1">Select just one node to add children under it quickly.</div>
+                <div class="text-xs opacity-60">Select just one node to add children under it quickly.</div>
               {/if}
             </div>
 
@@ -742,13 +1374,19 @@
     </div>
 
     {#if treeData.total === 0}
-      <p class="opacity-60 p-2 text-sm">Empty — add a node below.</p>
+      {#if filterState.active}
+        {#if !filterState.error}
+          <p class="opacity-60 p-2 text-sm">No nodes match this filter.</p>
+        {/if}
+      {:else}
+        <p class="opacity-60 p-2 text-sm">Empty — add a node below.</p>
+      {/if}
     {/if}
 
     <ul class="text-sm{ctrl.wrap ? ' tn-wrap' : ''}">
       {#each treeData.rows as r (r.id)}
         <li
-          class="tn-row flex items-center gap-1 rounded px-1 {r.current ? 'tn-current bg-primary/30' : r.selected ? 'bg-secondary/25' : ''}"
+          class="tn-row flex items-center gap-1 rounded px-1 {r.current ? 'tn-current bg-primary/30' : r.selected ? 'bg-secondary/25' : ''} {r.isContext ? 'opacity-50' : ''}"
           id="row-{r.id}"
         >
           <input
@@ -795,6 +1433,21 @@
               }
             }}
           >{#if r.icon}{r.icon} {/if}{r.name}</a>
+          {#if r.missingReq.length > 0}
+            <span
+              class="badge badge-error badge-xs font-bold shrink-0"
+              data-missing-req
+              title="Missing required field(s): {r.missingReq.join(', ')}"
+            >!</span>
+          {/if}
+          {#if r.pathHint}
+            <span class="text-xs opacity-45 truncate max-w-[14rem] shrink-0" title={r.pathHint}>{r.pathHint}</span>
+          {/if}
+          {#each r.inlineFields as [fname, fval] (fname)}
+            <span class="text-xs opacity-65 shrink-0 font-mono" data-row-field={fname}>
+              <span class="opacity-60">{fname}:</span>{fval}
+            </span>
+          {/each}
           {#if r.branch}
             <span class="badge badge-info badge-outline badge-xs shrink-0" title="Active branch">⎇ {r.branch}</span>
           {/if}
@@ -813,7 +1466,12 @@
             >⊞</a>
           {/each}
           {#each r.tags as t (t)}
-            <span class="badge badge-ghost badge-xs shrink-0">#{t}</span>
+            <button
+              type="button"
+              class="badge badge-ghost badge-xs shrink-0 cursor-pointer hover:badge-primary"
+              title="Search #{t}"
+              onclick={() => onSearchQuery?.(`?#${t}`)}
+            >#{t}</button>
           {/each}
         </li>
       {/each}

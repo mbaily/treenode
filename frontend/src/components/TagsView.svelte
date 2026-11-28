@@ -4,6 +4,7 @@
   import {
     QUERY_HELP_LINES,
     QueryError,
+    combineQueryClause,
     combineTagQuery,
     runQuery,
   } from '../lib/domain/query';
@@ -14,12 +15,17 @@
     initialQuery?: string;
     onQueryChange?: (q: string) => void;
     onSearchQuery: (q: string) => void;
+    onFilterTree?: (q: string) => void;
   }
 
-  let { ctrl, initialQuery = '', onQueryChange, onSearchQuery }: Props = $props();
+  let { ctrl, initialQuery = '', onQueryChange, onSearchQuery, onFilterTree }: Props = $props();
 
   let filterQuery = $state('');
+  let tagNameFilter = $state('');
   let saveName = $state('');
+  let renamingTag = $state<string | null>(null);
+  let renameDraft = $state('');
+  let renameIncludeNested = $state(true);
   let lastSyncedProp = '';
 
   $effect(() => {
@@ -45,6 +51,7 @@
     if (!q) {
       return {
         active: false,
+        matchedIds: [] as number[],
         matchedCount: null as number | null,
         error: null as string | null,
         tags: allTags(ctrl.tables, ctrl.index),
@@ -54,6 +61,7 @@
       const ids = runQuery(ctrl.tables, q, { index: ctrl.index });
       return {
         active: true,
+        matchedIds: ids,
         matchedCount: ids.length,
         error: null as string | null,
         tags: allTags(ctrl.tables, ctrl.index, ids),
@@ -61,6 +69,7 @@
     } catch (e) {
       return {
         active: true,
+        matchedIds: [] as number[],
         matchedCount: 0,
         error: e instanceof QueryError ? e.message : (e as Error).message,
         tags: [] as [string, number][],
@@ -68,18 +77,89 @@
     }
   });
 
-  let items = $derived(
-    scoped.tags.map(([tag, count]) => ({
-      tag,
-      count,
-      depth: tag.split('/').length - 1,
-    })),
-  );
+  let items = $derived.by(() => {
+    const needle = tagNameFilter.trim().replace(/^#/, '').toLowerCase();
+    return scoped.tags
+      .filter(([tag]) => !needle || tag.toLowerCase().includes(needle))
+      .map(([tag, count]) => ({
+        tag,
+        count,
+        depth: tag.split('/').length - 1,
+      }));
+  });
+
+  function activeFilterText(): string {
+    return scoped.active && !scoped.error ? filterQuery.trim() : '';
+  }
 
   function openTag(tag: string) {
-    const activeFilter = scoped.active && !scoped.error ? filterQuery.trim() : '';
-    const combined = combineTagQuery(tag, activeFilter);
+    const combined = combineTagQuery(tag, activeFilterText());
     onSearchQuery(`?${combined}`);
+  }
+
+  function narrowWithTag(tag: string, negate = false) {
+    const clause = negate ? `-#${tag}` : `#${tag}`;
+    const base = activeFilterText();
+    try {
+      updateFilter(combineQueryClause(clause, base));
+    } catch {
+      updateFilter(base ? `${clause} ${base}` : clause);
+    }
+  }
+
+  function selectTagMatches(tag: string) {
+    const combined = combineTagQuery(tag, activeFilterText());
+    try {
+      const ids = runQuery(ctrl.tables, combined, { index: ctrl.index });
+      ctrl.addToSelection(ids, `selected ${ids.length} node(s) matching ${combined}`);
+    } catch (err) {
+      ctrl.showToast((err as Error).message, true);
+    }
+  }
+
+  function selectScopedMatches() {
+    if (!scoped.active || scoped.error) return;
+    const live = scoped.matchedIds.filter((i) => ctrl.index.isLive(i));
+    ctrl.addToSelection(live, `selected ${live.length} node(s)`);
+  }
+
+  function insertExample(syntax: string) {
+    const token = syntax.split(/\s+/)[0] || syntax;
+    const cur = filterQuery.trim();
+    updateFilter(cur ? `${cur} ${token}` : token);
+  }
+
+  async function handleRenameTag(oldTag: string, e: SubmitEvent) {
+    e.preventDefault();
+    const rawNew = renameDraft.trim().replace(/^#/, '');
+    if (!rawNew || rawNew.toLowerCase() === oldTag.toLowerCase()) {
+      renamingTag = null;
+      return;
+    }
+    const existing = new Set(allTags(ctrl.tables, ctrl.index).map(([t]) => t));
+    const merging = existing.has(rawNew.toLowerCase());
+    if (merging && !confirm(`#${rawNew.toLowerCase()} already exists — merge #${oldTag} into it?`)) {
+      return;
+    }
+    const inc = renameIncludeNested;
+    const changed = await ctrl.mutate(
+      `Rename #${oldTag} to #${rawNew}`,
+      (ctx) => {
+        const n = ops.renameTag(ctx, oldTag, rawNew, inc);
+        return {
+          result: n,
+          syncType: 'tag.rename',
+          payload: { old: oldTag, new: rawNew, include_nested: inc },
+        };
+      },
+      '',
+    );
+    if (changed !== null) {
+      renamingTag = null;
+      ctrl.showToast(
+        `${merging ? 'merged' : 'renamed'} #${oldTag} → #${rawNew.toLowerCase()} on ${changed} node(s)`,
+      );
+    }
   }
 
   async function handleSaveFilter(e: SubmitEvent) {
@@ -102,7 +182,7 @@
   }
 </script>
 
-<div class="flex flex-col gap-3 max-w-3xl">
+<div class="flex flex-col gap-3 max-w-4xl">
   <div class="flex flex-wrap items-baseline gap-2">
     <h2 class="text-xl font-bold">Tags</h2>
     {#if scoped.active && !scoped.error}
@@ -150,6 +230,40 @@
     {/if}
   </div>
 
+  <div class="flex flex-wrap items-center gap-2">
+    <input
+      id="tags-name-filter"
+      type="search"
+      bind:value={tagNameFilter}
+      placeholder="Filter tag names…"
+      aria-label="Filter tag names"
+      class="input input-xs input-bordered bg-black w-56"
+      autocomplete="off"
+    />
+    {#if scoped.active && !scoped.error}
+      {#if onFilterTree}
+        <button
+          type="button"
+          class="btn btn-xs btn-ghost"
+          onclick={() => onFilterTree(filterQuery.trim())}
+          title="Filter the tree view to nodes matching this query"
+        >Filter tree</button>
+      {/if}
+      <button
+        type="button"
+        class="btn btn-xs btn-ghost"
+        onclick={() => onSearchQuery(`?${filterQuery.trim()}`)}
+        title="Show matching nodes in search dropdown"
+      >Show nodes</button>
+      <button
+        type="button"
+        class="btn btn-xs btn-ghost"
+        onclick={selectScopedMatches}
+        title="Add all matching nodes to selection"
+      >Select matches</button>
+    {/if}
+  </div>
+
   {#if scoped.error}
     <div class="text-error text-xs" role="alert" data-tags-query-error>{scoped.error}</div>
   {:else if scoped.active && !ctrl.readonly}
@@ -170,32 +284,102 @@
     <summary class="cursor-pointer opacity-70 hover:opacity-100 select-none">Query syntax help</summary>
     <div class="mt-2 p-2.5 rounded border border-neutral-800 bg-neutral-950 flex flex-col gap-1">
       {#each QUERY_HELP_LINES as [syntax, desc] (syntax)}
-        <div class="flex flex-wrap gap-x-3 gap-y-0.5">
-          <code class="font-mono text-info shrink-0">{syntax}</code>
+        <div class="flex flex-wrap gap-x-3 gap-y-0.5 items-baseline">
+          <button
+            type="button"
+            class="font-mono text-info shrink-0 hover:underline text-left"
+            title="Click to add example to query"
+            onclick={() => insertExample(syntax)}
+          >{syntax}</button>
           <span class="opacity-70">{desc}</span>
         </div>
       {/each}
     </div>
   </details>
 
-  <ul class="text-sm">
+  <ul class="text-sm flex flex-col gap-0.5">
     {#each items as it (it.tag)}
-      <li style="padding-left: {it.depth * 1.25}rem">
-        <a
-          class="link"
-          href="#tag-{it.tag}"
-          onclick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            openTag(it.tag);
-          }}
-        >#{it.tag}</a>
-        <span class="opacity-50">{it.count}</span>
+      <li
+        class="flex flex-wrap items-center gap-1.5 py-0.5 px-1 rounded hover:bg-neutral-900/60"
+        style="padding-left: {0.25 + it.depth * 1.25}rem"
+      >
+        {#if renamingTag === it.tag}
+          <form class="flex flex-wrap items-center gap-1.5 flex-1" onsubmit={(e) => handleRenameTag(it.tag, e)}>
+            <input
+              bind:value={renameDraft}
+              required
+              class="input input-xs input-bordered bg-black w-40 font-mono"
+              aria-label="New tag name"
+              placeholder="#new-tag"
+            />
+            <label class="label cursor-pointer gap-1 py-0 text-xs">
+              <input type="checkbox" bind:checked={renameIncludeNested} class="checkbox checkbox-xs" />
+              <span>nested</span>
+            </label>
+            <button type="submit" class="btn btn-xs btn-primary">Save</button>
+            <button type="button" class="btn btn-xs btn-ghost" onclick={() => { renamingTag = null; }}>Cancel</button>
+          </form>
+        {:else}
+          <a
+            class="link font-medium"
+            href="#tag-{it.tag}"
+            onclick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              openTag(it.tag);
+            }}
+          >#{it.tag}</a>
+          <span class="opacity-50 text-xs">{it.count}</span>
+          <div class="flex items-center gap-1 ml-auto">
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost px-1.5 min-h-0 h-5"
+              title="Narrow node filter by adding #{it.tag}"
+              aria-label="Include #{it.tag} in filter"
+              onclick={() => narrowWithTag(it.tag, false)}
+            >+</button>
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost px-1.5 min-h-0 h-5"
+              title="Exclude -#{it.tag} from node filter"
+              aria-label="Exclude #{it.tag} from filter"
+              onclick={() => narrowWithTag(it.tag, true)}
+            >−</button>
+            {#if onFilterTree}
+              <button
+                type="button"
+                class="btn btn-xs btn-ghost px-1.5 min-h-0 h-5"
+                title="Filter tree by #{it.tag}"
+                onclick={() => onFilterTree(combineTagQuery(it.tag, activeFilterText()))}
+              >Tree</button>
+            {/if}
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost px-1.5 min-h-0 h-5"
+              title="Select all nodes carrying #{it.tag}"
+              onclick={() => selectTagMatches(it.tag)}
+            >Select</button>
+            {#if !ctrl.readonly}
+              <button
+                type="button"
+                class="btn btn-xs btn-ghost px-1.5 min-h-0 h-5"
+                title="Rename or merge #{it.tag}"
+                onclick={() => {
+                  renamingTag = it.tag;
+                  renameDraft = `#${it.tag}`;
+                  renameIncludeNested = true;
+                }}
+              >Rename</button>
+            {/if}
+          </div>
+        {/if}
       </li>
     {:else}
       {#if !scoped.error}
         <li class="opacity-50">
-          {#if scoped.active}
+          {#if tagNameFilter.trim()}
+            No tags match '{tagNameFilter.trim()}'.
+          {:else if scoped.active}
             No tags on nodes matching this query.
           {:else}
             No tags yet.

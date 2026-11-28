@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { DbController } from '../lib/controller.svelte';
   import * as ops from '../lib/domain/ops';
-  import { runQuery } from '../lib/domain/query';
+  import { QUERY_HELP_LINES, runQuery } from '../lib/domain/query';
   import Icons from './Icons.svelte';
 
   interface Props {
@@ -10,9 +10,11 @@
     onRevealInTree: (id: number) => void;
     onHoist: (id: number) => void;
     onSearchQuery: (q: string) => void;
+    onFilterTree?: (q: string) => void;
+    onOpenTags?: (q: string) => void;
   }
 
-  let { ctrl, onOpenNode, onRevealInTree, onHoist, onSearchQuery }: Props = $props();
+  let { ctrl, onOpenNode, onRevealInTree, onHoist, onSearchQuery, onFilterTree, onOpenTags }: Props = $props();
 
   let newSearchName = $state('');
   let newSearchQuery = $state('');
@@ -63,6 +65,26 @@
         return { result: undefined, syncType: 'bookmark.rename', payload: { bookmark_id: bid, name } };
       },
       'bookmark renamed',
+    );
+  }
+
+  async function setBmLetter(b: { id: number; node_id: number; name: string }, letterRaw: string) {
+    const letter = letterRaw.trim() || null;
+    if (letter !== null && !/^[A-Za-z]$/.test(letter)) {
+      ctrl.showToast('enter a single letter A–Z or a–z (or leave blank to clear)', true);
+      return;
+    }
+    await ctrl.mutate(
+      letter ? `Assign bookmark '${letter}` : 'Clear bookmark shortcut',
+      (ctx) => {
+        ops.setBookmarkLetter(ctx, b.id, letter);
+        return {
+          result: undefined,
+          syncType: 'bookmark.set_letter',
+          payload: { bookmark_id: b.id, letter },
+        };
+      },
+      letter ? `assigned shortcut '${letter} (press '${letter} anywhere to jump)` : 'shortcut cleared',
     );
   }
 
@@ -142,7 +164,10 @@
 
 <div class="flex flex-col gap-6 max-w-4xl">
   <div>
-    <h2 class="text-xl font-bold mb-2">Bookmarks</h2>
+    <div class="flex flex-wrap items-baseline gap-2 mb-2">
+      <h2 class="text-xl font-bold">Bookmarks</h2>
+      <span class="text-xs opacity-50">Press <kbd class="kbd kbd-xs">'</kbd> + letter anywhere to jump to a lettered bookmark</span>
+    </div>
     <ul class="flex flex-col gap-2">
       {#each bookmarks as b (b.id)}
         <li class="border border-neutral-800 rounded p-2 flex flex-wrap items-center gap-2 text-sm">
@@ -198,6 +223,27 @@
                   <button class="btn btn-xs">Save</button>
                 </form>
               </details>
+              <details class="inline-block">
+                <summary class="btn btn-xs btn-ghost cursor-pointer" title="Assign single-letter jump shortcut">Key</summary>
+                <form
+                  class="flex gap-1 items-center mt-1"
+                  onsubmit={(e) => {
+                    e.preventDefault();
+                    const fd = new FormData(e.currentTarget as HTMLFormElement);
+                    void setBmLetter(b, String(fd.get('letter') ?? ''));
+                  }}
+                >
+                  <input
+                    name="letter"
+                    value={b.letter ?? ''}
+                    maxlength="1"
+                    class="input input-xs input-bordered bg-black w-12 font-mono text-center"
+                    placeholder="a"
+                    aria-label="Bookmark shortcut letter"
+                  />
+                  <button class="btn btn-xs">Set</button>
+                </form>
+              </details>
               <button type="button" class="btn btn-xs btn-ghost text-error" onclick={() => deleteBm(b.id)} title="Delete bookmark">Delete</button>
             </div>
           {/if}
@@ -225,6 +271,22 @@
             <code class="text-xs opacity-60 bg-neutral-900 px-1.5 py-0.5 rounded">?{s.query}</code>
             <div class="flex items-center gap-1 ml-auto">
               <button type="button" class="btn btn-xs btn-ghost" onclick={() => onSearchQuery(`?${s.query}`)}>Run</button>
+              {#if onFilterTree}
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost"
+                  onclick={() => onFilterTree(s.query)}
+                  title="Filter the tree view using this query"
+                >Filter tree</button>
+              {/if}
+              {#if onOpenTags}
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost"
+                  onclick={() => onOpenTags(s.query)}
+                  title="Browse tags on nodes matching this query"
+                >Tags</button>
+              {/if}
               <button
                 type="button"
                 class="btn btn-xs btn-ghost"
@@ -255,9 +317,20 @@
     {#if !ctrl.readonly}
       <form class="flex flex-wrap gap-1 mt-3 items-center" onsubmit={addSearch}>
         <input bind:value={newSearchName} required class="input input-sm input-bordered bg-black w-44" placeholder="Search name" aria-label="New saved search name" />
-        <input bind:value={newSearchQuery} required class="input input-sm input-bordered bg-black flex-1 min-w-[14rem] font-mono" placeholder="Query (without ?), e.g. #urgent type:Task" aria-label="New saved search query" />
+        <input bind:value={newSearchQuery} required class="input input-sm input-bordered bg-black flex-1 min-w-[14rem] font-mono" placeholder="Query (without ?), e.g. (#work OR #home) completed=false" aria-label="New saved search query" />
         <button class="btn btn-sm btn-primary">Save search</button>
       </form>
+      <details class="text-xs opacity-80 mt-2">
+        <summary class="cursor-pointer opacity-70 hover:opacity-100 select-none">Query syntax help</summary>
+        <div class="mt-2 p-2.5 rounded border border-neutral-800 bg-neutral-950 flex flex-col gap-1">
+          {#each QUERY_HELP_LINES as [syntax, desc] (syntax)}
+            <div class="flex flex-wrap gap-x-3 gap-y-0.5">
+              <code class="font-mono text-info shrink-0">{syntax}</code>
+              <span class="opacity-70">{desc}</span>
+            </div>
+          {/each}
+        </div>
+      </details>
     {/if}
   </div>
 </div>

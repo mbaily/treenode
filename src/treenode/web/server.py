@@ -295,7 +295,6 @@ class Server:
             if e.store is not None:
                 d["file_uuid"] = e.store.file_uuid()
                 d["seq"] = e.store.sync_seq()
-                d["nodes"] = len(e.store.index.entries)
             items.append(d)
         return items
 
@@ -317,7 +316,7 @@ class Server:
             mode="multi",
             title="databases",
             readonly=False,
-            mounts=self.listing(prefix),
+            mounts=mounts_items,
             bootstrap_mounts_json=self._safe_json(mounts_items),
             missing=None,
             error=None,
@@ -348,16 +347,7 @@ class Server:
 
     async def api_mounts(self, request: Request) -> Response:
         prefix = request.scope.get("tn_prefix", "")
-        items = []
-        for e in self.registry.mounts.values():
-            if e.store is None:
-                self.registry.retry(e)
-            d = e.describe(prefix)
-            if e.store is not None:
-                d["file_uuid"] = e.store.file_uuid()
-                d["seq"] = e.store.sync_seq()
-            items.append(d)
-        return JSONResponse({"prefix": prefix, "mounts": items},
+        return JSONResponse({"prefix": prefix, "mounts": self._mounts_payload(prefix)},
                             headers={"Cache-Control": "no-store"})
 
     # ---- admin ------------------------------------------------------------------------

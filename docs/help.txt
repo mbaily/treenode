@@ -18,6 +18,7 @@ Keys for this screen (tree)
   o                     add sibling below
   O                     add sibling above
   a                     add child
+  A                     add child (choose type)
   i, enter              rename
   e                     details screen
   c                     toggle checkbox on current node
@@ -34,6 +35,7 @@ Keys for this screen (tree)
   g i                   invert selection
   escape                end visual / clear selection
   d d                   delete to trash (d in visual; p/P to paste)
+  d f                   delete custom field on selection
   x                     cut (for move)
   y                     yank (copy; also to clipboard)
   p                     paste as children
@@ -69,7 +71,7 @@ Commands (press : )
   :new TYPE                                   add a child node of the given type
   :type NAME                                  change type of selection/cursor
   :types                                      type tree
-  :tags                                       tag browser
+  :tags [QUERY]                               tag browser (optionally filtered by node query)
   :trash                                      trash
   :bookmarks                                  bookmarks
   :bookmark NAME                              bookmark cursor node with a name
@@ -77,7 +79,7 @@ Commands (press : )
   :search QUERY | save NAME QUERY             run a query / save it
   :select QUERY                               add query matches to selection
   :select! QUERY                              replace selection with query matches
-  :field add NAME KIND [VALUE] | delete NAME  add/delete a custom field on the selection (or cursor node)
+  :field add NAME KIND [VALUE] | delete [NAME]add/delete a custom field on the selection (or cursor node)
   :sheet                                      open (or add) a spreadsheet on the cursor node
   :branch [NAME]                              open branches (or create & switch to NAME) on cursor node
   :branches                                   open branches for cursor node
@@ -100,4 +102,16 @@ Commands (press : )
   :collapse                                   close all folds under cursor
   :help                                       key help
 
-Rebind keys in /home/mbaily/.config/treenode/config.json under "keybindings", e.g. {"tree.delete": ["d d", "delete"]}
+Query syntax (:search, :select, :tags, Tags filter)
+  #tag  #a/*  #*  #*sub*                                  Exact tag, nested prefix, any tag, or wildcard glob
+  OR  AND  NOT  -  (...)                                  Boolean logic (uppercase OR/AND/NOT; lowercase matches names)
+  completed=false  amt>100                                Field compare (= != < <= > >= ~); unset checkboxes count as false
+  has:field  defined:field                                Explicitly set value vs field defined on type/node
+  has:notes  has:children  has:tag                        Built-in node content/structure/tag presence
+  is:tagged  is:leaf  is:root  is:bookmarked  is:trashed  Built-in node state flags
+  type:Name  name:txt  notes:txt  under:Path              Type (with subtypes), name, notes, or subtree
+  due<=+7d  modified>=today  depth<=2                     Relative dates (today/yesterday/tomorrow/±Nd/w/m/y/h) & metadata
+  parent:(...)  child:(...)  ancestor:(...)  descendant:(...)Tree-relational subqueries
+  sort:due  sort:-modified                                Sort results ascending or descending (missing values last)
+
+Rebind keys in ~/.config/treenode/config.json under "keybindings", e.g. {"tree.delete": ["d d", "delete"]}

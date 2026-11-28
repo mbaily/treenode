@@ -33,7 +33,7 @@ import {
   type ParsedFieldDef,
 } from './fields';
 import { resolveNodeRef, runQuery } from './query';
-import { normalizeTag, parseTags } from './tags';
+import { normalizeTag, parseTags, rewriteTags } from './tags';
 import {
   childTypes,
   defaultTags,
@@ -665,6 +665,234 @@ export function setManualTags(
   return { add, remove };
 }
 
+export function bulkEditManualTags(
+  ctx: OpContext,
+  ids: number[],
+  addRaw: string[],
+  removeRaw: string[],
+): { add: string[]; remove: string[] } {
+  const add = [...new Set(addRaw.filter(Boolean).map((t) => normalizeTag(t)))].sort();
+  const remove = [...new Set(removeRaw.filter(Boolean).map((t) => normalizeTag(t)))].sort();
+  const remSet = new Set(remove);
+  for (const nid of ids) {
+    requireLive(ctx.index, nid);
+    if (remSet.size > 0) {
+      ctx.tables.node_tag = ctx.tables.node_tag.filter(
+        (r) => !(r.node_id === nid && r.source === 'manual' && remSet.has(r.tag)),
+      );
+    }
+    if (add.length > 0) {
+      const have = new Set(
+        ctx.tables.node_tag
+          .filter((r) => r.node_id === nid && r.source === 'manual')
+          .map((r) => r.tag),
+      );
+      for (const t of add) {
+        if (!have.has(t)) {
+          ctx.tables.node_tag.push({ node_id: nid, tag: t, source: 'manual' });
+        }
+      }
+    }
+  }
+  return { add, remove };
+}
+
+export function sortChildren(
+  ctx: OpContext,
+  parentId: number | null,
+  key = 'name',
+  descending = false,
+): void {
+  if (parentId !== null) requireLive(ctx.index, parentId);
+  const kids = liveSiblings(ctx.tables, parentId);
+  if (kids.length <= 1) return;
+
+  const defById = new Map(ctx.tables.field_def.map((d) => [d.id, d]));
+  const typeById = new Map(ctx.tables.type.map((t) => [t.id, t]));
+  const keyLower = key.toLowerCase();
+
+  type SortVal = { present: true; num?: number; text: string; tie?: string } | { present: false };
+
+  const getKey = (row: NodeRow): SortVal => {
+    if (key === 'name') return { present: true, text: row.name.toLowerCase() };
+    if (key === 'type') {
+      const tname = (typeById.get(row.type_id)?.name ?? '').toLowerCase();
+      return { present: true, text: tname, tie: row.name.toLowerCase() };
+    }
+    if (key === 'created') return { present: true, text: row.created_at };
+    if (key === 'modified') return { present: true, text: row.modified_at };
+    const fv = ctx.tables.field_value.find((v) => {
+      if (v.node_id !== row.id) return false;
+      const fd = defById.get(v.field_def_id);
+      return Boolean(fd && fd.name.toLowerCase() === keyLower);
+    });
+    if (!fv) return { present: false };
+    if (fv.value_num !== null) return { present: true, num: fv.value_num, text: '' };
+    return { present: true, text: fv.value_text.toLowerCase() };
+  };
+
+  const keyed = kids.map((r) => ({ row: r, k: getKey(r) }));
+  const present = keyed.filter((x) => x.k.present);
+  const missing = keyed.filter((x) => !x.k.present);
+
+  const cmpStr = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const dir = descending ? -1 : 1;
+  present.sort((a, b) => {
+    const ka = a.k as { present: true; num?: number; text: string; tie?: string };
+    const kb = b.k as { present: true; num?: number; text: string; tie?: string };
+    let c = 0;
+    if (ka.num !== undefined && kb.num !== undefined) {
+      c = ka.num < kb.num ? -1 : ka.num > kb.num ? 1 : 0;
+    } else {
+      c = cmpStr(ka.text, kb.text);
+      if (c === 0 && ka.tie !== undefined && kb.tie !== undefined) {
+        c = cmpStr(ka.tie, kb.tie);
+      }
+    }
+    return c * dir;
+  });
+
+  const ordered = [...present, ...missing];
+  ordered.forEach((item, i) => {
+    item.row.position = i;
+  });
+  ctx.index.rebuild(ctx.tables.node);
+}
+
+export function renameTag(
+  ctx: OpContext,
+  oldTag: string,
+  newTag: string,
+  includeNested = true,
+): number {
+  const oldNorm = normalizeTag(oldTag);
+  const newNorm = normalizeTag(newTag);
+  if (oldNorm === newNorm) return 0;
+
+  const mapTag = (tag: string): string | null => {
+    if (tag === oldNorm) return newNorm;
+    if (includeNested && tag.startsWith(oldNorm + '/')) {
+      return newNorm + tag.slice(oldNorm.length);
+    }
+    return null;
+  };
+
+  const changed = new Set<number>();
+  const manualSet = new Set<string>();
+  const nextNodeTags: typeof ctx.tables.node_tag = [];
+  for (const r of ctx.tables.node_tag) {
+    if (r.source === 'manual') {
+      const to = mapTag(r.tag);
+      const finalTag = to ?? r.tag;
+      if (to !== null) changed.add(r.node_id);
+      const pk = `${r.node_id}:${finalTag}`;
+      if (!manualSet.has(pk)) {
+        manualSet.add(pk);
+        nextNodeTags.push({ node_id: r.node_id, tag: finalTag, source: 'manual' });
+      }
+    } else {
+      nextNodeTags.push(r);
+    }
+  }
+  ctx.tables.node_tag = nextNodeTags;
+
+  const typeTagSet = new Set<string>();
+  const nextTypeTags: typeof ctx.tables.type_default_tag = [];
+  for (const r of ctx.tables.type_default_tag) {
+    const to = mapTag(r.tag);
+    const finalTag = to ?? r.tag;
+    const pk = `${r.type_id}:${finalTag}`;
+    if (!typeTagSet.has(pk)) {
+      typeTagSet.add(pk);
+      nextTypeTags.push({ type_id: r.type_id, tag: finalTag });
+    }
+  }
+  ctx.tables.type_default_tag = nextTypeTags;
+
+  const parsedNodes = new Set<number>();
+  for (const r of ctx.tables.node_tag) {
+    if (r.source === 'parsed' && mapTag(r.tag) !== null) {
+      parsedNodes.add(r.node_id);
+    }
+  }
+  const defById = new Map(ctx.tables.field_def.map((d) => [d.id, d]));
+  const now = monotonicUtcNow();
+  for (const nid of [...parsedNodes].sort((a, b) => a - b)) {
+    const n = ctx.tables.node.find((x) => x.id === nid);
+    if (!n) continue;
+    n.name = rewriteTags(n.name, mapTag);
+    n.notes = rewriteTags(n.notes, mapTag);
+    for (const fv of ctx.tables.field_value) {
+      if (fv.node_id !== nid) continue;
+      const fd = defById.get(fv.field_def_id);
+      if (fd && TAG_PARSED_KINDS.has(fd.kind)) {
+        fv.value_text = rewriteTags(fv.value_text, mapTag);
+      }
+    }
+    n.modified_at = now;
+    recomputeParsedTags(ctx.tables, nid);
+    changed.add(nid);
+  }
+  ctx.index.rebuild(ctx.tables.node);
+  return changed.size;
+}
+
+export function exportSubtreeText(
+  index: NodeIndex,
+  roots?: number[] | null,
+): string {
+  const topRoots =
+    roots && roots.length > 0
+      ? index.topmost(roots.filter((i) => index.isLive(i)))
+      : index.children(null);
+  const lines: string[] = [];
+  const visit = (nid: number, depth: number) => {
+    const e = index.get(nid);
+    if (!e) return;
+    lines.push('  '.repeat(depth) + e.name);
+    for (const c of index.children(nid)) {
+      visit(c, depth + 1);
+    }
+  };
+  for (const r of topRoots) visit(r, 0);
+  return lines.length > 0 ? lines.join('\n') + '\n' : '';
+}
+
+export function pasteOutline(
+  ctx: OpContext,
+  text: string,
+  parentId: number | null = null,
+): number[] {
+  if (parentId !== null) requireLive(ctx.index, parentId);
+  const rawLines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const parsed: { indent: number; name: string }[] = [];
+  for (const raw of rawLines) {
+    if (!raw.trim()) continue;
+    const expanded = raw.replace(/\t/g, '  ');
+    const indent = expanded.length - expanded.trimStart().length;
+    let name = expanded.trim();
+    // Strip common bullet prefixes like "- " or "* "
+    if (/^[-*•]\s+/.test(name)) {
+      name = name.replace(/^[-*•]\s+/, '').trim();
+    }
+    if (name) parsed.push({ indent, name });
+  }
+  if (parsed.length === 0) throw new Error('nothing to paste');
+
+  const topCreated: number[] = [];
+  const stack: { indent: number; id: number }[] = [];
+  for (const item of parsed) {
+    while (stack.length > 0 && stack[stack.length - 1].indent >= item.indent) {
+      stack.pop();
+    }
+    const targetParent = stack.length > 0 ? stack[stack.length - 1].id : parentId;
+    const nid = createNode(ctx, item.name, targetParent, null, null);
+    if (targetParent === parentId) topCreated.push(nid);
+    stack.push({ indent: item.indent, id: nid });
+  }
+  return topCreated;
+}
+
 export function changeNodeType(ctx: OpContext, ids: number[], typeId: number): void {
   getType(ctx.tables, typeId);
   const now = monotonicUtcNow();
@@ -883,6 +1111,14 @@ export function restoreNodes(ctx: OpContext, ids: number[]): number[] {
   }
   ctx.index.rebuild(ctx.tables.node);
   return fallback;
+}
+
+export function restoreBatch(ctx: OpContext, batch: number): { ids: number[]; fallback: number[] } {
+  const ids = ctx.tables.node
+    .filter((n) => n.deleted_at !== null && n.branch_id === null && n.deleted_batch === batch)
+    .map((n) => n.id);
+  const fallback = restoreNodes(ctx, ids);
+  return { ids, fallback };
 }
 
 export function purgeNodes(ctx: OpContext, ids: number[]): void {
@@ -1302,16 +1538,6 @@ export function deleteAdhocFieldFromMany(ctx: OpContext, ids: number[], name: st
   return count;
 }
 
-export function updateSheetRaw(ctx: OpContext, nodeId: number, defId: number, sheetJson: string): void {
-  requireLive(ctx.index, nodeId);
-  const d = nodeFields(ctx.tables, nodeId).find((x) => x.id === defId);
-  if (!d) throw new Error(`field ${defId} is not a field of this node`);
-  if (d.kind !== 'spreadsheet') throw new Error(`${JSON.stringify(d.name)} is not a spreadsheet field`);
-  if (writeFieldValueRow(ctx.tables, nodeId, d, sheetJson)) {
-    getNode(ctx.tables, nodeId).modified_at = monotonicUtcNow();
-  }
-}
-
 // ---- Types ------------------------------------------------------------------
 
 function checkTypeName(tables: DbTables, name: string, excludeId?: number): string {
@@ -1502,6 +1728,21 @@ export function renameBookmark(ctx: OpContext, bookmarkId: number, name: string)
   const b = ctx.tables.bookmark.find((x) => x.id === bookmarkId);
   if (!b) throw new Error('bookmark not found');
   b.name = clean;
+}
+
+export function setBookmarkLetter(ctx: OpContext, bookmarkId: number, letter: string | null): void {
+  const clean = letter?.trim() || null;
+  if (clean !== null && !/^[A-Za-z]$/.test(clean)) {
+    throw new Error('bookmark letter must be a single letter');
+  }
+  const b = ctx.tables.bookmark.find((x) => x.id === bookmarkId);
+  if (!b) throw new Error('bookmark not found');
+  if (clean !== null) {
+    for (const other of ctx.tables.bookmark) {
+      if (other.id !== bookmarkId && other.letter === clean) other.letter = null;
+    }
+  }
+  b.letter = clean;
 }
 
 export function shiftBookmark(ctx: OpContext, bookmarkId: number, delta: number): boolean {

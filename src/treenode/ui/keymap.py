@@ -223,6 +223,8 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "saved_filter": "filter tags by saved search",
     "save_filter": "save current node query filter",
     "clear_query": "clear node query filter",
+    "refine_query": "edit / refine current query",
+    "open_tags": "open Tags browser scoped to this query",
 }
 
 LIST_KEYS: dict[str, list[str]] = {

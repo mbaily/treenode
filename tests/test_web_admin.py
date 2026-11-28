@@ -82,7 +82,7 @@ def test_add_list_remove_and_serve(server, tmp_path):
     assert "in B" in c.get("/bee/tree").text
     assert c.get("/bee", follow_redirects=False).headers["location"] == "/bee/"
     ok = c.post("/work-notes/node/new", data={"name": "added to A"}, headers=HX)
-    assert "alert-success" in ok.text
+    assert ok.status_code == 200 and ok.headers.get("hx-trigger") == "changed"
     assert "alert-error" in c.post("/bee/node/new", data={"name": "x"}, headers=HX).text  # read-only
     assert c.get("/work-notes/static/htmx.min.js").status_code == 200
     index = c.get("/").text
@@ -309,7 +309,7 @@ def test_behind_caddy_subpaths(behind_caddy):
         assert r.status_code == 308 and r.headers["location"] == "/treenode_web/work/"
         r = c.post("/treenode_web/work/node/new", data={"name": "posted via caddy"},
                    headers=HX | {"Origin": base})
-        assert "alert-success" in r.text
+        assert r.status_code == 200 and r.headers.get("hx-trigger") == "changed"
         # a second database added from the command line appears at its own subpath
         assert srv.ctl("add", "--create", str(tmp / "home.db"), "home").returncode == 0
         assert c.get("/treenode_web/home/").status_code == 200

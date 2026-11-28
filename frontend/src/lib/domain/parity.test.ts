@@ -10,6 +10,7 @@ import { resolve } from 'path';
 import { describe, expect, it } from 'vitest';
 import { NodeIndex } from '../index';
 import type { DbTables, FieldKind } from '../types';
+import { checkTables, repairTables } from './check';
 import {
   canonicalText,
   formatFieldValue,
@@ -18,9 +19,9 @@ import {
   validateFieldValue,
 } from './fields';
 import { fuzzyScore, fuzzySearchNodes } from './fuzzy';
-import { renderMarkdown } from './markdown';
+import { extractMarkdownOutline, renderMarkdown } from './markdown';
 import * as ops from './ops';
-import { combineTagQuery, runQuery } from './query';
+import { combineQueryClause, combineTagQuery, runQuery } from './query';
 import { rollups } from './rollup';
 import { allTags, normalizeTag, normalizeTagPattern, parseTags, tagMatches } from './tags';
 import { effectiveTypeFields } from './typesys';
@@ -387,5 +388,71 @@ describe('Python-vs-JS Cross-Engine Parity', () => {
     ops.restoreNodes(ctx, [nid]);
     expect(localIdx.isLive(nid)).toBe(true);
     expect(validateFieldValue).toBeTypeOf('function');
+  });
+
+  it('supports Phase 1 & 2 TS domain ops (sort, bulk tags, renameTag, restoreBatch, outline, check/repair, markdown outline)', () => {
+    const tables: DbTables = JSON.parse(JSON.stringify(py.tables));
+    const localIdx = new NodeIndex(tables.node);
+    let nextId = -1;
+    const ctx: ops.OpContext = {
+      tables,
+      index: localIdx,
+      allocId: () => nextId--,
+      defaultCurrency: 'AUD',
+    };
+
+    // combineQueryClause preserves sort: and parenthesizes OR
+    expect(combineQueryClause('-#done', '#a OR #b sort:name')).toBe('-#done (#a OR #b) sort:name');
+
+    // pasteOutline + exportSubtreeText + sortChildren
+    const root = ops.createNode(ctx, 'Sandbox');
+    const topIds = ops.pasteOutline(ctx, 'Zebra\n  Sub B\n  Sub A\nApple\n', root);
+    expect(topIds.length).toBe(2);
+    expect(ops.exportSubtreeText(localIdx, [root])).toBe('Sandbox\n  Zebra\n    Sub B\n    Sub A\n  Apple\n');
+    ops.sortChildren(ctx, root, 'name', false);
+    expect(localIdx.children(root).map((i) => localIdx.get(i)!.name)).toEqual(['Apple', 'Zebra']);
+
+    // bulkEditManualTags + renameTag
+    ops.bulkEditManualTags(ctx, topIds, ['alpha', 'beta/sub'], []);
+    expect(ops.effectiveTags(tables, topIds[0]).has('alpha')).toBe(true);
+    ops.bulkEditManualTags(ctx, topIds, [], ['alpha']);
+    expect(ops.effectiveTags(tables, topIds[0]).has('alpha')).toBe(false);
+    const renamed = ops.renameTag(ctx, 'beta', 'gamma', true);
+    expect(renamed).toBe(2);
+    expect(ops.effectiveTags(tables, topIds[0]).has('gamma/sub')).toBe(true);
+
+    // restoreBatch
+    const batch = ops.trashNodes(ctx, topIds);
+    expect(batch).not.toBeNull();
+    expect(localIdx.isLive(topIds[0])).toBe(false);
+    const restored = ops.restoreBatch(ctx, batch!);
+    expect(restored.ids.length).toBe(2);
+    expect(localIdx.isLive(topIds[0])).toBe(true);
+    expect(localIdx.isLive(topIds[1])).toBe(true);
+
+    // setBookmarkLetter
+    const bid = ops.setBookmark(ctx, root, { name: 'Box' });
+    ops.setBookmarkLetter(ctx, bid, 'z');
+    expect(tables.bookmark.find((b) => b.id === bid)?.letter).toBe('z');
+
+    // checkTables & repairTables
+    tables.node.find((n) => n.id === topIds[0])!.position = 99;
+    expect(checkTables(tables, localIdx).some((i) => i.kind === 'node_positions')).toBe(true);
+    const rep = repairTables(ctx);
+    expect(rep.repaired).toBeGreaterThanOrEqual(1);
+    expect(rep.remaining.some((i) => i.kind === 'node_positions')).toBe(false);
+
+    // Markdown outline + interactive broken/ambiguous wikilinks
+    const dup1 = ops.createNode(ctx, 'DupTarget', root);
+    const dup2 = ops.createNode(ctx, 'DupTarget', root);
+    const mdDoc = '# Title\n## Sub\nSee [[DupTarget]] and [[NoSuchNode]] and [ext](https://example.com)';
+    const html = renderMarkdown(mdDoc, localIdx, root);
+    expect(html).toContain(`data-wiki-candidates="${dup1},${dup2}"`);
+    expect(html).toContain('data-wiki-broken="NoSuchNode"');
+    const outline = extractMarkdownOutline(mdDoc, localIdx, root);
+    expect(outline.headings.map((h) => h.slug)).toEqual(['title', 'sub']);
+    expect(outline.links.some((l) => l.kind === 'url' && l.href === 'https://example.com')).toBe(true);
+    expect(outline.links.some((l) => l.kind === 'wiki' && l.status === 'ambiguous')).toBe(true);
+    expect(outline.links.some((l) => l.kind === 'wiki' && l.status === 'broken')).toBe(true);
   });
 });

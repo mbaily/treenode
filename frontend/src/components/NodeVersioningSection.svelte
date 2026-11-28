@@ -16,6 +16,10 @@
   let activeDiff = $state<V.SubtreeDiff | null>(null);
   let renamingBranchId = $state<number | null>(null);
   let renameDraft = $state('');
+  let restoreBranchSnapId = $state<number | null>(null);
+  let restoreBranchNameDraft = $state('');
+  let diffLeftId = $state('');
+  let diffRightId = $state('');
 
   let branches = $derived(V.listBranches(ctrl.tables, nodeId));
   let activeBranch = $derived(V.activeBranchName(ctrl.tables, nodeId) ?? V.MAIN_BRANCH);
@@ -29,8 +33,24 @@
       lastNid = id;
       activeDiff = null;
       renamingBranchId = null;
+      restoreBranchSnapId = null;
+      diffLeftId = '';
+      diffRightId = '';
     }
   });
+
+  function handleDiffBranchPair(e: SubmitEvent) {
+    e.preventDefault();
+    if (!diffLeftId || !diffRightId || diffLeftId === diffRightId) {
+      ctrl.showToast('pick two different branches to compare', true);
+      return;
+    }
+    try {
+      activeDiff = V.diffBranches(ctrl.tables, nodeId, Number(diffLeftId), Number(diffRightId));
+    } catch (err) {
+      ctrl.showToast((err as Error).message, true);
+    }
+  }
 
   async function handleCreateBranch(e: SubmitEvent) {
     e.preventDefault();
@@ -140,7 +160,8 @@
       '',
     );
     if (newId !== null) {
-      const name = ctrl.index.get(newId)?.name ?? 'copy';
+      const realId = ctrl.resolveId('node', newId);
+      const name = ctrl.index.get(realId)?.name ?? 'copy';
       ctrl.showToast(`forked to sibling '${name}'`);
     }
   }
@@ -184,30 +205,40 @@
     }
   }
 
-  async function handleRestoreSnapshot(s: V.SnapshotInfo, mode: 'inplace' | 'branch' | 'copy') {
+  async function handleRestoreSnapshot(
+    s: V.SnapshotInfo,
+    mode: 'inplace' | 'branch' | 'copy',
+    customBranchName?: string,
+  ) {
     if (mode === 'inplace' && !confirm(`Restore '${s.label}' in place?`)) return;
+    const bname = customBranchName?.trim() || undefined;
     const msg =
       mode === 'inplace'
         ? 'snapshot restored (undoable)'
         : mode === 'branch'
-          ? 'restored snapshot into new branch'
+          ? bname
+            ? `restored snapshot into branch '${bname}'`
+            : 'restored snapshot into new branch'
           : 'restored snapshot as sibling copy';
     await ctrl.mutate(
       `Restore snapshot '${s.label}'`,
       (ctx) => {
-        const resId = V.restoreNodeSnapshot(ctx, s.id, { mode });
+        const resId = V.restoreNodeSnapshot(ctx, s.id, { mode, branchName: bname });
         return {
           result: resId,
           syncType: 'node_snapshot.restore',
           payload: {
             snapshot_id: s.id,
             mode,
+            branch_name: bname,
             temp_id: mode === 'branch' || mode === 'copy' ? resId : undefined,
           },
         };
       },
       msg,
     );
+    restoreBranchSnapId = null;
+    restoreBranchNameDraft = '';
     activeDiff = null;
   }
 
@@ -307,6 +338,21 @@
           <button class="btn btn-xs">New branch</button>
         </form>
       {/if}
+      {#if branches.length >= 3}
+        <form class="flex flex-wrap gap-1 items-center text-xs" onsubmit={handleDiffBranchPair} data-branch-pair-diff>
+          <span class="opacity-60">Compare:</span>
+          <select bind:value={diffLeftId} class="select select-xs select-bordered bg-black" aria-label="Left branch to compare">
+            <option value="">left…</option>
+            {#each branches as b (b.id)}<option value={String(b.id)}>{b.name}</option>{/each}
+          </select>
+          <span class="opacity-60">vs</span>
+          <select bind:value={diffRightId} class="select select-xs select-bordered bg-black" aria-label="Right branch to compare">
+            <option value="">right…</option>
+            {#each branches as b (b.id)}<option value={String(b.id)}>{b.name}</option>{/each}
+          </select>
+          <button type="submit" class="btn btn-xs btn-ghost">Diff pair</button>
+        </form>
+      {/if}
     </div>
 
     <div class="flex flex-col gap-2">
@@ -339,7 +385,14 @@
                   <button
                     type="button"
                     class="btn btn-xs btn-ghost"
-                    onclick={() => handleRestoreSnapshot(s, 'branch')}
+                    onclick={() => {
+                      if (restoreBranchSnapId === s.id) {
+                        restoreBranchSnapId = null;
+                      } else {
+                        restoreBranchSnapId = s.id;
+                        restoreBranchNameDraft = '';
+                      }
+                    }}
                     title="Restore snapshot into a new branch">To branch</button
                   >
                   <button
@@ -351,6 +404,24 @@
                   <button type="button" class="btn btn-xs btn-ghost text-error" onclick={() => handleDeleteSnapshot(s)}>Delete</button>
                 {/if}
               </div>
+              {#if restoreBranchSnapId === s.id && !ctrl.readonly}
+                <form
+                  class="flex gap-1 items-center w-full mt-1"
+                  onsubmit={(e) => {
+                    e.preventDefault();
+                    void handleRestoreSnapshot(s, 'branch', restoreBranchNameDraft);
+                  }}
+                >
+                  <input
+                    bind:value={restoreBranchNameDraft}
+                    class="input input-xs input-bordered bg-black flex-1"
+                    placeholder="Branch name (optional — auto if blank)"
+                    aria-label="Branch name for restored snapshot"
+                  />
+                  <button type="submit" class="btn btn-xs btn-primary">Create branch</button>
+                  <button type="button" class="btn btn-xs btn-ghost" onclick={() => { restoreBranchSnapId = null; }}>Cancel</button>
+                </form>
+              {/if}
             </li>
           {/each}
         </ul>

@@ -16,11 +16,12 @@
   import * as ops from '../lib/domain/ops';
   import { rollups } from '../lib/domain/rollup';
   import { Sheet, sheetPreview, type SheetPreview } from '../lib/domain/sheet';
-  import { getType, safeUrl, typeOptions } from '../lib/domain/typesys';
+  import { getType, safeUrl, typeChain, typeOptions } from '../lib/domain/typesys';
   import { backlinks } from '../lib/domain/wikilinks';
   import type { FieldKind } from '../lib/types';
   import GoneView from './GoneView.svelte';
   import Icons from './Icons.svelte';
+  import MarkdownReaderModal from './MarkdownReaderModal.svelte';
   import NodeVersioningSection from './NodeVersioningSection.svelte';
 
   interface Props {
@@ -31,6 +32,7 @@
     onHome: () => void;
     onRevealInTree: (id: number) => void;
     onHoist: (id: number) => void;
+    onSearchQuery?: (q: string) => void;
     renderVersioning?: boolean;
   }
 
@@ -42,6 +44,7 @@
     onHome,
     onRevealInTree,
     onHoist,
+    onSearchQuery,
   }: Props = $props();
 
   // Keep HTML `value` attribute in sync with authoritative saved value (for CSS/Playwright selectors)
@@ -84,14 +87,31 @@
   let tagsDirty = $state(false);
 
   let newChildName = $state('');
+  let newChildTypeId = $state('');
   let newSiblingName = $state('');
+  let newSiblingTypeId = $state('');
+  let newSiblingWhere = $state<'after' | 'before'>('after');
+  let childSortKey = $state('name');
+  let childSortDesc = $state(false);
   let openFieldEdits = $state<Set<number>>(new Set());
   let openFieldMoves = $state<Set<number>>(new Set());
+  let openFieldPromotes = $state<Set<number>>(new Set());
+  let promoteTargets = $state<Record<number, string>>({});
+  let editingTextFields = $state<Set<number>>(new Set());
   let fieldMoveQueries = $state<Record<number, string>>({});
   let fieldDrafts = $state<Record<number, string>>({});
   let fieldDirty = $state<Set<number>>(new Set());
+  let readerModal = $state<{ title: string; markdown: string } | null>(null);
+  let ambiguousPicker = $state<{
+    candidates: { id: number; name: string; path: string }[];
+    scrollHeading?: string;
+  } | null>(null);
 
   let lastNodeId = $state<number | null>(null);
+
+  let nodeTypeAncestors = $derived(
+    node ? typeChain(ctrl.tables, node.type_id).reverse() : [],
+  );
 
   let path = $derived(
     node
@@ -253,7 +273,15 @@
         tagsDirty = false;
         openFieldEdits = new Set();
         openFieldMoves = new Set();
+        openFieldPromotes = new Set();
+        promoteTargets = {};
+        editingTextFields = new Set();
+        ambiguousPicker = null;
+        readerModal = null;
         fieldMoveQueries = {};
+        newChildTypeId = String(ops.defaultChildType(ctrl.tables, n.id));
+        const parId = ctrl.index.get(n.id)?.parent_id ?? null;
+        newSiblingTypeId = String(ops.defaultChildType(ctrl.tables, parId));
         fieldDirty = new Set();
         const fd: Record<number, string> = {};
         for (const f of curFields) fd[f.d.id] = f.raw;
@@ -291,6 +319,59 @@
     if (el) el.scrollIntoView({ block: 'start', behavior: 'smooth' });
   }
 
+  function openNodeWithHeading(id: number, scrollHeading?: string) {
+    if (scrollHeading) ctrl.pendingScrollHeading = scrollHeading;
+    onOpenNode(id);
+  }
+
+  function handleAmbiguousWikilink(candidateIds: number[], scrollHeading?: string) {
+    const idx = ctrl.index;
+    const candidates = candidateIds
+      .filter((id) => idx.isLive(id))
+      .map((id) => ({ id, name: idx.get(id)!.name, path: idx.path(id) }));
+    if (candidates.length === 1) {
+      openNodeWithHeading(candidates[0].id, scrollHeading);
+    } else if (candidates.length > 1) {
+      ambiguousPicker = { candidates, scrollHeading };
+    }
+  }
+
+  async function handleBrokenWikilink(target: string, raw: string) {
+    if (!node) return;
+    if (ctrl.readonly) {
+      ctrl.showToast(`Unresolved link: ${raw}`, true);
+      return;
+    }
+    const clean = target.trim();
+    if (!clean || clean.startsWith('#')) {
+      ctrl.showToast(`Unresolved link: ${raw}`, true);
+      return;
+    }
+    const isAbs = clean.startsWith('/');
+    const body = (isAbs ? clean.slice(1) : clean).replace(/\/+$/, '');
+    const parts = body.split('/').map((s) => s.trim()).filter(Boolean);
+    if (parts.length === 0) return;
+    const leafName = parts[parts.length - 1];
+    const parentId = isAbs ? null : node.id;
+    const whereLabel = isAbs ? 'at top level' : `under '${node.name}'`;
+    if (!confirm(`Node '${leafName}' not found. Create '${leafName}' ${whereLabel} and open it?`)) {
+      return;
+    }
+    const nid = await ctrl.mutate(
+      `Create '${leafName}'`,
+      (ctx) => {
+        const id = ops.createNode(ctx, leafName, parentId, null, null);
+        return { result: id, syncType: 'node.create', payload: { temp_id: id, name: leafName, parent_id: parentId } };
+      },
+      `created '${leafName}'`,
+    );
+    if (nid !== null) {
+      const realId = ctrl.resolveId('node', nid);
+      if (parentId !== null) ctrl.ensureExpanded([parentId]);
+      onOpenNode(realId);
+    }
+  }
+
   function handleNotesPreviewClick(e: MouseEvent) {
     const target = e.target as HTMLElement | null;
     if (!target) return;
@@ -303,10 +384,23 @@
     const wiki = target.closest('[data-wiki-node]') as HTMLElement | null;
     if (wiki && wiki.dataset.wikiNode) {
       e.preventDefault();
-      if (wiki.dataset.mdScroll) {
-        ctrl.pendingScrollHeading = wiki.dataset.mdScroll;
-      }
-      onOpenNode(Number(wiki.dataset.wikiNode));
+      openNodeWithHeading(Number(wiki.dataset.wikiNode), wiki.dataset.mdScroll || undefined);
+      return;
+    }
+    const amb = target.closest('[data-wiki-candidates]') as HTMLElement | null;
+    if (amb && amb.dataset.wikiCandidates) {
+      e.preventDefault();
+      const cands = amb.dataset.wikiCandidates
+        .split(',')
+        .map(Number)
+        .filter((n) => Number.isFinite(n));
+      handleAmbiguousWikilink(cands, amb.dataset.mdScroll || undefined);
+      return;
+    }
+    const brk = target.closest('[data-wiki-broken]') as HTMLElement | null;
+    if (brk && brk.dataset.wikiBroken) {
+      e.preventDefault();
+      void handleBrokenWikilink(brk.dataset.wikiBroken, brk.dataset.wikiRaw || `[[${brk.dataset.wikiBroken}]]`);
     }
   }
 
@@ -420,23 +514,23 @@
     }
   }
 
-  async function handleClone() {
+  async function handleClone(deep = true) {
     if (!node) return;
     const nid = node.id;
     const e = ctrl.index.get(nid)!;
     const created = await ctrl.mutate(
       'Clone 1 node',
       (ctx) => {
-        const ids = ops.cloneNodes(ctx, [nid], e.parent_id, e.position + 1);
+        const ids = ops.cloneNodes(ctx, [nid], e.parent_id, e.position + 1, deep);
         return {
           result: ids,
           syncType: 'node.clone',
-          payload: { ids: [nid], parent_id: e.parent_id, position: e.position + 1, temp_ids: ids },
+          payload: { ids: [nid], parent_id: e.parent_id, position: e.position + 1, deep, temp_ids: ids },
         };
       },
-      'cloned',
+      deep ? 'cloned' : 'cloned (shallow)',
     );
-    if (created && created.length > 0) ctrl.current = created[0];
+    if (created && created.length > 0) ctrl.current = ctrl.resolveId('node', created[0]);
   }
 
   async function handleDelete() {
@@ -597,18 +691,27 @@
     );
   }
 
-  async function handleFieldPromote(f: FieldRowVM) {
+  async function handleFieldPromote(f: FieldRowVM, targetTypeId?: number) {
     const did = f.d.id;
+    const tid = targetTypeId ?? (node ? node.type_id : undefined);
     const newId = await ctrl.mutate(
       'Promote field',
       (ctx) => {
-        const id = ops.promoteField(ctx, did);
-        return { result: id, syncType: 'field_def.promote', payload: { temp_id: id, adhoc_def_id: did } };
+        const id = ops.promoteField(ctx, did, tid);
+        return {
+          result: id,
+          syncType: 'field_def.promote',
+          payload: { temp_id: id, adhoc_def_id: did, ...(tid !== undefined ? { type_id: tid } : {}) },
+        };
       },
       '',
     );
     if (newId !== null) {
-      const def = ctrl.tables.field_def.find((d) => d.id === newId);
+      const realDefId = ctrl.resolveId('field_def', newId);
+      const next = new Set(openFieldPromotes);
+      next.delete(did);
+      openFieldPromotes = next;
+      const def = ctrl.tables.field_def.find((d) => d.id === realDefId);
       const tname = def ? getType(ctrl.tables, def.owner_id).name : 'type';
       ctrl.showToast(`'${f.d.name}' is now a field of ${tname}`);
     }
@@ -740,11 +843,16 @@
     const nid = node.id;
     const name = newChildName.trim();
     if (!name) return;
+    const typeId = allTypeOpts.length > 1 && newChildTypeId ? Number(newChildTypeId) : null;
     const cid = await ctrl.mutate(
       `Create '${name}'`,
       (ctx) => {
-        const id = ops.createNode(ctx, name, nid, null, null);
-        return { result: id, syncType: 'node.create', payload: { temp_id: id, name, parent_id: nid } };
+        const id = ops.createNode(ctx, name, nid, null, typeId);
+        return {
+          result: id,
+          syncType: 'node.create',
+          payload: { temp_id: id, name, parent_id: nid, ...(typeId !== null ? { type_id: typeId } : {}) },
+        };
       },
       '',
     );
@@ -761,19 +869,47 @@
     const entry = ctrl.index.get(nid)!;
     const name = newSiblingName.trim();
     if (!name) return;
+    const pos = newSiblingWhere === 'before' ? entry.position : entry.position + 1;
+    const typeId = allTypeOpts.length > 1 && newSiblingTypeId ? Number(newSiblingTypeId) : null;
     const sid = await ctrl.mutate(
       `Create '${name}'`,
       (ctx) => {
-        const id = ops.createNode(ctx, name, entry.parent_id, entry.position + 1, null);
+        const id = ops.createNode(ctx, name, entry.parent_id, pos, typeId);
         return {
           result: id,
           syncType: 'node.create',
-          payload: { temp_id: id, name, parent_id: entry.parent_id, position: entry.position + 1 },
+          payload: {
+            temp_id: id,
+            name,
+            parent_id: entry.parent_id,
+            position: pos,
+            ...(typeId !== null ? { type_id: typeId } : {}),
+          },
         };
       },
       `created '${name}'`,
     );
     if (sid !== null) newSiblingName = '';
+  }
+
+  async function handleSortNodeChildren(e: SubmitEvent) {
+    e.preventDefault();
+    if (!node) return;
+    const nid = node.id;
+    const key = childSortKey.trim() || 'name';
+    const desc = childSortDesc;
+    await ctrl.mutate(
+      `Sort by ${key}`,
+      (ctx) => {
+        ops.sortChildren(ctx, nid, key, desc);
+        return {
+          result: true,
+          syncType: 'node.sort',
+          payload: { parent_id: nid, key, descending: desc },
+        };
+      },
+      `sorted children by ${key}${desc ? ' (desc)' : ''}`,
+    );
   }
 
   function moveHitsFor(did: number) {
@@ -892,7 +1028,14 @@
         <button type="button" class="btn btn-sm join-item" onclick={() => handleMove('outdent')} title="Outdent">⇤</button>
         <button type="button" class="btn btn-sm join-item" onclick={() => handleMove('indent')} title="Indent">⇥</button>
       </div>
-      <button type="button" class="btn btn-sm" onclick={handleClone}>Clone</button>
+      <button type="button" class="btn btn-sm" onclick={() => handleClone(true)}>Clone</button>
+      <button type="button" class="btn btn-sm btn-ghost" onclick={() => handleClone(false)} title="Clone without children">Shallow clone</button>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        onclick={() => ctrl.copyText(ops.exportSubtreeText(ctrl.index, [node!.id]))}
+        title="Copy subtree as indented text"
+      >Copy txt</button>
       <button type="button" class="btn btn-sm btn-error btn-outline" onclick={handleDelete}>Delete</button>
       <span class="text-xs opacity-50 ml-auto">
         created {formatLocalDateTime(node.created_at)} · modified {formatLocalDateTime(node.modified_at)}
@@ -902,10 +1045,12 @@
     <div class="flex flex-col gap-1">
       <div class="flex flex-wrap gap-1">
         {#each effectiveTagEntries as [tag, srcs] (tag)}
-          <span
-            class="badge {srcs.includes('manual') ? 'badge-primary' : 'badge-ghost'}"
-            title={srcs.join(', ')}
-          >#{tag}</span>
+          <button
+            type="button"
+            class="badge cursor-pointer hover:opacity-80 {srcs.includes('manual') ? 'badge-primary' : 'badge-ghost'}"
+            title="{srcs.join(', ')} — click to search #{tag}"
+            onclick={() => onSearchQuery?.(`?#${tag}`)}
+          >#{tag}</button>
         {/each}
       </div>
       <form class="flex gap-2" onsubmit={handleSaveTags}>
@@ -925,12 +1070,21 @@
       <div class="flex items-center justify-between">
         <h3 class="font-bold">Notes</h3>
         {#if hasNotes}
-          <button
-            type="button"
-            class="btn btn-xs btn-ghost"
-            data-notes-toggle
-            onclick={() => { notesEditing = !notesEditing; }}
-          >{notesEditing ? 'Preview' : 'Edit'}</button>
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost"
+              data-notes-reader
+              onclick={() => { readerModal = { title: `${node!.name} — Notes`, markdown: node!.notes }; }}
+              title="Open full-screen Markdown reader with TOC &amp; links"
+            >Reader</button>
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost"
+              data-notes-toggle
+              onclick={() => { notesEditing = !notesEditing; }}
+            >{notesEditing ? 'Preview' : 'Edit'}</button>
+          </div>
         {/if}
       </div>
       {#if hasNotes && !notesEditing}
@@ -1058,6 +1212,62 @@
                       </div>
                     {/if}
                   </div>
+                {:else if f.kind === 'text'}
+                  {@const hasTextVal = f.has && f.raw.trim() !== ''}
+                  {@const isEditingText = !hasTextVal || editingTextFields.has(f.d.id)}
+                  <div class="flex flex-col gap-1.5" data-text-field={f.d.id}>
+                    {#if hasTextVal}
+                      <div class="flex items-center gap-1 justify-end">
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-ghost"
+                          onclick={() => { readerModal = { title: `${node!.name} — ${f.d.name}`, markdown: f.raw }; }}
+                          title="Open full-screen Markdown reader"
+                        >Reader</button>
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-ghost"
+                          data-text-field-toggle={f.d.id}
+                          onclick={() => {
+                            const next = new Set(editingTextFields);
+                            if (next.has(f.d.id)) next.delete(f.d.id);
+                            else next.add(f.d.id);
+                            editingTextFields = next;
+                          }}
+                        >{isEditingText ? 'Preview' : 'Edit'}</button>
+                      </div>
+                    {/if}
+                    {#if hasTextVal && !isEditingText}
+                      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                      <div
+                        class="tn-md border border-neutral-800 rounded p-2.5 bg-neutral-950 text-sm"
+                        data-text-field-preview={f.d.id}
+                        onclick={handleNotesPreviewClick}
+                      >
+                        {@html renderMarkdown(f.raw, ctrl.index, node.id)}
+                      </div>
+                    {/if}
+                    <form
+                      class="flex gap-1 items-start"
+                      class:hidden={hasTextVal && !isEditingText}
+                      onsubmit={async (e) => {
+                        await handleFieldSave(f, e);
+                        const next = new Set(editingTextFields);
+                        next.delete(f.d.id);
+                        editingTextFields = next;
+                      }}
+                    >
+                      <textarea
+                        name="value"
+                        rows="3"
+                        bind:value={fieldDrafts[f.d.id]}
+                        oninput={() => { fieldDirty = new Set([...fieldDirty, f.d.id]); }}
+                        class="textarea textarea-sm textarea-bordered bg-black flex-1 font-mono"
+                        aria-label={f.d.name}
+                      ></textarea>
+                      <button class="btn btn-sm">Save</button>
+                    </form>
+                  </div>
                 {:else}
                   <form class="flex gap-1 items-start" onsubmit={(e) => handleFieldSave(f, e)}>
                     {#if f.kind === 'enum' && f.d.enum_values}
@@ -1071,15 +1281,6 @@
                         <option value="">—</option>
                         {#each f.d.enum_values as v}<option value={v}>{v}</option>{/each}
                       </select>
-                    {:else if f.kind === 'text'}
-                      <textarea
-                        name="value"
-                        rows="3"
-                        bind:value={fieldDrafts[f.d.id]}
-                        oninput={() => { fieldDirty = new Set([...fieldDirty, f.d.id]); }}
-                        class="textarea textarea-sm textarea-bordered bg-black flex-1 font-mono"
-                        aria-label={f.d.name}
-                      ></textarea>
                     {:else}
                       <input
                         name="value"
@@ -1148,10 +1349,60 @@
                         }}
                       >edit def</a>
                     {/if}
-                    <a class="link opacity-60" href="#prom-{f.d.id}" title="Make this a field of the node's type" onclick={(e) => { e.preventDefault(); void handleFieldPromote(f); }}>promote to type</a>
+                    <a
+                      class="link opacity-60"
+                      href="#prom-{f.d.id}"
+                      title="Make this a field of the node's type (or an ancestor type)"
+                      onclick={(e) => {
+                        e.preventDefault();
+                        if (nodeTypeAncestors.length > 1) {
+                          const next = new Set(openFieldPromotes);
+                          if (next.has(f.d.id)) {
+                            next.delete(f.d.id);
+                          } else {
+                            next.add(f.d.id);
+                            promoteTargets = { ...promoteTargets, [f.d.id]: String(node!.type_id) };
+                          }
+                          openFieldPromotes = next;
+                        } else {
+                          void handleFieldPromote(f);
+                        }
+                      }}
+                    >promote to type</a>
                     <a class="link text-error opacity-70" href="#del-{f.d.id}" onclick={(e) => { e.preventDefault(); void handleFieldDelete(f); }}>delete field</a>
                   {/if}
                 </div>
+
+                {#if f.d.is_adhoc && !ctrl.readonly && openFieldPromotes.has(f.d.id)}
+                  <form
+                    class="mt-1.5 flex flex-wrap gap-1 items-center text-xs p-2 border border-neutral-800 rounded bg-neutral-950"
+                    onsubmit={(e) => {
+                      e.preventDefault();
+                      void handleFieldPromote(f, Number(promoteTargets[f.d.id] || node!.type_id));
+                    }}
+                  >
+                    <span class="opacity-70">Promote '{f.d.name}' to:</span>
+                    <select
+                      bind:value={promoteTargets[f.d.id]}
+                      class="select select-xs select-bordered bg-black"
+                      aria-label="Target type for promoting {f.d.name}"
+                    >
+                      {#each nodeTypeAncestors as t (t.id)}
+                        <option value={String(t.id)}>{t.name}{t.id === node.type_id ? ' (current)' : ''}</option>
+                      {/each}
+                    </select>
+                    <button type="submit" class="btn btn-xs btn-primary">Promote</button>
+                    <button
+                      type="button"
+                      class="btn btn-xs btn-ghost"
+                      onclick={() => {
+                        const next = new Set(openFieldPromotes);
+                        next.delete(f.d.id);
+                        openFieldPromotes = next;
+                      }}
+                    >Cancel</button>
+                  </form>
+                {/if}
 
                 {#if f.d.is_adhoc && !ctrl.readonly && openFieldEdits.has(f.d.id)}
                   <div class="mt-2 p-2 border border-neutral-800 rounded bg-neutral-950" id="field-edit-box-{f.d.id}">
@@ -1269,18 +1520,49 @@
 
     <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
       <form class="flex gap-1" onsubmit={handleAddChild}>
-        <input bind:value={newChildName} name="name" required class="input input-sm input-bordered bg-black flex-1" placeholder="New child" />
+        <input bind:value={newChildName} name="name" required class="input input-sm input-bordered bg-black flex-1 min-w-0" placeholder="New child" />
+        {#if allTypeOpts.length > 1}
+          <select bind:value={newChildTypeId} class="select select-sm select-bordered bg-black max-w-[7rem]" aria-label="Type for new child">
+            {#each allTypeOpts as t (t.id)}<option value={String(t.id)}>{t.label}</option>{/each}
+          </select>
+        {/if}
         <button class="btn btn-sm">Add child</button>
       </form>
       <form class="flex gap-1" onsubmit={handleAddSibling}>
-        <input bind:value={newSiblingName} name="name" required class="input input-sm input-bordered bg-black flex-1" placeholder="New sibling below" />
+        <input bind:value={newSiblingName} name="name" required class="input input-sm input-bordered bg-black flex-1 min-w-0" placeholder="New sibling {newSiblingWhere === 'before' ? 'above' : 'below'}" />
+        <select bind:value={newSiblingWhere} class="select select-sm select-bordered bg-black" aria-label="Sibling position">
+          <option value="after">below</option>
+          <option value="before">above</option>
+        </select>
+        {#if allTypeOpts.length > 1}
+          <select bind:value={newSiblingTypeId} class="select select-sm select-bordered bg-black max-w-[7rem]" aria-label="Type for new sibling">
+            {#each allTypeOpts as t (t.id)}<option value={String(t.id)}>{t.label}</option>{/each}
+          </select>
+        {/if}
         <button class="btn btn-sm">Add sibling</button>
       </form>
     </div>
 
     {#if children.length > 0}
       <div>
-        <h3 class="font-bold mb-1">Children</h3>
+        <div class="flex flex-wrap items-center gap-2 mb-1">
+          <h3 class="font-bold">Children</h3>
+          {#if children.length > 1 && !ctrl.readonly}
+            <form class="flex flex-wrap items-center gap-1 text-xs ml-auto" onsubmit={handleSortNodeChildren}>
+              <select bind:value={childSortKey} class="select select-xs select-bordered bg-black" aria-label="Sort children by">
+                <option value="name">name</option>
+                <option value="type">type</option>
+                <option value="created">created</option>
+                <option value="modified">modified</option>
+              </select>
+              <label class="label cursor-pointer gap-1 py-0">
+                <input type="checkbox" bind:checked={childSortDesc} class="checkbox checkbox-xs" />
+                <span>desc</span>
+              </label>
+              <button type="submit" class="btn btn-xs btn-ghost">Sort</button>
+            </form>
+          {/if}
+        </div>
         <ul class="text-sm">
           {#each children as c (c.id)}
             <li>
@@ -1300,4 +1582,51 @@
 
     <NodeVersioningSection {ctrl} nodeId={node.id} />
   </div>
+
+  {#if ambiguousPicker}
+    <div
+      class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Disambiguate wiki link"
+      data-wiki-disambig
+    >
+      <div class="bg-neutral-950 border border-neutral-700 rounded-box p-4 max-w-lg w-full flex flex-col gap-3 shadow-2xl">
+        <div class="flex items-center justify-between">
+          <h3 class="font-bold text-sm">Multiple nodes match this link — choose one:</h3>
+          <button type="button" class="btn btn-xs btn-ghost" onclick={() => { ambiguousPicker = null; }}>✕</button>
+        </div>
+        <ul class="menu menu-sm bg-black border border-neutral-800 rounded-box max-h-64 overflow-y-auto">
+          {#each ambiguousPicker.candidates as c (c.id)}
+            <li>
+              <button
+                type="button"
+                onclick={() => {
+                  const scrollH = ambiguousPicker?.scrollHeading;
+                  ambiguousPicker = null;
+                  openNodeWithHeading(c.id, scrollH);
+                }}
+              >
+                <span class="font-semibold">{c.name}</span>
+                <span class="text-xs opacity-50">{c.path}</span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    </div>
+  {/if}
+
+  {#if readerModal}
+    <MarkdownReaderModal
+      title={readerModal.title}
+      markdown={readerModal.markdown}
+      index={ctrl.index}
+      nodeId={node.id}
+      onClose={() => { readerModal = null; }}
+      onOpenNode={(id, heading) => openNodeWithHeading(id, heading)}
+      onBrokenWikilink={(target, raw) => void handleBrokenWikilink(target, raw)}
+      onAmbiguousWikilink={(cands, heading) => handleAmbiguousWikilink(cands, heading)}
+    />
+  {/if}
 {/if}

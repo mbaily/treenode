@@ -828,11 +828,12 @@
     wrapEl?.focus({ preventScroll: true });
   }
 
-  async function handleRowInsert() {
+  async function handleRowInsert(above = false) {
     if (editing) await finishEdit(true, 0, 0, true);
-    const next = sheet.insertRow(curR + 1);
-    await commitSheet(next, `Insert row ${curR + 2}`);
-    moveTo(curR + 1, curC, false);
+    const at = above ? curR : curR + 1;
+    const next = sheet.insertRow(at);
+    await commitSheet(next, `Insert row ${at + 1}`);
+    moveTo(at, curC, false);
     wrapEl?.focus({ preventScroll: true });
   }
 
@@ -843,11 +844,12 @@
     wrapEl?.focus({ preventScroll: true });
   }
 
-  async function handleColInsert() {
+  async function handleColInsert(left = false) {
     if (editing) await finishEdit(true, 0, 0, true);
-    const next = sheet.insertCol(curC + 1);
-    await commitSheet(next, `Insert column ${indexToCol(curC + 1)}`);
-    moveTo(curR, curC + 1, false);
+    const at = left ? curC : curC + 1;
+    const next = sheet.insertCol(at);
+    await commitSheet(next, `Insert column ${indexToCol(at)}`);
+    moveTo(curR, at, false);
     wrapEl?.focus({ preventScroll: true });
   }
 
@@ -856,6 +858,34 @@
     const next = sheet.deleteCol(curC);
     await commitSheet(next, `Delete column ${indexToCol(curC)}`);
     wrapEl?.focus({ preventScroll: true });
+  }
+
+  async function handleColWidthDelta(delta: number) {
+    if (editing) await finishEdit(true, 0, 0, true);
+    const curW = sheet.colWidth(curC);
+    const next = sheet.setColWidth(curC, curW + delta);
+    await commitSheet(next, `Resize column ${indexToCol(curC)}`);
+    wrapEl?.focus({ preventScroll: true });
+  }
+
+  async function handleColAutoFit() {
+    if (editing) await finishEdit(true, 0, 0, true);
+    let maxLen = indexToCol(curC).length;
+    for (let r = 0; r < rowsCount; r++) {
+      const ce = evaluated[formatCoord(r, curC)];
+      if (ce && ce.display.length > maxLen) maxLen = ce.display.length;
+    }
+    const targetW = Math.max(4, Math.min(60, maxLen + 2));
+    const next = sheet.setColWidth(curC, targetW);
+    await commitSheet(next, `Auto-fit column ${indexToCol(curC)}`);
+    wrapEl?.focus({ preventScroll: true });
+  }
+
+  function colWidthStyle(c: number): string | undefined {
+    const colKey = indexToCol(c);
+    const w = sheet.colWidths[colKey];
+    if (w === undefined) return undefined;
+    return `min-width: ${w + 2}ch; width: ${w + 2}ch; max-width: ${w + 2}ch;`;
   }
 
   function handleMoreRows() {
@@ -886,15 +916,15 @@
     }
   }
 
-  function handleExportCsv(e: MouseEvent) {
+  function handleExportCsv(e: MouseEvent, rawFormulas = false) {
     e.preventDefault();
-    const csv = sheet.toCsv(true);
+    const csv = sheet.toCsv(!rawFormulas);
     const slug = `${node?.name ?? 'sheet'}_${fieldDef?.name ?? 'data'}`.replace(/[^A-Za-z0-9._-]+/g, '_');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${slug}.csv`;
+    a.download = `${slug}${rawFormulas ? '_formulas' : ''}.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
@@ -1036,12 +1066,19 @@
             <button type="button" class="btn btn-xs join-item" data-sheet-redo onclick={handleRedo} title="Redo (Ctrl+Y)">↷ Redo</button>
           </div>
           <div class="join">
-            <button type="button" class="btn btn-xs join-item" data-sheet-act="row-ins" onclick={handleRowInsert} title="Insert row below active cell">+ Row</button>
+            <button type="button" class="btn btn-xs join-item" data-sheet-act="row-ins-above" onclick={() => handleRowInsert(true)} title="Insert row above active cell">+ Row ↑</button>
+            <button type="button" class="btn btn-xs join-item" data-sheet-act="row-ins" onclick={() => handleRowInsert(false)} title="Insert row below active cell">+ Row</button>
             <button type="button" class="btn btn-xs join-item" data-sheet-act="row-del" onclick={handleRowDelete} title="Delete active row">− Row</button>
           </div>
           <div class="join">
-            <button type="button" class="btn btn-xs join-item" data-sheet-act="col-ins" onclick={handleColInsert} title="Insert column right of active cell">+ Col</button>
+            <button type="button" class="btn btn-xs join-item" data-sheet-act="col-ins-left" onclick={() => handleColInsert(true)} title="Insert column left of active cell">+ Col ←</button>
+            <button type="button" class="btn btn-xs join-item" data-sheet-act="col-ins" onclick={() => handleColInsert(false)} title="Insert column right of active cell">+ Col</button>
             <button type="button" class="btn btn-xs join-item" data-sheet-act="col-del" onclick={handleColDelete} title="Delete active column">− Col</button>
+          </div>
+          <div class="join">
+            <button type="button" class="btn btn-xs join-item" data-sheet-act="col-narrow" onclick={() => handleColWidthDelta(-3)} title="Narrow active column">−W</button>
+            <button type="button" class="btn btn-xs join-item" data-sheet-act="col-autofit" onclick={handleColAutoFit} title="Auto-fit active column width">Fit</button>
+            <button type="button" class="btn btn-xs join-item" data-sheet-act="col-widen" onclick={() => handleColWidthDelta(3)} title="Widen active column">+W</button>
           </div>
           <button type="button" class="btn btn-xs btn-ghost" data-sheet-act="more-rows" onclick={handleMoreRows} title="Show 10 more rows">+10 Rows</button>
           <button type="button" class="btn btn-xs btn-ghost" data-sheet-act="more-cols" onclick={handleMoreCols} title="Show 4 more columns">+4 Cols</button>
@@ -1051,7 +1088,14 @@
           class="btn btn-xs btn-ghost"
           href="node/{node.id}/sheet/{fieldDef.id}/csv"
           download
-          onclick={handleExportCsv}>Export CSV</a
+          onclick={(e) => handleExportCsv(e, false)}>Export CSV</a
+        >
+        <a
+          class="btn btn-xs btn-ghost"
+          href="node/{node.id}/sheet/{fieldDef.id}/csv?raw=1"
+          download
+          title="Export CSV with raw formulas instead of evaluated values"
+          onclick={(e) => handleExportCsv(e, true)}>CSV (fx)</a
         >
         <button
           type="button"
@@ -1153,6 +1197,7 @@
               <th
                 class="tn-sheet-colhdr"
                 class:tn-hdr-active={c >= selBounds[1] && c <= selBounds[3]}
+                style={colWidthStyle(c)}
                 data-col={c}
                 onmousedown={() => handleColHeaderMouseDown(c)}
               >
@@ -1189,6 +1234,7 @@
                   class:tn-cell-point-range={isCellInPointRange(r, c)}
                   class:tn-cell-point={pointMode && r === pointR && c === pointC}
                   class:tn-cell-editing={isEditingCell}
+                  style={colWidthStyle(c)}
                   data-r={r}
                   data-c={c}
                   data-coord={coord}

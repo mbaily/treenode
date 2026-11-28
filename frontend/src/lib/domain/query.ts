@@ -418,16 +418,18 @@ function formatSort(s: SortSpec): string {
   return `sort:${prefix}${s.key}`;
 }
 
-export function combineTagQuery(tag: string, filterQuery = ''): string {
+export function combineQueryClause(clause: string, filterQuery = ''): string {
+  const c = clause.trim();
   const q = filterQuery.trim();
-  if (!q) return `#${tag}`;
+  if (!q) return c;
+  if (!c) return q;
   const parsed = parseQuery(q);
   if (parsed.sorts.length === 0) {
-    if (parsed.expr?.node === 'or') return `#${tag} (${q})`;
-    return `#${tag} ${q}`;
+    if (parsed.expr?.node === 'or') return `${c} (${q})`;
+    return `${c} ${q}`;
   }
   const sortsText = parsed.sorts.map(formatSort).join(' ');
-  if (parsed.expr === null) return `#${tag} ${sortsText}`;
+  if (parsed.expr === null) return `${c} ${sortsText}`;
 
   const rawToks = lexQuery(q);
   const cuts: [number, number][] = [];
@@ -450,9 +452,13 @@ export function combineTagQuery(tag: string, filterQuery = ''): string {
   }
   body += q.slice(pos);
   body = body.trim().replace(/\s+/g, ' ');
-  if (!body) return `#${tag} ${sortsText}`;
-  if (parsed.expr.node === 'or') return `#${tag} (${body}) ${sortsText}`;
-  return `#${tag} ${body} ${sortsText}`;
+  if (!body) return `${c} ${sortsText}`;
+  if (parsed.expr.node === 'or') return `${c} (${body}) ${sortsText}`;
+  return `${c} ${body} ${sortsText}`;
+}
+
+export function combineTagQuery(tag: string, filterQuery = ''): string {
+  return combineQueryClause(`#${tag}`, filterQuery);
 }
 
 // ---- Relative date helpers --------------------------------------------------

@@ -2,7 +2,7 @@
 
 A keyboard-driven terminal editor for arbitrary hierarchical trees of nodes,
 built with [Textual](https://textual.textualize.io/). Everything is stored in
-one self-contained SQLite file. See [SPEC.md](SPEC.md) for the full design.
+one self-contained SQLite file. See [docs/SPEC.md](docs/SPEC.md) for the full design.
 
 ```
 ./run.sh                                    # opens ./treenode.db (created if missing)
@@ -37,15 +37,21 @@ with a message, if someone else has changed the same thing since).
 - Trash with restore/purge, tag browser with rename/merge, integrity check & repair,
   automatic backup on start
 
-## Web UI
+## Web UI (PWA)
 
-`treenode-web FILE.db` (or `./run_web.sh`) serves a browser UI built with htmx
-and DaisyUI (pure black theme; assets are bundled, so it works offline): one
-main pane showing the tree (per-browser folding and selection) that flips to a
-node's details for name, type, tags,
-notes and every field kind, bulk move/delete, search and queries, trash, tags,
-types and your own undo history. It listens on 127.0.0.1:3109 by default and has
-no login of its own — publish it only behind an authenticating proxy.
+`treenode-web FILE.db` (or `./run_web.sh`) serves a local-first **Svelte 5 + TypeScript + IndexedDB PWA**
+with a pure-black DaisyUI theme and prebuilt assets (no Node required in production):
+
+- **Online & opt-in offline sync**: Mounts work online by default through the Svelte 5 SPA (with server-inlined
+  Frame-1 bootstrap and live ~1.5s sync), or can be toggled to **offline-cached mode** per database on `/`
+  with field-level LWW sync and multi-tab `BroadcastChannel` coordination.
+- **Standalone local browser databases** (`/local/<id>/`): Create, edit, export/import JSON completely offline in IndexedDB.
+- **Full TUI parity**: Tree folding/hoisting, live v2 DSL tree filtering, inline row fields & missing-required `!` indicators,
+  bulk move/indent/outdent/clone/tag/type/field ops, sort children, paste outline, full-screen Markdown reader with TOC & links,
+  interactive `[[wikilink]]` disambiguation & broken-link creation, spreadsheets with formula engine & column width persistence,
+  branches & node/DB snapshots with diffs, query-scoped Tags browser with rename/merge, Trash batch restore, Undo history jump/clear,
+  and Tools (JSON/OPML/Markdown/CSV/Text import & export, integrity check & repair, manual file backup).
+- Listens on `127.0.0.1:3109` by default and has no login of its own — publish it only behind an authenticating proxy.
 
 One server serves many databases, each at its own subpath. Manage the
 mappings from a terminal at any time:
@@ -107,5 +113,6 @@ src/treenode/
 ```
 `core` never imports `ui`; every mutation goes through `core/ops.py` so it is undoable.
 
-Web styling: DaisyUI + `web/static/app.css`, prebuilt Tailwind utilities. After
-changing classes in `web/templates/`, regenerate it with `uv run python tools/build_css.py`.
+Web frontend & styling: Svelte 5 (`frontend/src/`) compiled into `src/treenode/web/static/app/app.js`
+(`cd frontend && npm run build`), plus DaisyUI and prebuilt Tailwind utilities in `src/treenode/web/static/app.css`.
+After changing classes in `frontend/src/` or `web/templates/`, regenerate CSS with `uv run python tools/build_css.py`.

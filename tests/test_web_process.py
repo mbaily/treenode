@@ -80,7 +80,7 @@ def test_tui_web_and_browser_together(tmp_path):
             browser.base_url = base + "/together"
             assert "Hello from TUI" in browser.get("/tree").text   # TUI's edit visible
             r = browser.post("/node/new", data={"name": "Hello from web"}, headers=HX)
-            assert r.status_code == 200 and "alert-success" in r.text, r.text
+            assert r.status_code == 200 and r.headers.get("hx-trigger") == "changed", r.text
 
             tui.pump(1.8)                        # TUI polls once a second
             tui.keys("G", "dd")                  # last row is now the web's node

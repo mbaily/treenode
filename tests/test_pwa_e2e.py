@@ -527,3 +527,116 @@ def test_pwa_tags_browser_query_filter_and_v2_dsl(tmp_path):
         srv.should_exit = True
         th.join(timeout=5)
         reg.close_all()
+
+
+def test_pwa_phase1_phase2_ux_and_parity(tmp_path):
+    """Real-Chrome Svelte 5 PWA E2E covering Phase 1 v2 DSL UX and Phase 2 TUI->Web parity."""
+    from playwright.sync_api import sync_playwright
+
+    db_path = tmp_path / "parity.db"
+    seed = Store.open(db_path)
+    proj_t = ops.create_type(seed, "Project")
+    task_t = ops.create_type(seed, "Task", parent_id=proj_t)
+    d_done = ops.add_field_def(seed, "type", task_t, "completed", "checkbox")
+    d_prio = ops.add_field_def(seed, "type", task_t, "priority", "string", required=True)
+    d_body = ops.add_field_def(seed, "type", task_t, "details", "text")
+    d_sheet = ops.add_field_def(seed, "type", task_t, "budget", "spreadsheet")
+
+    p1 = ops.create_node(seed, "Work", type_id=proj_t)
+    t1 = ops.create_node(seed, "Zeta #oldtag", parent_id=p1, type_id=task_t)
+    ops.set_field_value(seed, t1, d_prio, "high")
+    ops.set_field_value(seed, t1, d_body, "# Spec\n\nSee [[MissingNode]]")
+    ops.set_field_value(seed, t1, d_sheet, '{"v":1,"cells":{"A1":"10","B1":"=A1*2"}}')
+    t2 = ops.create_node(seed, "Alpha #keep", parent_id=p1, type_id=task_t)
+    ops.set_field_value(seed, t2, d_done, True)
+    # t2 intentionally missing required `priority` -> should show `!` badge on tree row!
+    ops.set_bookmark(seed, t1, letter="w", name="Zeta")
+    ops.save_search(seed, "Open Work", "completed=false")
+    seed.close()
+
+    srv, th, reg, port = _start_multi_server({"parity": db_path})
+    base = f"http://127.0.0.1:{port}"
+
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            ctx = browser.new_context()
+            pg = ctx.new_page()
+            page_errors: list[str] = []
+            pg.on("pageerror", lambda e: page_errors.append(str(e)))
+            pg.on("dialog", lambda d: d.accept())
+
+            pg.goto(f"{base}/parity/", wait_until="networkidle")
+            pg.wait_for_selector("#tree a:has-text('Work')")
+            # Expand Work
+            pg.click("#tree li:has-text('Work') button[aria-label='toggle']")
+            pg.wait_for_selector("#tree a:has-text('Zeta')")
+            # Missing required indicator `!` visible on Alpha row
+            pg.wait_for_selector("#tree li:has-text('Alpha') [data-missing-req]")
+
+            # Phase 1: Live Tree Filter from navbar search dropdown
+            pg.fill("#search", "?completed=false")
+            pg.wait_for_selector("[data-search-query-actions] button:has-text('Filter tree')")
+            pg.click("[data-search-query-actions] button:has-text('Filter tree')")
+            pg.wait_for_selector("[data-tree-filter-bar]")
+            assert "filter=completed%3Dfalse" in pg.url
+            assert pg.query_selector("#tree a:has-text('Zeta')") is not None
+            assert pg.query_selector("#tree a:has-text('Alpha')") is None
+            pg.click("[data-tree-filter-bar] button:has-text('Clear')")
+            pg.wait_for_selector("#tree a:has-text('Alpha')")
+
+            # Phase 2: Sort children of Work (Zeta, Alpha -> Alpha, Zeta)
+            pg.click("#tree li:has-text('Work') > input[type=checkbox]")
+            pg.click("#selection-bar button:has-text('Sort')")
+            pg.wait_for_selector("[data-sort-children-bar]")
+            pg.click("[data-sort-children-bar] button[type=submit]")
+            pg.wait_for_selector("#toast:has-text('sorted children by name')")
+            pg.click("#selection-bar button[aria-label='Clear selection']")
+
+            # Phase 2: Single-letter bookmark jump `'w` -> opens Zeta details
+            pg.keyboard.press("'")
+            pg.keyboard.press("w")
+            pg.wait_for_selector("input[aria-label='name'][value='Zeta #oldtag']")
+
+            # Phase 2: Rendered Markdown preview for `text` field + Reader modal with TOC
+            pg.wait_for_selector("[data-text-field-preview] h1:has-text('Spec')")
+            pg.click("[data-text-field] button:has-text('Reader')")
+            pg.wait_for_selector("[data-md-reader] [data-md-toc] button:has-text('Spec')")
+            pg.keyboard.press("Escape")
+            pg.wait_for_selector("[data-md-reader]", state="detached")
+
+            # Phase 2: Click broken wikilink -> creates MissingNode and opens it!
+            pg.click("[data-text-field-preview] .tn-wikilink-broken:has-text('MissingNode')")
+            pg.wait_for_selector("input[aria-label='name'][value='MissingNode']")
+
+            # Phase 2: Tags rename + live name filter
+            pg.click("button[aria-label='Tags']")
+            pg.wait_for_selector("#panel a:has-text('#oldtag')")
+            pg.fill("#tags-name-filter", "old")
+            assert pg.query_selector("#panel a:has-text('#keep')") is None
+            pg.click("#panel li:has-text('#oldtag') button:has-text('Rename')")
+            pg.fill("input[aria-label='New tag name']", "#newtag")
+            pg.click("#panel li button:has-text('Save')")
+            pg.wait_for_selector("#toast:has-text('renamed #oldtag')")
+            pg.fill("#tags-name-filter", "")
+            pg.wait_for_selector("#panel a:has-text('#newtag')")
+
+            # Phase 2: Tools page (Integrity check + File backup)
+            pg.click("button[aria-label='Tools']")
+            pg.wait_for_selector("[data-tools-check]")
+            pg.click("[data-tools-check] button:has-text('Run check')")
+            pg.wait_for_selector("[data-tools-check]:has-text('missing required')")
+            pg.click("[data-tools-backup] button:has-text('Back up now')")
+            pg.wait_for_selector("#toast:has-text('backed up to')")
+
+            # Phase 2: History view has Jump here & Clear history
+            pg.click("button[aria-label='History']")
+            pg.wait_for_selector("#panel button:has-text('Jump here')")
+            pg.wait_for_selector("#panel button:has-text('Clear history')")
+
+            assert page_errors == []
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()

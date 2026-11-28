@@ -48,10 +48,8 @@ run_as_user rsync -a --delete \
     --exclude="*.bak-*" \
     --exclude="*.swp" \
     --exclude=".*.swp" \
-    --exclude="help.txt" \
-    --exclude="node_types_and_todo_lists.txt" \
+    --exclude="docs/" \
     --exclude="sample_markdown.md" \
-    --exclude="treenode_tui/" \
     --exclude="frontend/" \
     --exclude="node_modules/" \
     --exclude="tools/" \

@@ -482,10 +482,11 @@ class BookmarksScreen(ListScreen):
 
 class SavedSearchesScreen(ListScreen):
     KEYMAP = LIST_KEYS | UNDO_KEYS | {"open": ["enter"], "add": ["a", "o"], "edit": ["e", "i"],
-                                      "rename": ["r"], "delete": ["d d", "x"], "select": ["s"]}
+                                      "rename": ["r"], "delete": ["d d", "x"], "select": ["s"],
+                                      "open_tags": ["t"]}
     SCREEN_NAME = "searches"
     TITLE_TEXT = "Saved searches"
-    HELP = "(enter: run · s: select matches · a: add · e: edit query · r: rename · dd: delete · q: back)"
+    HELP = "(enter: run · s: select · t: tags · a: add · e: edit query · r: rename · dd: delete · q: back)"
 
     def empty_text(self) -> str:
         return "(no saved searches — press a to add one)"
@@ -546,19 +547,25 @@ class SavedSearchesScreen(ListScreen):
             ops.delete_search(self.store, s["id"])
             self.reload()
 
+    def do_open_tags(self) -> None:
+        s = self.current
+        if s:
+            self.app.push_screen(TagBrowserScreen(node_query=s["query"]))
+
 
 # ---- search results -------------------------------------------------------------------------
 
 class SearchResultsScreen(ListScreen):
     KEYMAP = LIST_KEYS | {"open": ["enter"], "select_all": ["a"], "toggle_select": ["space"],
-                          "save": ["S"], "details": ["e"]}
+                          "save": ["S"], "details": ["e"], "refine_query": ["f"], "open_tags": ["T"]}
     SCREEN_NAME = "results"
-    HELP = "(enter: jump · space: select · a: select all · e: details · S: save search · q: back)"
+    HELP = "(enter: jump · space: select · a: select all · e: details · f: edit query · T: tags · S: save · q: back)"
 
     def __init__(self, query: str, ids: list[int], title: str | None = None):
         super().__init__()
         self.query_text = query
         self.ids = ids
+        self._base_title = title
         self.TITLE_TEXT = f"{title or 'Results'}: {query}  — {len(ids)} match(es)"
 
     def empty_text(self) -> str:
@@ -616,6 +623,24 @@ class SearchResultsScreen(ListScreen):
         if name:
             ops.save_search(self.store, name, self.query_text)
             self.flash(f"saved {name!r}")
+
+    async def do_refine_query(self) -> None:
+        v = await self.ask("Query:", self.query_text)
+        if v is None:
+            return
+        q = v.strip()
+        if not q:
+            return
+        ids = run_query(self.store, q)
+        self.query_text = q
+        self.ids = ids
+        self.TITLE_TEXT = f"{self._base_title or 'Results'}: {q}  — {len(ids)} match(es)"
+        self.set_title(f"{self.TITLE_TEXT}   {self.HELP}".rstrip())
+        self.reload(0)
+        self.flash(f"{len(ids)} match(es)")
+
+    def do_open_tags(self) -> None:
+        self.app.push_screen(TagBrowserScreen(node_query=self.query_text))
 
 
 # ---- undo history ------------------------------------------------------------------------------

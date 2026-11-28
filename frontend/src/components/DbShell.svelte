@@ -14,6 +14,7 @@
   import SheetView from './SheetView.svelte';
   import SnapshotsView from './SnapshotsView.svelte';
   import TagsView from './TagsView.svelte';
+  import ToolsView from './ToolsView.svelte';
   import TrashView from './TrashView.svelte';
   import TreeView from './TreeView.svelte';
   import TypesView from './TypesView.svelte';
@@ -49,16 +50,20 @@
     | { kind: 'tags'; q: string }
     | { kind: 'types' }
     | { kind: 'snapshots' }
-    | { kind: 'history' };
+    | { kind: 'history' }
+    | { kind: 'tools' };
 
   let ctrl = $state<DbController | null>(null);
   let view = $state<ViewState>({ kind: 'home' });
+  let pendingMarkJump = $state(false);
+  let markJumpTimer: ReturnType<typeof setTimeout> | null = null;
   let showLoadingText = $state(false);
   let showPendingBadge = $state(false);
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let loadingTimer: ReturnType<typeof setTimeout> | null = null;
   let searchQuery = $state('');
   let searchOpen = $state(false);
+  let activeSearchIdx = $state(-1);
   let saveSearchName = $state('');
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let searchResultsEl = $state<HTMLDivElement | null>(null);
@@ -103,6 +108,12 @@
         ctrl.wrap = false;
       }
 
+      if (qp.has('filter')) {
+        ctrl.treeFilter = qp.get('filter') ?? '';
+      } else if (rel === '' || rel === 'home' || rel === 'welcome') {
+        ctrl.treeFilter = '';
+      }
+
       if (qp.has('reveal') && /^-?\d+$/.test(qp.get('reveal')!)) {
         const rid = Number(qp.get('reveal')!);
         if (ctrl.index.isLive(rid)) {
@@ -138,6 +149,7 @@
     if (rel === 'types') { view = { kind: 'types' }; return; }
     if (rel === 'snapshots') { view = { kind: 'snapshots' }; return; }
     if (rel === 'history') { view = { kind: 'history' }; return; }
+    if (rel === 'tools') { view = { kind: 'tools' }; return; }
     view = { kind: 'home' };
   }
 
@@ -149,6 +161,9 @@
     }
     if (ctrl.wrap) {
       params.push('wrap=1');
+    }
+    if (ctrl.treeFilter.trim()) {
+      params.push(`filter=${encodeURIComponent(ctrl.treeFilter.trim())}`);
     }
     return params.join('&');
   }
@@ -235,7 +250,7 @@
     replaceUrl(buildHomeUrl(true));
   }
 
-  function goView(kindName: 'trash' | 'bookmarks' | 'tags' | 'types' | 'snapshots' | 'history') {
+  function goView(kindName: 'trash' | 'bookmarks' | 'tags' | 'types' | 'snapshots' | 'history' | 'tools') {
     if (kindName === 'tags') {
       view = { kind: 'tags', q: '' };
     } else {
@@ -253,12 +268,51 @@
     replaceUrl(trimmed ? `${base}?q=${encodeURIComponent(trimmed)}` : base);
   }
 
+  function goTagsWithQuery(q: string) {
+    const trimmed = q.trim();
+    searchOpen = false;
+    view = { kind: 'tags', q: trimmed };
+    const base = `${cleanBase()}/tags`;
+    pushUrl(trimmed ? `${base}?q=${encodeURIComponent(trimmed)}` : base);
+  }
+
+  function goFilterTree(q: string) {
+    if (!ctrl) return;
+    ctrl.treeFilter = q.trim();
+    searchOpen = false;
+    view = { kind: 'home' };
+    pushUrl(buildHomeUrl(false));
+  }
+
+  function handleTreeFilterChange(q: string) {
+    if (!ctrl) return;
+    ctrl.treeFilter = q;
+    replaceUrl(buildHomeUrl(true));
+  }
+
   // ---- Search ---------------------------------------------------------------
 
+  let savedSearches = $derived(
+    ctrl
+      ? [...ctrl.tables.saved_search].sort((a, b) => a.position - b.position || a.id - b.id)
+      : [],
+  );
+
   let searchResults = $derived.by(() => {
-    if (!ctrl || !searchOpen) return { hits: [] as { id: number; name: string; path: string }[], total: 0, error: null as string | null, isQuery: false, queryBody: '' };
+    if (!ctrl || !searchOpen) {
+      return {
+        ids: [] as number[],
+        hits: [] as { id: number; name: string; path: string }[],
+        total: 0,
+        error: null as string | null,
+        isQuery: false,
+        queryBody: '',
+      };
+    }
     const q = searchQuery.trim();
-    if (!q) return { hits: [], total: 0, error: null, isQuery: false, queryBody: '' };
+    if (!q || q === '?') {
+      return { ids: [], hits: [], total: 0, error: null, isQuery: false, queryBody: '' };
+    }
     const idx = ctrl.index;
     let error: string | null = null;
     let ids: number[] = [];
@@ -273,6 +327,7 @@
     }
     const queryBody = q.startsWith('?') ? q.slice(1).trim() : '';
     return {
+      ids,
       hits: ids.slice(0, MAX_RESULTS).map((i) => ({ id: i, name: idx.get(i)!.name, path: idx.path(i) })),
       total: ids.length,
       error,
@@ -280,6 +335,66 @@
       queryBody,
     };
   });
+
+  function selectSearchMatches(replace: boolean) {
+    if (!ctrl || searchResults.error) return;
+    const live = searchResults.ids.filter((i) => ctrl!.index.isLive(i));
+    if (replace) {
+      ctrl.replaceSelection(live, `selected ${live.length} node(s)`);
+    } else {
+      ctrl.addToSelection(live, `selected ${live.length} node(s)`);
+    }
+    searchOpen = false;
+    goHome(false);
+  }
+
+  function insertSearchExample(syntax: string) {
+    const token = syntax.split(/\s+/)[0] || syntax;
+    const cur = searchQuery.trim();
+    const body = cur.startsWith('?') ? cur.slice(1).trim() : cur;
+    searchQuery = body ? `?${body} ${token}` : `?${token}`;
+    searchOpen = true;
+    activeSearchIdx = -1;
+    void tick().then(() => {
+      alignSearchResults();
+      searchInputEl?.focus();
+    });
+  }
+
+  function handleSearchKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      searchOpen = false;
+      activeSearchIdx = -1;
+      (e.currentTarget as HTMLInputElement).blur();
+      return;
+    }
+    if (!searchOpen) return;
+    const hits = searchResults.hits;
+    if (e.key === 'ArrowDown' && hits.length > 0) {
+      e.preventDefault();
+      activeSearchIdx = (activeSearchIdx + 1) % hits.length;
+    } else if (e.key === 'ArrowUp' && hits.length > 0) {
+      e.preventDefault();
+      activeSearchIdx = activeSearchIdx <= 0 ? hits.length - 1 : activeSearchIdx - 1;
+    } else if (e.key === 'Enter') {
+      if (activeSearchIdx >= 0 && activeSearchIdx < hits.length) {
+        e.preventDefault();
+        const hit = hits[activeSearchIdx];
+        searchOpen = false;
+        activeSearchIdx = -1;
+        goNode(hit.id, true);
+      } else if (searchResults.isQuery && !searchResults.error) {
+        e.preventDefault();
+        goFilterTree(searchResults.queryBody);
+      } else if (hits.length > 0) {
+        e.preventDefault();
+        const hit = hits[0];
+        searchOpen = false;
+        activeSearchIdx = -1;
+        goNode(hit.id, true);
+      }
+    }
+  }
 
   function alignSearchResults() {
     const sr = searchResultsEl;
@@ -340,6 +455,55 @@
     const target = e.target as HTMLElement | null;
     if (target && !target.closest('#search-results') && !target.closest('#search')) {
       searchOpen = false;
+      activeSearchIdx = -1;
+    }
+  }
+
+  function isEditableTarget(el: EventTarget | null): boolean {
+    if (!(el instanceof HTMLElement)) return false;
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) return true;
+    return Boolean(el.closest('[data-sheet-wrap]'));
+  }
+
+  function handleGlobalKeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (isEditableTarget(e.target) && e.target !== searchInputEl) return;
+      e.preventDefault();
+      searchOpen = true;
+      alignSearchResults();
+      searchInputEl?.focus();
+      searchInputEl?.select();
+      return;
+    }
+    if (isEditableTarget(e.target)) return;
+    if (pendingMarkJump) {
+      pendingMarkJump = false;
+      if (markJumpTimer) { clearTimeout(markJumpTimer); markJumpTimer = null; }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[a-zA-Z]$/.test(e.key) && ctrl) {
+        const bm = ctrl.tables.bookmark.find((b) => b.letter === e.key);
+        if (bm && ctrl.index.isLive(bm.node_id)) {
+          e.preventDefault();
+          goNode(bm.node_id, true);
+          ctrl.showToast(`jumped to '${e.key} (${bm.name})`);
+        } else {
+          ctrl.showToast(`no live bookmark '${e.key}`, true);
+        }
+        return;
+      }
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "'" || e.key === '`')) {
+      e.preventDefault();
+      pendingMarkJump = true;
+      if (markJumpTimer) clearTimeout(markJumpTimer);
+      markJumpTimer = setTimeout(() => { pendingMarkJump = false; markJumpTimer = null; }, 2000);
+      return;
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === '/') {
+      e.preventDefault();
+      searchOpen = true;
+      alignSearchResults();
+      searchInputEl?.focus();
     }
   }
 
@@ -412,6 +576,7 @@
     window.addEventListener('popstate', handlePopState);
     window.addEventListener('resize', alignSearchResults);
     document.addEventListener('click', handleGlobalClick);
+    document.addEventListener('keydown', handleGlobalKeydown);
 
     if (!ctrl || !ctrl.ready) {
       // Only show "Loading…" if async init takes >250ms (e.g. offline/SPA nav)
@@ -454,8 +619,10 @@
     window.removeEventListener('popstate', handlePopState);
     window.removeEventListener('resize', alignSearchResults);
     document.removeEventListener('click', handleGlobalClick);
+    document.removeEventListener('keydown', handleGlobalKeydown);
     if (pendingTimer) clearTimeout(pendingTimer);
     if (loadingTimer) clearTimeout(loadingTimer);
+    if (markJumpTimer) clearTimeout(markJumpTimer);
     ctrl?.destroy();
   });
 
@@ -516,10 +683,10 @@
         type="search"
         name="q"
         bind:value={searchQuery}
-        oninput={() => { searchOpen = true; alignSearchResults(); }}
-        onfocus={() => { if (searchQuery.trim()) { searchOpen = true; alignSearchResults(); } }}
-        onkeydown={(e) => { if (e.key === 'Escape') { searchOpen = false; (e.currentTarget as HTMLInputElement).blur(); } }}
-        placeholder="Fuzzy search names/paths…  (start with ? for query: ?#tag completed=false (a OR b))"
+        oninput={() => { searchOpen = true; activeSearchIdx = -1; alignSearchResults(); }}
+        onfocus={() => { if (searchQuery.trim() || savedSearches.length > 0) { searchOpen = true; alignSearchResults(); } }}
+        onkeydown={handleSearchKeydown}
+        placeholder="Fuzzy search (/ or ⌘K)…  or ?query: ?#tag completed=false (a OR b)"
         class="input input-sm input-bordered w-full bg-black"
         autocomplete="off"
         aria-label="search"
@@ -546,59 +713,129 @@
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('types')} title="Types" aria-label="Types"><Icons name="types" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('snapshots')} title="Database snapshots" aria-label="Snapshots"><Icons name="snapshots" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('history')} title="Your history" aria-label="History"><Icons name="history" /></button>
+    <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('tools')} title="Import, export &amp; maintenance" aria-label="Tools"><Icons name="tools" /></button>
   </div>
 
   <div bind:this={searchResultsEl} id="search-results" class="absolute top-full left-1 right-1 z-50">
-    {#if searchOpen && searchQuery.trim()}
+    {#if searchOpen && (searchQuery.trim() || savedSearches.length > 0)}
       <div class="tn-search-results bg-neutral-950 border border-neutral-700 rounded-box shadow-xl mt-1 overflow-y-auto">
-        {#if searchResults.error}
-          <div class="p-2 text-error text-sm">{searchResults.error}</div>
-        {/if}
-        <ul class="menu menu-sm">
-          {#each searchResults.hits as h (h.id)}
-            <li>
-              <a
-                class="tn-search-hit"
-                href="node/{h.id}"
-                onclick={(e) => {
-                  e.preventDefault();
-                  searchOpen = false;
-                  goNode(h.id, true);
-                }}
-              >
-                <span>{h.name}</span>
-                <span class="opacity-50 text-xs">{h.path}</span>
-              </a>
-            </li>
-          {:else}
-            {#if !searchResults.error}
-              <li class="disabled"><span>no matches</span></li>
-            {/if}
-          {/each}
-        </ul>
-        {#if searchResults.total > searchResults.hits.length}
-          <div class="text-xs opacity-60 p-2">{searchResults.total} matches; showing {searchResults.hits.length}</div>
-        {/if}
-        {#if searchResults.isQuery && !searchResults.error && ctrl && !ctrl.readonly}
-          <form class="flex gap-1 items-center p-2 border-t border-neutral-800" onsubmit={handleSaveSearchFromDropdown}>
-            <input
-              bind:value={saveSearchName}
-              name="name"
-              required
-              class="input input-xs input-bordered bg-black flex-1"
-              placeholder="Save this query as…"
-              aria-label="Save query name"
-            />
-            <button class="btn btn-xs">Save search</button>
-          </form>
+        {#if !searchQuery.trim() || searchQuery.trim() === '?'}
+          {#if savedSearches.length > 0}
+            <div class="p-2 flex flex-col gap-1">
+              <div class="text-xs uppercase tracking-wide opacity-50 px-1">Saved searches</div>
+              {#each savedSearches as s (s.id)}
+                <div class="flex items-center gap-1.5 px-1 py-0.5 rounded hover:bg-neutral-900">
+                  <button
+                    type="button"
+                    class="text-sm font-medium text-left flex-1 truncate hover:underline"
+                    onclick={() => triggerSearchQuery(`?${s.query}`)}
+                  >
+                    {s.name}
+                    <span class="font-mono text-xs opacity-50 ml-1.5">?{s.query}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-ghost px-1.5 min-h-0 h-5"
+                    onclick={() => goFilterTree(s.query)}
+                    title="Filter tree using '{s.name}'"
+                  >Tree</button>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-ghost px-1.5 min-h-0 h-5"
+                    onclick={() => goTagsWithQuery(s.query)}
+                    title="Browse tags for '{s.name}'"
+                  >Tags</button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        {:else}
+          {#if searchResults.error}
+            <div class="p-2 text-error text-sm">{searchResults.error}</div>
+          {/if}
+          {#if searchResults.isQuery && !searchResults.error}
+            <div class="flex flex-wrap items-center gap-1.5 px-2 py-1.5 border-b border-neutral-800 text-xs bg-black/50" data-search-query-actions>
+              <span class="opacity-60">{searchResults.total} match(es)</span>
+              <button
+                type="button"
+                class="btn btn-xs btn-primary"
+                onclick={() => goFilterTree(searchResults.queryBody)}
+                title="Show these query results directly in the tree view"
+              >Filter tree</button>
+              {#if searchResults.total > 0}
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost"
+                  onclick={() => selectSearchMatches(false)}
+                  title="Add all matching nodes to selection"
+                >+Select</button>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost"
+                  onclick={() => selectSearchMatches(true)}
+                  title="Replace selection with matching nodes"
+                >Select only</button>
+              {/if}
+              <button
+                type="button"
+                class="btn btn-xs btn-ghost"
+                onclick={() => goTagsWithQuery(searchResults.queryBody)}
+                title="Open Tags browser scoped to this query"
+              >Tags</button>
+            </div>
+          {/if}
+          <ul class="menu menu-sm">
+            {#each searchResults.hits as h, idx (h.id)}
+              <li>
+                <a
+                  class="tn-search-hit {idx === activeSearchIdx ? 'active bg-neutral-800' : ''}"
+                  href="node/{h.id}"
+                  onclick={(e) => {
+                    e.preventDefault();
+                    searchOpen = false;
+                    activeSearchIdx = -1;
+                    goNode(h.id, true);
+                  }}
+                >
+                  <span>{h.name}</span>
+                  <span class="opacity-50 text-xs">{h.path}</span>
+                </a>
+              </li>
+            {:else}
+              {#if !searchResults.error}
+                <li class="disabled"><span>no matches</span></li>
+              {/if}
+            {/each}
+          </ul>
+          {#if searchResults.total > searchResults.hits.length}
+            <div class="text-xs opacity-60 p-2">{searchResults.total} matches; showing {searchResults.hits.length}</div>
+          {/if}
+          {#if searchResults.isQuery && !searchResults.error && ctrl && !ctrl.readonly}
+            <form class="flex gap-1 items-center p-2 border-t border-neutral-800" onsubmit={handleSaveSearchFromDropdown}>
+              <input
+                bind:value={saveSearchName}
+                name="name"
+                required
+                class="input input-xs input-bordered bg-black flex-1"
+                placeholder="Save this query as…"
+                aria-label="Save query name"
+              />
+              <button class="btn btn-xs">Save search</button>
+            </form>
+          {/if}
         {/if}
         {#if searchQuery.trim().startsWith('?')}
           <details class="text-xs px-2 py-1.5 border-t border-neutral-800 opacity-80">
             <summary class="cursor-pointer opacity-70 hover:opacity-100 select-none">Query syntax help</summary>
             <div class="mt-1.5 flex flex-col gap-1">
               {#each QUERY_HELP_LINES as [syntax, desc] (syntax)}
-                <div class="flex flex-wrap gap-x-2">
-                  <code class="font-mono text-info shrink-0">{syntax}</code>
+                <div class="flex flex-wrap gap-x-2 items-baseline">
+                  <button
+                    type="button"
+                    class="font-mono text-info shrink-0 hover:underline text-left"
+                    title="Click to insert into query"
+                    onclick={() => insertSearchExample(syntax)}
+                  >{syntax}</button>
                   <span class="opacity-70">{desc}</span>
                 </div>
               {/each}
@@ -623,6 +860,9 @@
         onOpenSheet={(nid, did) => goSheet(nid, did)}
         onHoist={goHoist}
         onToggleWrap={toggleWrap}
+        onSearchQuery={triggerSearchQuery}
+        onTreeFilterChange={handleTreeFilterChange}
+        onOpenTags={goTagsWithQuery}
       />
     {:else if view.kind === 'node'}
       <NodeDetails
@@ -633,6 +873,7 @@
         onHome={() => goHome(true)}
         onRevealInTree={goRevealInTree}
         onHoist={goHoist}
+        onSearchQuery={triggerSearchQuery}
       />
     {:else if view.kind === 'sheet'}
       <SheetView
@@ -651,6 +892,8 @@
         onRevealInTree={goRevealInTree}
         onHoist={goHoist}
         onSearchQuery={triggerSearchQuery}
+        onFilterTree={goFilterTree}
+        onOpenTags={goTagsWithQuery}
       />
     {:else if view.kind === 'tags'}
       <TagsView
@@ -658,6 +901,7 @@
         initialQuery={view.q}
         onQueryChange={handleTagsQueryChange}
         onSearchQuery={triggerSearchQuery}
+        onFilterTree={goFilterTree}
       />
     {:else if view.kind === 'types'}
       <TypesView {ctrl} onSearchQuery={triggerSearchQuery} />
@@ -665,6 +909,8 @@
       <HistoryView {ctrl} />
     {:else if view.kind === 'snapshots'}
       <SnapshotsView {ctrl} onHome={() => goHome(true)} />
+    {:else if view.kind === 'tools'}
+      <ToolsView {ctrl} onHome={() => goHome(true)} onOpenNode={(id) => goNode(id, true)} />
     {:else}
       <GoneView onHome={() => goHome(true)} />
     {/if}

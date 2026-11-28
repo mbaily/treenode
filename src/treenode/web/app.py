@@ -1,13 +1,11 @@
-"""Web UI for a treenode database: Starlette + Jinja2 + htmx + DaisyUI.
+"""Web UI & sync API for a treenode database: Starlette + Svelte 5 PWA + DaisyUI.
 
 Runs as its own process alongside any number of TUI sessions on the same
-file (see Store: simultaneous editing). One Store per web process; every
-browser gets its own undo session (cookie) and its own fold/selection state.
-
-Layout: a tree pane (left) and a panel (right: details, trash, tags, types,
-history). Mutations answer with a toast and an `HX-Trigger: changed` header;
-the tree and panel re-fetch themselves on `changed`. A poll element checks
-for edits made by other sessions every few seconds.
+file (see Store: simultaneous editing). Direct browser visits serve the
+Svelte 5 local-first PWA (`spa.html`) backed by `/api/sync/*` (with inline
+server bootstrap for zero-flicker Frame-1 rendering and optional IndexedDB
+offline caching). Legacy htmx fragment routes remain supported for
+compatibility and direct HTTP tests.
 """
 
 import asyncio
@@ -33,6 +31,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from treenode.core import check as checkmod
 from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import sync as S
@@ -47,9 +46,10 @@ from treenode.core.sheet import MAX_COLS, MAX_ROWS, Sheet, format_coord, index_t
 from treenode.core.store import Store
 from treenode.core.tagops import all_tags
 from treenode.core.tags import normalize_tag
+from treenode.db.connection import backup as db_backup
 from treenode.db.schema import SCHEMA_VERSION
 from treenode.errors import NotFoundError, ReadOnlyError, TreenodeError, ValidationError
-from treenode.io import json_io
+from treenode.io import FORMATS as IO_FORMATS, export_text as io_export_text, import_text as io_import_text
 from treenode.web.pwa import manifest_response, sw_response
 
 COOKIE = "tn_sid"
@@ -1949,14 +1949,89 @@ def build_routes(state: WebState) -> list[Route]:
         )
         return JSONResponse(res)
 
-    async def api_export_json(ctx: Ctx) -> Response:
-        text = json_io.export(ctx.store)
+    async def api_export_fmt(ctx: Ctx) -> Response:
+        fmt = ctx.request.path_params["fmt"].lower()
+        if fmt not in IO_FORMATS:
+            raise ValidationError(f"unknown export format {fmt!r}")
+        raw_roots = ctx.request.query_params.get("roots") or ctx.request.query_params.get("root") or ""
+        roots: list[int] | None = None
+        if raw_roots.strip():
+            roots = [_parse_int(p.strip(), "node id") for p in raw_roots.split(",") if p.strip()]
+        text = io_export_text(ctx.store, fmt, roots)
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", _db_title(ctx.store).removesuffix(".db")).strip("_") or "treenode"
+        mime = {
+            "json": "application/json; charset=utf-8",
+            "opml": "text/xml; charset=utf-8",
+            "md": "text/markdown; charset=utf-8",
+            "csv": "text/csv; charset=utf-8",
+            "txt": "text/plain; charset=utf-8",
+        }[fmt]
         return Response(
             text,
-            media_type="application/json; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{safe}.json"'},
+            media_type=mime,
+            headers={"Content-Disposition": f'attachment; filename="{safe}.{fmt}"'},
         )
+
+    async def api_import_fmt(ctx: Ctx) -> Response:
+        if ctx.store.readonly:
+            raise ReadOnlyError()
+        fmt = ctx.request.path_params["fmt"].lower()
+        if fmt not in IO_FORMATS:
+            raise ValidationError(f"unknown import format {fmt!r}")
+        body = await _body_dict(ctx)
+        text = str(body.get("text") or "")
+        if not text.strip():
+            raise ValidationError("import content is empty")
+        raw_parent = body.get("parent_id")
+        parent_id: int | None = None
+        if raw_parent is not None and str(raw_parent).strip() != "":
+            parent_id = _parse_int(raw_parent, "parent_id")
+            if not ctx.store.index.is_live(parent_id):
+                raise ValidationError("target parent node is not in the tree")
+        new_ids = io_import_text(ctx.store, fmt, text, parent_id=parent_id)
+        return JSONResponse({"ok": True, "ids": new_ids, "count": len(new_ids)})
+
+    async def api_check(ctx: Ctx) -> Response:
+        issues = checkmod.check(ctx.store)
+        return JSONResponse({
+            "ok": True,
+            "issues": [
+                {"kind": i.kind, "message": i.message, "ids": i.ids, "repairable": i.repairable}
+                for i in issues
+            ],
+        })
+
+    async def api_repair(ctx: Ctx) -> Response:
+        if ctx.store.readonly:
+            raise ReadOnlyError()
+        found = checkmod.repair(ctx.store)
+        remaining = checkmod.check(ctx.store)
+        repaired_count = len([i for i in found if i.repairable])
+        return JSONResponse({
+            "ok": True,
+            "repaired": repaired_count,
+            "issues": [
+                {"kind": i.kind, "message": i.message, "ids": i.ids, "repairable": i.repairable}
+                for i in remaining
+            ],
+        })
+
+    async def api_backup(ctx: Ctx) -> Response:
+        import sqlite3
+        if ctx.store.path is None:
+            raise ValidationError("cannot back up an in-memory database")
+        try:
+            dest = db_backup(ctx.store.path, keep=20, conn=ctx.store.conn)
+        except (OSError, sqlite3.Error) as e:
+            raise ValidationError(str(e)) from e
+        if dest is None:
+            raise ValidationError("database file does not exist")
+        return JSONResponse({"ok": True, "filename": dest.name, "path": str(dest)})
+
+    async def tools_page(ctx: Ctx) -> Response:
+        return panel(ctx, "tools", "home.html", rows=[], truncated=0,
+                     wrap=ctx.ws.wrap, hoist=None, only_selected=None,
+                     selection_count=0, types=[], custom_fields=[], slots=0)
 
     # -- undo --
     async def history(ctx: Ctx) -> Response:
@@ -1990,7 +2065,12 @@ def build_routes(state: WebState) -> list[Route]:
         get("/api/sync/full", api_sync_full),
         get("/api/sync/pull", api_sync_pull),
         post("/api/sync/push", api_sync_push),
-        get("/api/export/json", api_export_json),
+        get("/api/export/{fmt}", api_export_fmt),
+        post("/api/import/{fmt}", api_import_fmt),
+        get("/api/check", api_check),
+        post("/api/repair", api_repair),
+        post("/api/backup", api_backup),
+        get("/tools", tools_page),
         get("/", index), get("/nodb", nodb), get("/welcome", welcome), get("/home", home), get("/tree", tree), get("/poll", poll),
         post("/toggle/{id}", toggle), post("/toggle-wrap", toggle_wrap), post("/expand-all", expand_all),
         post("/collapse-all", collapse_all), post("/select/{id}", select),
