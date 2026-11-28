@@ -8,12 +8,15 @@
  */
 
 import {
+  applyDbWrite,
   deleteDbBundle,
   getOrCreateClientId,
   loadDbBundle,
-  saveDbBundle,
+  planDbWrite,
+  savedStateOf,
   setHasOutboxSync,
   type CachedDbBundle,
+  type SavedState,
 } from './idb';
 import { NodeIndex } from './index';
 import {
@@ -64,6 +67,8 @@ export class SyncEngine {
   outbox: SyncOp[] = [];
   lww: LwwMap = {};
   idMap: IdMap = {};
+  /** What IndexedDB holds for this database as of the last save/load (null: unknown, rewrite all). */
+  private saved: SavedState | null = null;
   undoHistory: UndoHistoryItem[] = [];
   conflicts: SyncConflictEntry[] = [];
   status: SyncStatus;
@@ -275,20 +280,29 @@ export class SyncEngine {
     this.lww = bundle.lww;
     this.idMap = bundle.idMap;
     this.index.rebuild(this.tables.node);
+    this.saved = savedStateOf(bundle);
     setHasOutboxSync(this.dbKey, this.outbox.length > 0);
   }
 
   async persist(): Promise<void> {
     setHasOutboxSync(this.dbKey, this.outbox.length > 0);
     if (this.mode === 'online') return;
-    await saveDbBundle({
-      meta: this.meta,
-      tables: this.tables,
-      outbox: this.outbox,
-      lww: this.lww,
-      idMap: this.idMap,
-    });
-    this.broadcast({ kind: 'idb-updated', dbKey: this.dbKey });
+    // Diff against the last save and write only changed rows. The baseline
+    // advances before the write is queued, so overlapping saves each write
+    // their own delta (IndexedDB runs them in order); a failed write forgets
+    // the baseline so the next save rewrites everything.
+    const { plan, next } = planDbWrite(
+      { meta: this.meta, tables: this.tables, outbox: this.outbox, lww: this.lww, idMap: this.idMap },
+      this.saved,
+    );
+    this.saved = next;
+    try {
+      await applyDbWrite(plan);
+    } catch (err) {
+      this.saved = null;
+      throw err;
+    }
+    if (plan.dataChanged) this.broadcast({ kind: 'idb-updated', dbKey: this.dbKey });
   }
 
   /** Enqueue a mutation op (already applied optimistically to `this.tables`), persist, and push if online. */
@@ -510,6 +524,7 @@ export class SyncEngine {
 
   /** Clear cached IndexedDB data for this synced DB. */
   async clearCache(): Promise<void> {
+    this.saved = null;
     await deleteDbBundle(this.dbKey);
     this.broadcast({ kind: 'cache-cleared', dbKey: this.dbKey });
   }

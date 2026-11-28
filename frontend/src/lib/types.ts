@@ -156,6 +156,21 @@ export const TABLE_NAMES: TableName[] = [
   'db_snapshot',
 ];
 
+/** Primary key columns of each synced table (as in SQLite `schema.py`). */
+export const TABLE_PKS: Record<TableName, string[]> = {
+  type: ['id'],
+  type_default_tag: ['type_id', 'tag'],
+  node: ['id'],
+  node_tag: ['node_id', 'tag', 'source'],
+  field_def: ['id'],
+  field_value: ['node_id', 'field_def_id'],
+  bookmark: ['id'],
+  saved_search: ['id'],
+  node_branch: ['id'],
+  node_snapshot: ['id'],
+  db_snapshot: ['id'],
+};
+
 export interface UndoHistoryItem {
   id: number;
   label: string;

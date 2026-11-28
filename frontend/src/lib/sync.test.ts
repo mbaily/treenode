@@ -5,10 +5,14 @@ import {
   deleteDbBundle,
   getOfflineOptIns,
   getOrCreateClientId,
+  applyDbWrite,
   listDbMetas,
   loadDbBundle,
+  planDbWrite,
+  planIsEmpty,
   resetIdbConnectionForTests,
   saveDbBundle,
+  savedStateOf,
   setOfflineOptIn,
 } from './idb';
 import { NodeIndex } from './index';
@@ -249,6 +253,157 @@ describe('WebKit-safe IndexedDB layer & Local JSON IO', () => {
     expect((await listDbMetas()).length).toBe(1);
     await deleteDbBundle(localMeta.dbKey);
     expect((await listDbMetas()).length).toBe(0);
+  });
+});
+
+describe('Per-row IndexedDB storage', () => {
+  async function rowCount(dbKey: string): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('treenode_pwa_v1');
+      req.onsuccess = () => {
+        const db = req.result;
+        const r = db
+          .transaction('rows', 'readonly')
+          .objectStore('rows')
+          .count(IDBKeyRange.bound([dbKey], [dbKey, []]));
+        r.onsuccess = () => {
+          db.close();
+          resolve(r.result);
+        };
+        r.onerror = () => reject(r.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  it('plans only the changed rows, deletes removed ones, and nothing when unchanged', async () => {
+    const meta = await createLocalDb('Rows');
+    const bundle = (await loadDbBundle(meta.dbKey))!;
+    for (let i = 2; i < 52; i++) bundle.tables.node.push(makeNode({ id: i, name: `n${i}`, position: i }));
+    bundle.tables.node_tag.push({ node_id: 2, tag: 'daily', source: 'manual' });
+    bundle.lww['node:2:name'] = ['2026-01-01T00:00:00.000000Z', 'c1'];
+    await saveDbBundle(bundle);
+    expect(await rowCount(meta.dbKey)).toBe(53); // built-in Node type + 50 nodes + 1 tag + 1 lww entry
+
+    const loaded = (await loadDbBundle(meta.dbKey))!;
+    expect(loaded.tables.node).toHaveLength(50);
+    expect(loaded.tables.node_tag).toEqual([{ node_id: 2, tag: 'daily', source: 'manual' }]);
+    expect(loaded.lww).toEqual(bundle.lww);
+    const base = savedStateOf(loaded);
+
+    // Unchanged -> empty plan
+    expect(planIsEmpty(planDbWrite(loaded, base).plan)).toBe(true);
+
+    // Rename one node, drop the tag, change one LWW entry -> 2 puts + 1 delete
+    loaded.tables.node.find((n) => n.id === 7)!.name = 'renamed';
+    loaded.tables.node_tag = [];
+    loaded.lww['node:2:name'] = ['2026-02-01T00:00:00.000000Z', 'c2'];
+    const { plan, next } = planDbWrite(loaded, base);
+    expect(plan.replace).toBe(false);
+    expect(plan.puts).toHaveLength(2);
+    expect(plan.deletes).toEqual([[meta.dbKey, 'node_tag', 2, 'daily', 'manual']]);
+    expect(plan.meta).toBeNull();
+    expect(plan.dataChanged).toBe(true);
+    await applyDbWrite(plan);
+
+    const again = (await loadDbBundle(meta.dbKey))!;
+    expect(again.tables.node.find((n) => n.id === 7)!.name).toBe('renamed');
+    expect(again.tables.node_tag).toEqual([]);
+    expect(again.lww['node:2:name']).toEqual(['2026-02-01T00:00:00.000000Z', 'c2']);
+    expect(savedStateOf(again)).toEqual(next);
+
+    // Deleting the database removes all its rows
+    await deleteDbBundle(meta.dbKey);
+    expect(await rowCount(meta.dbKey)).toBe(0);
+  });
+
+  it('keeps databases apart and a full save replaces stale rows', async () => {
+    const a = await createLocalDb('A');
+    const b = await createLocalDb('B');
+    const ba = (await loadDbBundle(a.dbKey))!;
+    ba.tables.node.push(makeNode({ id: 2, name: 'a-only' }), makeNode({ id: 3, name: 'gone' }));
+    await saveDbBundle(ba);
+    const bb = (await loadDbBundle(b.dbKey))!;
+    bb.tables.node.push(makeNode({ id: 2, name: 'b-only' }));
+    await saveDbBundle(bb);
+
+    ba.tables.node = ba.tables.node.filter((n) => n.id !== 3);
+    await saveDbBundle(ba); // no baseline: replace
+    expect((await loadDbBundle(a.dbKey))!.tables.node.map((n) => n.name)).toEqual(['a-only']);
+    expect((await loadDbBundle(b.dbKey))!.tables.node.map((n) => n.name)).toEqual(['b-only']);
+  });
+
+  it('migrates v1 single-record databases into per-row records', async () => {
+    const dbKey = 'local:legacy';
+    const tables = emptyTables();
+    tables.node.push(makeNode({ id: 2, name: 'Legacy' }), makeNode({ id: 3, name: 'Two', position: 1 }));
+    tables.field_value.push({ node_id: 2, field_def_id: 5, value_text: 'x', value_num: null } as never);
+    const meta = {
+      dbKey, kind: 'local', localId: 'legacy', title: 'Legacy', fileUuid: 'u', seq: 0, readonly: false,
+      defaultCurrency: 'AUD', lastSyncedAt: null, createdAt: '2026-01-01T00:00:00Z', nextTempId: 4,
+    };
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open('treenode_pwa_v1', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        for (const n of ['meta', 'data', 'outbox', 'lww', 'idmap']) db.createObjectStore(n, { keyPath: 'dbKey' });
+        db.createObjectStore('prefs', { keyPath: 'key' });
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(['meta', 'data', 'outbox', 'lww', 'idmap'], 'readwrite');
+        tx.objectStore('meta').put(meta);
+        tx.objectStore('data').put({ dbKey, tables });
+        tx.objectStore('outbox').put({ dbKey, ops: [] });
+        tx.objectStore('lww').put({ dbKey, lww: { 'node:2:name': ['2026-01-01T00:00:00.000000Z', 'c1'] } });
+        tx.objectStore('idmap').put({ dbKey, idMap: { '-1': 2 } });
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+
+    resetIdbConnectionForTests();
+    const loaded = (await loadDbBundle(dbKey))!;
+    expect(loaded.meta.title).toBe('Legacy');
+    expect(loaded.tables.node.map((n) => n.name)).toEqual(['Legacy', 'Two']);
+    expect(loaded.tables.field_value).toEqual(tables.field_value);
+    expect(loaded.lww).toEqual({ 'node:2:name': ['2026-01-01T00:00:00.000000Z', 'c1'] });
+    expect(loaded.idMap).toEqual({ '-1': 2 });
+    const names = await new Promise<string[]>((resolve) => {
+      const req = indexedDB.open('treenode_pwa_v1');
+      req.onsuccess = () => {
+        resolve([...req.result.objectStoreNames]);
+        req.result.close();
+      };
+    });
+    expect(names).not.toContain('data');
+    expect(names).not.toContain('lww');
+  });
+
+  it('local engine: overlapping saves end with IndexedDB equal to memory', async () => {
+    const meta = await createLocalDb('Engine');
+    const engine = new SyncEngine({ dbKey: meta.dbKey, mode: 'local', apiBase: '/' });
+    await engine.init();
+    engine.tables.node.push(makeNode({ id: 2, name: 'v0' }));
+    await engine.enqueueOp('node.create', {});
+
+    // Change and change back while the first save is still queued.
+    const row = engine.tables.node.find((n) => n.id === 2)!;
+    row.name = 'v1';
+    const p1 = engine.persist();
+    row.name = 'v0';
+    const p2 = engine.persist();
+    await Promise.all([p1, p2]);
+    expect((await loadDbBundle(meta.dbKey))!.tables.node.map((n) => n.name)).toEqual(['v0']);
+
+    engine.tables.node = [];
+    await engine.persist();
+    expect((await loadDbBundle(meta.dbKey))!.tables.node).toEqual([]);
+    engine.destroy();
   });
 });
 

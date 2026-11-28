@@ -165,6 +165,7 @@ def test_pwa_offline_crud_sheet_versioning_hard_reload_and_lww_converge(tmp_path
             pg.fill("input[aria-label='formula']", "=SUM(A1:A2)")
             pg.press("input[aria-label='formula']", "Enter")
             pg.wait_for_function("() => document.querySelector(\"td[data-coord='A3']\").textContent === '40'")
+            _wait_idb_has(pg, "=SUM(A1:A2)")
 
             # 3c. HARD RELOAD WHILE STILL OFFLINE on the spreadsheet URL!
             pg.reload()
@@ -227,23 +228,27 @@ def test_pwa_offline_crud_sheet_versioning_hard_reload_and_lww_converge(tmp_path
         tui.close()
 
 
-def _wait_idb_has_node(pg, name: str) -> None:
-    """Wait until a node with this name is stored in the PWA's IndexedDB."""
+def _wait_idb_has(pg, text: str) -> None:
+    """Wait until some row stored in the PWA's IndexedDB contains text.
+
+    The UI updates before the IndexedDB write commits, and a reload aborts a
+    write still in progress, so tests must wait for it before reloading."""
     pg.wait_for_function(
-        """name => new Promise(resolve => {
+        """text => new Promise(resolve => {
             const req = indexedDB.open('treenode_pwa_v1');
             req.onerror = () => resolve(false);
             req.onsuccess = () => {
                 const db = req.result;
-                const all = db.transaction('data', 'readonly').objectStore('data').getAll();
+                // One record per row (see frontend/src/lib/idb.ts)
+                const all = db.transaction('rows', 'readonly').objectStore('rows').getAll();
                 all.onerror = () => { db.close(); resolve(false); };
                 all.onsuccess = () => {
                     db.close();
-                    resolve(all.result.some(r => (r.tables?.node ?? []).some(n => n.name === name)));
+                    resolve(all.result.some(r => JSON.stringify(r).includes(text)));
                 };
             };
         })""",
-        arg=name,
+        arg=text,
     )
 
 
@@ -302,7 +307,7 @@ def test_pwa_opt_out_cache_clear_and_standalone_local_db_offline(tmp_path):
             pg.wait_for_selector("#tree a:has-text('Local Idea')")
             # The row renders before the IndexedDB write commits; reloading
             # earlier would abort that transaction.
-            _wait_idb_has_node(pg, "Local Idea")
+            _wait_idb_has(pg, "Local Idea")
 
             # Go OFFLINE and HARD RELOAD the standalone local DB!
             context.set_offline(True)
@@ -336,6 +341,92 @@ def test_pwa_opt_out_cache_clear_and_standalone_local_db_offline(tmp_path):
             pg.click("tr:has-text('Scratchpad') button:has-text('Delete')")
             pg.wait_for_selector("a:has-text('Scratchpad')", state="detached")
 
+            assert page_errors == []
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()
+
+
+def test_pwa_upgrades_v1_indexeddb_to_per_row_storage(tmp_path):
+    """A local DB saved by the old one-record-per-database layout (IndexedDB v1)
+    must survive the upgrade to per-row records, and stay editable after it."""
+    from playwright.sync_api import sync_playwright
+
+    db = tmp_path / "x.db"
+    Store.open(db).close()
+    srv, th, reg, port = _start_multi_server({"x": db})
+    base = f"http://127.0.0.1:{port}"
+    page_errors: list[str] = []
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            pg = browser.new_page()
+            pg.on("pageerror", lambda e: page_errors.append(str(e)))
+            # A blank same-origin page, so no app code opens IndexedDB at v2 first.
+            pg.goto(f"{base}/static/app.css")
+            pg.evaluate(
+                """() => new Promise((resolve, reject) => {
+                    const dbKey = 'local:legacy0001';
+                    const node = (id, name, position) => ({
+                        id, parent_id: null, position, type_id: 1, name, notes: '', expanded: 0,
+                        created_at: '2026-01-01T00:00:00.000000Z', modified_at: '2026-01-01T00:00:00.000000Z',
+                        deleted_at: null, deleted_batch: null, orig_parent_id: null, orig_position: null,
+                        branch_id: null });
+                    const tables = {
+                        type: [{ id: 1, parent_id: null, position: 0, name: 'Node', icon: null, color: null, builtin: 1,
+                                 child_type_id: null }],
+                        type_default_tag: [], node: [node(2, 'Legacy One', 0), node(3, 'Legacy Two', 1)],
+                        node_tag: [{ node_id: 2, tag: 'old', source: 'manual' }], field_def: [],
+                        field_value: [], bookmark: [], saved_search: [], node_branch: [],
+                        node_snapshot: [], db_snapshot: [] };
+                    const req = indexedDB.open('treenode_pwa_v1', 1);
+                    req.onupgradeneeded = () => {
+                        const db = req.result;
+                        for (const n of ['meta', 'data', 'outbox', 'lww', 'idmap'])
+                            db.createObjectStore(n, { keyPath: 'dbKey' });
+                        db.createObjectStore('prefs', { keyPath: 'key' });
+                    };
+                    req.onerror = () => reject(req.error);
+                    req.onsuccess = () => {
+                        const db = req.result;
+                        const tx = db.transaction(['meta', 'data', 'outbox', 'lww', 'idmap'], 'readwrite');
+                        tx.objectStore('meta').put({ dbKey, kind: 'local', localId: 'legacy0001',
+                            title: 'Legacy', fileUuid: 'u-legacy', seq: 0, readonly: false,
+                            defaultCurrency: 'AUD', lastSyncedAt: null,
+                            createdAt: '2026-01-01T00:00:00Z', nextTempId: 4 });
+                        tx.objectStore('data').put({ dbKey, tables });
+                        tx.objectStore('outbox').put({ dbKey, ops: [] });
+                        tx.objectStore('lww').put({ dbKey, lww: {} });
+                        tx.objectStore('idmap').put({ dbKey, idMap: {} });
+                        tx.oncomplete = () => { db.close(); resolve(); };
+                        tx.onerror = () => reject(tx.error);
+                    };
+                })"""
+            )
+
+            pg.goto(f"{base}/local/legacy0001/")
+            pg.wait_for_selector("#tree a:has-text('Legacy One')")
+            pg.wait_for_selector("#tree a:has-text('Legacy Two')")
+            stores = pg.evaluate(
+                """() => new Promise(resolve => {
+                    const req = indexedDB.open('treenode_pwa_v1');
+                    req.onsuccess = () => { const db = req.result; resolve([db.version, [...db.objectStoreNames]]);
+                                            db.close(); };
+                })"""
+            )
+            assert stores[0] == 2
+            assert "rows" in stores[1] and "data" not in stores[1] and "lww" not in stores[1]
+
+            # Still editable, and the edit survives a reload
+            pg.fill("input[aria-label='new top-level node']", "Added After Upgrade")
+            pg.click("button[aria-label='Add node']")
+            pg.wait_for_selector("#tree a:has-text('Added After Upgrade')")
+            _wait_idb_has(pg, "Added After Upgrade")
+            pg.reload()
+            pg.wait_for_selector("#tree a:has-text('Added After Upgrade')")
+            pg.wait_for_selector("#tree a:has-text('Legacy One')")
             assert page_errors == []
             browser.close()
     finally:
@@ -434,6 +525,7 @@ http://127.0.0.1:{caddy_port} {{
             pg.wait_for_selector("text=Offline mode enabled for notes")
             pg.click("a:has-text('notes')")
             pg.wait_for_selector("#tree a:has-text('CaddyNode')")
+            _wait_idb_has(pg, "CaddyNode")
 
             context.set_offline(True)
             pg.reload()

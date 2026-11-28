@@ -7,32 +7,30 @@
  * executes all IDB requests synchronously inside `tx` and resolves on `tx.oncomplete`.
  */
 
-import type { DbMetaRecord, DbTables, IdMap, LwwMap, SyncOp } from './types';
-import { emptyTables } from './types';
+import type { DbMetaRecord, DbTables, IdMap, LwwMap, SyncOp, TableName } from './types';
+import { emptyTables, TABLE_NAMES, TABLE_PKS } from './types';
 
 const IDB_NAME = 'treenode_pwa_v1';
-const IDB_VERSION = 1;
+/**
+ * v1: one record per database holding every table (`data`) and the whole LWW map (`lww`).
+ * v2: one record per row in `rows`, so an edit writes only the rows it changed.
+ */
+const IDB_VERSION = 2;
 
 export const STORE_META = 'meta';
-export const STORE_DATA = 'data';
+export const STORE_ROWS = 'rows';
 export const STORE_OUTBOX = 'outbox';
-export const STORE_LWW = 'lww';
 export const STORE_IDMAP = 'idmap';
 export const STORE_PREFS = 'prefs';
+/** v1-only stores, migrated into `rows` and dropped by the v2 upgrade. */
+const STORE_DATA_V1 = 'data';
+const STORE_LWW_V1 = 'lww';
+/** Pseudo-table name for LWW entries in `rows`: key [dbKey, '_lww', entity_key]. */
+const LWW_TABLE = '_lww';
 
 export interface StoredOutboxRecord {
   dbKey: string;
   ops: SyncOp[];
-}
-
-export interface StoredDataRecord {
-  dbKey: string;
-  tables: DbTables;
-}
-
-export interface StoredLwwRecord {
-  dbKey: string;
-  lww: LwwMap;
 }
 
 export interface StoredIdMapRecord {
@@ -65,24 +63,20 @@ export function openIdb(): Promise<IDBDatabase> {
     const req = indexedDB.open(IDB_NAME, IDB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_META)) {
-        db.createObjectStore(STORE_META, { keyPath: 'dbKey' });
+      const upgradeTx = req.transaction!;
+      for (const [name, keyPath] of [
+        [STORE_META, 'dbKey'],
+        [STORE_OUTBOX, 'dbKey'],
+        [STORE_IDMAP, 'dbKey'],
+        [STORE_PREFS, 'key'],
+      ] as const) {
+        if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath });
       }
-      if (!db.objectStoreNames.contains(STORE_DATA)) {
-        db.createObjectStore(STORE_DATA, { keyPath: 'dbKey' });
+      if (!db.objectStoreNames.contains(STORE_ROWS)) {
+        // Out-of-line array keys: [dbKey, table, ...primary key values]
+        db.createObjectStore(STORE_ROWS);
       }
-      if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
-        db.createObjectStore(STORE_OUTBOX, { keyPath: 'dbKey' });
-      }
-      if (!db.objectStoreNames.contains(STORE_LWW)) {
-        db.createObjectStore(STORE_LWW, { keyPath: 'dbKey' });
-      }
-      if (!db.objectStoreNames.contains(STORE_IDMAP)) {
-        db.createObjectStore(STORE_IDMAP, { keyPath: 'dbKey' });
-      }
-      if (!db.objectStoreNames.contains(STORE_PREFS)) {
-        db.createObjectStore(STORE_PREFS, { keyPath: 'key' });
-      }
+      migrateV1Stores(db, upgradeTx);
     };
     req.onsuccess = () => {
       const db = req.result;
@@ -98,6 +92,57 @@ export function openIdb(): Promise<IDBDatabase> {
     };
   });
   return _dbPromise;
+}
+
+/**
+ * Split v1 per-database records into per-row records, then drop the v1 stores.
+ * Runs inside the versionchange transaction (IDB requests only, no other awaits).
+ */
+function migrateV1Stores(db: IDBDatabase, tx: IDBTransaction): void {
+  const rows = tx.objectStore(STORE_ROWS);
+  if (db.objectStoreNames.contains(STORE_DATA_V1)) {
+    const cur = tx.objectStore(STORE_DATA_V1).openCursor();
+    cur.onsuccess = () => {
+      const c = cur.result;
+      if (!c) {
+        db.deleteObjectStore(STORE_DATA_V1);
+        return;
+      }
+      const rec = c.value as { dbKey: string; tables: DbTables };
+      for (const table of TABLE_NAMES) {
+        for (const row of rec.tables?.[table] ?? []) {
+          rows.put(row, rowKey(rec.dbKey, table, row as unknown as Record<string, unknown>));
+        }
+      }
+      c.continue();
+    };
+  }
+  if (db.objectStoreNames.contains(STORE_LWW_V1)) {
+    const cur = tx.objectStore(STORE_LWW_V1).openCursor();
+    cur.onsuccess = () => {
+      const c = cur.result;
+      if (!c) {
+        db.deleteObjectStore(STORE_LWW_V1);
+        return;
+      }
+      const rec = c.value as { dbKey: string; lww: LwwMap };
+      for (const [k, v] of Object.entries(rec.lww ?? {})) rows.put(v, [rec.dbKey, LWW_TABLE, k]);
+      c.continue();
+    };
+  }
+}
+
+function rowKey(dbKey: string, table: TableName, row: Record<string, unknown>): IDBValidKey {
+  return [dbKey, table, ...TABLE_PKS[table].map((c) => row[c] as IDBValidKey)];
+}
+
+/** All keys [dbKey, ...]: arrays sort after strings and numbers, so [dbKey, []] bounds them. */
+function dbRange(dbKey: string): IDBKeyRange {
+  return IDBKeyRange.bound([dbKey], [dbKey, []]);
+}
+
+function tableRange(dbKey: string, table: string): IDBKeyRange {
+  return IDBKeyRange.bound([dbKey, table], [dbKey, table, []]);
 }
 
 /** Run synchronous IDB operations inside a single transaction (WebKit-safe). */
@@ -278,83 +323,172 @@ export async function getDbMeta(dbKey: string): Promise<DbMetaRecord | null> {
 
 export async function loadDbBundle(dbKey: string): Promise<CachedDbBundle | null> {
   return runTx<CachedDbBundle | null>(
-    [STORE_META, STORE_DATA, STORE_OUTBOX, STORE_LWW, STORE_IDMAP],
+    [STORE_META, STORE_ROWS, STORE_OUTBOX, STORE_IDMAP],
     'readonly',
     (tx, set) => {
       let meta: DbMetaRecord | undefined;
-      let data: StoredDataRecord | undefined;
       let outbox: StoredOutboxRecord | undefined;
-      let lww: StoredLwwRecord | undefined;
       let idMap: StoredIdMapRecord | undefined;
+      const tables = emptyTables();
+      const lww: LwwMap = {};
 
-      const r1 = tx.objectStore(STORE_META).get(dbKey);
-      const r2 = tx.objectStore(STORE_DATA).get(dbKey);
-      const r3 = tx.objectStore(STORE_OUTBOX).get(dbKey);
-      const r4 = tx.objectStore(STORE_LWW).get(dbKey);
-      const r5 = tx.objectStore(STORE_IDMAP).get(dbKey);
-
-      const finalize = () => {
-        if (!meta) {
-          set(null);
-          return;
-        }
-        set({
-          meta,
-          tables: data?.tables ?? emptyTables(),
-          outbox: outbox?.ops ?? [],
-          lww: lww?.lww ?? {},
-          idMap: idMap?.idMap ?? {},
-        });
+      // Requests in one transaction complete in order: the last one finalizes.
+      const rm = tx.objectStore(STORE_META).get(dbKey);
+      rm.onsuccess = () => { meta = rm.result; };
+      const rows = tx.objectStore(STORE_ROWS);
+      for (const table of TABLE_NAMES) {
+        const r = rows.getAll(tableRange(dbKey, table));
+        r.onsuccess = () => { (tables as unknown as Record<string, unknown[]>)[table] = r.result; };
+      }
+      const rk = rows.getAllKeys(tableRange(dbKey, LWW_TABLE));
+      const rv = rows.getAll(tableRange(dbKey, LWW_TABLE));
+      rv.onsuccess = () => {
+        const keys = rk.result as IDBValidKey[][];
+        (rv.result as [string, string][]).forEach((v, i) => { lww[keys[i][2] as string] = v; });
       };
-
-      r1.onsuccess = () => { meta = r1.result; };
-      r2.onsuccess = () => { data = r2.result; };
-      r3.onsuccess = () => { outbox = r3.result; };
-      r4.onsuccess = () => { lww = r4.result; };
-      r5.onsuccess = () => {
-        idMap = r5.result;
-        finalize();
+      const ro = tx.objectStore(STORE_OUTBOX).get(dbKey);
+      ro.onsuccess = () => { outbox = ro.result; };
+      const ri = tx.objectStore(STORE_IDMAP).get(dbKey);
+      ri.onsuccess = () => {
+        idMap = ri.result;
+        set(meta ? { meta, tables, outbox: outbox?.ops ?? [], lww, idMap: idMap?.idMap ?? {} } : null);
       };
     },
   );
 }
 
-/** Atomically persist all stores for a database inside one WebKit-safe transaction. */
-export async function saveDbBundle(bundle: CachedDbBundle): Promise<void> {
-  // Clone plain JSON-safe structures before opening the IDB transaction
-  // (also strips Svelte 5 $state proxies which cannot be structured-cloned!)
-  const meta = JSON.parse(JSON.stringify(bundle.meta)) as DbMetaRecord;
-  const tables = JSON.parse(JSON.stringify(bundle.tables)) as DbTables;
-  const ops = JSON.parse(JSON.stringify(bundle.outbox)) as SyncOp[];
-  const lww = JSON.parse(JSON.stringify(bundle.lww)) as LwwMap;
-  const idMap = JSON.parse(JSON.stringify(bundle.idMap)) as IdMap;
+// ---- Incremental (per-row) saving --------------------------------------------
 
-  await runTx<void>(
-    [STORE_META, STORE_DATA, STORE_OUTBOX, STORE_LWW, STORE_IDMAP],
-    'readwrite',
-    (tx) => {
-      tx.objectStore(STORE_META).put(meta);
-      tx.objectStore(STORE_DATA).put({ dbKey: meta.dbKey, tables });
-      tx.objectStore(STORE_OUTBOX).put({ dbKey: meta.dbKey, ops });
-      tx.objectStore(STORE_LWW).put({ dbKey: meta.dbKey, lww });
-      tx.objectStore(STORE_IDMAP).put({ dbKey: meta.dbKey, idMap });
-    },
-  );
+/**
+ * What was last written for one database: a fingerprint (JSON text) per row,
+ * per LWW entry, and for the small single-record stores. Saving compares the
+ * in-memory bundle against this and writes only what differs.
+ */
+export interface SavedState {
+  /** JSON.stringify([table, ...pk]) -> JSON.stringify(row) */
+  rows: Map<string, string>;
+  /** entity_key -> JSON.stringify([ts, writer]) */
+  lww: Map<string, string>;
+  meta: string;
+  outbox: string;
+  idMap: string;
+}
+
+export interface DbWritePlan {
+  dbKey: string;
+  /** Delete every stored row of this database first (no baseline to diff against). */
+  replace: boolean;
+  puts: [IDBValidKey, unknown][];
+  deletes: IDBValidKey[];
+  meta: DbMetaRecord | null;
+  outbox: SyncOp[] | null;
+  idMap: IdMap | null;
+  /** Rows, LWW, outbox or id map changed (meta-only saves don't need other tabs to reload). */
+  dataChanged: boolean;
+}
+
+function rowFingerprints(tables: DbTables): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const table of TABLE_NAMES) {
+    const pk = TABLE_PKS[table];
+    for (const row of tables[table] as unknown as Record<string, unknown>[]) {
+      out.set(JSON.stringify([table, ...pk.map((c) => row[c])]), JSON.stringify(row));
+    }
+  }
+  return out;
+}
+
+function lwwFingerprints(lww: LwwMap): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [k, v] of Object.entries(lww)) out.set(k, JSON.stringify(v));
+  return out;
+}
+
+/** The SavedState matching a bundle exactly as it is stored (e.g. just loaded). */
+export function savedStateOf(bundle: CachedDbBundle): SavedState {
+  return {
+    rows: rowFingerprints(bundle.tables),
+    lww: lwwFingerprints(bundle.lww),
+    meta: JSON.stringify(bundle.meta),
+    outbox: JSON.stringify(bundle.outbox),
+    idMap: JSON.stringify(bundle.idMap),
+  };
+}
+
+/**
+ * Compare bundle with what was last saved (prev) and plan the minimal write.
+ * prev null: replace everything stored for the database. Values are re-parsed
+ * from their JSON fingerprints, which yields plain objects (Svelte 5 $state
+ * proxies cannot be structured-cloned into IndexedDB).
+ */
+export function planDbWrite(
+  bundle: CachedDbBundle,
+  prev: SavedState | null,
+): { plan: DbWritePlan; next: SavedState } {
+  const dbKey = bundle.meta.dbKey;
+  const next = savedStateOf(bundle);
+  const puts: [IDBValidKey, unknown][] = [];
+  const deletes: IDBValidKey[] = [];
+  for (const [k, json] of next.rows) {
+    if (prev?.rows.get(k) !== json) puts.push([[dbKey, ...(JSON.parse(k) as IDBValidKey[])], JSON.parse(json)]);
+  }
+  for (const [k, json] of next.lww) {
+    if (prev?.lww.get(k) !== json) puts.push([[dbKey, LWW_TABLE, k], JSON.parse(json)]);
+  }
+  if (prev) {
+    for (const k of prev.rows.keys()) {
+      if (!next.rows.has(k)) deletes.push([dbKey, ...(JSON.parse(k) as IDBValidKey[])]);
+    }
+    for (const k of prev.lww.keys()) {
+      if (!next.lww.has(k)) deletes.push([dbKey, LWW_TABLE, k]);
+    }
+  }
+  const outbox = prev?.outbox === next.outbox ? null : (JSON.parse(next.outbox) as SyncOp[]);
+  const idMap = prev?.idMap === next.idMap ? null : (JSON.parse(next.idMap) as IdMap);
+  const plan: DbWritePlan = {
+    dbKey,
+    replace: prev === null,
+    puts,
+    deletes,
+    meta: prev?.meta === next.meta ? null : (JSON.parse(next.meta) as DbMetaRecord),
+    outbox,
+    idMap,
+    dataChanged: prev === null || puts.length > 0 || deletes.length > 0 || outbox !== null || idMap !== null,
+  };
+  return { plan, next };
+}
+
+export function planIsEmpty(plan: DbWritePlan): boolean {
+  return !plan.dataChanged && plan.meta === null;
+}
+
+/** Apply a write plan atomically in one WebKit-safe transaction. */
+export async function applyDbWrite(plan: DbWritePlan): Promise<void> {
+  if (planIsEmpty(plan)) return;
+  await runTx<void>([STORE_META, STORE_ROWS, STORE_OUTBOX, STORE_IDMAP], 'readwrite', (tx) => {
+    const rows = tx.objectStore(STORE_ROWS);
+    if (plan.replace) rows.delete(dbRange(plan.dbKey));
+    for (const k of plan.deletes) rows.delete(k);
+    for (const [k, v] of plan.puts) rows.put(v, k);
+    if (plan.meta) tx.objectStore(STORE_META).put(plan.meta);
+    if (plan.outbox) tx.objectStore(STORE_OUTBOX).put({ dbKey: plan.dbKey, ops: plan.outbox });
+    if (plan.idMap) tx.objectStore(STORE_IDMAP).put({ dbKey: plan.dbKey, idMap: plan.idMap });
+  });
+}
+
+/** Replace everything stored for a database with this bundle (one transaction). */
+export async function saveDbBundle(bundle: CachedDbBundle): Promise<void> {
+  await applyDbWrite(planDbWrite(bundle, null).plan);
 }
 
 /** Delete all IndexedDB state for a database (used for cache clear or deleting local DB). */
 export async function deleteDbBundle(dbKey: string): Promise<void> {
-  await runTx<void>(
-    [STORE_META, STORE_DATA, STORE_OUTBOX, STORE_LWW, STORE_IDMAP],
-    'readwrite',
-    (tx) => {
-      tx.objectStore(STORE_META).delete(dbKey);
-      tx.objectStore(STORE_DATA).delete(dbKey);
-      tx.objectStore(STORE_OUTBOX).delete(dbKey);
-      tx.objectStore(STORE_LWW).delete(dbKey);
-      tx.objectStore(STORE_IDMAP).delete(dbKey);
-    },
-  );
+  await runTx<void>([STORE_META, STORE_ROWS, STORE_OUTBOX, STORE_IDMAP], 'readwrite', (tx) => {
+    tx.objectStore(STORE_META).delete(dbKey);
+    tx.objectStore(STORE_ROWS).delete(dbRange(dbKey));
+    tx.objectStore(STORE_OUTBOX).delete(dbKey);
+    tx.objectStore(STORE_IDMAP).delete(dbKey);
+  });
 }
 
 export async function getOutboxCount(dbKey: string): Promise<number> {
