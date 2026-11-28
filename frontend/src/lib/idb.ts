@@ -12,31 +12,31 @@ import { emptyTables, TABLE_NAMES, TABLE_PKS } from './types';
 
 const IDB_NAME = 'treenode_pwa_v1';
 /**
- * v1: one record per database holding every table (`data`) and the whole LWW map (`lww`).
- * v2: one record per row in `rows`, so an edit writes only the rows it changed.
+ * v1: one record per database holding every table (`data`), the whole LWW map
+ *     (`lww`), the whole outbox (`outbox`) and the whole id map (`idmap`).
+ * v2: tables and LWW entries one record per row in `rows`.
+ * v3: outbox and id map one record per entry in `rows` too, so queueing or
+ *     sending an edit writes one small record (phone flash wear).
  */
-const IDB_VERSION = 2;
+const IDB_VERSION = 3;
 
 export const STORE_META = 'meta';
 export const STORE_ROWS = 'rows';
-export const STORE_OUTBOX = 'outbox';
-export const STORE_IDMAP = 'idmap';
 export const STORE_PREFS = 'prefs';
-/** v1-only stores, migrated into `rows` and dropped by the v2 upgrade. */
-const STORE_DATA_V1 = 'data';
-const STORE_LWW_V1 = 'lww';
-/** Pseudo-table name for LWW entries in `rows`: key [dbKey, '_lww', entity_key]. */
+/** Old per-database stores, migrated into `rows` and dropped by the upgrade. */
+const OLD_STORE_DATA = 'data';
+const OLD_STORE_LWW = 'lww';
+const OLD_STORE_OUTBOX = 'outbox';
+const OLD_STORE_IDMAP = 'idmap';
+/**
+ * Internal pseudo-tables in `rows` (all keys start with dbKey):
+ *   [dbKey, '_lww', entity_key]        -> [ts, writer]
+ *   [dbKey, '_outbox', seq]            -> SyncOp   (seq orders the queue)
+ *   [dbKey, '_idmap', kind, client_id] -> server id
+ */
 const LWW_TABLE = '_lww';
-
-export interface StoredOutboxRecord {
-  dbKey: string;
-  ops: SyncOp[];
-}
-
-export interface StoredIdMapRecord {
-  dbKey: string;
-  idMap: IdMap;
-}
+const OUTBOX_TABLE = '_outbox';
+const IDMAP_TABLE = '_idmap';
 
 export interface PrefRecord {
   key: string;
@@ -47,6 +47,8 @@ export interface CachedDbBundle {
   meta: DbMetaRecord;
   tables: DbTables;
   outbox: SyncOp[];
+  /** Stored sequence number of each outbox op (set by loadDbBundle; else index order). */
+  outboxSeqs?: number[];
   lww: LwwMap;
   idMap: IdMap;
 }
@@ -64,19 +66,13 @@ export function openIdb(): Promise<IDBDatabase> {
     req.onupgradeneeded = () => {
       const db = req.result;
       const upgradeTx = req.transaction!;
-      for (const [name, keyPath] of [
-        [STORE_META, 'dbKey'],
-        [STORE_OUTBOX, 'dbKey'],
-        [STORE_IDMAP, 'dbKey'],
-        [STORE_PREFS, 'key'],
-      ] as const) {
-        if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath });
-      }
+      if (!db.objectStoreNames.contains(STORE_META)) db.createObjectStore(STORE_META, { keyPath: 'dbKey' });
+      if (!db.objectStoreNames.contains(STORE_PREFS)) db.createObjectStore(STORE_PREFS, { keyPath: 'key' });
       if (!db.objectStoreNames.contains(STORE_ROWS)) {
         // Out-of-line array keys: [dbKey, table, ...primary key values]
         db.createObjectStore(STORE_ROWS);
       }
-      migrateV1Stores(db, upgradeTx);
+      migrateOldStores(db, upgradeTx);
     };
     req.onsuccess = () => {
       const db = req.result;
@@ -95,41 +91,45 @@ export function openIdb(): Promise<IDBDatabase> {
 }
 
 /**
- * Split v1 per-database records into per-row records, then drop the v1 stores.
- * Runs inside the versionchange transaction (IDB requests only, no other awaits).
+ * Split old per-database records (v1 `data`/`lww`, v1-v2 `outbox`/`idmap`)
+ * into per-entry records in `rows`, then drop the old stores. Runs inside the
+ * versionchange transaction (IDB requests only, no other awaits).
  */
-function migrateV1Stores(db: IDBDatabase, tx: IDBTransaction): void {
+function migrateOldStores(db: IDBDatabase, tx: IDBTransaction): void {
   const rows = tx.objectStore(STORE_ROWS);
-  if (db.objectStoreNames.contains(STORE_DATA_V1)) {
-    const cur = tx.objectStore(STORE_DATA_V1).openCursor();
+  const each = (store: string, fn: (rec: Record<string, unknown> & { dbKey: string }) => void) => {
+    if (!db.objectStoreNames.contains(store)) return;
+    const cur = tx.objectStore(store).openCursor();
     cur.onsuccess = () => {
       const c = cur.result;
       if (!c) {
-        db.deleteObjectStore(STORE_DATA_V1);
+        db.deleteObjectStore(store);
         return;
       }
-      const rec = c.value as { dbKey: string; tables: DbTables };
-      for (const table of TABLE_NAMES) {
-        for (const row of rec.tables?.[table] ?? []) {
-          rows.put(row, rowKey(rec.dbKey, table, row as unknown as Record<string, unknown>));
-        }
-      }
+      fn(c.value);
       c.continue();
     };
-  }
-  if (db.objectStoreNames.contains(STORE_LWW_V1)) {
-    const cur = tx.objectStore(STORE_LWW_V1).openCursor();
-    cur.onsuccess = () => {
-      const c = cur.result;
-      if (!c) {
-        db.deleteObjectStore(STORE_LWW_V1);
-        return;
+  };
+  each(OLD_STORE_DATA, (rec) => {
+    const tables = rec.tables as DbTables | undefined;
+    for (const table of TABLE_NAMES) {
+      for (const row of tables?.[table] ?? []) {
+        rows.put(row, rowKey(rec.dbKey, table, row as unknown as Record<string, unknown>));
       }
-      const rec = c.value as { dbKey: string; lww: LwwMap };
-      for (const [k, v] of Object.entries(rec.lww ?? {})) rows.put(v, [rec.dbKey, LWW_TABLE, k]);
-      c.continue();
-    };
-  }
+    }
+  });
+  each(OLD_STORE_LWW, (rec) => {
+    for (const [k, v] of Object.entries((rec.lww as LwwMap) ?? {})) rows.put(v, [rec.dbKey, LWW_TABLE, k]);
+  });
+  each(OLD_STORE_OUTBOX, (rec) => {
+    ((rec.ops as SyncOp[]) ?? []).forEach((op, i) => rows.put(op, [rec.dbKey, OUTBOX_TABLE, i]));
+  });
+  each(OLD_STORE_IDMAP, (rec) => {
+    for (const [kind, m] of Object.entries((rec.idMap as IdMap) ?? {})) {
+      if (!m || typeof m !== 'object') continue;
+      for (const [cid, sid] of Object.entries(m)) rows.put(sid, [rec.dbKey, IDMAP_TABLE, kind, cid]);
+    }
+  });
 }
 
 function rowKey(dbKey: string, table: TableName, row: Record<string, unknown>): IDBValidKey {
@@ -325,59 +325,63 @@ export async function getDbMeta(dbKey: string): Promise<DbMetaRecord | null> {
 }
 
 export async function loadDbBundle(dbKey: string): Promise<CachedDbBundle | null> {
-  return runTx<CachedDbBundle | null>(
-    [STORE_META, STORE_ROWS, STORE_OUTBOX, STORE_IDMAP],
-    'readonly',
-    (tx, set) => {
-      let meta: DbMetaRecord | undefined;
-      let outbox: StoredOutboxRecord | undefined;
-      let idMap: StoredIdMapRecord | undefined;
-      const tables = emptyTables();
-      const lww: LwwMap = {};
+  return runTx<CachedDbBundle | null>([STORE_META, STORE_ROWS], 'readonly', (tx, set) => {
+    let meta: DbMetaRecord | undefined;
+    const tables = emptyTables();
+    const lww: LwwMap = {};
+    const idMap: IdMap = {};
+    const outbox: SyncOp[] = [];
+    const outboxSeqs: number[] = [];
 
-      // Requests in one transaction complete in order: the last one finalizes.
-      const rm = tx.objectStore(STORE_META).get(dbKey);
-      rm.onsuccess = () => { meta = rm.result; };
-      const rows = tx.objectStore(STORE_ROWS);
-      for (const table of TABLE_NAMES) {
-        const r = rows.getAll(tableRange(dbKey, table));
-        r.onsuccess = () => { (tables as unknown as Record<string, unknown[]>)[table] = r.result; };
-      }
-      const rk = rows.getAllKeys(tableRange(dbKey, LWW_TABLE));
-      const rv = rows.getAll(tableRange(dbKey, LWW_TABLE));
+    // Requests in one transaction complete in order: the last one finalizes.
+    const rm = tx.objectStore(STORE_META).get(dbKey);
+    rm.onsuccess = () => { meta = rm.result; };
+    const rows = tx.objectStore(STORE_ROWS);
+    for (const table of TABLE_NAMES) {
+      const r = rows.getAll(tableRange(dbKey, table));
+      r.onsuccess = () => { (tables as unknown as Record<string, unknown[]>)[table] = r.result; };
+    }
+    /** Pseudo-table records with their keys (key suffix after [dbKey, table]). */
+    const keyed = (table: string, fn: (key: IDBValidKey[], value: unknown) => void, last = false) => {
+      const rk = rows.getAllKeys(tableRange(dbKey, table));
+      const rv = rows.getAll(tableRange(dbKey, table));
       rv.onsuccess = () => {
         const keys = rk.result as IDBValidKey[][];
-        (rv.result as [string, string][]).forEach((v, i) => { lww[keys[i][2] as string] = v; });
+        (rv.result as unknown[]).forEach((v, i) => fn(keys[i].slice(2), v));
+        if (last) set(meta ? { meta, tables, outbox, outboxSeqs, lww, idMap } : null);
       };
-      const ro = tx.objectStore(STORE_OUTBOX).get(dbKey);
-      ro.onsuccess = () => { outbox = ro.result; };
-      const ri = tx.objectStore(STORE_IDMAP).get(dbKey);
-      ri.onsuccess = () => {
-        idMap = ri.result;
-        set(meta ? { meta, tables, outbox: outbox?.ops ?? [], lww, idMap: idMap?.idMap ?? {} } : null);
-      };
-    },
-  );
+    };
+    keyed(LWW_TABLE, ([k], v) => { lww[k as string] = v as [string, string]; });
+    keyed(IDMAP_TABLE, ([kind, cid], v) => {
+      (idMap[kind as string] ??= {})[cid as string] = v as number;
+    });
+    keyed(
+      OUTBOX_TABLE,
+      ([seq], v) => {
+        outboxSeqs.push(seq as number);
+        outbox.push(v as SyncOp);
+      },
+      true,
+    );
+  });
 }
 
-// ---- Incremental (per-row) saving --------------------------------------------
+// ---- Incremental (per-entry) saving ------------------------------------------
 
 /**
- * What was last written for one database: a fingerprint (JSON text) per row,
- * per LWW entry, and for the small single-record stores. Saving compares the
- * in-memory bundle against this and writes only what differs.
+ * What was last written for one database: a fingerprint (JSON text) of every
+ * record in `rows` (table rows, LWW, outbox and id-map entries) and of meta.
+ * Saving compares the in-memory bundle against this and writes only what differs.
  */
 export interface SavedState {
-  /** JSON.stringify([table, ...pk]) -> JSON.stringify(row) */
-  rows: Map<string, string>;
-  /** entity_key -> JSON.stringify([ts, writer]) */
-  lww: Map<string, string>;
+  /** JSON.stringify(key after dbKey, e.g. ['node', 42]) -> JSON.stringify(value) */
+  entries: Map<string, string>;
+  /** outbox op_id -> its stored sequence number */
+  outboxSeq: Map<string, number>;
   /** JSON of the meta record without lastSyncedAt (see META_STAMP_INTERVAL_MS) */
   meta: string;
   /** lastSyncedAt as stored */
   syncedAt: string | null;
-  outbox: string;
-  idMap: string;
 }
 
 /**
@@ -394,43 +398,60 @@ function metaFingerprint(meta: DbMetaRecord): string {
 
 export interface DbWritePlan {
   dbKey: string;
-  /** Delete every stored row of this database first (no baseline to diff against). */
+  /** Delete everything stored for this database first (no baseline to diff against). */
   replace: boolean;
   puts: [IDBValidKey, unknown][];
   deletes: IDBValidKey[];
   meta: DbMetaRecord | null;
-  outbox: SyncOp[] | null;
-  idMap: IdMap | null;
-  /** Rows, LWW, outbox or id map changed (meta-only saves don't need other tabs to reload). */
+  /** Any rows/LWW/outbox/id-map record changed (meta-only saves don't make other tabs reload). */
   dataChanged: boolean;
 }
 
-function rowFingerprints(tables: DbTables): Map<string, string> {
+function fingerprints(bundle: CachedDbBundle, outboxSeq: Map<string, number>): Map<string, string> {
   const out = new Map<string, string>();
   for (const table of TABLE_NAMES) {
     const pk = TABLE_PKS[table];
-    for (const row of tables[table] as unknown as Record<string, unknown>[]) {
+    for (const row of bundle.tables[table] as unknown as Record<string, unknown>[]) {
       out.set(JSON.stringify([table, ...pk.map((c) => row[c])]), JSON.stringify(row));
     }
+  }
+  for (const [k, v] of Object.entries(bundle.lww)) out.set(JSON.stringify([LWW_TABLE, k]), JSON.stringify(v));
+  for (const [kind, m] of Object.entries(bundle.idMap)) {
+    for (const [cid, sid] of Object.entries(m ?? {})) {
+      out.set(JSON.stringify([IDMAP_TABLE, kind, cid]), JSON.stringify(sid));
+    }
+  }
+  for (const op of bundle.outbox) {
+    out.set(JSON.stringify([OUTBOX_TABLE, outboxSeq.get(op.op_id)]), JSON.stringify(op));
   }
   return out;
 }
 
-function lwwFingerprints(lww: LwwMap): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const [k, v] of Object.entries(lww)) out.set(k, JSON.stringify(v));
+/**
+ * Sequence numbers for the outbox: ops already stored keep theirs, new ops
+ * (always appended at the end) get numbers after every stored one, so key
+ * order is queue order.
+ */
+function assignOutboxSeqs(bundle: CachedDbBundle, prev: SavedState | null): Map<string, number> {
+  const out = new Map<string, number>();
+  if (!prev) {
+    bundle.outbox.forEach((op, i) => out.set(op.op_id, bundle.outboxSeqs?.[i] ?? i));
+    return out;
+  }
+  let next = 0;
+  for (const s of prev.outboxSeq.values()) next = Math.max(next, s + 1);
+  for (const op of bundle.outbox) out.set(op.op_id, prev.outboxSeq.get(op.op_id) ?? next++);
   return out;
 }
 
 /** The SavedState matching a bundle exactly as it is stored (e.g. just loaded). */
 export function savedStateOf(bundle: CachedDbBundle): SavedState {
+  const outboxSeq = assignOutboxSeqs(bundle, null);
   return {
-    rows: rowFingerprints(bundle.tables),
-    lww: lwwFingerprints(bundle.lww),
+    entries: fingerprints(bundle, outboxSeq),
+    outboxSeq,
     meta: metaFingerprint(bundle.meta),
     syncedAt: bundle.meta.lastSyncedAt,
-    outbox: JSON.stringify(bundle.outbox),
-    idMap: JSON.stringify(bundle.idMap),
   };
 }
 
@@ -445,25 +466,23 @@ export function planDbWrite(
   prev: SavedState | null,
 ): { plan: DbWritePlan; next: SavedState } {
   const dbKey = bundle.meta.dbKey;
-  const next = savedStateOf(bundle);
+  const outboxSeq = assignOutboxSeqs(bundle, prev);
+  const next: SavedState = {
+    entries: fingerprints(bundle, outboxSeq),
+    outboxSeq,
+    meta: metaFingerprint(bundle.meta),
+    syncedAt: bundle.meta.lastSyncedAt,
+  };
   const puts: [IDBValidKey, unknown][] = [];
   const deletes: IDBValidKey[] = [];
-  for (const [k, json] of next.rows) {
-    if (prev?.rows.get(k) !== json) puts.push([[dbKey, ...(JSON.parse(k) as IDBValidKey[])], JSON.parse(json)]);
-  }
-  for (const [k, json] of next.lww) {
-    if (prev?.lww.get(k) !== json) puts.push([[dbKey, LWW_TABLE, k], JSON.parse(json)]);
+  for (const [k, json] of next.entries) {
+    if (prev?.entries.get(k) !== json) puts.push([[dbKey, ...(JSON.parse(k) as IDBValidKey[])], JSON.parse(json)]);
   }
   if (prev) {
-    for (const k of prev.rows.keys()) {
-      if (!next.rows.has(k)) deletes.push([dbKey, ...(JSON.parse(k) as IDBValidKey[])]);
-    }
-    for (const k of prev.lww.keys()) {
-      if (!next.lww.has(k)) deletes.push([dbKey, LWW_TABLE, k]);
+    for (const k of prev.entries.keys()) {
+      if (!next.entries.has(k)) deletes.push([dbKey, ...(JSON.parse(k) as IDBValidKey[])]);
     }
   }
-  const outbox = prev?.outbox === next.outbox ? null : (JSON.parse(next.outbox) as SyncOp[]);
-  const idMap = prev?.idMap === next.idMap ? null : (JSON.parse(next.idMap) as IdMap);
   // Write meta when a real field changed, or when lastSyncedAt is due a refresh.
   let writeMeta = !prev || prev.meta !== next.meta;
   if (!writeMeta && prev && next.syncedAt !== prev.syncedAt) {
@@ -477,9 +496,7 @@ export function planDbWrite(
     puts,
     deletes,
     meta: writeMeta ? (JSON.parse(JSON.stringify(bundle.meta)) as DbMetaRecord) : null,
-    outbox,
-    idMap,
-    dataChanged: prev === null || puts.length > 0 || deletes.length > 0 || outbox !== null || idMap !== null,
+    dataChanged: prev === null || puts.length > 0 || deletes.length > 0,
   };
   return { plan, next };
 }
@@ -491,49 +508,48 @@ export function planIsEmpty(plan: DbWritePlan): boolean {
 /** Apply a write plan atomically in one WebKit-safe transaction. */
 export async function applyDbWrite(plan: DbWritePlan): Promise<void> {
   if (planIsEmpty(plan)) return;
-  await runTx<void>([STORE_META, STORE_ROWS, STORE_OUTBOX, STORE_IDMAP], 'readwrite', (tx) => {
+  await runTx<void>([STORE_META, STORE_ROWS], 'readwrite', (tx) => {
     const rows = tx.objectStore(STORE_ROWS);
     if (plan.replace) rows.delete(dbRange(plan.dbKey));
     for (const k of plan.deletes) rows.delete(k);
     for (const [k, v] of plan.puts) rows.put(v, k);
     if (plan.meta) tx.objectStore(STORE_META).put(plan.meta);
-    if (plan.outbox) tx.objectStore(STORE_OUTBOX).put({ dbKey: plan.dbKey, ops: plan.outbox });
-    if (plan.idMap) tx.objectStore(STORE_IDMAP).put({ dbKey: plan.dbKey, idMap: plan.idMap });
   });
 }
 
 /** Replace everything stored for a database with this bundle (one transaction). */
 export async function saveDbBundle(bundle: CachedDbBundle): Promise<void> {
-  await applyDbWrite(planDbWrite(bundle, null).plan);
+  await applyDbWrite(planDbWrite({ ...bundle, outboxSeqs: undefined }, null).plan);
 }
 
 /** Delete all IndexedDB state for a database (used for cache clear or deleting local DB). */
 export async function deleteDbBundle(dbKey: string): Promise<void> {
-  await runTx<void>([STORE_META, STORE_ROWS, STORE_OUTBOX, STORE_IDMAP], 'readwrite', (tx) => {
+  await runTx<void>([STORE_META, STORE_ROWS], 'readwrite', (tx) => {
     tx.objectStore(STORE_META).delete(dbKey);
     tx.objectStore(STORE_ROWS).delete(dbRange(dbKey));
-    tx.objectStore(STORE_OUTBOX).delete(dbKey);
-    tx.objectStore(STORE_IDMAP).delete(dbKey);
   });
 }
 
 export async function getOutboxCount(dbKey: string): Promise<number> {
-  const rec = await runTx<StoredOutboxRecord | undefined>(STORE_OUTBOX, 'readonly', (tx, set) => {
-    const req = tx.objectStore(STORE_OUTBOX).get(dbKey);
-    req.onsuccess = () => set(req.result as StoredOutboxRecord | undefined);
+  return runTx<number>(STORE_ROWS, 'readonly', (tx, set) => {
+    const req = tx.objectStore(STORE_ROWS).count(tableRange(dbKey, OUTBOX_TABLE));
+    req.onsuccess = () => set(req.result);
   });
-  return rec?.ops?.length ?? 0;
 }
 
+/** Pending outbox op count per database that has any. */
 export async function listOutboxCounts(): Promise<Record<string, number>> {
-  return runTx<Record<string, number>>(STORE_OUTBOX, 'readonly', (tx, set) => {
-    const req = tx.objectStore(STORE_OUTBOX).getAll();
-    req.onsuccess = () => {
-      const out: Record<string, number> = {};
-      for (const r of (req.result as StoredOutboxRecord[]) || []) {
-        out[r.dbKey] = r.ops?.length ?? 0;
+  return runTx<Record<string, number>>([STORE_META, STORE_ROWS], 'readonly', (tx, set) => {
+    const out: Record<string, number> = {};
+    set(out);
+    const keys = tx.objectStore(STORE_META).getAllKeys();
+    keys.onsuccess = () => {
+      for (const dbKey of keys.result as string[]) {
+        const c = tx.objectStore(STORE_ROWS).count(tableRange(dbKey, OUTBOX_TABLE));
+        c.onsuccess = () => {
+          if (c.result > 0) out[dbKey] = c.result;
+        };
       }
-      set(out);
     };
   });
 }

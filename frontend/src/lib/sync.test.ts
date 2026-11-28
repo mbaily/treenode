@@ -6,7 +6,9 @@ import {
   getOfflineOptIns,
   getOrCreateClientId,
   applyDbWrite,
+  getOutboxCount,
   listDbMetas,
+  listOutboxCounts,
   loadDbBundle,
   planDbWrite,
   planIsEmpty,
@@ -354,9 +356,9 @@ describe('Per-row IndexedDB storage', () => {
         const tx = db.transaction(['meta', 'data', 'outbox', 'lww', 'idmap'], 'readwrite');
         tx.objectStore('meta').put(meta);
         tx.objectStore('data').put({ dbKey, tables });
-        tx.objectStore('outbox').put({ dbKey, ops: [] });
+        tx.objectStore('outbox').put({ dbKey, ops: [{ op_id: 'o1', type: 'node.create', ts: 't1', payload: {} }] });
         tx.objectStore('lww').put({ dbKey, lww: { 'node:2:name': ['2026-01-01T00:00:00.000000Z', 'c1'] } });
-        tx.objectStore('idmap').put({ dbKey, idMap: { '-1': 2 } });
+        tx.objectStore('idmap').put({ dbKey, idMap: { node: { '-1': 2 } } });
         tx.oncomplete = () => {
           db.close();
           resolve();
@@ -372,7 +374,8 @@ describe('Per-row IndexedDB storage', () => {
     expect(loaded.tables.node.map((n) => n.name)).toEqual(['Legacy', 'Two']);
     expect(loaded.tables.field_value).toEqual(tables.field_value);
     expect(loaded.lww).toEqual({ 'node:2:name': ['2026-01-01T00:00:00.000000Z', 'c1'] });
-    expect(loaded.idMap).toEqual({ '-1': 2 });
+    expect(loaded.idMap).toEqual({ node: { '-1': 2 } });
+    expect(loaded.outbox.map((o) => o.op_id)).toEqual(['o1']);
     const names = await new Promise<string[]>((resolve) => {
       const req = indexedDB.open('treenode_pwa_v1');
       req.onsuccess = () => {
@@ -382,6 +385,47 @@ describe('Per-row IndexedDB storage', () => {
     });
     expect(names).not.toContain('data');
     expect(names).not.toContain('lww');
+    expect(names).not.toContain('outbox');
+    expect(names).not.toContain('idmap');
+  });
+
+  it('migrates v2 single-record outbox and id map into per-entry records, keeping queue order', async () => {
+    const dbKey = 'mount:v2';
+    const ops = ['a', 'b', 'c'].map((id) => ({ op_id: id, type: 'node.rename', ts: `t-${id}`, payload: { id } }));
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open('treenode_pwa_v1', 2);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        for (const n of ['meta', 'outbox', 'idmap']) db.createObjectStore(n, { keyPath: 'dbKey' });
+        db.createObjectStore('prefs', { keyPath: 'key' });
+        db.createObjectStore('rows');
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(['meta', 'rows', 'outbox', 'idmap'], 'readwrite');
+        tx.objectStore('meta').put({
+          dbKey, kind: 'synced', title: 'V2', fileUuid: 'u', seq: 3, readonly: false, defaultCurrency: 'AUD',
+          lastSyncedAt: null, createdAt: '2026-01-01T00:00:00Z', nextTempId: -4,
+        });
+        tx.objectStore('rows').put(makeNode({ id: 1, name: 'Kept' }), [dbKey, 'node', 1]);
+        tx.objectStore('outbox').put({ dbKey, ops });
+        tx.objectStore('idmap').put({ dbKey, idMap: { node: { '-1': 10, '-2': 11 }, type: { '-3': 4 } } });
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+
+    resetIdbConnectionForTests();
+    const loaded = (await loadDbBundle(dbKey))!;
+    expect(loaded.tables.node.map((n) => n.name)).toEqual(['Kept']);
+    expect(loaded.outbox.map((o) => o.op_id)).toEqual(['a', 'b', 'c']);
+    expect(loaded.idMap).toEqual({ node: { '-1': 10, '-2': 11 }, type: { '-3': 4 } });
+    expect(await getOutboxCount(dbKey)).toBe(3);
+    expect(await listOutboxCounts()).toEqual({ [dbKey]: 3 });
   });
 
   it('local engine: overlapping saves end with IndexedDB equal to memory', async () => {
@@ -409,18 +453,20 @@ describe('Per-row IndexedDB storage', () => {
 
 describe('Storage writes (phone flash wear)', () => {
   /** Count IndexedDB readwrite transactions and put() calls while fn runs. */
-  async function countWrites(fn: () => Promise<void>): Promise<{ txs: number; puts: number }> {
+  async function countWrites(fn: () => Promise<void>): Promise<{ txs: number; puts: number; bytes?: number }> {
     const proto = IDBDatabase.prototype as unknown as { transaction: (...a: unknown[]) => IDBTransaction };
     const putProto = IDBObjectStore.prototype as unknown as { put: (...a: unknown[]) => IDBRequest };
     const origTx = proto.transaction;
     const origPut = putProto.put;
     const n = { txs: 0, puts: 0 };
+    let bytes = 0;
     proto.transaction = function (this: IDBDatabase, ...a: unknown[]) {
       if (a[1] === 'readwrite') n.txs += 1;
       return origTx.apply(this, a);
     };
     putProto.put = function (this: IDBObjectStore, ...a: unknown[]) {
       n.puts += 1;
+      bytes += JSON.stringify(a[0]).length;
       return origPut.apply(this, a);
     };
     try {
@@ -429,8 +475,12 @@ describe('Storage writes (phone flash wear)', () => {
       proto.transaction = origTx;
       putProto.put = origPut;
     }
+    lastBytes = bytes;
     return n;
   }
+
+  /** Bytes (JSON length) put by the last countWrites call. */
+  let lastBytes = 0;
 
   function serverWith(nodes: NodeRow[]) {
     const tables = emptyTables();
@@ -475,6 +525,51 @@ describe('Storage writes (phone flash wear)', () => {
       Date.now = realNow;
       spy.mockRestore();
     }
+    engine.destroy();
+  });
+
+  it('queueing edits offline writes one record each, keeps order, and sending deletes them', async () => {
+    const { fetchFn } = serverWith(manyNodes());
+    let online = true;
+    const offlineFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!online) throw new TypeError('offline');
+      const url = String(input);
+      if (url.endsWith('/api/sync/push')) {
+        const body = JSON.parse(String(init?.body)) as { ops: SyncOp[] };
+        return new Response(
+          JSON.stringify({ ok: true, seq: 7, id_map: {}, undo_history: [],
+            results: body.ops.map((o) => ({ op_id: o.op_id, status: 'applied' })) }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return fetchFn(input);
+    });
+    const engine = new SyncEngine({ dbKey: 'mount:w', mode: 'synced', apiBase: '/w', fetchFn: offlineFetch });
+    await engine.init();
+    online = false;
+
+    const perEdit: number[] = [];
+    const bytesPerEdit: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      const w = await countWrites(async () => {
+        engine.tables.node[i].name = `edit ${i}`;
+        await engine.enqueueOp('node.rename', { node_id: engine.tables.node[i].id, name: `edit ${i}` });
+      });
+      perEdit.push(w.puts);
+      bytesPerEdit.push(lastBytes);
+    }
+    expect(engine.outbox).toHaveLength(20);
+    // one changed row + one queued op, however long the queue is
+    expect(new Set(perEdit)).toEqual(new Set([2]));
+    expect(Math.max(...bytesPerEdit)).toBeLessThan(Math.min(...bytesPerEdit) * 1.2);
+    const stored = (await loadDbBundle('mount:w'))!;
+    expect(stored.outbox.map((o) => o.payload.name)).toEqual(engine.outbox.map((o) => o.payload.name));
+    expect(await getOutboxCount('mount:w')).toBe(20);
+
+    online = true;
+    await engine.syncNow();
+    expect(engine.outbox).toHaveLength(0);
+    expect(await getOutboxCount('mount:w')).toBe(0);
     engine.destroy();
   });
 

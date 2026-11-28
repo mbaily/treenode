@@ -416,8 +416,10 @@ def test_pwa_upgrades_v1_indexeddb_to_per_row_storage(tmp_path):
                                             db.close(); };
                 })"""
             )
-            assert stores[0] == 2
-            assert "rows" in stores[1] and "data" not in stores[1] and "lww" not in stores[1]
+            assert stores[0] == 3
+            assert "rows" in stores[1]
+            for gone in ("data", "lww", "outbox", "idmap"):
+                assert gone not in stores[1], stores
 
             # Still editable, and the edit survives a reload
             pg.fill("input[aria-label='new top-level node']", "Added After Upgrade")
