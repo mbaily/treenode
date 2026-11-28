@@ -179,7 +179,9 @@ export class DbController {
   async init(): Promise<void> {
     await this.engine.init();
     if (!this.expandedInitialized) {
-      // Restore per-browser expanded state (sync mirror first, then IDB, else seed once from SQLite)
+      // Restore per-browser expanded state from localStorage. The IndexedDB pref is
+      // only read as a fallback for state saved by older versions; it is no longer
+      // written (one copy is enough: fewer writes to phone storage).
       const syncExp = getExpandedSync(this.engine.dbKey);
       const savedExp =
         syncExp !== null ? syncExp : await getPref<number[] | null>(`expanded:${this.engine.dbKey}`, null);
@@ -190,14 +192,9 @@ export class DbController {
         this.expanded = new Set(
           this.engine.tables.node.filter((n) => n.expanded === 1).map((n) => n.id),
         );
-        const arr = [...this.expanded];
-        setExpandedSync(this.engine.dbKey, arr);
-        await setPref(`expanded:${this.engine.dbKey}`, arr);
+        setExpandedSync(this.engine.dbKey, [...this.expanded]);
       }
       this.expandedInitialized = true;
-    } else {
-      // Already hydrated synchronously; keep IDB pref synced in background
-      void setPref(`expanded:${this.engine.dbKey}`, [...this.expanded]);
     }
     this.pruneViewState();
     const savedRowFields = await getPref<string[]>(`rowFields:${this.engine.dbKey}`, []);
@@ -279,9 +276,7 @@ export class DbController {
 
   private persistExpanded(): void {
     if (!this.expandedInitialized) return;
-    const arr = [...this.expanded];
-    setExpandedSync(this.engine.dbKey, arr);
-    void setPref(`expanded:${this.engine.dbKey}`, arr);
+    setExpandedSync(this.engine.dbKey, [...this.expanded]);
   }
 
   toggleExpand(nid: number): void {
