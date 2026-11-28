@@ -1,0 +1,90 @@
+import 'fake-indexeddb/auto';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { TreenodeClient } from './client';
+import * as ops from './domain/ops';
+import { checkboxStates } from './domain/ops';
+import { openHeadless } from './headless';
+import { createLocalDb, loadDbBundle, resetIdbConnectionForTests, storageUsage } from './idb';
+import { StorageProbe } from './storage_probe';
+
+beforeEach(async () => {
+  resetIdbConnectionForTests();
+  await new Promise<void>((resolve) => {
+    const req = indexedDB.deleteDatabase('treenode_pwa_v1');
+    req.onsuccess = () => resolve();
+    req.onerror = () => resolve();
+    req.onblocked = () => resolve();
+  });
+});
+
+describe('TreenodeClient (headless editing API)', () => {
+  it('runs commands, saves them, and undoes/redoes locally', async () => {
+    const h = await openHeadless({ mode: 'local', title: 'API' });
+    const c = h.client;
+    const a = await c.createNode('Todos 2026-11-28');
+    const b = await c.createNode('Child', { parentId: a });
+    await c.renameNode(b, 'Renamed child');
+    await c.setNotes(a, 'some notes');
+    const filled = await c.fillSeries([a]);
+    expect(filled.name).toBe('Todos 2026-11-29');
+    expect(c.index.children(null).map((i) => c.index.get(i)!.name)).toEqual([
+      'Todos 2026-11-28',
+      'Todos 2026-11-29',
+    ]);
+    await c.moveNodes([b], filled.id);
+    expect(c.index.get(b)!.parent_id).toBe(filled.id);
+
+    // persisted
+    const stored = (await loadDbBundle(c.engine.dbKey))!;
+    expect(stored.tables.node.map((n) => n.name).sort()).toEqual(
+      ['Renamed child', 'Todos 2026-11-28', 'Todos 2026-11-29'].sort(),
+    );
+
+    // undo the move, then redo it
+    expect((await c.undo()).message).toBe('undid: Move 1 node');
+    expect(c.index.get(b)!.parent_id).toBe(a);
+    expect((await c.redo()).message).toBe('redid: Move 1 node');
+    expect(c.index.get(b)!.parent_id).toBe(filled.id);
+    expect(c.undoHistory().map((g) => g.label)).toEqual([
+      "Create 'Todos 2026-11-28'",
+      "Create 'Child'",
+      "Rename to 'Renamed child'",
+      'Edit notes',
+      'Fill series',
+      'Move 1 node',
+    ]);
+
+    // a failing command throws and leaves the tables unchanged
+    const before = JSON.stringify(c.tables);
+    await expect(c.renameNode(a, '')).rejects.toThrow('name cannot be empty');
+    expect(JSON.stringify(c.tables)).toBe(before);
+    h.close();
+  });
+
+  it('toggles checkbox fields and the storage probe reports the writes', async () => {
+    const meta = await createLocalDb('Probe');
+    const c = new TreenodeClient({ dbKey: meta.dbKey, mode: 'local', apiBase: '' });
+    await c.engine.init();
+    const typeId = await c.mutate('Create type', (ctx) => {
+      const id = ops.createType(ctx, 'Todo');
+      ops.addFieldDef(ctx, 'type', id, 'Done', 'checkbox', { default_value: 'false' });
+      return { result: id, syncType: 'type.create', payload: {} };
+    });
+    const n = await c.createNode('Task', { typeId });
+    const def = checkboxStates(c.tables, n)[0][0];
+
+    const probe = new StorageProbe().start();
+    expect(await c.toggleFieldValue(n, def.id)).toBe(true);
+    expect(await c.toggleFieldValue(n, def.id)).toBe(false);
+    probe.stop();
+    const s = probe.summary();
+    expect(s.commits).toBe(2); // one save per edit in a local DB
+    expect(s.targets.map((t) => t.target).sort()).toEqual(['rows:field_value', 'rows:node']);
+    expect(probe.format()).toContain('rows:field_value');
+
+    const usage = await storageUsage(meta.dbKey);
+    expect(usage.find((u) => u.table === 'node')!.records).toBe(1);
+    expect(usage.find((u) => u.table === 'meta')!.records).toBe(1);
+    c.engine.destroy();
+  });
+});

@@ -199,23 +199,72 @@ export function noteLocalWrite(bytes: number): void {
   pendingWrites += 1;
 }
 
-/** Wrap a readwrite transaction's put/delete calls so their sizes are counted. */
-function countTxWrites(tx: IDBTransaction): void {
+// ---- Write observers (debugging API: storage_probe.ts) -------------------------
+
+/** One write the app made: a put/delete inside readwrite transaction `tx`, or its commit. */
+export interface WriteEvent {
+  tx: number;
+  kind: 'put' | 'delete' | 'commit' | 'abort';
+  store: string;
+  /** Record key (for `rows`: [dbKey, table, ...]); for put without a key, the value's keyPath field */
+  key: unknown;
+  /** Logical size: JSON length of value + key (deletes: key only; ranges: 0) */
+  bytes: number;
+}
+
+type WriteObserver = (ev: WriteEvent) => void;
+const writeObservers = new Set<WriteObserver>();
+let nextTxId = 1;
+
+/** Observe every IndexedDB write the app makes. Returns an unsubscribe function. */
+export function addWriteObserver(fn: WriteObserver): () => void {
+  writeObservers.add(fn);
+  return () => writeObservers.delete(fn);
+}
+
+function emit(ev: WriteEvent): void {
+  for (const fn of writeObservers) {
+    try {
+      fn(ev);
+    } catch {
+      // observers must not break writes
+    }
+  }
+}
+
+/** Wrap a readwrite transaction's put/delete calls so their sizes are counted/observed. */
+function countTxWrites(tx: IDBTransaction, stores: string[]): void {
+  const txId = nextTxId++;
   const objectStore = tx.objectStore.bind(tx);
   tx.objectStore = (name: string) => {
     const store = objectStore(name);
     const put = store.put.bind(store);
     const del = store.delete.bind(store);
     store.put = (value: unknown, key?: IDBValidKey) => {
-      pendingBytes += sizeOf(value) + (key === undefined ? 0 : sizeOf(key));
+      const bytes = sizeOf(value) + (key === undefined ? 0 : sizeOf(key));
+      if (statsEnabled) pendingBytes += bytes;
+      if (writeObservers.size) {
+        const v = value as Record<string, unknown> | null;
+        emit({ tx: txId, kind: 'put', store: name, key: key ?? v?.dbKey ?? v?.key, bytes });
+      }
       return key === undefined ? put(value) : put(value, key);
     };
     store.delete = (key: IDBValidKey | IDBKeyRange) => {
-      pendingBytes += key instanceof IDBKeyRange ? 0 : sizeOf(key);
+      const bytes = key instanceof IDBKeyRange ? 0 : sizeOf(key);
+      if (statsEnabled) pendingBytes += bytes;
+      if (writeObservers.size) {
+        const k = key instanceof IDBKeyRange ? { range: [key.lower, key.upper] } : key;
+        emit({ tx: txId, kind: 'delete', store: name, key: k, bytes });
+      }
       return del(key);
     };
     return store;
   };
+  if (writeObservers.size) {
+    const store = stores.join(',');
+    tx.addEventListener('complete', () => emit({ tx: txId, kind: 'commit', store, key: null, bytes: 0 }));
+    tx.addEventListener('abort', () => emit({ tx: txId, kind: 'abort', store, key: null, bytes: 0 }));
+  }
 }
 
 /** Add the pending counts to the stored total, inside tx (which must include prefs). */
@@ -284,14 +333,15 @@ async function runTx<T>(
   fn: (tx: IDBTransaction, setResult: (val: T) => void) => void,
 ): Promise<T> {
   const db = await openIdb();
-  const track = statsEnabled && mode === 'readwrite';
-  if (track) {
+  const count = statsEnabled && mode === 'readwrite';
+  const track = mode === 'readwrite' && (statsEnabled || writeObservers.size > 0);
+  if (count) {
     const list = typeof stores === 'string' ? [stores] : stores;
     if (!list.includes(STORE_PREFS)) stores = [...list, STORE_PREFS];
   }
   return new Promise<T>((resolve, reject) => {
     const tx = db.transaction(stores, mode);
-    if (track) countTxWrites(tx);
+    if (track) countTxWrites(tx, typeof stores === 'string' ? [stores] : stores);
     let result!: T;
     const setResult = (val: T) => {
       result = val;
@@ -301,7 +351,7 @@ async function runTx<T>(
     tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
     try {
       fn(tx, setResult);
-      if (track) flushStatsInTx(tx);
+      if (count) flushStatsInTx(tx);
     } catch (err) {
       try {
         tx.abort();
@@ -693,6 +743,33 @@ export async function listOutboxCounts(): Promise<Record<string, number>> {
           if (c.result > 0) out[dbKey] = c.result;
         };
       }
+    };
+  });
+}
+
+/** What is stored for one database, per table (logical JSON sizes). */
+export async function storageUsage(
+  dbKey: string,
+): Promise<{ table: string; records: number; bytes: number }[]> {
+  return runTx([STORE_META, STORE_ROWS], 'readonly', (tx, set) => {
+    const out = new Map<string, { table: string; records: number; bytes: number }>();
+    const add = (table: string, bytes: number) => {
+      const e = out.get(table) ?? { table, records: 0, bytes: 0 };
+      e.records += 1;
+      e.bytes += bytes;
+      out.set(table, e);
+    };
+    const rm = tx.objectStore(STORE_META).get(dbKey);
+    rm.onsuccess = () => {
+      if (rm.result) add('meta', sizeOf(rm.result));
+    };
+    const rows = tx.objectStore(STORE_ROWS);
+    const rk = rows.getAllKeys(dbRange(dbKey));
+    const rv = rows.getAll(dbRange(dbKey));
+    rv.onsuccess = () => {
+      const keys = rk.result as IDBValidKey[][];
+      (rv.result as unknown[]).forEach((v, i) => add(String(keys[i][1]), sizeOf(v) + sizeOf(keys[i])));
+      set([...out.values()].sort((a, b) => b.bytes - a.bytes));
     };
   });
 }

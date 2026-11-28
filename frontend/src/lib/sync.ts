@@ -59,7 +59,8 @@ export class SyncEngine {
   readonly dbKey: string;
   readonly mode: 'online' | 'synced' | 'local';
   readonly apiBase: string; // e.g. "/treenode_web/work" or "" (single-db mode)
-  private readonly fetchFn: FetchLike;
+  /** Network access (injectable: tests and the headless client pass their own). */
+  readonly fetchFn: FetchLike;
 
   meta: DbMetaRecord;
   tables: DbTables = emptyTables();

@@ -1,25 +1,20 @@
 /**
- * Reactive Svelte 5 database controller wrapping SyncEngine + local domain ops +
- * per-browser view state (expanded, selection, hoist, wrap, current, toasts, undo/redo).
+ * Reactive Svelte 5 database controller: per-browser view state (expanded,
+ * selection, hoist, wrap, current, toasts) around a TreenodeClient, which owns
+ * editing, sync and undo/redo (see client.ts). This class adds reactivity
+ * (`rev`) and turns client errors into toasts.
  */
 
-import * as ops from './domain/ops';
+import { TreenodeClient, type HistoryResult, type LocalOpResult } from './client';
+import type * as ops from './domain/ops';
 import { getExpandedSync, getPref, setExpandedSync, setPref } from './idb';
-import { monotonicUtcNow, remapTables } from './lww';
-import { SyncEngine, type SyncStatus } from './sync';
+import type { SyncEngine, SyncStatus } from './sync';
 import type { DbTables, IdMap, LwwMap, SyncConflictEntry, UndoHistoryItem } from './types';
 
-export interface LocalUndoEntry {
-  id: number;
-  label: string;
-  created_at: string;
-  undone: number;
-  before: DbTables;
-  after: DbTables;
-  opId?: string;
-}
+export type { LocalUndoEntry } from './client';
 
 export class DbController {
+  readonly client: TreenodeClient;
   readonly engine: SyncEngine;
   rev = $state(0);
   ready = $state(false);
@@ -45,9 +40,6 @@ export class DbController {
   conflictNotify = $state(true);
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Local undo/redo (used for local-only DBs and offline synced edits)
-  localUndo = $state<LocalUndoEntry[]>([]);
-  private nextUndoId = 1;
   private expandedInitialized = false;
   private unsub: (() => void) | null = null;
   private onRemapCb?: (idMap: IdMap) => void;
@@ -64,7 +56,7 @@ export class DbController {
     },
   ) {
     this.onRemapCb = opts.onRemap;
-    this.engine = new SyncEngine({
+    this.client = new TreenodeClient({
       dbKey: opts.dbKey,
       mode: opts.mode,
       apiBase: opts.apiBase,
@@ -72,6 +64,7 @@ export class DbController {
       readonly: opts.readonly,
       defaultCurrency: opts.defaultCurrency,
     });
+    this.engine = this.client.engine;
     this.status = this.engine.status;
 
     this.unsub = this.engine.subscribe((ev) => {
@@ -137,15 +130,7 @@ export class DbController {
 
   get undoHistory(): UndoHistoryItem[] {
     void this.rev;
-    if (this.engine.mode === 'local' || this.status === 'offline') {
-      return this.localUndo.map((g) => ({
-        id: g.id,
-        label: g.label,
-        created_at: g.created_at,
-        undone: g.undone,
-      }));
-    }
-    return this.engine.undoHistory;
+    return this.client.undoHistory(this.status);
   }
 
   /** Synchronously hydrate from server-inlined snapshot so Frame 1 renders the full view with zero flicker. */
@@ -454,28 +439,19 @@ export class DbController {
     this.selection = new Set([...this.selection].map(mapOne));
     if (this.current !== null) this.current = mapOne(this.current);
     if (this.hoist !== null) this.hoist = mapOne(this.hoist);
-    this.localUndo = this.localUndo.map((g) => ({
-      ...g,
-      before: remapTables(g.before, idMap),
-      after: remapTables(g.after, idMap),
-    }));
+    this.client.remapUndo(idMap);
     this.persistExpanded();
   }
 
-  // ---- Optimistic Mutation Runner -------------------------------------------
+  // ---- Editing (delegated to TreenodeClient) ---------------------------------
 
   makeOpCtx(): ops.OpContext {
-    return {
-      tables: this.engine.tables,
-      index: this.engine.index,
-      allocId: () => this.engine.allocId(),
-      defaultCurrency: this.engine.meta.defaultCurrency,
-    };
+    return this.client.makeOpCtx();
   }
 
   /** Resolve a temporary local ID to its remapped server ID (if already synced). */
   resolveId(kind: string, id: number): number {
-    return this.engine.idMap[kind]?.[String(id)] ?? id;
+    return this.client.resolveId(kind, id);
   }
 
   /**
@@ -484,255 +460,68 @@ export class DbController {
    */
   async mutate<T>(
     label: string,
-    localFn: (ctx: ops.OpContext) => { result: T; syncType: string; payload: Record<string, unknown> },
+    localFn: (ctx: ops.OpContext) => LocalOpResult<T>,
     toastText?: string,
     recordUndo = true,
   ): Promise<T | null> {
+    return this.run(
+      () =>
+        this.client.mutate(label, localFn, {
+          recordUndo,
+          onApplied: () => {
+            this.rev += 1;
+            if (toastText !== undefined) this.showToast(toastText);
+          },
+        }),
+    );
+  }
+
+  /**
+   * Run a client command: refresh the view, turn errors into toasts.
+   * Returns the command's result, or null if it failed.
+   */
+  async run<T>(cmd: () => Promise<T>, toastText?: string): Promise<T | null> {
     if (this.engine.meta.readonly) {
       this.showToast('database is read-only', true);
       return null;
     }
-    const before = JSON.parse(JSON.stringify(this.engine.tables)) as DbTables;
-    const ts = monotonicUtcNow();
     try {
-      const { result, syncType, payload } = localFn(this.makeOpCtx());
-      const after = JSON.parse(JSON.stringify(this.engine.tables)) as DbTables;
-      this.rev += 1;
-      if (toastText !== undefined) {
-        this.showToast(toastText);
-      }
-      const op = await this.engine.enqueueOp(syncType, payload, ts);
-      if (recordUndo) {
-        // Record in local undo stack (discarding redo branch)
-        this.localUndo = [
-          ...this.localUndo.filter((g) => g.undone === 0),
-          {
-            id: this.nextUndoId++,
-            label,
-            created_at: ts,
-            undone: 0,
-            before,
-            after,
-            opId: op.op_id,
-          },
-        ];
-      }
-      this.pendingCount = this.engine.outbox.length;
-      this.rev += 1;
+      const result = await cmd();
+      if (toastText) this.showToast(toastText);
       return result;
     } catch (err) {
-      // Roll back optimistic mutation on error
-      this.engine.tables = before;
-      this.engine.index.rebuild(before.node);
-      this.rev += 1;
       this.showToast((err as Error).message || 'Operation failed', true);
       return null;
+    } finally {
+      this.pendingCount = this.engine.outbox.length;
+      this.rev += 1;
     }
+  }
+
+  private async history(fn: () => Promise<HistoryResult>): Promise<void> {
+    if (this.engine.meta.readonly) {
+      this.showToast('database is read-only', true);
+      return;
+    }
+    const r = await fn();
+    this.pendingCount = this.engine.outbox.length;
+    this.rev += 1;
+    this.showToast(r.message, !r.ok);
   }
 
   async undo(): Promise<void> {
-    if (this.engine.meta.readonly) {
-      this.showToast('database is read-only', true);
-      return;
-    }
-    // Online synced/online mode with empty outbox -> delegate to authoritative server undo!
-    if (this.engine.mode !== 'local' && this.status !== 'offline' && this.engine.outbox.length === 0) {
-      try {
-        const resp = await fetch(`${this.engine.apiBase}/api/sync/push`, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            'X-Requested-With': 'treenode',
-          },
-          body: JSON.stringify({
-            client_id: this.engine.getClientId(),
-            ops: [{ op_id: this.engine.newOpId(), type: 'undo', ts: monotonicUtcNow(), payload: {} }],
-          }),
-        });
-        const data = await resp.json();
-        const r0 = data?.results?.[0];
-        if (!resp.ok || !data?.ok || r0?.status === 'error') {
-          this.showToast(r0?.error || data?.error || 'Undo failed', true);
-          return;
-        }
-        await this.engine.syncNow();
-        this.showToast(r0?.label ? `undid: ${r0.label}` : 'nothing to undo');
-        return;
-      } catch {
-        // Fall through to offline undo if network dropped
-      }
-    }
-
-    // Local / Offline undo
-    const active = [...this.localUndo].reverse().find((g) => g.undone === 0);
-    if (!active) {
-      this.showToast('nothing to undo');
-      return;
-    }
-    this.engine.tables = JSON.parse(JSON.stringify(active.before)) as DbTables;
-    this.engine.index.rebuild(this.engine.tables.node);
-    active.undone = 1;
-    // If this op was never pushed yet, pop it cleanly from outbox!
-    if (active.opId) {
-      this.engine.outbox = this.engine.outbox.filter((o) => o.op_id !== active.opId);
-    }
-    this.pendingCount = this.engine.outbox.length;
-    await this.engine.persist();
-    this.rev += 1;
-    this.showToast(`undid: ${active.label}`);
+    await this.history(() => this.client.undo(this.status));
   }
 
   async redo(): Promise<void> {
-    if (this.engine.meta.readonly) {
-      this.showToast('database is read-only', true);
-      return;
-    }
-    if (this.engine.mode !== 'local' && this.status !== 'offline' && this.engine.outbox.length === 0) {
-      try {
-        const resp = await fetch(`${this.engine.apiBase}/api/sync/push`, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            'X-Requested-With': 'treenode',
-          },
-          body: JSON.stringify({
-            client_id: this.engine.getClientId(),
-            ops: [{ op_id: this.engine.newOpId(), type: 'redo', ts: monotonicUtcNow(), payload: {} }],
-          }),
-        });
-        const data = await resp.json();
-        const r0 = data?.results?.[0];
-        if (!resp.ok || !data?.ok || r0?.status === 'error') {
-          this.showToast(r0?.error || data?.error || 'Redo failed', true);
-          return;
-        }
-        await this.engine.syncNow();
-        this.showToast(r0?.label ? `redid: ${r0.label}` : 'nothing to redo');
-        return;
-      } catch {
-        // Fall through to local redo
-      }
-    }
-
-    const undone = this.localUndo.find((g) => g.undone === 1);
-    if (!undone) {
-      this.showToast('nothing to redo');
-      return;
-    }
-    this.engine.tables = JSON.parse(JSON.stringify(undone.after)) as DbTables;
-    this.engine.index.rebuild(this.engine.tables.node);
-    undone.undone = 0;
-    await this.engine.persist();
-    this.rev += 1;
-    this.showToast(`redid: ${undone.label}`);
+    await this.history(() => this.client.redo(this.status));
   }
 
   async undoTo(groupId: number): Promise<void> {
-    if (this.engine.meta.readonly) {
-      this.showToast('database is read-only', true);
-      return;
-    }
-    if (this.engine.mode !== 'local' && this.status !== 'offline' && this.engine.outbox.length === 0) {
-      try {
-        const resp = await fetch(`${this.engine.apiBase}/api/sync/push`, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            'X-Requested-With': 'treenode',
-          },
-          body: JSON.stringify({
-            client_id: this.engine.getClientId(),
-            ops: [{ op_id: this.engine.newOpId(), type: 'undo_to', ts: monotonicUtcNow(), payload: { group_id: groupId } }],
-          }),
-        });
-        const data = await resp.json();
-        const r0 = data?.results?.[0];
-        if (!resp.ok || !data?.ok || r0?.status === 'error') {
-          this.showToast(r0?.error || data?.error || 'Jump failed', true);
-          return;
-        }
-        await this.engine.syncNow();
-        const steps = r0?.steps ?? 0;
-        this.showToast(steps ? `jumped ${steps} step(s)` : 'already at that point');
-        return;
-      } catch {
-        // Fall through to local undoTo
-      }
-    }
-
-    const idx = this.localUndo.findIndex((g) => g.id === groupId);
-    if (idx < 0) {
-      this.showToast('history entry not found', true);
-      return;
-    }
-    const target = this.localUndo[idx];
-    let steps = 0;
-    if (target.undone === 0) {
-      for (let i = this.localUndo.length - 1; i > idx; i--) {
-        if (this.localUndo[i].undone === 0) {
-          this.localUndo[i].undone = 1;
-          steps++;
-        }
-      }
-    } else {
-      for (let i = 0; i <= idx; i++) {
-        if (this.localUndo[i].undone === 1) {
-          this.localUndo[i].undone = 0;
-          steps++;
-        }
-      }
-    }
-    if (steps > 0) {
-      this.engine.tables = JSON.parse(JSON.stringify(target.after)) as DbTables;
-      this.engine.index.rebuild(this.engine.tables.node);
-      await this.engine.persist();
-      this.rev += 1;
-    }
-    this.showToast(steps ? `jumped ${steps} step(s)` : 'already at that point');
+    await this.history(() => this.client.undoTo(groupId, this.status));
   }
 
   async clearUndo(): Promise<void> {
-    if (this.engine.meta.readonly) {
-      this.showToast('database is read-only', true);
-      return;
-    }
-    if (this.engine.mode !== 'local' && this.status !== 'offline' && this.engine.outbox.length === 0) {
-      try {
-        const resp = await fetch(`${this.engine.apiBase}/api/sync/push`, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            'X-Requested-With': 'treenode',
-          },
-          body: JSON.stringify({
-            client_id: this.engine.getClientId(),
-            ops: [{ op_id: this.engine.newOpId(), type: 'undo.clear', ts: monotonicUtcNow(), payload: {} }],
-          }),
-        });
-        const data = await resp.json();
-        const r0 = data?.results?.[0];
-        if (!resp.ok || !data?.ok || r0?.status === 'error') {
-          this.showToast(r0?.error || data?.error || 'Clear history failed', true);
-          return;
-        }
-        this.localUndo = [];
-        await this.engine.syncNow();
-        this.showToast('history cleared');
-        return;
-      } catch {
-        // Fall through to local clear
-      }
-    }
-    this.localUndo = [];
-    this.rev += 1;
-    this.showToast('history cleared');
+    await this.history(() => this.client.clearUndo(this.status));
   }
 }

@@ -26,6 +26,7 @@ This file is automatically loaded by Antigravity sessions and subagents working 
   - Pure black DaisyUI (`#000`, `data-theme="black"`) + vendored `daisyui.min.css` + prebuilt Tailwind utilities in `src/treenode/web/static/app.css`.
   - Whenever Tailwind classes change in `frontend/src/` or templates, run `uv run python tools/build_css.py` so `app.css` stays complete with no runtime Tailwind compiler.
 - **Remote dev host:** Run all CPU-heavy work (builds, `pytest`, `npm test/check/build`, `build_css.py`) on the remote host described in [`DEV_HOST.md`](DEV_HOST.md), not locally.
+- **Headless debugging API (`frontend/src/lib/`):** `client.ts` (`TreenodeClient`: `mutate()`, undo/redo, typed commands that bundle each domain op with its sync message; `DbController` delegates to it), `storage_probe.ts` (`StorageProbe`: every IndexedDB put/delete/commit with sizes, per table), `headless.ts` (`openHeadless`: the client on `fake-indexeddb` against a real treenode-web via Node fetch; not in the browser bundle). Example: `cd frontend && npm run probe:checkbox -- --url http://127.0.0.1:3109 --mount NAME`; pytest wrapper `tests/test_headless_probe.py`. Prefer this over Playwright for storage/sync investigations; keep a few real-browser tests for WebKit quirks.
 - **Toolchain & Testing:**
   - Python 3.14 via `uv` (`uv run pytest`).
   - Node v24 + npm v12 locally (`cd frontend && npm test && npm run check && npm run build`).

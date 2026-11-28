@@ -8,7 +8,8 @@
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "probe:checkbox": "vite-node scripts/probe_checkbox.ts --"
   },
   "dependencies": {
     "decimal.js": "^10.5.0",
