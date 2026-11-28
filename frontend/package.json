@@ -9,7 +9,8 @@
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "probe:checkbox": "vite-node scripts/probe_checkbox.ts --"
+    "probe:checkbox": "vite-node scripts/probe_checkbox.ts --",
+    "headless": "vite-node scripts/headless.ts --"
   },
   "dependencies": {
     "decimal.js": "^10.5.0",

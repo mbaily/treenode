@@ -1,6 +1,5 @@
 <script lang="ts">
   import type { DbController } from '../lib/controller.svelte';
-  import * as ops from '../lib/domain/ops';
   import { QUERY_HELP_LINES, runQuery } from '../lib/domain/query';
   import Icons from './Icons.svelte';
   import QueryInput from './QueryInput.svelte';
@@ -42,15 +41,7 @@
   );
 
   async function shiftBm(bid: number, delta: number) {
-    let moved = false;
-    await ctrl.mutate(
-      'Reorder bookmark',
-      (ctx) => {
-        moved = ops.shiftBookmark(ctx, bid, delta);
-        return { result: moved, syncType: 'bookmark.shift', payload: { bookmark_id: bid, delta } };
-      },
-      '',
-    );
+    const moved = await ctrl.run(() => ctrl.client.shiftBookmark(bid, delta), '');
     ctrl.showToast(moved ? `moved bookmark ${delta < 0 ? 'up' : 'down'}` : "can't move further");
   }
 
@@ -59,14 +50,7 @@
     const form = e.currentTarget as HTMLFormElement;
     const fd = new FormData(form);
     const name = String(fd.get('name') ?? '').trim();
-    await ctrl.mutate(
-      'Rename bookmark',
-      (ctx) => {
-        ops.renameBookmark(ctx, bid, name);
-        return { result: undefined, syncType: 'bookmark.rename', payload: { bookmark_id: bid, name } };
-      },
-      'bookmark renamed',
-    );
+    await ctrl.run(() => ctrl.client.renameBookmark(bid, name), 'bookmark renamed');
   }
 
   async function setBmLetter(b: { id: number; node_id: number; name: string }, letterRaw: string) {
@@ -75,47 +59,18 @@
       ctrl.showToast('enter a single letter A–Z or a–z (or leave blank to clear)', true);
       return;
     }
-    await ctrl.mutate(
-      letter ? `Assign bookmark '${letter}` : 'Clear bookmark shortcut',
-      (ctx) => {
-        ops.setBookmarkLetter(ctx, b.id, letter);
-        return {
-          result: undefined,
-          syncType: 'bookmark.set_letter',
-          payload: { bookmark_id: b.id, letter },
-        };
-      },
-      letter ? `assigned shortcut '${letter} (press '${letter} anywhere to jump)` : 'shortcut cleared',
-    );
+    await ctrl.run(() => ctrl.client.setBookmarkLetter(b.id, letter), letter ? `assigned shortcut '${letter} (press '${letter} anywhere to jump)` : 'shortcut cleared');
   }
 
   async function deleteBm(bid: number) {
-    await ctrl.mutate(
-      'Delete bookmark',
-      (ctx) => {
-        ops.deleteBookmark(ctx, bid);
-        return { result: undefined, syncType: 'bookmark.delete', payload: { bookmark_id: bid } };
-      },
-      'bookmark removed',
-    );
+    await ctrl.run(() => ctrl.client.deleteBookmark(bid), 'bookmark removed');
   }
 
   async function addSearch(e: SubmitEvent) {
     e.preventDefault();
     const name = newSearchName.trim();
     const query = newSearchQuery.trim();
-    const res = await ctrl.mutate(
-      `Save search '${name}'`,
-      (ctx) => {
-        const r = ops.saveSearch(ctx, name, query);
-        return {
-          result: r,
-          syncType: 'saved_search.save',
-          payload: { temp_id: r.id, name, query },
-        };
-      },
-      '',
-    );
+    const res = await ctrl.run(() => ctrl.client.saveSearch(name, query), '');
     if (res) {
       newSearchName = '';
       newSearchQuery = '';
@@ -128,42 +83,16 @@
     const fd = new FormData(e.currentTarget as HTMLFormElement);
     const name = String(fd.get('name') ?? '').trim();
     const query = String(fd.get('query') ?? '').trim();
-    await ctrl.mutate(
-      'Edit saved search',
-      (ctx) => {
-        ops.updateSavedSearch(ctx, sid, name, query);
-        return {
-          result: undefined,
-          syncType: 'saved_search.update',
-          payload: { search_id: sid, name, query },
-        };
-      },
-      `updated saved search '${name}'`,
-    );
+    await ctrl.run(() => ctrl.client.updateSavedSearch(sid, name, query), `updated saved search '${name}'`);
   }
 
   async function shiftSearch(sid: number, delta: number) {
-    let moved = false;
-    await ctrl.mutate(
-      'Reorder saved search',
-      (ctx) => {
-        moved = ops.shiftSavedSearch(ctx, sid, delta);
-        return { result: moved, syncType: 'saved_search.shift', payload: { search_id: sid, delta } };
-      },
-      '',
-    );
+    const moved = await ctrl.run(() => ctrl.client.shiftSavedSearch(sid, delta), '');
     ctrl.showToast(moved ? `moved saved search ${delta < 0 ? 'up' : 'down'}` : "can't move further");
   }
 
   async function deleteSearch(sid: number) {
-    await ctrl.mutate(
-      'Delete saved search',
-      (ctx) => {
-        ops.deleteSavedSearch(ctx, sid);
-        return { result: undefined, syncType: 'saved_search.delete', payload: { search_id: sid } };
-      },
-      'saved search deleted',
-    );
+    await ctrl.run(() => ctrl.client.deleteSavedSearch(sid), 'saved search deleted');
   }
 
   function selectFromSearch(name: string, query: string) {

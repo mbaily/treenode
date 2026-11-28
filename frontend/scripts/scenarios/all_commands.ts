@@ -1,0 +1,84 @@
+/**
+ * Scenario for tests/test_headless_probe.py: exercise most TreenodeClient
+ * commands against a real server (synced mode), settling after each so ids get
+ * remapped, then return the client's tables for comparison with the server's.
+ *
+ *   npm run headless -- --url http://127.0.0.1:3109 --mount w --json scripts/scenarios/all_commands.ts
+ */
+
+import type { TreenodeClient } from '../../src/lib/client';
+
+export default async function ({ client: c, settle }: { client: TreenodeClient; settle: () => Promise<void> }) {
+  const step = async <T>(p: Promise<T>): Promise<T> => {
+    const r = await p;
+    await settle();
+    return r;
+  };
+  const real = (kind: string, id: number) => c.resolveId(kind, id);
+  const byName = (name: string) => c.tables.node.find((n) => n.name === name && c.index.isLive(n.id))!.id;
+
+  // types and fields
+  const todo = real('type', await step(c.createType('Chore', 1)));
+  const done = real('field_def', await step(c.addFieldDef('type', todo, 'Done', 'checkbox', { default_value: 'false' })));
+  await step(c.addFieldDef('type', todo, 'Due', 'date'));
+  await step(c.setTypeStyle(todo, 'T', '#ff0000', ['task']));
+  const project = real('type', await step(c.createType('Project', 1)));
+  await step(c.setTypeChildType(project, todo));
+  await step(c.renameType(project, 'Projects'));
+  await step(c.shiftType(project, 'up'));
+
+  // nodes
+  const p = real('node', await step(c.createNode('Work', { typeId: project })));
+  const a = real('node', await step(c.createNode('Todos 2026-11-28', { parentId: p })));
+  await step(c.fillSeries([a]));
+  const b = real('node', await step(c.createNode('Write report', { parentId: p, typeId: todo })));
+  await step(c.renameNode(b, 'Write the report'));
+  await step(c.setNotes(b, 'Some #urgent notes with [[Work]] link'));
+  await step(c.setManualTags(b, ['home', 'errand']));
+  await step(c.bulkEditTags([a, b], ['batch'], ['errand']));
+  await step(c.toggleFieldValue(b, done));
+  await step(c.setFieldValue(b, real('field_def', c.tables.field_def.find((d) => d.name === 'Due')!.id), '2026-12-01'));
+  await step(c.shiftNodes([b], -1));
+  await step(c.indentNodes([b]));
+  await step(c.outdentNodes([b]));
+  await step(c.cloneNodes([b], p, 0, true));
+  await step(c.sortChildren(p, 'name', false));
+  await step(c.pasteOutline('Outline A\n  Child A1\nOutline B', p));
+  await step(c.importText('md', '# Heading\n- item one\n- item two', null));
+  const other = real('node', await step(c.createNode('Other')));
+  await step(c.moveNodes([byName('Outline B')], other));
+  await step(c.changeNodeType([other], todo));
+
+  // ad-hoc fields
+  const adhoc = real('field_def', await step(c.addFieldDef('node', other, 'Estimate', 'integer', {}, '3')));
+  await step(c.updateFieldDef(adhoc, 'Estimate', 'integer', { min_value: '0' }));
+  await step(c.addAdhocFieldToMany([a, other], 'Note', 'string', 'x'));
+  await step(c.deleteAdhocFieldFromMany([a, other], 'Note'));
+  await step(c.moveFieldToNode(other, adhoc, a));
+
+  // tags, bookmarks, searches
+  await step(c.renameTag('batch', 'grouped', false));
+  const bm = real('bookmark', await step(c.setBookmark(b)));
+  await step(c.renameBookmark(bm, 'Report'));
+  await step(c.setBookmarkLetter(bm, 'r'));
+  const s1 = real('saved_search', (await step(c.saveSearch('Urgent', '#urgent'))).id);
+  await step(c.saveSearch('Chores', 'type:Chore'));
+  await step(c.updateSavedSearch(s1, 'Urgent items', '#urgent'));
+  await step(c.shiftSavedSearch(s1, 1));
+
+  // trash
+  const oa = byName('Outline A');
+  await step(c.trashNodes([oa]));
+  await step(c.restoreNodes([oa]));
+  await step(c.trashNodes([byName('Heading')]));
+  await step(c.emptyTrash());
+
+  // undo / redo (server-side history when online)
+  await step(c.renameNode(other, 'Other renamed'));
+  await c.undo();
+  await settle();
+  await c.redo();
+  await settle();
+
+  return { tables: c.tables };
+}

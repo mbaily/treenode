@@ -1,6 +1,5 @@
 <script lang="ts">
   import type { DbController } from '../lib/controller.svelte';
-  import * as ops from '../lib/domain/ops';
   import {
     QUERY_HELP_LINES,
     QueryError,
@@ -144,18 +143,7 @@
       return;
     }
     const inc = renameIncludeNested;
-    const changed = await ctrl.mutate(
-      `Rename #${oldTag} to #${rawNew}`,
-      (ctx) => {
-        const n = ops.renameTag(ctx, oldTag, rawNew, inc);
-        return {
-          result: n,
-          syncType: 'tag.rename',
-          payload: { old: oldTag, new: rawNew, include_nested: inc },
-        };
-      },
-      '',
-    );
+    const changed = await ctrl.run(() => ctrl.client.renameTag(oldTag, rawNew, inc), '');
     if (changed !== null) {
       renamingTag = null;
       ctrl.showToast(
@@ -169,14 +157,7 @@
     const name = saveName.trim();
     const query = stripQueryPrefix(filterQuery);
     if (!name || !query) return;
-    const res = await ctrl.mutate(
-      `Save search '${name}'`,
-      (ctx) => {
-        const r = ops.saveSearch(ctx, name, query);
-        return { result: r, syncType: 'saved_search.save', payload: { temp_id: r.id, name, query } };
-      },
-      '',
-    );
+    const res = await ctrl.run(() => ctrl.client.saveSearch(name, query), '');
     if (res) {
       saveName = '';
       ctrl.showToast(`saved search '${name}' (${res.hits.length} match(es))`);

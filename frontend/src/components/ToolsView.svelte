@@ -6,9 +6,6 @@
     exportCsv,
     exportMarkdown,
     exportOpml,
-    importCsv,
-    importMarkdown,
-    importOpml,
   } from '../lib/domain/io_formats';
   import * as ops from '../lib/domain/ops';
   import { exportTablesToJson, importJsonToTables } from '../lib/json_io';
@@ -151,18 +148,7 @@
       }
 
       if (importFmt === 'txt') {
-        const ids = await ctrl.mutate(
-          'Import txt',
-          (ctx) => {
-            const created = ops.pasteOutline(ctx, data, importParentId);
-            return {
-              result: created,
-              syncType: 'node.paste_outline',
-              payload: { parent_id: importParentId, text: data },
-            };
-          },
-          '',
-        );
+        const ids = await ctrl.run(() => ctrl.client.pasteOutline(data, importParentId, { label: 'Import txt' }), '');
         if (ids) {
           if (importParentId !== null) ctrl.ensureExpanded([importParentId]);
           importText = '';
@@ -170,23 +156,7 @@
         }
       } else if (importFmt === 'opml' || importFmt === 'md' || importFmt === 'csv') {
         const fmt = importFmt;
-        const ids = await ctrl.mutate(
-          `Import ${fmt}`,
-          (ctx) => {
-            const created =
-              fmt === 'opml'
-                ? importOpml(ctx, data, importParentId)
-                : fmt === 'md'
-                  ? importMarkdown(ctx, data, importParentId)
-                  : importCsv(ctx, data, importParentId);
-            return {
-              result: created,
-              syncType: 'node.import_text',
-              payload: { fmt, parent_id: importParentId, text: data },
-            };
-          },
-          '',
-        );
+        const ids = await ctrl.run(() => ctrl.client.importText(fmt, data, importParentId), '');
         if (ids) {
           if (importParentId !== null) ctrl.ensureExpanded([importParentId]);
           importText = '';

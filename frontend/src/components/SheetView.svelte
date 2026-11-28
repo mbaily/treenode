@@ -218,19 +218,8 @@
     if (nextJson === prevJson) return true; // no-op: do not pollute undo stack
     const nid = node.id;
     const did = fieldDef.id;
-    const ok = await ctrl.mutate(
-      label,
-      (ctx) => {
-        ops.updateSheet(ctx, nid, did, nextJson);
-        return {
-          result: true,
-          syncType: 'sheet.update',
-          payload: { node_id: nid, def_id: did, sheet_json: nextJson, label },
-        };
-      },
-      toastMsg,
-    );
-    return Boolean(ok);
+    const ok = await ctrl.run(() => ctrl.client.updateSheet(nid, did, nextJson, { label }), toastMsg);
+    return ok !== null;
   }
 
   // ---- Navigation -----------------------------------------------------------

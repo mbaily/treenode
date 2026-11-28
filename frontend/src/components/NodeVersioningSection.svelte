@@ -56,18 +56,7 @@
     e.preventDefault();
     const name = newBranchName.trim();
     if (!name) return;
-    const bid = await ctrl.mutate(
-      `Create branch '${name}'`,
-      (ctx) => {
-        const id = V.createBranch(ctx, nodeId, name, { switchBranch: true });
-        return {
-          result: id,
-          syncType: 'branch.create',
-          payload: { temp_id: id, node_id: nodeId, name, switch: true },
-        };
-      },
-      `created and switched to branch '${name}'`,
-    );
+    const bid = await ctrl.run(() => ctrl.client.createBranch(nodeId, name), `created and switched to branch '${name}'`);
     if (bid !== null) {
       newBranchName = '';
       activeDiff = null;
@@ -75,18 +64,7 @@
   }
 
   async function handleSwitchBranch(b: V.BranchInfo) {
-    await ctrl.mutate(
-      `Switch branch to '${b.name}'`,
-      (ctx) => {
-        const name = V.switchBranch(ctx, nodeId, b.id);
-        return {
-          result: name,
-          syncType: 'branch.switch',
-          payload: { node_id: nodeId, branch_id: b.id },
-        };
-      },
-      `switched to branch '${b.name}'`,
-    );
+    await ctrl.run(() => ctrl.client.switchBranch(nodeId, b.id, { label: `Switch branch to '${b.name}'` }), `switched to branch '${b.name}'`);
     activeDiff = null;
   }
 
@@ -118,47 +96,18 @@
     e.preventDefault();
     const name = renameDraft.trim();
     if (!name) return;
-    const ok = await ctrl.mutate(
-      `Rename branch to '${name}'`,
-      (ctx) => {
-        V.renameBranch(ctx, b.id, name);
-        return { result: true, syncType: 'branch.rename', payload: { branch_id: b.id, name } };
-      },
-      `renamed branch to '${name}'`,
-    );
-    if (ok) renamingBranchId = null;
+    const ok = await ctrl.run(() => ctrl.client.renameBranch(b.id, name), `renamed branch to '${name}'`);
+    if (ok !== null) renamingBranchId = null;
   }
 
   async function handlePromoteBranch(b: V.BranchInfo) {
     if (!confirm(`Promote '${b.name}' to main? Old main will be snapshotted first.`)) return;
-    await ctrl.mutate(
-      `Promote branch '${b.name}' to main`,
-      (ctx) => {
-        const snapId = V.promoteBranch(ctx, b.id);
-        return {
-          result: snapId,
-          syncType: 'branch.promote',
-          payload: { branch_id: b.id, temp_snapshot_id: snapId },
-        };
-      },
-      'promoted branch to main (old main saved as snapshot)',
-    );
+    await ctrl.run(() => ctrl.client.promoteBranch(b.id, { label: `Promote branch '${b.name}' to main` }), 'promoted branch to main (old main saved as snapshot)');
     activeDiff = null;
   }
 
   async function handleForkBranch(b: V.BranchInfo) {
-    const newId = await ctrl.mutate(
-      `Fork branch '${b.name}' to sibling`,
-      (ctx) => {
-        const nid = V.forkBranchToSibling(ctx, b.id);
-        return {
-          result: nid,
-          syncType: 'branch.fork',
-          payload: { branch_id: b.id, temp_id: nid },
-        };
-      },
-      '',
-    );
+    const newId = await ctrl.run(() => ctrl.client.forkBranch(b.id, { label: `Fork branch '${b.name}' to sibling` }), '');
     if (newId !== null) {
       const realId = ctrl.resolveId('node', newId);
       const name = ctrl.index.get(realId)?.name ?? 'copy';
@@ -168,32 +117,14 @@
 
   async function handleDeleteBranch(b: V.BranchInfo) {
     if (!confirm(`Delete branch '${b.name}'?`)) return;
-    await ctrl.mutate(
-      `Delete branch '${b.name}'`,
-      (ctx) => {
-        V.deleteBranch(ctx, b.id);
-        return { result: true, syncType: 'branch.delete', payload: { branch_id: b.id } };
-      },
-      'branch deleted',
-    );
+    await ctrl.run(() => ctrl.client.deleteBranch(b.id, { label: `Delete branch '${b.name}'` }), 'branch deleted');
     activeDiff = null;
   }
 
   async function handleCreateSnapshot(e: SubmitEvent) {
     e.preventDefault();
     const label = newSnapLabel.trim();
-    const sid = await ctrl.mutate(
-      `Snapshot '${label || 'auto'}'`,
-      (ctx) => {
-        const id = V.createNodeSnapshot(ctx, nodeId, label);
-        return {
-          result: id,
-          syncType: 'node_snapshot.create',
-          payload: { temp_id: id, node_id: nodeId, label },
-        };
-      },
-      'snapshot saved',
-    );
+    const sid = await ctrl.run(() => ctrl.client.createNodeSnapshot(nodeId, label), 'snapshot saved');
     if (sid !== null) newSnapLabel = '';
   }
 
@@ -220,23 +151,7 @@
             ? `restored snapshot into branch '${bname}'`
             : 'restored snapshot into new branch'
           : 'restored snapshot as sibling copy';
-    await ctrl.mutate(
-      `Restore snapshot '${s.label}'`,
-      (ctx) => {
-        const resId = V.restoreNodeSnapshot(ctx, s.id, { mode, branchName: bname });
-        return {
-          result: resId,
-          syncType: 'node_snapshot.restore',
-          payload: {
-            snapshot_id: s.id,
-            mode,
-            branch_name: bname,
-            temp_id: mode === 'branch' || mode === 'copy' ? resId : undefined,
-          },
-        };
-      },
-      msg,
-    );
+    await ctrl.run(() => ctrl.client.restoreNodeSnapshot(s.id, mode, bname, { label: `Restore snapshot '${s.label}'` }), msg);
     restoreBranchSnapId = null;
     restoreBranchNameDraft = '';
     activeDiff = null;
@@ -244,14 +159,7 @@
 
   async function handleDeleteSnapshot(s: V.SnapshotInfo) {
     if (!confirm(`Delete snapshot '${s.label}'?`)) return;
-    await ctrl.mutate(
-      `Delete snapshot '${s.label}'`,
-      (ctx) => {
-        V.deleteNodeSnapshot(ctx, s.id);
-        return { result: true, syncType: 'node_snapshot.delete', payload: { snapshot_id: s.id } };
-      },
-      'snapshot deleted',
-    );
+    await ctrl.run(() => ctrl.client.deleteNodeSnapshot(s.id, { label: `Delete snapshot '${s.label}'` }), 'snapshot deleted');
     activeDiff = null;
   }
 </script>

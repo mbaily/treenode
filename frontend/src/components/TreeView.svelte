@@ -454,14 +454,7 @@
     editingNodeId = null;
     editingName = '';
     if (!trimmed || trimmed === orig) return;
-    await ctrl.mutate(
-      `Rename to '${trimmed}'`,
-      (ctx) => {
-        ops.renameNode(ctx, nid, trimmed);
-        return { result: undefined, syncType: 'node.rename', payload: { node_id: nid, name: trimmed } };
-      },
-      'renamed',
-    );
+    await ctrl.run(() => ctrl.client.renameNode(nid, trimmed), 'renamed');
   }
 
   function handleTreeKeydown(e: KeyboardEvent) {
@@ -574,18 +567,7 @@
       newPos = targetEntry.position + 1;
     }
 
-    const moved = await ctrl.mutate(
-      `Move ${ids.length} node${ids.length === 1 ? '' : 's'}`,
-      (ctx) => {
-        const res = ops.moveNodes(ctx, ids, newParent, newPos);
-        return {
-          result: res,
-          syncType: 'node.move',
-          payload: { ids, parent_id: newParent, position: newPos },
-        };
-      },
-      '',
-    );
+    const moved = await ctrl.run(() => ctrl.client.moveNodes(ids, newParent, newPos), '');
     if (moved) {
       if (newParent !== null) ctrl.ensureExpanded([newParent]);
       ctrl.showToast(
@@ -626,18 +608,13 @@
   });
 
   async function handleToggleCheck(nid: number, did: number, el?: HTMLInputElement) {
-    const res = await ctrl.mutate(
-      'Set field',
-      (ctx) => {
-        const nxt = ops.toggleFieldValue(ctx, nid, did);
-        if (el) el.checked = Boolean(nxt);
-        const raw = nxt === CANCELLED ? CANCELLED : nxt ? 'true' : 'false';
-        return {
-          result: nxt,
-          syncType: 'field_value.set',
-          payload: { node_id: nid, def_id: did, value: raw },
-        };
-      },
+    const res = await ctrl.run(
+      () =>
+        ctrl.client.toggleFieldValue(nid, did, {
+          onApplied: (nxt) => {
+            if (el) el.checked = Boolean(nxt);
+          },
+        }),
       '',
     );
     if (res === null && el) {
@@ -678,14 +655,7 @@
     const name = saveFilterName.trim();
     const query = stripQueryPrefix(ctrl.treeFilter);
     if (!name || !query) return;
-    const res = await ctrl.mutate(
-      `Save search '${name}'`,
-      (ctx) => {
-        const r = ops.saveSearch(ctx, name, query);
-        return { result: r, syncType: 'saved_search.save', payload: { temp_id: r.id, name, query } };
-      },
-      '',
-    );
+    const res = await ctrl.run(() => ctrl.client.saveSearch(name, query), '');
     if (res) {
       saveFilterName = '';
       ctrl.showToast(`saved search '${name}' (${res.hits.length} match(es))`);
@@ -698,19 +668,15 @@
     if (!name) return;
     const parentId = hoistInfo?.id ?? null;
     const typeId = allTypes.length > 1 && bottomAddTypeId ? Number(bottomAddTypeId) : null;
-    const nid = await ctrl.mutate(
-      `Create '${name}'`,
-      (ctx) => {
-        const id = ops.createNode(ctx, name, parentId, null, typeId);
-        newNodeName = '';
-        if (parentId !== null) ctrl.ensureExpanded([parentId]);
-        ctrl.current = id;
-        return {
-          result: id,
-          syncType: 'node.create',
-          payload: { temp_id: id, name, parent_id: parentId, ...(typeId !== null ? { type_id: typeId } : {}) },
-        };
-      },
+    const nid = await ctrl.run(
+      () =>
+        ctrl.client.createNode(name, { parentId, typeId }, {
+          onApplied: (id) => {
+            newNodeName = '';
+            if (parentId !== null) ctrl.ensureExpanded([parentId]);
+            ctrl.current = id;
+          },
+        }),
       '',
     );
     if (nid === null && !newNodeName) {
@@ -727,18 +693,14 @@
     const parentId = onlySel.id;
     const name = quickAddName.trim();
     const typeId = allTypes.length > 1 && quickAddTypeId ? Number(quickAddTypeId) : null;
-    const nid = await ctrl.mutate(
-      `Create '${name}'`,
-      (ctx) => {
-        const id = ops.createNode(ctx, name, parentId, null, typeId);
-        quickAddName = '';
-        ctrl.ensureExpanded([parentId]);
-        return {
-          result: id,
-          syncType: 'node.create',
-          payload: { temp_id: id, name, parent_id: parentId, ...(typeId !== null ? { type_id: typeId } : {}) },
-        };
-      },
+    const nid = await ctrl.run(
+      () =>
+        ctrl.client.createNode(name, { parentId, typeId }, {
+          onApplied: () => {
+            quickAddName = '';
+            ctrl.ensureExpanded([parentId]);
+          },
+        }),
       '',
     );
     if (nid !== null) {
@@ -753,34 +715,17 @@
       return;
     }
     const ids = [...liveSel];
-    let moved = false;
-    await ctrl.mutate(
-      delta < 0 ? 'Move up' : 'Move down',
-      (ctx) => {
-        moved = ops.shiftNodes(ctx, ids, delta);
-        return { result: moved, syncType: 'node.shift', payload: { ids, delta } };
-      },
-      '',
-    );
+    const moved = await ctrl.run(() => ctrl.client.shiftNodes(ids, delta), '');
     ctrl.showToast(moved ? `moved ${delta < 0 ? 'up' : 'down'}` : "can't move further");
   }
 
   async function handleIndentSelected(outdent = false) {
     if (liveSel.length === 0) return;
     const ids = [...liveSel];
-    await ctrl.mutate(
-      `${outdent ? 'Outdent' : 'Indent'} ${ids.length} node(s)`,
-      (ctx) => {
-        if (outdent) ops.outdentNodes(ctx, ids);
-        else ops.indentNodes(ctx, ids);
-        return {
-          result: undefined,
-          syncType: outdent ? 'node.outdent' : 'node.indent',
-          payload: { ids },
-        };
-      },
-      outdent ? 'outdented selected' : 'indented selected',
-    );
+    await ctrl.run(() => {
+      const label = `${outdent ? 'Outdent' : 'Indent'} ${ids.length} node(s)`;
+      return outdent ? ctrl.client.outdentNodes(ids, { label }) : ctrl.client.indentNodes(ids, { label });
+    }, outdent ? 'outdented selected' : 'indented selected');
     if (!outdent) {
       const parents = ids
         .map((id) => ctrl.index.get(id)?.parent_id)
@@ -794,24 +739,7 @@
     const roots = ctrl.index.topmost(liveSel);
     if (roots.length === 0) return;
     const first = ctrl.index.get(roots[0])!;
-    const created = await ctrl.mutate(
-      `Clone ${roots.length} node(s)`,
-      (ctx) => {
-        const ids = ops.cloneNodes(ctx, roots, first.parent_id, first.position + 1, deep);
-        return {
-          result: ids,
-          syncType: 'node.clone',
-          payload: {
-            ids: roots,
-            parent_id: first.parent_id,
-            position: first.position + 1,
-            deep,
-            temp_ids: ids,
-          },
-        };
-      },
-      '',
-    );
+    const created = await ctrl.run(() => ctrl.client.cloneNodes(roots, first.parent_id, first.position + 1, deep), '');
     if (created) {
       ctrl.showToast(`cloned ${created.length} node(s)${deep ? '' : ' (shallow)'}`);
     }
@@ -828,25 +756,7 @@
       ctrl.showToast('select a node to fill a series from', true);
       return;
     }
-    const created = await ctrl.mutate(
-      'Fill series',
-      (ctx) => {
-        const r = ops.fillSeries(ctx, ids);
-        return {
-          result: r,
-          syncType: 'node.create',
-          payload: {
-            temp_id: r.id,
-            name: r.name,
-            parent_id: r.parentId,
-            position: r.position,
-            type_id: r.typeId,
-            ...(r.tags.length > 0 ? { tags: r.tags } : {}),
-          },
-        };
-      },
-      '',
-    );
+    const created = await ctrl.run(() => ctrl.client.fillSeries(ids), '');
     if (created) {
       ctrl.current = created.id;
       ctrl.showToast(`added '${created.name}'`);
@@ -869,18 +779,7 @@
       else add.push(tok);
     }
     const ids = [...liveSel];
-    const ok = await ctrl.mutate(
-      'Edit tags',
-      (ctx) => {
-        const res = ops.bulkEditManualTags(ctx, ids, add, remove);
-        return {
-          result: res,
-          syncType: 'node.bulk_tags',
-          payload: { ids, add: res.add, remove: res.remove },
-        };
-      },
-      '',
-    );
+    const ok = await ctrl.run(() => ctrl.client.bulkEditTags(ids, add, remove), '');
     if (ok) {
       bulkTagsInput = '';
       ctrl.showToast(`updated tags on ${ids.length} node(s)`);
@@ -892,19 +791,8 @@
     const targetParent = onlySel ? onlySel.id : hoistInfo?.id ?? null;
     const key = sortKey.trim() || 'name';
     const desc = sortDesc;
-    const ok = await ctrl.mutate(
-      `Sort by ${key}`,
-      (ctx) => {
-        ops.sortChildren(ctx, targetParent, key, desc);
-        return {
-          result: true,
-          syncType: 'node.sort',
-          payload: { parent_id: targetParent, key, descending: desc },
-        };
-      },
-      `sorted children by ${key}${desc ? ' (desc)' : ''}`,
-    );
-    if (ok) sortOpen = false;
+    const ok = await ctrl.run(() => ctrl.client.sortChildren(targetParent, key, desc), `sorted children by ${key}${desc ? ' (desc)' : ''}`);
+    if (ok !== null) sortOpen = false;
   }
 
   async function handlePasteOutline(e: SubmitEvent) {
@@ -915,18 +803,7 @@
       return;
     }
     const targetParent = onlySel ? onlySel.id : hoistInfo?.id ?? null;
-    const created = await ctrl.mutate(
-      'Paste outline',
-      (ctx) => {
-        const ids = ops.pasteOutline(ctx, text, targetParent);
-        return {
-          result: ids,
-          syncType: 'node.paste_outline',
-          payload: { parent_id: targetParent, text },
-        };
-      },
-      '',
-    );
+    const created = await ctrl.run(() => ctrl.client.pasteOutline(text, targetParent), '');
     if (created) {
       if (targetParent !== null) ctrl.ensureExpanded([targetParent]);
       pasteOutlineText = '';
@@ -952,28 +829,14 @@
     }
     if (!confirm(`Move ${liveSel.length} node(s) to trash?`)) return;
     const ids = [...liveSel];
-    const ok = await ctrl.mutate(
-      `Delete ${ids.length} node${ids.length === 1 ? '' : 's'}`,
-      (ctx) => {
-        ops.trashNodes(ctx, ids);
-        return { result: true, syncType: 'node.trash', payload: { ids } };
-      },
-      `moved ${ids.length} node(s) to trash`,
-    );
-    if (ok) ctrl.selection = new Set();
+    const ok = await ctrl.run(() => ctrl.client.trashNodes(ids), `moved ${ids.length} node(s) to trash`);
+    if (ok !== null) ctrl.selection = new Set();
   }
 
   async function handleMoveSelected(targetId: number | null) {
     if (liveSel.length === 0) return;
     const ids = [...liveSel];
-    const moved = await ctrl.mutate(
-      `Move ${ids.length} node${ids.length === 1 ? '' : 's'}`,
-      (ctx) => {
-        const res = ops.moveNodes(ctx, ids, targetId);
-        return { result: res, syncType: 'node.move', payload: { ids, parent_id: targetId } };
-      },
-      '',
-    );
+    const moved = await ctrl.run(() => ctrl.client.moveNodes(ids, targetId), '');
     if (moved) {
       if (targetId !== null) ctrl.ensureExpanded([targetId]);
       ctrl.selection = new Set();
@@ -995,14 +858,7 @@
     const tid = Number(bulkTypeId);
     const ids = [...liveSel];
     const tname = getType(ctrl.tables, tid).name;
-    await ctrl.mutate(
-      `Change type of ${ids.length} node${ids.length === 1 ? '' : 's'}`,
-      (ctx) => {
-        ops.changeNodeType(ctx, ids, tid);
-        return { result: undefined, syncType: 'node.change_type', payload: { ids, type_id: tid } };
-      },
-      `${ids.length} node(s) are now ${tname}`,
-    );
+    await ctrl.run(() => ctrl.client.changeNodeType(ids, tid), `${ids.length} node(s) are now ${tname}`);
   }
 
   async function handleBulkFieldAdd(e: SubmitEvent) {
@@ -1031,18 +887,7 @@
       opts.allow_cancelled = true;
     }
     const ids = [...liveSel];
-    const res = await ctrl.mutate(
-      `Add field '${name}' to ${ids.length} node${ids.length === 1 ? '' : 's'}`,
-      (ctx) => {
-        const r = ops.addAdhocFieldToMany(ctx, ids, name, kind, value, opts);
-        return {
-          result: r,
-          syncType: 'field_def.bulk_add',
-          payload: { ids, name, kind, value, temp_ids: r.tempIds, ...opts },
-        };
-      },
-      '',
-    );
+    const res = await ctrl.run(() => ctrl.client.addAdhocFieldToMany(ids, name, kind, value, opts), '');
     if (res) {
       form.reset();
       let msg = `added field '${name}' to ${res.added} node(s)`;
@@ -1065,14 +910,7 @@
       return;
     }
     const ids = [...liveSel];
-    const n = await ctrl.mutate(
-      `Delete field '${name}' from ${ids.length} node${ids.length === 1 ? '' : 's'}`,
-      (ctx) => {
-        const cnt = ops.deleteAdhocFieldFromMany(ctx, ids, name);
-        return { result: cnt, syncType: 'field_def.bulk_delete', payload: { ids, name } };
-      },
-      '',
-    );
+    const n = await ctrl.run(() => ctrl.client.deleteAdhocFieldFromMany(ids, name), '');
     if (n !== null) ctrl.showToast(`deleted field '${name}' from ${n} node(s)`);
   }
 </script>

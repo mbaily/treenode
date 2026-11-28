@@ -357,14 +357,7 @@
     if (!confirm(`Node '${leafName}' not found. Create '${leafName}' ${whereLabel} and open it?`)) {
       return;
     }
-    const nid = await ctrl.mutate(
-      `Create '${leafName}'`,
-      (ctx) => {
-        const id = ops.createNode(ctx, leafName, parentId, null, null);
-        return { result: id, syncType: 'node.create', payload: { temp_id: id, name: leafName, parent_id: parentId } };
-      },
-      `created '${leafName}'`,
-    );
+    const nid = await ctrl.run(() => ctrl.client.createNode(leafName, { parentId }), `created '${leafName}'`);
     if (nid !== null) {
       const realId = ctrl.resolveId('node', nid);
       if (parentId !== null) ctrl.ensureExpanded([parentId]);
@@ -411,15 +404,8 @@
     if (!node) return;
     const nid = node.id;
     const next = nameDraft;
-    const ok = await ctrl.mutate(
-      `Rename to '${next}'`,
-      (ctx) => {
-        ops.renameNode(ctx, nid, next);
-        return { result: true, syncType: 'node.rename', payload: { node_id: nid, name: next } };
-      },
-      'renamed',
-    );
-    if (ok) nameDirty = false;
+    const ok = await ctrl.run(() => ctrl.client.renameNode(nid, next), 'renamed');
+    if (ok !== null) nameDirty = false;
   }
 
   async function handleSaveNotes(e: SubmitEvent) {
@@ -427,15 +413,8 @@
     if (!node) return;
     const nid = node.id;
     const clean = notesDraft.replace(/\r\n/g, '\n');
-    const ok = await ctrl.mutate(
-      'Edit notes',
-      (ctx) => {
-        ops.setNotes(ctx, nid, clean);
-        return { result: true, syncType: 'node.set_notes', payload: { node_id: nid, notes: clean } };
-      },
-      'notes saved',
-    );
-    if (ok) {
+    const ok = await ctrl.run(() => ctrl.client.setNotes(nid, clean), 'notes saved');
+    if (ok !== null) {
       notesDirty = false;
       notesEditing = clean.trim() === '';
     }
@@ -446,19 +425,8 @@
     if (!node) return;
     const nid = node.id;
     const rawList = tagsDraft.trim().split(/\s+/).filter(Boolean);
-    const ok = await ctrl.mutate(
-      'Edit tags',
-      (ctx) => {
-        const diff = ops.setManualTags(ctx, nid, rawList);
-        return {
-          result: true,
-          syncType: 'node.set_tags',
-          payload: { node_id: nid, add: diff.add, remove: diff.remove },
-        };
-      },
-      'tags saved',
-    );
-    if (ok) tagsDirty = false;
+    const ok = await ctrl.run(() => ctrl.client.setManualTags(nid, rawList), 'tags saved');
+    if (ok !== null) tagsDirty = false;
   }
 
   async function handleChangeType(val: string) {
@@ -466,14 +434,7 @@
     const nid = node.id;
     const tid = Number(val);
     const tname = getType(ctrl.tables, tid).name;
-    await ctrl.mutate(
-      'Change type of 1 node',
-      (ctx) => {
-        ops.changeNodeType(ctx, [nid], tid);
-        return { result: undefined, syncType: 'node.change_type', payload: { ids: [nid], type_id: tid } };
-      },
-      `type set to ${tname}`,
-    );
+    await ctrl.run(() => ctrl.client.changeNodeType([nid], tid), `type set to ${tname}`);
   }
 
   async function handleMove(how: 'up' | 'down' | 'indent' | 'outdent') {
@@ -481,36 +442,14 @@
     const nid = node.id;
     if (how === 'up' || how === 'down') {
       const delta = how === 'up' ? -1 : 1;
-      let moved = false;
-      await ctrl.mutate(
-        how === 'up' ? 'Move up' : 'Move down',
-        (ctx) => {
-          moved = ops.shiftNodes(ctx, [nid], delta);
-          return { result: moved, syncType: 'node.shift', payload: { ids: [nid], delta } };
-        },
-        '',
-      );
+      const moved = await ctrl.run(() => ctrl.client.shiftNodes([nid], delta), '');
       ctrl.showToast(moved ? `moved ${how}` : "can't move further");
     } else if (how === 'indent') {
-      await ctrl.mutate(
-        'Indent 1 node',
-        (ctx) => {
-          ops.indentNodes(ctx, [nid]);
-          return { result: undefined, syncType: 'node.indent', payload: { ids: [nid] } };
-        },
-        'moved indent',
-      );
+      await ctrl.run(() => ctrl.client.indentNodes([nid]), 'moved indent');
       const p = ctrl.index.get(nid)?.parent_id;
       if (p !== null && p !== undefined) ctrl.ensureExpanded([p]);
     } else {
-      await ctrl.mutate(
-        'Outdent 1 node',
-        (ctx) => {
-          ops.outdentNodes(ctx, [nid]);
-          return { result: undefined, syncType: 'node.outdent', payload: { ids: [nid] } };
-        },
-        'moved outdent',
-      );
+      await ctrl.run(() => ctrl.client.outdentNodes([nid]), 'moved outdent');
     }
   }
 
@@ -518,18 +457,7 @@
     if (!node) return;
     const nid = node.id;
     const e = ctrl.index.get(nid)!;
-    const created = await ctrl.mutate(
-      'Clone 1 node',
-      (ctx) => {
-        const ids = ops.cloneNodes(ctx, [nid], e.parent_id, e.position + 1, deep);
-        return {
-          result: ids,
-          syncType: 'node.clone',
-          payload: { ids: [nid], parent_id: e.parent_id, position: e.position + 1, deep, temp_ids: ids },
-        };
-      },
-      deep ? 'cloned' : 'cloned (shallow)',
-    );
+    const created = await ctrl.run(() => ctrl.client.cloneNodes([nid], e.parent_id, e.position + 1, deep, { label: 'Clone 1 node' }), deep ? 'cloned' : 'cloned (shallow)');
     if (created && created.length > 0) ctrl.current = ctrl.resolveId('node', created[0]);
   }
 
@@ -537,15 +465,8 @@
     if (!node) return;
     if (!confirm(`Move '${node.name}' and everything below it to trash?`)) return;
     const nid = node.id;
-    const ok = await ctrl.mutate(
-      'Delete 1 node',
-      (ctx) => {
-        ops.trashNodes(ctx, [nid]);
-        return { result: true, syncType: 'node.trash', payload: { ids: [nid] } };
-      },
-      'moved to trash',
-    );
-    if (ok) {
+    const ok = await ctrl.run(() => ctrl.client.trashNodes([nid]), 'moved to trash');
+    if (ok !== null) {
       if (ctrl.current === nid) ctrl.current = null;
       onHome();
     }
@@ -555,25 +476,11 @@
     if (!node) return;
     if (bookmark) {
       const bid = bookmark.id;
-      await ctrl.mutate(
-        'Delete bookmark',
-        (ctx) => {
-          ops.deleteBookmark(ctx, bid);
-          return { result: undefined, syncType: 'bookmark.delete', payload: { bookmark_id: bid } };
-        },
-        'bookmark removed',
-      );
+      await ctrl.run(() => ctrl.client.deleteBookmark(bid), 'bookmark removed');
     } else {
       const nid = node.id;
       const nname = node.name;
-      await ctrl.mutate(
-        'Set bookmark',
-        (ctx) => {
-          const bid = ops.setBookmark(ctx, nid);
-          return { result: bid, syncType: 'bookmark.add', payload: { temp_id: bid, node_id: nid } };
-        },
-        `bookmarked '${nname}'`,
-      );
+      await ctrl.run(() => ctrl.client.setBookmark(nid), `bookmarked '${nname}'`);
     }
   }
 
@@ -586,15 +493,8 @@
     const did = f.d.id;
     const raw = (fieldDrafts[did] ?? '').replace(/\r\n/g, '\n');
     if (raw.trim() === '' && f.kind !== 'text') {
-      const ok = await ctrl.mutate(
-        'Clear field',
-        (ctx) => {
-          ops.clearFieldValue(ctx, nid, did);
-          return { result: true, syncType: 'field_value.clear', payload: { node_id: nid, def_id: did } };
-        },
-        `${f.d.name} cleared`,
-      );
-      if (ok) {
+      const ok = await ctrl.run(() => ctrl.client.clearFieldValue(nid, did), `${f.d.name} cleared`);
+      if (ok !== null) {
         const next = new Set(fieldDirty);
         next.delete(did);
         fieldDirty = next;
@@ -602,34 +502,16 @@
       return;
     }
     if (raw === '' && f.kind === 'text') {
-      const ok = await ctrl.mutate(
-        'Clear field',
-        (ctx) => {
-          ops.clearFieldValue(ctx, nid, did);
-          return { result: true, syncType: 'field_value.clear', payload: { node_id: nid, def_id: did } };
-        },
-        `${f.d.name} cleared`,
-      );
-      if (ok) {
+      const ok = await ctrl.run(() => ctrl.client.clearFieldValue(nid, did), `${f.d.name} cleared`);
+      if (ok !== null) {
         const next = new Set(fieldDirty);
         next.delete(did);
         fieldDirty = next;
       }
       return;
     }
-    const ok = await ctrl.mutate(
-      'Set field',
-      (ctx) => {
-        ops.setFieldValue(ctx, nid, did, raw);
-        return {
-          result: true,
-          syncType: 'field_value.set',
-          payload: { node_id: nid, def_id: did, value: raw },
-        };
-      },
-      `${f.d.name} saved`,
-    );
-    if (ok) {
+    const ok = await ctrl.run(() => ctrl.client.setFieldValue(nid, did, raw), `${f.d.name} saved`);
+    if (ok !== null) {
       const next = new Set(fieldDirty);
       next.delete(did);
       fieldDirty = next;
@@ -640,38 +522,19 @@
     if (!node) return;
     const nid = node.id;
     const did = f.d.id;
-    await ctrl.mutate(
-      'Set field',
-      (ctx) => {
-        ops.setFieldValue(ctx, nid, did, val);
-        return {
-          result: true,
-          syncType: 'field_value.set',
-          payload: { node_id: nid, def_id: did, value: val },
-        };
-      },
-      `${f.d.name} saved`,
-    );
+    await ctrl.run(() => ctrl.client.setFieldValue(nid, did, val), `${f.d.name} saved`);
   }
 
   async function handleFieldToggle(f: FieldRowVM, el?: HTMLInputElement) {
     if (!node) return;
     const nid = node.id;
     const did = f.d.id;
-    const res = await ctrl.mutate(
-      'Set field',
-      (ctx) => {
-        const nxt = ops.toggleFieldValue(ctx, nid, did);
-        if (el) el.checked = Boolean(nxt);
-        const raw = nxt === CANCELLED ? CANCELLED : nxt ? 'true' : 'false';
-        return {
-          result: nxt,
-          syncType: 'field_value.set',
-          payload: { node_id: nid, def_id: did, value: raw },
-        };
-      },
-      '',
-    );
+    const res = await ctrl.run(() => 
+        ctrl.client.toggleFieldValue(nid, did, {
+          onApplied: (nxt) => {
+            if (el) el.checked = Boolean(nxt);
+          },
+        }), '');
     if (res === null && el) {
       el.checked = !el.checked;
     }
@@ -681,31 +544,13 @@
     if (!node) return;
     const nid = node.id;
     const did = f.d.id;
-    await ctrl.mutate(
-      'Clear field',
-      (ctx) => {
-        ops.clearFieldValue(ctx, nid, did);
-        return { result: undefined, syncType: 'field_value.clear', payload: { node_id: nid, def_id: did } };
-      },
-      'cleared',
-    );
+    await ctrl.run(() => ctrl.client.clearFieldValue(nid, did), 'cleared');
   }
 
   async function handleFieldPromote(f: FieldRowVM, targetTypeId?: number) {
     const did = f.d.id;
     const tid = targetTypeId ?? (node ? node.type_id : undefined);
-    const newId = await ctrl.mutate(
-      'Promote field',
-      (ctx) => {
-        const id = ops.promoteField(ctx, did, tid);
-        return {
-          result: id,
-          syncType: 'field_def.promote',
-          payload: { temp_id: id, adhoc_def_id: did, ...(tid !== undefined ? { type_id: tid } : {}) },
-        };
-      },
-      '',
-    );
+    const newId = await ctrl.run(() => ctrl.client.promoteField(did, tid), '');
     if (newId !== null) {
       const realDefId = ctrl.resolveId('field_def', newId);
       const next = new Set(openFieldPromotes);
@@ -720,14 +565,7 @@
   async function handleFieldDelete(f: FieldRowVM) {
     if (!confirm(`Delete field '${f.d.name}'?`)) return;
     const did = f.d.id;
-    await ctrl.mutate(
-      'Delete field',
-      (ctx) => {
-        ops.deleteFieldDef(ctx, did);
-        return { result: undefined, syncType: 'field_def.delete', payload: { def_id: did } };
-      },
-      `deleted field '${f.d.name}'`,
-    );
+    await ctrl.run(() => ctrl.client.deleteFieldDef(did), `deleted field '${f.d.name}'`);
   }
 
   async function handleFieldEditDef(f: FieldRowVM, e: SubmitEvent) {
@@ -752,15 +590,8 @@
               .filter(Boolean) || null
           : null,
     };
-    const ok = await ctrl.mutate(
-      'Edit field',
-      (ctx) => {
-        ops.updateFieldDef(ctx, f.d.id, { name, kind, opts });
-        return { result: true, syncType: 'field_def.update', payload: { def_id: f.d.id, name, kind, ...opts } };
-      },
-      `updated field '${name}'`,
-    );
-    if (ok) {
+    const ok = await ctrl.run(() => ctrl.client.updateFieldDef(f.d.id, name, kind, opts), `updated field '${name}'`);
+    if (ok !== null) {
       const next = new Set(openFieldEdits);
       next.delete(f.d.id);
       openFieldEdits = next;
@@ -771,18 +602,7 @@
     if (!node) return;
     const nid = node.id;
     const dstName = ctrl.index.get(dstId)?.name ?? `#${dstId}`;
-    const ok = await ctrl.mutate(
-      'Move field',
-      (ctx) => {
-        const newDid = ops.moveFieldToNode(ctx, nid, f.d.id, dstId);
-        return {
-          result: newDid,
-          syncType: 'field_def.move_to_node',
-          payload: { src_node_id: nid, def_id: f.d.id, dst_node_id: dstId, temp_id: newDid },
-        };
-      },
-      `moved '${f.d.name}' to ${dstName}`,
-    );
+    const ok = await ctrl.run(() => ctrl.client.moveFieldToNode(nid, f.d.id, dstId), `moved '${f.d.name}' to ${dstName}`);
     if (ok !== null) {
       const next = new Set(openFieldMoves);
       next.delete(f.d.id);
@@ -813,27 +633,7 @@
     } else if (kind === 'checkbox' && fd.get('allow_cancelled')) {
       opts.allow_cancelled = true;
     }
-    const did = await ctrl.mutate(
-      `Add field '${name}'`,
-      (ctx) => {
-        const id = ops.addFieldDef(ctx, 'node', nid, name, kind, opts);
-        if (val) ops.setFieldValue(ctx, nid, id, val);
-        return {
-          result: id,
-          syncType: 'field_def.add',
-          payload: {
-            temp_id: id,
-            owner_kind: 'node',
-            owner_id: nid,
-            name,
-            kind,
-            value: val || undefined,
-            ...opts,
-          },
-        };
-      },
-      `added field '${name}'`,
-    );
+    const did = await ctrl.run(() => ctrl.client.addFieldDef('node', nid, name, kind, opts, val || undefined), `added field '${name}'`);
     if (did !== null) form.reset();
   }
 
@@ -844,18 +644,7 @@
     const name = newChildName.trim();
     if (!name) return;
     const typeId = allTypeOpts.length > 1 && newChildTypeId ? Number(newChildTypeId) : null;
-    const cid = await ctrl.mutate(
-      `Create '${name}'`,
-      (ctx) => {
-        const id = ops.createNode(ctx, name, nid, null, typeId);
-        return {
-          result: id,
-          syncType: 'node.create',
-          payload: { temp_id: id, name, parent_id: nid, ...(typeId !== null ? { type_id: typeId } : {}) },
-        };
-      },
-      '',
-    );
+    const cid = await ctrl.run(() => ctrl.client.createNode(name, { parentId: nid, typeId }), '');
     if (cid !== null) {
       newChildName = '';
       ctrl.ensureExpanded([nid]);
@@ -871,24 +660,7 @@
     if (!name) return;
     const pos = newSiblingWhere === 'before' ? entry.position : entry.position + 1;
     const typeId = allTypeOpts.length > 1 && newSiblingTypeId ? Number(newSiblingTypeId) : null;
-    const sid = await ctrl.mutate(
-      `Create '${name}'`,
-      (ctx) => {
-        const id = ops.createNode(ctx, name, entry.parent_id, pos, typeId);
-        return {
-          result: id,
-          syncType: 'node.create',
-          payload: {
-            temp_id: id,
-            name,
-            parent_id: entry.parent_id,
-            position: pos,
-            ...(typeId !== null ? { type_id: typeId } : {}),
-          },
-        };
-      },
-      `created '${name}'`,
-    );
+    const sid = await ctrl.run(() => ctrl.client.createNode(name, { parentId: entry.parent_id, position: pos, typeId }), `created '${name}'`);
     if (sid !== null) newSiblingName = '';
   }
 
@@ -898,18 +670,7 @@
     const nid = node.id;
     const key = childSortKey.trim() || 'name';
     const desc = childSortDesc;
-    await ctrl.mutate(
-      `Sort by ${key}`,
-      (ctx) => {
-        ops.sortChildren(ctx, nid, key, desc);
-        return {
-          result: true,
-          syncType: 'node.sort',
-          payload: { parent_id: nid, key, descending: desc },
-        };
-      },
-      `sorted children by ${key}${desc ? ' (desc)' : ''}`,
-    );
+    await ctrl.run(() => ctrl.client.sortChildren(nid, key, desc), `sorted children by ${key}${desc ? ' (desc)' : ''}`);
   }
 
   function moveHitsFor(did: number) {

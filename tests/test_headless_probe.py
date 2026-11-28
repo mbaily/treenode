@@ -111,3 +111,40 @@ def test_online_mode_writes_no_database_data(server):
     url, _ = server
     s = _probe(url, "online")
     assert s["puts"] == 0 and s["deletes"] == 0
+
+
+COMPARED = ("type", "type_default_tag", "node", "node_tag", "field_def", "field_value",
+            "bookmark", "saved_search")
+
+
+def _rows(rows: list[dict]) -> list[str]:
+    """Rows as comparable JSON; 1.0 == 1 (SQLite REAL vs JS number)."""
+    def norm(v):
+        return int(v) if isinstance(v, float) and v.is_integer() else v
+    return sorted(json.dumps({k: norm(v) for k, v in r.items()}, sort_keys=True) for r in rows)
+
+
+def test_every_command_round_trips_to_the_server(server):
+    """Most TreenodeClient commands, run against a real server in offline-cache
+    mode: afterwards the browser's tables must equal the server's exactly (same
+    sync messages, same row stamps, temp ids remapped)."""
+    from treenode.core import sync as S
+
+    url, db = server
+    out = subprocess.run(
+        [NPX, "vite-node", "scripts/headless.ts", "--", "--url", url, "--mount", "w", "--json",
+         "scripts/scenarios/all_commands.ts"],
+        cwd=FRONTEND, capture_output=True, text=True, timeout=180,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    client_tables = json.loads(out.stdout.strip().splitlines()[-1])["result"]["tables"]
+    st = Store.open(db)
+    try:
+        server_tables = S.get_full_snapshot(st)["tables"]
+        names = {st.index.get(i).name for i in st.index.walk()}
+    finally:
+        st.close()
+    assert {"Work", "Todos 2026-11-28", "Todos 2026-11-29", "Write the report", "Outline A",
+            "Other renamed"} <= names
+    for t in COMPARED:
+        assert _rows(client_tables[t]) == _rows(server_tables[t]), t

@@ -41,6 +41,8 @@ export class DbController {
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
 
   private expandedInitialized = false;
+  /** Toast to show when the running command's edit is applied (see run). */
+  private applyToast: string | undefined = undefined;
   private unsub: (() => void) | null = null;
   private onRemapCb?: (idMap: IdMap) => void;
 
@@ -65,6 +67,15 @@ export class DbController {
       defaultCurrency: opts.defaultCurrency,
     });
     this.engine = this.client.engine;
+    // Redraw (and show the command's toast) as soon as an edit is applied
+    // locally, not after it has been saved and pushed.
+    this.client.onLocalChange = () => {
+      this.rev += 1;
+      if (this.applyToast !== undefined) {
+        this.showToast(this.applyToast);
+        this.applyToast = undefined;
+      }
+    };
     this.status = this.engine.status;
 
     this.unsub = this.engine.subscribe((ev) => {
@@ -457,6 +468,7 @@ export class DbController {
   /**
    * Execute a domain mutation optimistically locally and enqueue its SyncOp.
    * Returns the result of `localFn`, or `null` if rejected (e.g. validation / readonly).
+   * Prefer `run(() => ctrl.client.<command>(...))`.
    */
   async mutate<T>(
     label: string,
@@ -464,31 +476,28 @@ export class DbController {
     toastText?: string,
     recordUndo = true,
   ): Promise<T | null> {
-    return this.run(
-      () =>
-        this.client.mutate(label, localFn, {
-          recordUndo,
-          onApplied: () => {
-            this.rev += 1;
-            if (toastText !== undefined) this.showToast(toastText);
-          },
-        }),
-    );
+    return this.run(() => this.client.mutate(label, localFn, { recordUndo }), toastText);
   }
 
   /**
-   * Run a client command: refresh the view, turn errors into toasts.
-   * Returns the command's result, or null if it failed.
+   * Run a client command for the UI: `toastText` is shown when the edit is
+   * applied locally (undefined: leave the toast alone; '' clears it); errors
+   * become error toasts. Returns the command's result, or null if it failed.
    */
   async run<T>(cmd: () => Promise<T>, toastText?: string): Promise<T | null> {
     if (this.engine.meta.readonly) {
       this.showToast('database is read-only', true);
       return null;
     }
+    this.applyToast = toastText;
+    let p: Promise<T>;
     try {
-      const result = await cmd();
-      if (toastText) this.showToast(toastText);
-      return result;
+      p = cmd(); // the local edit is applied synchronously inside
+    } finally {
+      this.applyToast = undefined;
+    }
+    try {
+      return await p;
     } catch (err) {
       this.showToast((err as Error).message || 'Operation failed', true);
       return null;

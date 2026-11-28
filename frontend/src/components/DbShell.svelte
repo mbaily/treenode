@@ -2,7 +2,6 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { DbController } from '../lib/controller.svelte';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
-  import * as ops from '../lib/domain/ops';
   import { QUERY_HELP_LINES, QueryError, runQuery, stripQueryPrefix } from '../lib/domain/query';
   import {
     applyQuerySuggestion,
@@ -473,14 +472,8 @@
     if (!ctrl) return;
     const name = saveSearchName.trim();
     const query = searchResults.queryBody;
-    const res = await ctrl.mutate(
-      `Save search '${name}'`,
-      (ctx) => {
-        const r = ops.saveSearch(ctx, name, query);
-        return { result: r, syncType: 'saved_search.save', payload: { temp_id: r.id, name, query } };
-      },
-      '',
-    );
+    const c = ctrl;
+    const res = await c.run(() => c.client.saveSearch(name, query), '');
     if (res) {
       saveSearchName = '';
       ctrl.showToast(`saved search '${name}' (${res.hits.length} match(es))`);

@@ -13,7 +13,10 @@
  */
 
 import { CANCELLED } from './domain/fields';
+import type { FieldKind } from './types';
+import { importCsv, importMarkdown, importOpml } from './domain/io_formats';
 import * as ops from './domain/ops';
+import * as V from './domain/versioning';
 import { monotonicUtcNow, remapTables, withFixedNow } from './lww';
 import { SyncEngine, type FetchLike } from './sync';
 import type { DbTables, IdMap, SyncOp, UndoHistoryItem } from './types';
@@ -53,6 +56,18 @@ export interface ClientOptions {
   fetchFn?: FetchLike;
 }
 
+/**
+ * Per-call options for commands. `onApplied` runs right after the local change
+ * (before saving and pushing), for UI that must update at once: the returned
+ * promise only settles after the save and, when online, the push.
+ */
+export interface CmdOpts<T> {
+  label?: string;
+  onApplied?: (result: T) => void;
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
 function checkboxRaw(v: unknown): string {
   return v === CANCELLED ? CANCELLED : v ? 'true' : 'false';
 }
@@ -61,6 +76,8 @@ export class TreenodeClient {
   readonly engine: SyncEngine;
   /** Local undo stack (local DBs, and edits made while offline). */
   localUndo: LocalUndoEntry[] = [];
+  /** Called after every local change (the UI redraws from it). */
+  onLocalChange?: () => void;
   private nextUndoId = 1;
 
   constructor(opts: ClientOptions | SyncEngine) {
@@ -124,7 +141,7 @@ export class TreenodeClient {
   async mutate<T>(
     label: string,
     localFn: (ctx: ops.OpContext) => LocalOpResult<T>,
-    opts: { recordUndo?: boolean; onApplied?: () => void } = {},
+    opts: { recordUndo?: boolean; onApplied?: (result: T) => void } = {},
   ): Promise<T> {
     if (this.engine.meta.readonly) throw new Error('database is read-only');
     const before = JSON.parse(JSON.stringify(this.engine.tables)) as DbTables;
@@ -142,7 +159,8 @@ export class TreenodeClient {
       this.engine.index.rebuild(before.node);
       throw err;
     }
-    opts.onApplied?.();
+    this.onLocalChange?.();
+    opts.onApplied?.(result);
     let op: SyncOp;
     try {
       op = await this.engine.enqueueOp(syncType, payload, ts);
@@ -285,131 +303,562 @@ export class TreenodeClient {
   }
 
   // ---- Commands (domain op + sync message) ----------------------------------
+  //
+  // Each command applies one domain op and queues the sync message the server
+  // expects for it (core/sync.py). Payloads must stay identical to what the
+  // server applies; temp ids are the locally allocated ids.
 
-  async createNode(
-    name: string,
-    opts: { parentId?: number | null; position?: number | null; typeId?: number | null } = {},
-  ): Promise<number> {
-    const parentId = opts.parentId ?? null;
-    const position = opts.position ?? null;
-    const typeId = opts.typeId ?? null;
-    return this.mutate(`Create '${name}'`, (ctx) => {
-      const id = ops.createNode(ctx, name, parentId, position, typeId);
-      return {
-        result: id,
-        syncType: 'node.create',
-        payload: {
-          temp_id: id,
-          name,
-          parent_id: parentId,
-          ...(position !== null ? { position } : {}),
-          ...(typeId !== null ? { type_id: typeId } : {}),
-        },
-      };
-    });
-  }
-
-  async renameNode(nodeId: number, name: string): Promise<void> {
-    await this.mutate(`Rename to '${name}'`, (ctx) => {
-      ops.renameNode(ctx, nodeId, name);
-      return { result: undefined, syncType: 'node.rename', payload: { node_id: nodeId, name } };
-    });
-  }
-
-  async setNotes(nodeId: number, notes: string): Promise<void> {
-    await this.mutate('Edit notes', (ctx) => {
-      ops.setNotes(ctx, nodeId, notes);
-      return { result: undefined, syncType: 'node.set_notes', payload: { node_id: nodeId, notes } };
-    });
-  }
-
-  async setFieldValue(nodeId: number, defId: number, raw: string): Promise<void> {
-    await this.mutate('Set field', (ctx) => {
-      ops.setFieldValue(ctx, nodeId, defId, raw);
-      return { result: undefined, syncType: 'field_value.set', payload: { node_id: nodeId, def_id: defId, value: raw } };
-    });
-  }
-
-  /** Cycle a checkbox field (unchecked -> checked [-> cancelled]); returns the new state. */
-  async toggleFieldValue(
-    nodeId: number,
-    defId: number,
-    onApplied?: (next: unknown) => void,
-  ): Promise<unknown> {
-    let next: unknown;
+  /** Run one op as a command: label, op returning [result, syncType, payload]. */
+  private cmd<T>(
+    label: string,
+    opts: CmdOpts<T> | undefined,
+    fn: (ctx: ops.OpContext) => [T, string, Record<string, unknown>],
+    recordUndo = true,
+  ): Promise<T> {
     return this.mutate(
-      'Set field',
+      opts?.label ?? label,
       (ctx) => {
-        next = ops.toggleFieldValue(ctx, nodeId, defId);
-        return {
-          result: next,
-          syncType: 'field_value.set',
-          payload: { node_id: nodeId, def_id: defId, value: checkboxRaw(next) },
-        };
+        const [result, syncType, payload] = fn(ctx);
+        return { result, syncType, payload };
       },
-      { onApplied: () => onApplied?.(next) },
+      { recordUndo, onApplied: opts?.onApplied },
     );
   }
 
-  async clearFieldValue(nodeId: number, defId: number): Promise<void> {
-    await this.mutate('Clear field', (ctx) => {
-      ops.clearFieldValue(ctx, nodeId, defId);
-      return { result: undefined, syncType: 'field_value.clear', payload: { node_id: nodeId, def_id: defId } };
+  // -- nodes --
+
+  createNode(
+    name: string,
+    where: { parentId?: number | null; position?: number | null; typeId?: number | null } = {},
+    opts?: CmdOpts<number>,
+  ): Promise<number> {
+    const parentId = where.parentId ?? null;
+    const position = where.position ?? null;
+    const typeId = where.typeId ?? null;
+    return this.cmd(`Create '${name}'`, opts, (ctx) => {
+      const id = ops.createNode(ctx, name, parentId, position, typeId);
+      return [id, 'node.create', {
+        temp_id: id,
+        name,
+        parent_id: parentId,
+        ...(position !== null ? { position } : {}),
+        ...(typeId !== null ? { type_id: typeId } : {}),
+      }];
     });
   }
 
-  async updateSheet(nodeId: number, defId: number, sheetJson: string, label = 'Edit sheet'): Promise<void> {
-    await this.mutate(label, (ctx) => {
-      ops.updateSheet(ctx, nodeId, defId, sheetJson);
-      return {
-        result: undefined,
-        syncType: 'sheet.update',
-        payload: { node_id: nodeId, def_id: defId, sheet_json: sheetJson, label },
-      };
+  renameNode(nodeId: number, name: string, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`Rename to '${name}'`, opts, (ctx) => {
+      ops.renameNode(ctx, nodeId, name);
+      return [undefined, 'node.rename', { node_id: nodeId, name }];
     });
   }
 
-  async moveNodes(ids: number[], parentId: number | null, position: number | null = null): Promise<number[]> {
-    return this.mutate(`Move ${ids.length} node${ids.length === 1 ? '' : 's'}`, (ctx) => {
+  setNotes(nodeId: number, notes: string, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Edit notes', opts, (ctx) => {
+      ops.setNotes(ctx, nodeId, notes);
+      return [undefined, 'node.set_notes', { node_id: nodeId, notes }];
+    });
+  }
+
+  /** Replace a node's manual tags (raw list, e.g. ['#home', 'errand']). */
+  setManualTags(nodeId: number, rawTags: string[], opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Edit tags', opts, (ctx) => {
+      const diff = ops.setManualTags(ctx, nodeId, rawTags);
+      return [undefined, 'node.set_tags', { node_id: nodeId, add: diff.add, remove: diff.remove }];
+    });
+  }
+
+  bulkEditTags(
+    ids: number[],
+    add: string[],
+    remove: string[],
+    opts?: CmdOpts<{ add: string[]; remove: string[] }>,
+  ): Promise<{ add: string[]; remove: string[] }> {
+    return this.cmd('Edit tags', opts, (ctx) => {
+      const res = ops.bulkEditManualTags(ctx, ids, add, remove);
+      return [res, 'node.bulk_tags', { ids, add: res.add, remove: res.remove }];
+    });
+  }
+
+  renameTag(oldTag: string, newTag: string, includeNested: boolean, opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd(`Rename #${oldTag} to #${newTag}`, opts, (ctx) => {
+      const n = ops.renameTag(ctx, oldTag, newTag, includeNested);
+      return [n, 'tag.rename', { old: oldTag, new: newTag, include_nested: includeNested }];
+    });
+  }
+
+  changeNodeType(ids: number[], typeId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`Change type of ${plural(ids.length, 'node')}`, opts, (ctx) => {
+      ops.changeNodeType(ctx, ids, typeId);
+      return [undefined, 'node.change_type', { ids, type_id: typeId }];
+    });
+  }
+
+  moveNodes(
+    ids: number[],
+    parentId: number | null,
+    position: number | null = null,
+    opts?: CmdOpts<number[]>,
+  ): Promise<number[]> {
+    return this.cmd(`Move ${plural(ids.length, 'node')}`, opts, (ctx) => {
       const res = ops.moveNodes(ctx, ids, parentId, position);
-      return {
-        result: res,
-        syncType: 'node.move',
-        payload: { ids, parent_id: parentId, ...(position !== null ? { position } : {}) },
-      };
+      return [res, 'node.move', { ids, parent_id: parentId, ...(position !== null ? { position } : {}) }];
     });
   }
 
-  async shiftNodes(ids: number[], delta: number): Promise<boolean> {
-    return this.mutate(delta < 0 ? 'Move up' : 'Move down', (ctx) => {
+  /** Move among siblings; resolves to whether anything moved. */
+  shiftNodes(ids: number[], delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
+    return this.cmd(delta < 0 ? 'Move up' : 'Move down', opts, (ctx) => {
       const moved = ops.shiftNodes(ctx, ids, delta);
-      return { result: moved, syncType: 'node.shift', payload: { ids, delta } };
+      return [moved, 'node.shift', { ids, delta }];
     });
   }
 
-  async trashNodes(ids: number[]): Promise<void> {
-    await this.mutate(`Delete ${ids.length} node${ids.length === 1 ? '' : 's'}`, (ctx) => {
-      ops.trashNodes(ctx, ids);
-      return { result: undefined, syncType: 'node.trash', payload: { ids } };
+  indentNodes(ids: number[], opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`Indent ${plural(ids.length, 'node')}`, opts, (ctx) => {
+      ops.indentNodes(ctx, ids);
+      return [undefined, 'node.indent', { ids }];
     });
   }
 
-  /** Add a sibling below the last of ids continuing the name pattern; returns its id and name. */
-  async fillSeries(ids: number[]): Promise<{ id: number; name: string }> {
-    return this.mutate('Fill series', (ctx) => {
+  outdentNodes(ids: number[], opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`Outdent ${plural(ids.length, 'node')}`, opts, (ctx) => {
+      ops.outdentNodes(ctx, ids);
+      return [undefined, 'node.outdent', { ids }];
+    });
+  }
+
+  /** Copy subtrees (deep) or single nodes under parentId at position; resolves to the new root ids. */
+  cloneNodes(
+    ids: number[],
+    parentId: number | null,
+    position: number,
+    deep = true,
+    opts?: CmdOpts<number[]>,
+  ): Promise<number[]> {
+    return this.cmd(`Clone ${ids.length} node(s)`, opts, (ctx) => {
+      const created = ops.cloneNodes(ctx, ids, parentId, position, deep);
+      return [created, 'node.clone', { ids, parent_id: parentId, position, deep, temp_ids: created }];
+    });
+  }
+
+  sortChildren(parentId: number | null, key = 'name', descending = false, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`Sort by ${key}`, opts, (ctx) => {
+      ops.sortChildren(ctx, parentId, key, descending);
+      return [undefined, 'node.sort', { parent_id: parentId, key, descending }];
+    });
+  }
+
+  /** Create nodes from indented text lines; resolves to the new top-level ids. */
+  pasteOutline(text: string, parentId: number | null, opts?: CmdOpts<number[]>): Promise<number[]> {
+    return this.cmd('Paste outline', opts, (ctx) => {
+      const created = ops.pasteOutline(ctx, text, parentId);
+      return [created, 'node.paste_outline', { parent_id: parentId, text }];
+    });
+  }
+
+  importText(fmt: 'opml' | 'md' | 'csv', text: string, parentId: number | null, opts?: CmdOpts<number[]>): Promise<number[]> {
+    return this.cmd(`Import ${fmt}`, opts, (ctx) => {
+      const created =
+        fmt === 'opml' ? importOpml(ctx, text, parentId) : fmt === 'md' ? importMarkdown(ctx, text, parentId) : importCsv(ctx, text, parentId);
+      return [created, 'node.import_text', { fmt, parent_id: parentId, text }];
+    });
+  }
+
+  /** Add a sibling below the last of ids continuing the name pattern; resolves to its id and name. */
+  fillSeries(ids: number[], opts?: CmdOpts<{ id: number; name: string }>): Promise<{ id: number; name: string }> {
+    return this.cmd('Fill series', opts, (ctx) => {
       const r = ops.fillSeries(ctx, ids);
-      return {
-        result: { id: r.id, name: r.name },
-        syncType: 'node.create',
-        payload: {
-          temp_id: r.id,
-          name: r.name,
-          parent_id: r.parentId,
-          position: r.position,
-          type_id: r.typeId,
-          ...(r.tags.length > 0 ? { tags: r.tags } : {}),
-        },
-      };
+      return [{ id: r.id, name: r.name }, 'node.create', {
+        temp_id: r.id,
+        name: r.name,
+        parent_id: r.parentId,
+        position: r.position,
+        type_id: r.typeId,
+        ...(r.tags.length > 0 ? { tags: r.tags } : {}),
+      }];
     });
+  }
+
+  // -- trash --
+
+  trashNodes(ids: number[], opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`Delete ${plural(ids.length, 'node')}`, opts, (ctx) => {
+      ops.trashNodes(ctx, ids);
+      return [undefined, 'node.trash', { ids }];
+    });
+  }
+
+  /** Restore from trash; resolves to the ids that went to top level (old parent gone). */
+  restoreNodes(ids: number[], opts?: CmdOpts<number[]>): Promise<number[]> {
+    return this.cmd(`Restore ${plural(ids.length, 'node')}`, opts, (ctx) => {
+      const fallback = ops.restoreNodes(ctx, ids);
+      return [fallback, 'node.restore', { ids }];
+    });
+  }
+
+  restoreBatch(batch: number, opts?: CmdOpts<{ ids: number[]; fallback: number[] }>): Promise<{ ids: number[]; fallback: number[] }> {
+    return this.cmd(`Restore batch ${batch}`, opts, (ctx) => {
+      const r = ops.restoreBatch(ctx, batch);
+      return [r, 'trash.restore_batch', { batch }];
+    });
+  }
+
+  purgeNodes(ids: number[], opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`Purge ${plural(ids.length, 'node')}`, opts, (ctx) => {
+      ops.purgeNodes(ctx, ids);
+      return [undefined, 'node.purge', { ids }];
+    });
+  }
+
+  /** Resolves to the number of items purged. */
+  emptyTrash(opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd('Empty trash', opts, (ctx) => [ops.emptyTrash(ctx), 'trash.empty', {}]);
+  }
+
+  // -- field values --
+
+  setFieldValue(nodeId: number, defId: number, raw: string, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Set field', opts, (ctx) => {
+      ops.setFieldValue(ctx, nodeId, defId, raw);
+      return [undefined, 'field_value.set', { node_id: nodeId, def_id: defId, value: raw }];
+    });
+  }
+
+  /** Cycle a checkbox field (unchecked -> checked [-> cancelled]); resolves to the new state. */
+  toggleFieldValue(nodeId: number, defId: number, opts?: CmdOpts<unknown>): Promise<unknown> {
+    return this.cmd('Set field', opts, (ctx) => {
+      const next = ops.toggleFieldValue(ctx, nodeId, defId);
+      return [next, 'field_value.set', { node_id: nodeId, def_id: defId, value: checkboxRaw(next) }];
+    });
+  }
+
+  clearFieldValue(nodeId: number, defId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Clear field', opts, (ctx) => {
+      ops.clearFieldValue(ctx, nodeId, defId);
+      return [undefined, 'field_value.clear', { node_id: nodeId, def_id: defId }];
+    });
+  }
+
+  updateSheet(nodeId: number, defId: number, sheetJson: string, opts?: CmdOpts<void>): Promise<void> {
+    const label = opts?.label ?? 'Edit sheet';
+    return this.cmd(label, opts, (ctx) => {
+      ops.updateSheet(ctx, nodeId, defId, sheetJson);
+      return [undefined, 'sheet.update', { node_id: nodeId, def_id: defId, sheet_json: sheetJson, label }];
+    });
+  }
+
+  // -- field definitions --
+
+  /** Add a field to a type or a node (ad-hoc); for a node, optionally set its value too. Resolves to the def id. */
+  addFieldDef(
+    ownerKind: 'type' | 'node',
+    ownerId: number,
+    name: string,
+    kind: FieldKind,
+    fieldOpts: Record<string, unknown> = {},
+    value?: string,
+    opts?: CmdOpts<number>,
+  ): Promise<number> {
+    return this.cmd(`Add field '${name}'`, opts, (ctx) => {
+      const id = ops.addFieldDef(ctx, ownerKind, ownerId, name, kind, fieldOpts);
+      if (value && ownerKind === 'node') ops.setFieldValue(ctx, ownerId, id, value);
+      return [id, 'field_def.add', {
+        temp_id: id,
+        owner_kind: ownerKind,
+        owner_id: ownerId,
+        name,
+        kind,
+        ...(value && ownerKind === 'node' ? { value } : {}),
+        ...fieldOpts,
+      }];
+    });
+  }
+
+  updateFieldDef(defId: number, name: string, kind: FieldKind, fieldOpts: Record<string, unknown>, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Edit field', opts, (ctx) => {
+      ops.updateFieldDef(ctx, defId, { name, kind, opts: fieldOpts });
+      return [undefined, 'field_def.update', { def_id: defId, name, kind, ...fieldOpts }];
+    });
+  }
+
+  deleteFieldDef(defId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Delete field', opts, (ctx) => {
+      ops.deleteFieldDef(ctx, defId);
+      return [undefined, 'field_def.delete', { def_id: defId }];
+    });
+  }
+
+  /** Override an inherited field on a type (fieldOpts null: reset the override). */
+  setFieldOverride(typeId: number, baseDefId: number, fieldOpts: Record<string, unknown> | null, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Override field', opts, (ctx) => {
+      ops.setFieldOverride(ctx, typeId, baseDefId, fieldOpts);
+      return [undefined, 'field_def.override', {
+        type_id: typeId,
+        base_def_id: baseDefId,
+        ...(fieldOpts === null ? { reset: true } : fieldOpts),
+      }];
+    });
+  }
+
+  /** Turn a node's ad-hoc field into a field of a type; resolves to the new def id. */
+  promoteField(adhocDefId: number, typeId?: number, opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd('Promote field', opts, (ctx) => {
+      const id = ops.promoteField(ctx, adhocDefId, typeId);
+      return [id, 'field_def.promote', { temp_id: id, adhoc_def_id: adhocDefId, ...(typeId !== undefined ? { type_id: typeId } : {}) }];
+    });
+  }
+
+  /** Move a field (with its value) to another node; resolves to the new def id. */
+  moveFieldToNode(srcNodeId: number, defId: number, dstNodeId: number, opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd('Move field', opts, (ctx) => {
+      const id = ops.moveFieldToNode(ctx, srcNodeId, defId, dstNodeId);
+      return [id, 'field_def.move_to_node', { src_node_id: srcNodeId, def_id: defId, dst_node_id: dstNodeId, temp_id: id }];
+    });
+  }
+
+  addAdhocFieldToMany(
+    ids: number[],
+    name: string,
+    kind: FieldKind,
+    value: string | null,
+    fieldOpts: Record<string, unknown> = {},
+    opts?: CmdOpts<{ added: number; skipped: number; tempIds: Record<string, number> }>,
+  ): Promise<{ added: number; skipped: number; tempIds: Record<string, number> }> {
+    return this.cmd(`Add field '${name}' to ${plural(ids.length, 'node')}`, opts, (ctx) => {
+      const r = ops.addAdhocFieldToMany(ctx, ids, name, kind, value, fieldOpts);
+      return [r, 'field_def.bulk_add', { ids, name, kind, value, temp_ids: r.tempIds, ...fieldOpts }];
+    });
+  }
+
+  /** Resolves to the number of nodes the field was deleted from. */
+  deleteAdhocFieldFromMany(ids: number[], name: string, opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd(`Delete field '${name}' from ${plural(ids.length, 'node')}`, opts, (ctx) => {
+      const n = ops.deleteAdhocFieldFromMany(ctx, ids, name);
+      return [n, 'field_def.bulk_delete', { ids, name }];
+    });
+  }
+
+  // -- types --
+
+  createType(name: string, parentId: number, opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd(`Create type '${name}'`, opts, (ctx) => {
+      const id = ops.createType(ctx, name, parentId);
+      return [id, 'type.create', { temp_id: id, name, parent_id: parentId }];
+    });
+  }
+
+  renameType(typeId: number, name: string, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`Rename type to '${name}'`, opts, (ctx) => {
+      ops.renameType(ctx, typeId, name);
+      return [undefined, 'type.rename', { type_id: typeId, name }];
+    });
+  }
+
+  moveType(typeId: number, parentId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Move type', opts, (ctx) => {
+      ops.moveType(ctx, typeId, parentId);
+      return [undefined, 'type.move', { type_id: typeId, parent_id: parentId }];
+    });
+  }
+
+  shiftType(typeId: number, direction: 'up' | 'down', opts?: CmdOpts<boolean>): Promise<boolean> {
+    return this.cmd('Move type', opts, (ctx) => {
+      const moved = ops.shiftType(ctx, typeId, direction);
+      return [moved, 'type.shift', { type_id: typeId, direction }];
+    });
+  }
+
+  /** Delete a type; its nodes get the parent type. */
+  deleteType(typeId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Delete type', opts, (ctx) => {
+      ops.deleteType(ctx, typeId);
+      return [undefined, 'type.delete', { type_id: typeId, reassign: true }];
+    });
+  }
+
+  setTypeStyle(typeId: number, icon: string | null, color: string | null, tags: string[], opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Edit type', opts, (ctx) => {
+      ops.setTypeStyle(ctx, typeId, icon, color, tags);
+      return [undefined, 'type.style', { type_id: typeId, icon, color, tags }];
+    });
+  }
+
+  setTypeChildType(typeId: number, childTypeId: number | null, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Set child type', opts, (ctx) => {
+      ops.setTypeChildType(ctx, typeId, childTypeId);
+      return [undefined, 'type.child_type', { type_id: typeId, child_type_id: childTypeId }];
+    });
+  }
+
+  // -- bookmarks & saved searches --
+
+  /** Resolves to the new bookmark id. */
+  setBookmark(nodeId: number, opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd('Set bookmark', opts, (ctx) => {
+      const bid = ops.setBookmark(ctx, nodeId);
+      return [bid, 'bookmark.add', { temp_id: bid, node_id: nodeId }];
+    });
+  }
+
+  deleteBookmark(bookmarkId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Delete bookmark', opts, (ctx) => {
+      ops.deleteBookmark(ctx, bookmarkId);
+      return [undefined, 'bookmark.delete', { bookmark_id: bookmarkId }];
+    });
+  }
+
+  renameBookmark(bookmarkId: number, name: string, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Rename bookmark', opts, (ctx) => {
+      ops.renameBookmark(ctx, bookmarkId, name);
+      return [undefined, 'bookmark.rename', { bookmark_id: bookmarkId, name }];
+    });
+  }
+
+  setBookmarkLetter(bookmarkId: number, letter: string | null, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(letter ? `Assign bookmark '${letter}` : 'Clear bookmark shortcut', opts, (ctx) => {
+      ops.setBookmarkLetter(ctx, bookmarkId, letter);
+      return [undefined, 'bookmark.set_letter', { bookmark_id: bookmarkId, letter }];
+    });
+  }
+
+  shiftBookmark(bookmarkId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
+    return this.cmd('Reorder bookmark', opts, (ctx) => {
+      const moved = ops.shiftBookmark(ctx, bookmarkId, delta);
+      return [moved, 'bookmark.shift', { bookmark_id: bookmarkId, delta }];
+    });
+  }
+
+  /** Resolves to the new search id and its current matches. */
+  saveSearch(name: string, query: string, opts?: CmdOpts<{ id: number; hits: number[] }>): Promise<{ id: number; hits: number[] }> {
+    return this.cmd(`Save search '${name}'`, opts, (ctx) => {
+      const r = ops.saveSearch(ctx, name, query);
+      return [r, 'saved_search.save', { temp_id: r.id, name, query }];
+    });
+  }
+
+  updateSavedSearch(searchId: number, name: string, query: string, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Edit saved search', opts, (ctx) => {
+      ops.updateSavedSearch(ctx, searchId, name, query);
+      return [undefined, 'saved_search.update', { search_id: searchId, name, query }];
+    });
+  }
+
+  shiftSavedSearch(searchId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
+    return this.cmd('Reorder saved search', opts, (ctx) => {
+      const moved = ops.shiftSavedSearch(ctx, searchId, delta);
+      return [moved, 'saved_search.shift', { search_id: searchId, delta }];
+    });
+  }
+
+  deleteSavedSearch(searchId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Delete saved search', opts, (ctx) => {
+      ops.deleteSavedSearch(ctx, searchId);
+      return [undefined, 'saved_search.delete', { search_id: searchId }];
+    });
+  }
+
+  // -- branches & node snapshots --
+
+  /** Create a branch on a node and switch to it; resolves to the branch id. */
+  createBranch(nodeId: number, name: string, opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd(`Create branch '${name}'`, opts, (ctx) => {
+      const id = V.createBranch(ctx, nodeId, name, { switchBranch: true });
+      return [id, 'branch.create', { temp_id: id, node_id: nodeId, name, switch: true }];
+    });
+  }
+
+  switchBranch(nodeId: number, branchId: number, opts?: CmdOpts<string>): Promise<string> {
+    return this.cmd('Switch branch', opts, (ctx) => {
+      const name = V.switchBranch(ctx, nodeId, branchId);
+      return [name, 'branch.switch', { node_id: nodeId, branch_id: branchId }];
+    });
+  }
+
+  renameBranch(branchId: number, name: string, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`Rename branch to '${name}'`, opts, (ctx) => {
+      V.renameBranch(ctx, branchId, name);
+      return [undefined, 'branch.rename', { branch_id: branchId, name }];
+    });
+  }
+
+  /** Make a branch main (old main is snapshotted); resolves to that snapshot's id. */
+  promoteBranch(branchId: number, opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd('Promote branch to main', opts, (ctx) => {
+      const snapId = V.promoteBranch(ctx, branchId);
+      return [snapId, 'branch.promote', { branch_id: branchId, temp_snapshot_id: snapId }];
+    });
+  }
+
+  /** Copy a branch out as a sibling node; resolves to the new node id. */
+  forkBranch(branchId: number, opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd('Fork branch to sibling', opts, (ctx) => {
+      const nid = V.forkBranchToSibling(ctx, branchId);
+      return [nid, 'branch.fork', { branch_id: branchId, temp_id: nid }];
+    });
+  }
+
+  deleteBranch(branchId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Delete branch', opts, (ctx) => {
+      V.deleteBranch(ctx, branchId);
+      return [undefined, 'branch.delete', { branch_id: branchId }];
+    });
+  }
+
+  createNodeSnapshot(nodeId: number, label = '', opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd(`Snapshot '${label || 'auto'}'`, opts, (ctx) => {
+      const id = V.createNodeSnapshot(ctx, nodeId, label);
+      return [id, 'node_snapshot.create', { temp_id: id, node_id: nodeId, label }];
+    });
+  }
+
+  /** Restore a node snapshot in place, into a new branch, or as a sibling copy. */
+  restoreNodeSnapshot(
+    snapshotId: number,
+    mode: 'inplace' | 'branch' | 'copy',
+    branchName?: string,
+    opts?: CmdOpts<number>,
+  ): Promise<number> {
+    return this.cmd('Restore snapshot', opts, (ctx) => {
+      const resId = V.restoreNodeSnapshot(ctx, snapshotId, { mode, branchName });
+      return [resId, 'node_snapshot.restore', {
+        snapshot_id: snapshotId,
+        mode,
+        branch_name: branchName,
+        temp_id: mode === 'branch' || mode === 'copy' ? resId : undefined,
+      }];
+    });
+  }
+
+  deleteNodeSnapshot(snapshotId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Delete snapshot', opts, (ctx) => {
+      V.deleteNodeSnapshot(ctx, snapshotId);
+      return [undefined, 'node_snapshot.delete', { snapshot_id: snapshotId }];
+    });
+  }
+
+  // -- whole-database snapshots (do not disturb undo/redo) --
+
+  createDbSnapshot(label = '', opts?: CmdOpts<number>): Promise<number> {
+    return this.cmd(`DB snapshot '${label || 'auto'}'`, opts, (ctx) => {
+      const id = V.createDbSnapshot(ctx, label);
+      return [id, 'db_snapshot.create', { temp_id: id, label }];
+    }, false);
+  }
+
+  /** Restore the whole database (a safety snapshot is taken first; undoable). */
+  restoreDbSnapshot(snapshotId: number, opts?: CmdOpts<number | null>): Promise<number | null> {
+    return this.cmd('Restore DB snapshot', opts, (ctx) => {
+      const safetyId = V.restoreDbSnapshot(ctx, snapshotId, true);
+      return [safetyId, 'db_snapshot.restore', { snapshot_id: snapshotId, auto_snapshot: true }];
+    });
+  }
+
+  deleteDbSnapshot(snapshotId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Delete DB snapshot', opts, (ctx) => {
+      V.deleteDbSnapshot(ctx, snapshotId);
+      return [undefined, 'db_snapshot.delete', { snapshot_id: snapshotId }];
+    }, false);
   }
 }

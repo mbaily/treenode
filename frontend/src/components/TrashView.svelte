@@ -33,28 +33,12 @@
   });
 
   async function restore(id: number) {
-    let fbCount = 0;
-    await ctrl.mutate(
-      'Restore 1 node',
-      (ctx) => {
-        const fb = ops.restoreNodes(ctx, [id]);
-        fbCount = fb.length;
-        return { result: fb, syncType: 'node.restore', payload: { ids: [id] } };
-      },
-      'restored',
-    );
-    if (fbCount > 0) ctrl.showToast('restored to top level');
+    const fb = await ctrl.run(() => ctrl.client.restoreNodes([id]), 'restored');
+    if (fb && fb.length > 0) ctrl.showToast('restored to top level');
   }
 
   async function restoreBatch(batch: number) {
-    const res = await ctrl.mutate(
-      `Restore batch ${batch}`,
-      (ctx) => {
-        const r = ops.restoreBatch(ctx, batch);
-        return { result: r, syncType: 'trash.restore_batch', payload: { batch } };
-      },
-      '',
-    );
+    const res = await ctrl.run(() => ctrl.client.restoreBatch(batch), '');
     if (res) {
       const fbNote = res.fallback.length > 0 ? `; ${res.fallback.length} to top level` : '';
       ctrl.showToast(`restored batch [${batch}] (${res.ids.length} item(s)${fbNote})`);
@@ -63,26 +47,12 @@
 
   async function purge(id: number, name: string) {
     if (!confirm(`Permanently delete '${name}'?`)) return;
-    await ctrl.mutate(
-      'Purge 1 node',
-      (ctx) => {
-        ops.purgeNodes(ctx, [id]);
-        return { result: undefined, syncType: 'node.purge', payload: { ids: [id] } };
-      },
-      'permanently deleted (undo still possible)',
-    );
+    await ctrl.run(() => ctrl.client.purgeNodes([id]), 'permanently deleted (undo still possible)');
   }
 
   async function emptyAll() {
     if (!confirm('Permanently delete everything in the trash?')) return;
-    const n = await ctrl.mutate(
-      'Empty trash',
-      (ctx) => {
-        const cnt = ops.emptyTrash(ctx);
-        return { result: cnt, syncType: 'trash.empty', payload: {} };
-      },
-      '',
-    );
+    const n = await ctrl.run(() => ctrl.client.emptyTrash(), '');
     if (n !== null) ctrl.showToast(`purged ${n} item(s)`);
   }
 </script>
