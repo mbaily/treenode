@@ -437,6 +437,62 @@ def test_pwa_upgrades_v1_indexeddb_to_per_row_storage(tmp_path):
         reg.close_all()
 
 
+def test_write_stats_counter_on_databases_page(tmp_path):
+    """With treenode-web --write-stats the databases page shows a local write
+    counter that grows as the app writes to IndexedDB."""
+    from playwright.sync_api import sync_playwright
+
+    from treenode.web.app import set_client_options
+
+    db = tmp_path / "x.db"
+    Store.open(db).close()
+    set_client_options(write_stats=True)
+    srv, th, reg, port = _start_multi_server({"x": db})
+    base = f"http://127.0.0.1:{port}"
+    page_errors: list[str] = []
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            pg = browser.new_page()
+            pg.on("pageerror", lambda e: page_errors.append(str(e)))
+            pg.on("dialog", lambda d: d.accept())
+            pg.goto(f"{base}/")
+            pg.wait_for_selector("[data-write-stats]")
+
+            def counted() -> int:
+                return pg.evaluate("""async () => {
+                    const db = await new Promise(r => { const q = indexedDB.open('treenode_pwa_v1');
+                                                         q.onsuccess = () => r(q.result); });
+                    const v = await new Promise(r => { const g = db.transaction('prefs').objectStore('prefs')
+                                                         .get('write_stats'); g.onsuccess = () => r(g.result); });
+                    db.close();
+                    return v ? v.value.bytes : 0;
+                }""")
+
+            before = counted()
+            pg.fill("input[aria-label='New local database name']", "Counted")
+            pg.click("button:has-text('Create local DB')")
+            pg.click("a:has-text('Counted')")
+            pg.wait_for_selector("[data-sync-status='local']")
+            pg.fill("input[aria-label='new top-level node']", "Counted node " + "x" * 500)
+            pg.click("button[aria-label='Add node']")
+            pg.wait_for_selector("#tree a:has-text('Counted node')")
+            _wait_idb_has(pg, "Counted node")
+            after = counted()
+            assert after > before + 500, (before, after)
+
+            pg.click("a[aria-label='All databases']")
+            pg.wait_for_selector("[data-write-stats-bytes]")
+            assert "KB" in pg.inner_text("[data-write-stats-bytes]")
+            assert page_errors == []
+            browser.close()
+    finally:
+        set_client_options(write_stats=False)
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()
+
+
 @pytest.mark.skipif(CADDY is None, reason="needs caddy binary")
 def test_pwa_behind_caddy_prefix_and_basic_auth_offline(tmp_path):
     from playwright.sync_api import sync_playwright

@@ -145,6 +145,138 @@ function tableRange(dbKey: string, table: string): IDBKeyRange {
   return IDBKeyRange.bound([dbKey, table], [dbKey, table, []]);
 }
 
+// ---- Local write statistics (enabled by the server: treenode-web --write-stats) ----
+//
+// Counts the logical size of everything this app writes to the device's local
+// storage: IndexedDB puts/deletes (JSON size of value + key) and localStorage
+// writes, and the number of write operations (IndexedDB readwrite transactions
+// + localStorage writes). Physical flash writes are larger (browser logs, page
+// granularity), so this is a lower bound for comparing behaviour, not a meter.
+//
+// The total is stored in the `prefs` record `write_stats`, updated inside the
+// app's own readwrite transactions (read-modify-write, so tabs add up) so it
+// costs no extra commits. Writes made outside a transaction (localStorage) wait
+// in memory for the next one, or are flushed when the page is hidden.
+
+export interface WriteStats {
+  bytes: number;
+  writes: number;
+  since: string;
+}
+
+const WRITE_STATS_KEY = 'write_stats';
+let statsEnabled = false;
+let pendingBytes = 0;
+let pendingWrites = 0;
+let flushHookInstalled = false;
+
+export function enableWriteStats(on: boolean): void {
+  statsEnabled = on;
+  if (on && !flushHookInstalled && typeof document !== 'undefined') {
+    flushHookInstalled = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden' && pendingWrites > 0) void flushWriteStats();
+    });
+  }
+}
+
+export function writeStatsEnabled(): boolean {
+  return statsEnabled;
+}
+
+function sizeOf(v: unknown): number {
+  try {
+    return JSON.stringify(v)?.length ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Record a write made outside an IndexedDB transaction (e.g. localStorage). */
+export function noteLocalWrite(bytes: number): void {
+  if (!statsEnabled) return;
+  pendingBytes += bytes;
+  pendingWrites += 1;
+}
+
+/** Wrap a readwrite transaction's put/delete calls so their sizes are counted. */
+function countTxWrites(tx: IDBTransaction): void {
+  const objectStore = tx.objectStore.bind(tx);
+  tx.objectStore = (name: string) => {
+    const store = objectStore(name);
+    const put = store.put.bind(store);
+    const del = store.delete.bind(store);
+    store.put = (value: unknown, key?: IDBValidKey) => {
+      pendingBytes += sizeOf(value) + (key === undefined ? 0 : sizeOf(key));
+      return key === undefined ? put(value) : put(value, key);
+    };
+    store.delete = (key: IDBValidKey | IDBKeyRange) => {
+      pendingBytes += key instanceof IDBKeyRange ? 0 : sizeOf(key);
+      return del(key);
+    };
+    return store;
+  };
+}
+
+/** Add the pending counts to the stored total, inside tx (which must include prefs). */
+function flushStatsInTx(tx: IDBTransaction): void {
+  pendingWrites += 1; // this transaction
+  const bytes = pendingBytes;
+  const writes = pendingWrites;
+  pendingBytes = 0;
+  pendingWrites = 0;
+  const prefs = tx.objectStore(STORE_PREFS);
+  const req = prefs.get(WRITE_STATS_KEY);
+  req.onsuccess = () => {
+    const old = (req.result as PrefRecord | undefined)?.value as WriteStats | undefined;
+    const value: WriteStats = {
+      bytes: (old?.bytes ?? 0) + bytes,
+      writes: (old?.writes ?? 0) + writes,
+      since: old?.since ?? new Date().toISOString(),
+    };
+    // (the wrapped put counts this record's own size into the next flush)
+    prefs.put({ key: WRITE_STATS_KEY, value });
+  };
+  tx.addEventListener('abort', () => {
+    pendingBytes += bytes;
+    pendingWrites += writes - 1;
+  });
+}
+
+/** Store pending counts now (used when the page is hidden). */
+export async function flushWriteStats(): Promise<void> {
+  if (!statsEnabled) return;
+  await runTx<void>(STORE_PREFS, 'readwrite', () => {});
+}
+
+/** Stored total plus counts not yet stored. */
+export async function getWriteStats(): Promise<WriteStats> {
+  const rec = await runTx<PrefRecord | undefined>(STORE_PREFS, 'readonly', (tx, set) => {
+    const req = tx.objectStore(STORE_PREFS).get(WRITE_STATS_KEY);
+    req.onsuccess = () => set(req.result as PrefRecord | undefined);
+  });
+  const v = rec?.value as WriteStats | undefined;
+  return {
+    bytes: (v?.bytes ?? 0) + pendingBytes,
+    writes: (v?.writes ?? 0) + pendingWrites,
+    since: v?.since ?? new Date().toISOString(),
+  };
+}
+
+export async function resetWriteStats(): Promise<void> {
+  pendingBytes = 0;
+  pendingWrites = 0;
+  const value: WriteStats = { bytes: 0, writes: 0, since: new Date().toISOString() };
+  // Plain put (not via runTx) so the reset itself does not count.
+  const db = await openIdb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_PREFS, 'readwrite');
+    tx.objectStore(STORE_PREFS).put({ key: WRITE_STATS_KEY, value });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 /** Run synchronous IDB operations inside a single transaction (WebKit-safe). */
 async function runTx<T>(
   stores: string | string[],
@@ -152,8 +284,14 @@ async function runTx<T>(
   fn: (tx: IDBTransaction, setResult: (val: T) => void) => void,
 ): Promise<T> {
   const db = await openIdb();
+  const track = statsEnabled && mode === 'readwrite';
+  if (track) {
+    const list = typeof stores === 'string' ? [stores] : stores;
+    if (!list.includes(STORE_PREFS)) stores = [...list, STORE_PREFS];
+  }
   return new Promise<T>((resolve, reject) => {
     const tx = db.transaction(stores, mode);
+    if (track) countTxWrites(tx);
     let result!: T;
     const setResult = (val: T) => {
       result = val;
@@ -163,6 +301,7 @@ async function runTx<T>(
     tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
     try {
       fn(tx, setResult);
+      if (track) flushStatsInTx(tx);
     } catch (err) {
       try {
         tx.abort();
@@ -244,7 +383,9 @@ export function setExpandedSync(dbKey: string, ids: number[]): void {
   const ls = safeLS();
   if (!ls) return;
   try {
-    ls.setItem(`tn:expanded:${dbKey}`, JSON.stringify(ids));
+    const raw = JSON.stringify(ids);
+    ls.setItem(`tn:expanded:${dbKey}`, raw);
+    noteLocalWrite(`tn:expanded:${dbKey}`.length + raw.length);
   } catch {
     // ignore quota / private mode
   }
@@ -266,6 +407,7 @@ export function setOfflineOptInSync(dbKey: string, enabled: boolean): void {
   try {
     if (enabled) ls.setItem(`tn:optIn:${dbKey}`, '1');
     else ls.removeItem(`tn:optIn:${dbKey}`);
+    noteLocalWrite(`tn:optIn:${dbKey}`.length + 1);
   } catch {
     // ignore
   }
@@ -290,6 +432,7 @@ export function setHasOutboxSync(dbKey: string, has: boolean): void {
     if (has === (ls.getItem(key) === '1')) return;
     if (has) ls.setItem(key, '1');
     else ls.removeItem(key);
+    noteLocalWrite(key.length + 1);
   } catch {
     // ignore
   }

@@ -64,3 +64,22 @@ def test_single_db_app_serves_manifest_and_sw():
         assert c.get("/sw.js").status_code == 200
     finally:
         s.close()
+
+
+def test_write_stats_option_reaches_every_page(tmp_path):
+    """treenode-web --write-stats turns on the browser's local write counter."""
+    db = tmp_path / "notes.db"
+    s = Store.open(db)
+    ops.create_node(s, "Hello")
+    s.close()
+    for on in (False, True):
+        srv = create_server(token="t", mounts_file=tmp_path / "m.json", write_stats=on)
+        srv.registry.add(db, "notes")
+        try:
+            c = TestClient(srv)
+            for path in ("/", "/notes/", "/local/abc/", "/nope/"):
+                html = c.get(path).text
+                assert ('data-write-stats="1"' in html) is on, (on, path)
+        finally:
+            srv.registry.close_all()
+    create_server(token="t", mounts_file=tmp_path / "m.json")  # back to the default (off)

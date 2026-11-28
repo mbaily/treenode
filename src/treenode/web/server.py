@@ -30,7 +30,7 @@ from starlette.staticfiles import StaticFiles
 
 from treenode.core.store import Store
 from treenode.errors import TreenodeError, ValidationError
-from treenode.web.app import STATIC, create_app, render
+from treenode.web.app import STATIC, create_app, render, set_client_options
 from treenode.web.pwa import manifest_response, sw_response
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -393,6 +393,7 @@ class Server:
 
 def create_server(*, root_path: str = "", token: str | None = None,
                   mounts_file: Path | None = None, default_currency: str = "AUD",
-                  undo_depth: int = 1000) -> Server:
+                  undo_depth: int = 1000, write_stats: bool = False) -> Server:
+    set_client_options(write_stats=write_stats)
     registry = Registry(mounts_file, default_currency=default_currency, undo_depth=undo_depth)
     return Server(registry, root_path=root_path, token=token)

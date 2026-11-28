@@ -4,11 +4,15 @@
     createLocalDb,
     deleteDbBundle,
     getOfflineOptIns,
+    getWriteStats,
     listDbMetas,
     listOutboxCounts,
     loadDbBundle,
+    resetWriteStats,
     saveDbBundle,
     setOfflineOptIn,
+    writeStatsEnabled,
+    type WriteStats,
   } from '../lib/idb';
   import { exportTablesToJson, importJsonToTables } from '../lib/json_io';
   import { NodeIndex } from '../lib/index';
@@ -251,8 +255,35 @@
     }
   }
 
+  // ---- Local write counter (server option --write-stats) ----
+  const showWriteStats = writeStatsEnabled();
+  let writeStats = $state<WriteStats | null>(null);
+
+  async function refreshWriteStats() {
+    if (showWriteStats) writeStats = await getWriteStats();
+  }
+
+  async function handleResetWriteStats() {
+    if (!confirm('Reset the local write counter to zero?')) return;
+    await resetWriteStats();
+    await refreshWriteStats();
+  }
+
+  function formatBytes(n: number): string {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / 1024 / 1024).toFixed(2)} MB`;
+  }
+
   onMount(() => {
     void refreshAll();
+    if (!showWriteStats) return;
+    void refreshWriteStats();
+    // Reads only; refresh while the page is visible.
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') void refreshWriteStats();
+    }, 5000);
+    return () => clearInterval(timer);
   });
 </script>
 
@@ -413,6 +444,21 @@
       <button type="submit" class="btn btn-sm btn-primary">Create local DB</button>
     </form>
   </section>
+
+  {#if showWriteStats && writeStats}
+    <section class="text-sm border-t border-neutral-800 pt-4" data-write-stats>
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span class="font-semibold">Local storage writes</span>
+        <span data-write-stats-bytes>{formatBytes(writeStats.bytes)}</span>
+        <span class="opacity-70">in {writeStats.writes} write(s) since {new Date(writeStats.since).toLocaleString()}</span>
+        <button type="button" class="btn btn-xs btn-ghost" onclick={handleResetWriteStats}>Reset</button>
+      </div>
+      <p class="text-xs opacity-60 mt-1">
+        Everything this app has written to this browser's IndexedDB and localStorage, all tabs and
+        databases. Logical size; actual flash writes are higher (browser logs and page overhead).
+      </p>
+    </section>
+  {/if}
 
   <div class="text-sm opacity-70 border-t border-neutral-800 pt-4">
     Manage server mounts from a terminal on the server:

@@ -98,6 +98,7 @@
        data-mode="{{ mode }}"
        data-title="{{ title }}"
        data-readonly="{{ '1' if readonly else '0' }}"
+       {% if write_stats %}data-write-stats="1"{% endif %}
        {% if missing %}data-missing="{{ missing }}"{% endif %}
        {% if error %}data-missing-error="{{ error }}"{% endif %}>
     {% if mounts is defined %}

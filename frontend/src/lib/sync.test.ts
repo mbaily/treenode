@@ -3,6 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createLocalDb,
   deleteDbBundle,
+  enableWriteStats,
+  getWriteStats,
+  resetWriteStats,
+  setExpandedSync,
   getOfflineOptIns,
   getOrCreateClientId,
   applyDbWrite,
@@ -592,6 +596,63 @@ describe('Storage writes (phone flash wear)', () => {
     expect(reopen.puts).toBeLessThanOrEqual(2); // the changed node (+ meta stamp)
     expect((await loadDbBundle('mount:w'))!.tables.node.find((n) => n.id === 5)!.name).toBe('renamed on server');
     e2.destroy();
+  });
+});
+
+describe('Local write counter (--write-stats)', () => {
+  async function storedStats(): Promise<unknown> {
+    return new Promise((resolve) => {
+      const req = indexedDB.open('treenode_pwa_v1');
+      req.onsuccess = () => {
+        const db = req.result;
+        const r = db.transaction('prefs', 'readonly').objectStore('prefs').get('write_stats');
+        r.onsuccess = () => {
+          db.close();
+          resolve(r.result);
+        };
+      };
+    });
+  }
+
+  it('stays off by default: nothing is counted or stored', async () => {
+    enableWriteStats(false);
+    await createLocalDb('Quiet');
+    expect(await storedStats()).toBeUndefined();
+  });
+
+  it('counts IndexedDB and localStorage writes inside existing transactions, and resets', async () => {
+    enableWriteStats(true);
+    try {
+      const meta = await createLocalDb('Counted');
+      const s1 = await getWriteStats();
+      expect(s1.bytes).toBeGreaterThan(300);
+      expect(s1.writes).toBeGreaterThanOrEqual(1);
+
+      const engine = new SyncEngine({ dbKey: meta.dbKey, mode: 'local', apiBase: '/' });
+      await engine.init();
+      engine.tables.node.push(makeNode({ id: 2, name: 'x'.repeat(1000) }));
+      await engine.enqueueOp('node.create', {});
+      const s2 = await getWriteStats();
+      expect(s2.bytes - s1.bytes).toBeGreaterThan(1000);
+      expect(s2.writes - s1.writes).toBeGreaterThanOrEqual(1);
+
+      // localStorage write is counted at once (pending), stored with the next transaction
+      setExpandedSync(meta.dbKey, [1, 2, 3]);
+      const s3 = await getWriteStats();
+      expect(s3.writes).toBe(s2.writes + 1);
+      engine.tables.node[0].name = 'y';
+      await engine.persist();
+      const stored = (await storedStats()) as { value: { writes: number } };
+      expect(stored.value.writes).toBeGreaterThanOrEqual(s3.writes + 1);
+
+      await resetWriteStats();
+      const s4 = await getWriteStats();
+      expect(s4.bytes).toBe(0);
+      expect(s4.writes).toBe(0);
+      engine.destroy();
+    } finally {
+      enableWriteStats(false);
+    }
   });
 });
 
