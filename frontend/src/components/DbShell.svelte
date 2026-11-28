@@ -419,8 +419,13 @@
     suppressNextGlobalClick = true;
     searchQuery = q;
     searchOpen = true;
-    void tick().then(() => {
+    activeSearchIdx = -1;
+    // Reset in a macrotask (after the full click event dispatch completes,
+    // NOT in a microtask like tick() which flushes before document listeners).
+    setTimeout(() => {
       suppressNextGlobalClick = false;
+    }, 0);
+    void tick().then(() => {
       alignSearchResults();
       searchInputEl?.focus();
     });
@@ -450,6 +455,15 @@
   function handleGlobalClick(e: MouseEvent) {
     if (suppressNextGlobalClick) {
       suppressNextGlobalClick = false;
+      return;
+    }
+    // Use composedPath so clicks on elements inside #search-results that re-render
+    // and detach during the click handler are still recognized as inside clicks.
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    if (
+      (searchResultsEl && path.includes(searchResultsEl)) ||
+      (searchInputEl && path.includes(searchInputEl))
+    ) {
       return;
     }
     const target = e.target as HTMLElement | null;
@@ -684,6 +698,7 @@
         name="q"
         bind:value={searchQuery}
         oninput={() => { searchOpen = true; activeSearchIdx = -1; alignSearchResults(); }}
+        onchange={(e) => { searchQuery = (e.currentTarget as HTMLInputElement).value; }}
         onfocus={() => { if (searchQuery.trim() || savedSearches.length > 0) { searchOpen = true; alignSearchResults(); } }}
         onkeydown={handleSearchKeydown}
         placeholder="Fuzzy search (/ or ⌘K)…  or ?query: ?#tag completed=false (a OR b)"

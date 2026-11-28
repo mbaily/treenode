@@ -574,6 +574,25 @@ def test_pwa_phase1_phase2_ux_and_parity(tmp_path):
             # Missing required indicator `!` visible on Alpha row
             pg.wait_for_selector("#tree li:has-text('Alpha') [data-missing-req]")
 
+            # Phase 1: Bookmarks Run button & search-dropdown saved-search click keep dropdown open!
+            pg.click("button[aria-label='Bookmarks']")
+            pg.wait_for_selector("#panel button:has-text('Run')")
+            pg.click("#panel button:has-text('Run')")
+            pg.wait_for_selector("#search-results a:has-text('Zeta')")
+            assert pg.input_value("#search") == "?completed=false"
+            pg.keyboard.press("Escape")
+            pg.wait_for_selector("#search-results a:has-text('Zeta')", state="detached")
+
+            # Clicking a saved search inside the empty navbar search dropdown also opens results
+            pg.fill("#search", "")
+            pg.focus("#search")
+            pg.wait_for_selector("#search-results button:has-text('Open Work')")
+            pg.click("#search-results button:has-text('Open Work')")
+            pg.wait_for_selector("#search-results a:has-text('Zeta')")
+            pg.keyboard.press("Escape")
+            pg.click("button[aria-label='Tree']")
+            pg.wait_for_selector("#tree a:has-text('Work')")
+
             # Phase 1: Live Tree Filter from navbar search dropdown
             pg.fill("#search", "?completed=false")
             pg.wait_for_selector("[data-search-query-actions] button:has-text('Filter tree')")
