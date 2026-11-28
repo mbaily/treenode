@@ -24,6 +24,7 @@ This file is automatically loaded by Antigravity sessions and subagents working 
 - **Styling:**
   - Pure black DaisyUI (`#000`, `data-theme="black"`) + vendored `daisyui.min.css` + prebuilt Tailwind utilities in `src/treenode/web/static/app.css`.
   - Whenever Tailwind classes change in `frontend/src/` or templates, run `uv run python tools/build_css.py` so `app.css` stays complete with no runtime Tailwind compiler.
+- **Remote dev host:** Run all CPU-heavy work (builds, `pytest`, `npm test/check/build`, `build_css.py`) on the remote host described in [`DEV_HOST.md`](DEV_HOST.md), not locally.
 - **Toolchain & Testing:**
   - Python 3.14 via `uv` (`uv run pytest`).
   - Node v24 + npm v12 locally (`cd frontend && npm test && npm run check && npm run build`).
