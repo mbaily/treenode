@@ -7,7 +7,8 @@ import { NodeIndex } from '../index';
 import type { DbTables } from '../types';
 import { defaultTags } from './typesys';
 
-const TAG_RE = /(?<![^\s(\[{"'])#([\p{L}\p{N}_@/-]+)/gu;
+// Not a tag right after `](` (Markdown link target) or `[[` (wiki heading link).
+const TAG_RE = /(?<![^\s(\[{"'])(?<!\]\()(?<!\[\[)#([\p{L}\p{N}_@/-]+)/gu;
 const FULL_TAG_RE = /^[\p{L}\p{N}_@/-]+$/u;
 const HAS_ALPHA_RE = /\p{L}/u;
 

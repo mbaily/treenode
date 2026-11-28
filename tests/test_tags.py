@@ -22,6 +22,9 @@ from treenode.core.tags import normalize_tag, normalize_tag_pattern, parse_tags,
     ("line1\n#next", ["next"]),
     ("#ünïcode", ["ünïcode"]),
     ("#a,#b", ["a"]),
+    ("see [Tables](#tables) and [x]( #y)", ["y"]),
+    ("[[#Heading]] [[Note#sec]] [#br]", ["br"]),
+    ("# Heading\n## Sub #real", ["real"]),
 ])
 def test_parse_tags(text, tags):
     assert parse_tags(text) == tags

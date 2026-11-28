@@ -127,7 +127,7 @@
         {#each outline.headings as h (h.slug)}
           <button
             type="button"
-            class="text-left hover:text-info truncate py-0.5"
+            class="text-left hover:text-info truncate py-0.5 shrink-0"
             style="padding-left: {(h.level - 1) * 0.75}rem"
             onclick={() => scrollToSlug(h.slug)}
           >{h.text}</button>
@@ -150,24 +150,24 @@
         <div class="uppercase tracking-wide opacity-50 font-semibold mb-1">Links</div>
         {#each outline.links as lk, idx (idx)}
           {#if lk.kind === 'url' && lk.href}
-            <a class="link text-info truncate" href={lk.href} target="_blank" rel="noopener noreferrer">{lk.label} ↗</a>
+            <a class="link text-info truncate shrink-0" href={lk.href} target="_blank" rel="noopener noreferrer">{lk.label} ↗</a>
           {:else if lk.kind === 'anchor' && lk.heading}
-            <button type="button" class="text-left link truncate" onclick={() => scrollToSlug(lk.heading!)}>§ {lk.label}</button>
+            <button type="button" class="text-left link truncate shrink-0" onclick={() => scrollToSlug(lk.heading!)}>§ {lk.label}</button>
           {:else if lk.status === 'ok' && lk.nodeId != null}
             <button
               type="button"
-              class="text-left link truncate"
+              class="text-left link truncate shrink-0"
               onclick={() => {
                 onOpenNode(lk.nodeId!, lk.heading || undefined);
                 onClose();
               }}
             >→ {lk.label}</button>
           {:else if lk.status === 'self_anchor' && lk.heading}
-            <button type="button" class="text-left link truncate" onclick={() => scrollToSlug(lk.heading!)}>§ {lk.label}</button>
+            <button type="button" class="text-left link truncate shrink-0" onclick={() => scrollToSlug(lk.heading!)}>§ {lk.label}</button>
           {:else if lk.status === 'ambiguous' && lk.candidates}
             <button
               type="button"
-              class="text-left text-warning hover:underline truncate"
+              class="text-left text-warning hover:underline truncate shrink-0"
               onclick={() => {
                 onAmbiguousWikilink(lk.candidates!, lk.heading || undefined);
                 onClose();
@@ -176,7 +176,7 @@
           {:else if lk.status === 'broken' && lk.target}
             <button
               type="button"
-              class="text-left text-error hover:underline truncate"
+              class="text-left text-error hover:underline truncate shrink-0"
               onclick={() => {
                 onBrokenWikilink(lk.target!, `[[${lk.target}]]`);
                 onClose();

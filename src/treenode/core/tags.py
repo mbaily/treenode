@@ -9,8 +9,10 @@ class InvalidTagError(ValidationError, ValueError):
     """Raised for text that is not a valid hashtag."""
 
 # `#` at start of text or after whitespace / an opening bracket or quote,
-# followed by a run of letters, digits, `_`, `@`, `-`, `/`.
-_TAG_RE = re.compile(r"""(?<![^\s(\[{"'])#([\w@/-]+)""")
+# followed by a run of letters, digits, `_`, `@`, `-`, `/`. Not a tag right
+# after `](` (Markdown link target `[x](#anchor)`) or `[[` (wiki heading link
+# `[[#Heading]]`).
+_TAG_RE = re.compile(r"""(?<![^\s(\[{"'])(?<!\]\()(?<!\[\[)#([\w@/-]+)""")
 
 
 def _clean(body: str) -> str | None:

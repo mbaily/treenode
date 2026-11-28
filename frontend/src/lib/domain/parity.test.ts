@@ -103,6 +103,7 @@ snap = sync.get_full_snapshot(s)
 tag_samples = [
     "hello #work/item #123 #a-b/ (#paren) foo#notatag #Test-/",
     "#alpha #beta #alpha",
+    "[Tables](#tables) [[#Heading]] [#br] (#paren2) # Heading",
 ]
 tag_match_cases = [
     ("work/*", "work"),
