@@ -417,8 +417,13 @@
 
   function isEditableTarget(el: EventTarget | null): boolean {
     if (!(el instanceof HTMLElement)) return false;
+    if (el instanceof HTMLInputElement) {
+      const t = el.type.toLowerCase();
+      if (t === 'checkbox' || t === 'radio' || t === 'button' || t === 'submit') return false;
+      return true;
+    }
     const tag = el.tagName;
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+    return tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
   }
 
   function startInlineRename(nid: number) {
@@ -1133,16 +1138,16 @@
         title="Choose inline fields to show on tree rows"
       >Fields{#if ctrl.rowFields.length > 0} ({ctrl.rowFields.length}){/if}</button>
     {/if}
-    <div class="flex items-center min-h-[1.75rem] flex-1 min-w-[14rem] max-w-2xl">
+    <div class="flex items-center min-h-[1.75rem] flex-1 basis-full sm:basis-auto min-w-0 sm:min-w-[14rem] max-w-2xl">
       {#if onlySel && !ctrl.readonly}
-        <div id="quick-add" class="flex-1 min-w-0">
-          <form class="flex gap-1 items-center w-full" onsubmit={handleQuickAdd}>
+        <div id="quick-add" class="flex-1 min-w-0 w-full">
+          <form class="flex gap-1 items-center w-full min-w-0" onsubmit={handleQuickAdd}>
             <input
               bind:this={quickAddInputEl}
               bind:value={quickAddName}
               name="name"
               required
-              class="input input-xs input-bordered bg-black flex-1 min-w-0 h-7"
+              class="input input-xs input-bordered bg-black flex-1 min-w-0 w-full h-7"
               placeholder="child of {onlySel.name}"
               aria-label="add child under selected"
               autocomplete="off"
@@ -1151,18 +1156,18 @@
               <select
                 bind:value={quickAddTypeId}
                 name="type_id"
-                class="select select-xs select-bordered bg-black max-w-[8rem] shrink-0 h-7"
+                class="select select-xs select-bordered bg-black max-w-[6.5rem] sm:max-w-[8rem] min-w-0 shrink h-7"
                 aria-label="type for new child"
                 title="Type for new child"
               >
                 {#each allTypes as t (t.id)}<option value={String(t.id)}>{t.label}</option>{/each}
               </select>
             {/if}
-            <button type="submit" class="btn btn-xs btn-primary btn-square h-7 w-7 min-h-0" title="Add child" aria-label="Add child"><Icons name="plus" /></button>
+            <button type="submit" class="btn btn-xs btn-primary btn-square h-7 w-7 min-h-0 shrink-0" title="Add child" aria-label="Add child"><Icons name="plus" /></button>
           </form>
         </div>
       {:else}
-        <form class="flex gap-1 items-center flex-1 min-w-0" onsubmit={(e) => handleSelectQuery(e, false)}>
+        <form class="flex gap-1 items-center flex-1 min-w-0 w-full" onsubmit={(e) => handleSelectQuery(e, false)}>
           <QueryInput
             {ctrl}
             bind:value={selectQueryText}
@@ -1170,7 +1175,7 @@
             placeholder="select by query"
             ariaLabel="select by query"
             className="input input-xs input-bordered bg-black h-7"
-            wrapperClass="flex-1 min-w-[8rem] max-w-[14rem]"
+            wrapperClass="flex-1 min-w-0 max-w-[14rem]"
           />
           <button type="submit" class="btn btn-xs btn-ghost h-7 min-h-0" title="Add query matches to selection">+Sel</button>
           <button
@@ -1687,19 +1692,6 @@
                 }
               }}
             >{#if r.icon}{r.icon} {/if}{r.name}</a>
-            {#if !ctrl.readonly}
-              <button
-                type="button"
-                class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 opacity-20 group-hover:opacity-100 focus:opacity-100 shrink-0"
-                data-inline-rename
-                title="Rename inline (F2)"
-                aria-label="Rename {r.name}"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  startInlineRename(r.id);
-                }}
-              ><Icons name="pencil" /></button>
-            {/if}
           {/if}
           {#if r.missingReq.length > 0}
             <span
@@ -1752,12 +1744,12 @@
     {/if}
   </div>
 
-  <form class="flex gap-1 mt-2 max-w-xl" {...{ 'hx-post': 'node/new' }} onsubmit={handleAddBottom}>
+  <form class="flex gap-1 mt-2 w-full max-w-xl min-w-0" {...{ 'hx-post': 'node/new' }} onsubmit={handleAddBottom}>
     <input
       bind:value={newNodeName}
       name="name"
       required
-      class="input input-sm input-bordered bg-black flex-1"
+      class="input input-sm input-bordered bg-black flex-1 min-w-0 w-full"
       placeholder={hoistInfo ? `New child under ${hoistInfo.name}` : 'New top-level node'}
       aria-label={hoistInfo ? `new child under ${hoistInfo.name}` : 'new top-level node'}
     />
@@ -1765,7 +1757,7 @@
       <select
         bind:value={bottomAddTypeId}
         name="type_id"
-        class="select select-sm select-bordered bg-black max-w-[8rem] shrink-0"
+        class="select select-sm select-bordered bg-black max-w-[6.5rem] sm:max-w-[8rem] min-w-0 shrink"
         aria-label="type for new node"
         title="Type for new node"
       >
@@ -1773,7 +1765,7 @@
       </select>
     {/if}
     <button
-      class="btn btn-sm btn-primary btn-square"
+      class="btn btn-sm btn-primary btn-square shrink-0"
       title={hoistInfo ? `Add child under ${hoistInfo.name}` : 'Add node'}
       aria-label={hoistInfo ? `Add child under ${hoistInfo.name}` : 'Add node'}
     ><Icons name="plus" /></button>

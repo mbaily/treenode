@@ -440,6 +440,7 @@ def test_quick_add_keeps_focus_for_several_children(page):
         pg.keyboard.press("Enter")
         wait_tree(pg, name)
         pg.wait_for_function("() => document.activeElement && document.activeElement.closest('#quick-add')")
+    pg.wait_for_load_state("networkidle")
     assert names(store, inbox) == ["one", "two", "three"]
 
 

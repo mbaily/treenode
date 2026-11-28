@@ -794,19 +794,35 @@ def test_pwa_backlog_ergonomics_ui_and_drag_drop(tmp_path):
             pg.click("button[aria-label='Tree']")
             pg.wait_for_selector(f"#row-{a}")
 
-            # 6. Inline node rename via button + Esc cancel + Enter save
-            pg.locator(f"#row-{c_id} [data-inline-rename]").click(force=True)
+            # 6. Inline rename icons omitted; F2 inline rename works (Esc cancel + Enter save)
+            assert pg.locator("[data-inline-rename]").count() == 0
+            pg.click(f"#row-{c_id} input[type='checkbox']")
+            pg.keyboard.press("F2")
             inp = pg.locator(f"#row-{c_id} [data-inline-rename-input]")
             inp.wait_for(state="visible")
             inp.fill("CancelledName")
             inp.press("Escape")
             assert pg.locator(f"#row-{c_id} > a").inner_text().strip() == "Gamma #work"
 
-            pg.locator(f"#row-{c_id} [data-inline-rename]").click(force=True)
+            pg.keyboard.press("F2")
             inp = pg.locator(f"#row-{c_id} [data-inline-rename-input]")
+            inp.wait_for(state="visible")
             inp.fill("GammaRenamed #work")
             inp.press("Enter")
             pg.wait_for_selector(f"#row-{c_id} > a:has-text('GammaRenamed #work')")
+            pg.click(f"#row-{c_id} input[type='checkbox']")
+
+            # 6b. Mobile viewport (360px): New top-level node form fits with zero horizontal overflow
+            pg.set_viewport_size({"width": 360, "height": 740})
+            pg.wait_for_timeout(100)
+            overflow = pg.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+            assert overflow <= 0, f"mobile horizontal overflow at 360px: {overflow}px"
+            form_box = pg.locator("form[hx-post='node/new']").bounding_box()
+            assert form_box is not None and form_box["x"] + form_box["width"] <= 360.5, (
+                f"New top-level node form overflows 360px mobile viewport: {form_box}"
+            )
+            pg.set_viewport_size({"width": 1280, "height": 800})
+            pg.wait_for_timeout(100)
 
             # 7. Drag-and-drop: reorder GammaRenamed before Alpha, then reparent Beta inside Alpha
             pg.evaluate(
@@ -970,10 +986,12 @@ def test_pwa_offline_io_formats_and_lww_conflict_log(tmp_path):
             pg.click("a:has-text('conflict')")
             pg.wait_for_selector(f"#row-{alpha_id}")
 
-            # Go offline and rename Alpha in browser (earlier LWW timestamp)
+            # Go offline and rename Alpha in browser (earlier LWW timestamp) via F2 inline rename
             ctx.set_offline(True)
-            pg.locator(f"#row-{alpha_id} [data-inline-rename]").click(force=True)
+            pg.click(f"#row-{alpha_id} input[type='checkbox']")
+            pg.keyboard.press("F2")
             inp = pg.locator(f"#row-{alpha_id} [data-inline-rename-input]")
+            inp.wait_for(state="visible")
             inp.fill("Alpha Browser Older")
             inp.press("Enter")
             pg.wait_for_selector(f"#row-{alpha_id} > a:has-text('Alpha Browser Older')")
