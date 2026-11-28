@@ -2,7 +2,8 @@
 
 A keyboard-driven terminal editor for arbitrary hierarchical trees of nodes,
 built with [Textual](https://textual.textualize.io/). Everything is stored in
-one self-contained SQLite file. See [docs/SPEC.md](docs/SPEC.md) for the full design.
+one self-contained SQLite file. See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) for the complete TUI user guide and
+[docs/SPEC.md](docs/SPEC.md) for the full design.
 
 ```
 ./run.sh                                    # opens ./treenode.db (created if missing)

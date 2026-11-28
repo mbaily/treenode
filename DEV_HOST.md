@@ -14,7 +14,7 @@ Lightweight work (reading/editing files, `git`, small one-off scripts) stays loc
 
 | Key          | Value                                   |
 |--------------|-----------------------------------------|
-| SSH target   | `TODO_USER@TODO_HOST`                   |
+| SSH target   | `192.168.1.245`                         |
 | Repo path    | `~/other_git/treenode_tui`              |
 | Toolchain    | Python 3.14 via `uv`, Node v24 + npm v12, Chrome for Playwright |
 
@@ -24,7 +24,7 @@ The local checkout is the source of truth. Push the working tree to the host,
 run the command there, and pull back only generated build artifacts.
 
 ```bash
-DEV_HOST=TODO_USER@TODO_HOST
+DEV_HOST=192.168.1.245
 DEV_PATH=other_git/treenode_tui
 
 # 1. Sync working tree to the host (never sync venvs, node_modules, or local DBs)
