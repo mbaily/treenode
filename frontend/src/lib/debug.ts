@@ -40,7 +40,7 @@ const HELP = `treenode debugging API (server option --debug-api)
   treenode.probe()            a started StorageProbe (call .format() / .summary() / .stop())
   await treenode.storage()    what is stored for this database, per table
   await treenode.writeStats() the --write-stats counter (if enabled)
-  await treenode.sync()       push/pull now, until nothing is queued`;
+  await treenode.sync()       push/pull now until nothing is queued, then save`;
 
 const api = {
   help(): string {
@@ -73,6 +73,7 @@ const api = {
       await e.syncNow();
       if (e.outbox.length === 0) break;
     }
+    await e.flush(); // write-behind save
   },
   /** Run fn(client), sync, and report what it wrote to IndexedDB. */
   async measure(fn: (client: TreenodeClient) => unknown): Promise<ProbeSummary & { text: string }> {

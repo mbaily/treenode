@@ -206,7 +206,7 @@ export class TreenodeClient {
   private async restore(tables: DbTables): Promise<void> {
     this.engine.tables = JSON.parse(JSON.stringify(tables)) as DbTables;
     this.engine.index.rebuild(this.engine.tables.node);
-    await this.engine.persist();
+    await this.engine.saveAfterChange();
   }
 
   async undo(status = this.engine.status): Promise<HistoryResult> {

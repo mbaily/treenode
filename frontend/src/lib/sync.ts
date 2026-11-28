@@ -56,6 +56,21 @@ export interface FetchLike {
 }
 
 export class SyncEngine {
+  /**
+   * Synced (offline-cache) mode saves edits write-behind: up to this long after
+   * the edit, so one commit covers the edit and the server's reply instead of
+   * one each (phone flash wear). Only while the edit is safe on the server:
+   * if the push fails or we are offline, the edit is saved at once; browser-only
+   * (local) databases always save at once. Also saved when the page is hidden
+   * or closed, the engine is destroyed, or flush() is called.
+   */
+  static defaultPersistDelayMs = 1000;
+  readonly persistDelayMs: number;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistDirty = false;
+  private persistChain: Promise<void> = Promise.resolve();
+  private flushOnHide: (() => void) | null = null;
+  private flushOnPageHide: (() => void) | null = null;
   readonly dbKey: string;
   readonly mode: 'online' | 'synced' | 'local';
   readonly apiBase: string; // e.g. "/treenode_web/work" or "" (single-db mode)
@@ -94,7 +109,10 @@ export class SyncEngine {
     readonly?: boolean;
     defaultCurrency?: string;
     fetchFn?: FetchLike;
+    /** Write-behind delay for saving edits (ms); 0 saves before enqueueOp returns. */
+    persistDelayMs?: number;
   }) {
+    this.persistDelayMs = opts.persistDelayMs ?? SyncEngine.defaultPersistDelayMs;
     this.dbKey = opts.dbKey;
     this.mode = opts.mode;
     this.apiBase = opts.apiBase.replace(/\/+$/, '');
@@ -261,6 +279,13 @@ export class SyncEngine {
   }
 
   destroy(): void {
+    void this.flush();
+    if (this.flushOnHide && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.flushOnHide);
+      if (this.flushOnPageHide) window.removeEventListener('pagehide', this.flushOnPageHide);
+      this.flushOnHide = null;
+      this.flushOnPageHide = null;
+    }
     this.destroyed = true;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
@@ -286,6 +311,70 @@ export class SyncEngine {
     this.index.rebuild(this.tables.node);
     this.saved = savedStateOf(bundle);
     setHasOutboxSync(this.dbKey, this.outbox.length > 0);
+  }
+
+  /**
+   * Mark the database as needing a save and save it within persistDelayMs
+   * (write-behind; see defaultPersistDelayMs). With a 0 delay, saves now.
+   */
+  schedulePersist(): Promise<void> {
+    if (this.mode === 'online') return Promise.resolve();
+    this.persistDirty = true;
+    if (this.persistDelayMs <= 0) return this.flush();
+    this.installFlushOnHide();
+    if (!this.persistTimer) {
+      this.persistTimer = setTimeout(() => {
+        this.persistTimer = null;
+        void this.flush();
+      }, this.persistDelayMs);
+    }
+    return Promise.resolve();
+  }
+
+  /**
+   * Save after a change: write-behind when everything is also on the server
+   * (synced mode, nothing queued), otherwise now (local DB, or queued edits
+   * that only this device has).
+   */
+  saveAfterChange(): Promise<void> {
+    if (this.mode === 'online') return Promise.resolve();
+    if (this.mode === 'local' || this.outbox.length > 0) {
+      this.persistDirty = true;
+      return this.flush();
+    }
+    return this.schedulePersist();
+  }
+
+  /** Save any pending (write-behind) changes now; resolves when saved. */
+  flush(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (this.persistDirty) {
+      this.persistDirty = false;
+      this.persistChain = this.persistChain.then(() => this.persist()).catch((err) => {
+        this.persistDirty = true; // retried with the next edit or sync
+        console.error('treenode: saving to IndexedDB failed', err);
+      });
+    }
+    return this.persistChain;
+  }
+
+  /** True while edits are waiting to be saved. */
+  get hasPendingSave(): boolean {
+    return this.persistDirty;
+  }
+
+  private installFlushOnHide(): void {
+    if (this.flushOnHide || typeof document === 'undefined' || typeof window === 'undefined') return;
+    // Switching app/tab or locking the phone hides the page; closing it fires pagehide.
+    this.flushOnHide = () => {
+      if (document.visibilityState === 'hidden') void this.flush();
+    };
+    this.flushOnPageHide = () => void this.flush();
+    document.addEventListener('visibilitychange', this.flushOnHide);
+    window.addEventListener('pagehide', this.flushOnPageHide);
   }
 
   async persist(): Promise<void> {
@@ -323,16 +412,18 @@ export class SyncEngine {
     };
     this.index.rebuild(this.tables.node);
     if (this.mode === 'local') {
-      await this.persist();
+      await this.saveAfterChange(); // no server copy: save now
       this.emit({ type: 'updated' });
       return op;
     }
     this.outbox = [...this.outbox, op];
     if (this.mode === 'synced') {
-      await this.persist();
+      await this.schedulePersist(); // deferred: the push below usually lands first
     }
     this.emit({ type: 'updated' });
     await this.syncNow();
+    // Not on the server (offline / push failed): this device has the only copy.
+    if (this.mode === 'synced' && this.outbox.length > 0) await this.flush();
     return op;
   }
 
@@ -514,7 +605,7 @@ export class SyncEngine {
       this.meta.lastSyncedAt = new Date().toISOString();
 
       if (this.mode === 'synced') {
-        await this.persist();
+        await this.saveAfterChange();
       }
       this.setStatus('idle');
       if (changed || pull.full) {
@@ -544,6 +635,8 @@ export class SyncEngine {
         const msg = ev.data as { kind?: string; dbKey?: string } | null;
         if (!msg || msg.dbKey !== this.dbKey) return;
         if (msg.kind === 'idb-updated' && this.mode !== 'online') {
+          // Save our own pending edits first, or reloading would drop them.
+          await this.flush();
           const fresh = await loadDbBundle(this.dbKey);
           if (fresh) {
             this.applyBundle(fresh);

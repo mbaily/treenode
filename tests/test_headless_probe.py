@@ -79,16 +79,17 @@ def test_offline_mode_checkbox_writes(server):
     url, db = server
     s = _probe(url, "synced")
     t = _targets(s)
-    # Per click: save the edit (+ queued op), then save what the server sent back.
-    assert s["commits"] == 2 * 3
+    # Write-behind saving: one commit per click covers the edit and the
+    # server's reply; the queued op is sent before it is ever saved.
+    assert s["commits"] == 3
+    assert "rows:_outbox" not in t
     # The server stamps rows with the edit's own timestamp, so its echo matches
     # the local row: one node write per click, not two.
     assert t["rows:node"]["puts"] == 3
     assert t["rows:field_value"]["puts"] == 3
-    assert t["rows:_outbox"]["puts"] == t["rows:_outbox"]["deletes"] == 3  # queued, then sent
     assert t["rows:_state"]["puts"] == 3             # sync position moved: small record...
     assert "meta" not in t                           # ...not the whole meta record
-    assert s["bytes"] < 3 * 900
+    assert s["bytes"] < 3 * 700
     # and the server really got the clicks: 3 toggles from unchecked -> checked
     st = Store.open(db)
     try:

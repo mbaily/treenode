@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { TreenodeClient } from './client';
+import { SyncEngine } from './sync';
 import * as ops from './domain/ops';
 import { checkboxStates } from './domain/ops';
 import { openHeadless } from './headless';
@@ -8,6 +9,9 @@ import { createLocalDb, loadDbBundle, resetIdbConnectionForTests, storageUsage }
 import { StorageProbe } from './storage_probe';
 
 beforeEach(async () => {
+  // These tests check storage right after each call: save immediately.
+  // (Write-behind saving has its own tests.)
+  SyncEngine.defaultPersistDelayMs = 0;
   resetIdbConnectionForTests();
   await new Promise<void>((resolve) => {
     const req = indexedDB.deleteDatabase('treenode_pwa_v1');

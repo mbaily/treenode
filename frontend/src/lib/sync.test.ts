@@ -35,6 +35,7 @@ import {
   remapUrlPath,
   remapWikilinksText,
 } from './lww';
+import { StorageProbe } from './storage_probe';
 import { SyncEngine } from './sync';
 import { emptyTables, type DbTables, type NodeRow, type SyncOp } from './types';
 
@@ -57,6 +58,9 @@ function makeNode(overrides: Partial<NodeRow> & { id: number; name: string }): N
 }
 
 beforeEach(async () => {
+  // These tests check storage right after each call: save immediately.
+  // (Write-behind saving has its own tests.)
+  SyncEngine.defaultPersistDelayMs = 0;
   resetIdbConnectionForTests();
   // Clean database between tests
   await new Promise<void>((resolve) => {
@@ -658,6 +662,93 @@ describe('Storage writes (phone flash wear)', () => {
     expect(engine.outbox).toHaveLength(0);
     expect(await getOutboxCount('mount:w')).toBe(0);
     engine.destroy();
+  });
+
+  describe('write-behind saving', () => {
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    it('one commit per synced edit: the queued op never reaches storage', async () => {
+      const { fetchFn } = serverWith(manyNodes());
+      const pushFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith('/api/sync/push')) {
+          const body = JSON.parse(String(init?.body)) as { ops: SyncOp[] };
+          return new Response(
+            JSON.stringify({ ok: true, seq: 7, id_map: {}, undo_history: [],
+              results: body.ops.map((o) => ({ op_id: o.op_id, status: 'applied' })) }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return fetchFn(input);
+      });
+      const engine = new SyncEngine({ dbKey: 'mount:w', mode: 'synced', apiBase: '/w', fetchFn: pushFetch, persistDelayMs: 40 });
+      await engine.init();
+      const probe = new StorageProbe().start();
+      engine.tables.node[0].name = 'edited';
+      await engine.enqueueOp('node.rename', { node_id: engine.tables.node[0].id, name: 'edited' });
+      expect(engine.hasPendingSave).toBe(true);
+      expect(probe.summary().commits).toBe(0); // nothing written yet
+      await wait(80);
+      probe.stop();
+      const s = probe.summary();
+      expect(s.commits).toBe(1);
+      expect(s.targets.map((t) => t.target)).not.toContain('rows:_outbox');
+      expect((await loadDbBundle('mount:w'))!.tables.node[0].name).toBe('edited');
+      engine.destroy();
+    });
+
+    it('browser-only databases save each edit at once (no server copy)', async () => {
+      const meta = await createLocalDb('Local');
+      const engine = new SyncEngine({ dbKey: meta.dbKey, mode: 'local', apiBase: '/', persistDelayMs: 60_000 });
+      await engine.init();
+      const probe = new StorageProbe().start();
+      engine.tables.node.push(makeNode({ id: 10, name: 'n' }));
+      await engine.enqueueOp('node.create', {});
+      expect(probe.stop().summary().commits).toBe(1);
+      expect(engine.hasPendingSave).toBe(false);
+      engine.destroy();
+    });
+
+    it('offline edits are saved at once; pending saves are flushed when the page is hidden', async () => {
+      const { fetchFn } = serverWith(manyNodes());
+      let online = true;
+      const f = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!online) throw new TypeError('offline');
+        if (String(input).endsWith('/api/sync/push')) {
+          const body = JSON.parse(String(init?.body)) as { ops: SyncOp[] };
+          return new Response(
+            JSON.stringify({ ok: true, seq: 7, id_map: {}, undo_history: [],
+              results: body.ops.map((o) => ({ op_id: o.op_id, status: 'applied' })) }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return fetchFn(input);
+      });
+      const engine = new SyncEngine({ dbKey: 'mount:w', mode: 'synced', apiBase: '/w', fetchFn: f, persistDelayMs: 60_000 });
+      await engine.init();
+      await engine.flush();
+
+      // Offline: the queued edit is the only copy, so it is saved before enqueueOp returns.
+      online = false;
+      const probe = new StorageProbe().start();
+      engine.tables.node[0].name = 'offline edit';
+      await engine.enqueueOp('node.rename', { node_id: engine.tables.node[0].id, name: 'offline edit' });
+      expect(probe.summary().commits).toBe(1);
+      expect((await loadDbBundle('mount:w'))!.outbox).toHaveLength(1);
+
+      // Online again: pushed, then the save is deferred...
+      online = true;
+      await engine.syncNow();
+      expect(engine.hasPendingSave).toBe(true);
+      // ...until the page is hidden (app switch, screen lock).
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await engine.flush();
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      expect(engine.hasPendingSave).toBe(false);
+      expect((await loadDbBundle('mount:w'))!.outbox).toHaveLength(0);
+      probe.stop();
+      engine.destroy();
+    });
   });
 
   it('reopening an offline-cached database writes only what changed on the server', async () => {

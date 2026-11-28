@@ -18,6 +18,7 @@ Verifies:
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -228,28 +229,33 @@ def test_pwa_offline_crud_sheet_versioning_hard_reload_and_lww_converge(tmp_path
         tui.close()
 
 
-def _wait_idb_has(pg, text: str) -> None:
-    """Wait until some row stored in the PWA's IndexedDB contains text.
+def _wait_idb_has(pg, text: str, timeout: float = 10.0) -> None:
+    """Wait until some record stored in the PWA's IndexedDB contains text.
 
     The UI updates before the IndexedDB write commits, and a reload aborts a
-    write still in progress, so tests must wait for it before reloading."""
-    pg.wait_for_function(
-        """text => new Promise(resolve => {
-            const req = indexedDB.open('treenode_pwa_v1');
-            req.onerror = () => resolve(false);
-            req.onsuccess = () => {
-                const db = req.result;
-                // One record per row (see frontend/src/lib/idb.ts)
-                const all = db.transaction('rows', 'readonly').objectStore('rows').getAll();
-                all.onerror = () => { db.close(); resolve(false); };
-                all.onsuccess = () => {
-                    db.close();
-                    resolve(all.result.some(r => JSON.stringify(r).includes(text)));
-                };
+    write still in progress, so tests must wait for it before reloading.
+    (Polls with page.evaluate, which awaits the promise; wait_for_function
+    would treat the returned promise itself as truthy.)"""
+    check = """text => new Promise(resolve => {
+        const req = indexedDB.open('treenode_pwa_v1');
+        req.onerror = () => resolve(false);
+        req.onsuccess = () => {
+            const db = req.result;
+            // One record per row (see frontend/src/lib/idb.ts)
+            const all = db.transaction('rows', 'readonly').objectStore('rows').getAll();
+            all.onerror = () => { db.close(); resolve(false); };
+            all.onsuccess = () => {
+                db.close();
+                resolve(all.result.some(r => JSON.stringify(r).includes(text)));
             };
-        })""",
-        arg=text,
-    )
+        };
+    })"""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pg.evaluate(check, text) is True:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"IndexedDB never stored {text!r}")
 
 
 def test_pwa_opt_out_cache_clear_and_standalone_local_db_offline(tmp_path):
@@ -541,7 +547,7 @@ def test_write_stats_counter_on_databases_page(tmp_path):
 
             pg.click("a[aria-label='All databases']")
             pg.wait_for_selector("[data-write-stats-bytes]")
-            assert "KB" in pg.inner_text("[data-write-stats-bytes]")
+            assert re.fullmatch(r"\d+(\.\d+)? (B|KB|MB)", pg.inner_text("[data-write-stats-bytes]"))
             assert page_errors == []
             browser.close()
     finally:

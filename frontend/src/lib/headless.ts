@@ -32,7 +32,7 @@ export interface HeadlessOptions {
 
 export interface Headless {
   client: TreenodeClient;
-  /** Sync until the outbox is empty (or `rounds` passes). */
+  /** Sync until the outbox is empty (or `rounds` passes), then save. */
   settle(rounds?: number): Promise<void>;
   close(): void;
 }
@@ -53,6 +53,7 @@ export async function openHeadless(opts: HeadlessOptions): Promise<Headless> {
     });
   }
   await client.engine.init();
+  await client.engine.flush(); // start measurements from a saved state
   return {
     client,
     async settle(rounds = 10) {
@@ -60,9 +61,11 @@ export async function openHeadless(opts: HeadlessOptions): Promise<Headless> {
         await client.engine.syncNow();
         if (client.engine.outbox.length === 0) break;
       }
+      await client.engine.flush(); // write-behind save
+
     },
     close() {
-      client.engine.destroy();
+      client.engine.destroy(); // also saves anything pending
     },
   };
 }
