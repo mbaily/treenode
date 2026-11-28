@@ -30,6 +30,7 @@
       title: 'Tree & Queries',
       items: [
         ['F2', 'Inline-rename the selected or current node in the tree'],
+        ['+', 'Fill series: add a sibling below continuing the name (next date, number…)'],
         ['Drag & drop row', 'Drop on top/bottom edge to reorder, middle to reparent'],
         ['Enter (inline rename)', 'Save new node name; Esc cancels'],
         ['Ctrl+Enter / ⌘+Enter', 'Submit multi-line saved search query form'],

@@ -426,6 +426,10 @@ class TreeScreen(BaseScreen):
         self.refresh_tree()
         self.goto(nid, record=False)
 
+    def do_fill_series(self) -> None:
+        nid = ops.fill_series(self.store, self.targets() or [self.require_cursor()])
+        self.after_change(nid, f"added {self.store.index.get(nid).name!r}")
+
     async def do_rename(self) -> None:
         cid = self.require_cursor()
         old = self.store.index.get(cid).name
@@ -999,6 +1003,9 @@ class TreeScreen(BaseScreen):
         last = self.store.index.get(targets[-1])
         new = ops.clone_nodes(self.store, targets, last.parent_id, last.position + 1, deep=deep)
         self.after_change(new[0], f"cloned {_plural(len(new), 'node')}")
+
+    def cmd_fill(self, args: list[str], rest: str) -> None:
+        self.do_fill_series()
 
     def cmd_yank(self, args: list[str], rest: str) -> None:
         cid = self.require_cursor()

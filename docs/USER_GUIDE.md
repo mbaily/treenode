@@ -165,6 +165,7 @@ and `f` with the [query language](#6-query-language).
 | `O` | Add a sibling **above** the cursor. |
 | `a` | Add a **child** of the cursor node, as its last child. The parent is expanded. |
 | `A` | Add a child after picking its **type**. |
+| `+` | **Fill series.** Add a sibling just below that continues the name's pattern, like a spreadsheet fill. See [Fill series](#fill-series) below. |
 | `i` / `Enter` | **Rename** the node. The prompt starts with the current name. |
 | `e` | Open the [details screen](#9-details-screen). |
 | `c` | **Toggle the checkbox** on the node. If the node has several checkbox fields, pick one. Checkboxes cycle ☐ → ☑, then → ☒ cancelled when that field allows it, then back to ☐. |
@@ -182,6 +183,31 @@ and `f` with the [query language](#6-query-language).
 - On an empty tree (or an empty hoisted node), `o`, `O` and `a` all prompt
   `New node:`.
 - An empty name, or `Esc`, cancels.
+
+#### Fill series
+
+`+` (or `:fill`) works on the selection, or on the cursor node if nothing is
+selected. It adds **one** new sibling just below the last selected node.
+The new name copies the last node's name, with its rightmost pattern moved
+one step on. The new node also gets the last node's type and manual tags.
+Notes, fields and children are not copied.
+
+| Pattern | Example | Next |
+|---------|---------|------|
+| ISO date | `Todos 2026-11-28` | `Todos 2026-11-29` |
+| ISO week | `Sprint 2026-W52` | `Sprint 2026-W53` |
+| Quarter | `Q4 2026`, `2026-Q4`, `Q4` | `Q1 2027`, `2027-Q1`, `Q1` |
+| Month name | `Nov`, `November 2026` | `Dec`, `December 2026` |
+| Weekday name | `Mon`, `Friday` | `Tue`, `Saturday` |
+| Time | `09:30` | `10:30` |
+| Number | `Week 9`, `Ch 09`, `v1.2` | `Week 10`, `Ch 10`, `v1.3` |
+
+- Names keep their case and leading zeros.
+- Select two or more nodes to set the step yourself. The step comes from
+  the last two: `Week 1`, `Week 3` gives `Week 5`, and `2026-11-28`,
+  `2026-12-05` gives `2026-12-12`. Two dates on the same day of the month
+  step by months, e.g. `2026-01-31`, `2026-03-31` gives `2026-05-31`.
+- If no pattern is found, nothing changes and a message says so.
 
 ### 4.5 Selection
 
@@ -357,6 +383,7 @@ Press `:` to open the palette. Type a command and its arguments, then press
 | `:dbsnapshots` | Open Database snapshots. |
 | `:sort name\|type\|created\|modified\|FIELD [desc]` | Sort the children of the cursor node. |
 | `:clone [shallow]` | Clone the cursor node or selection as siblings; `shallow` leaves out children. |
+| `:fill` | [Fill series](#fill-series): add a sibling below that continues the name's pattern (same as `+`). |
 | `:yank path\|name` | Copy the cursor node's path (the default) or its name to the clipboard. |
 | `:hoist` / `:unhoist` | Hoist the cursor node / remove all hoisting. |
 | `:undo clear` | Clear the undo history. |

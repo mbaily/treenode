@@ -216,6 +216,7 @@ COMMANDS: list[CommandSpec] = [
     CommandSpec("dbsnapshots", "", "open whole-database snapshots"),
     CommandSpec("sort", "name|type|created|modified|FIELD [desc]", "sort children of cursor node"),
     CommandSpec("clone", "shallow", "clone cursor/selection without children (as siblings)"),
+    CommandSpec("fill", "", "fill series: add sibling below continuing the name pattern (also +)"),
     CommandSpec("yank", "path|name", "copy path or name of cursor node"),
     CommandSpec("hoist", "", "hoist cursor node"),
     CommandSpec("unhoist", "", "remove all hoisting"),

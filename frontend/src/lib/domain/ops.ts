@@ -33,6 +33,7 @@ import {
   type ParsedFieldDef,
 } from './fields';
 import { resolveNodeRef, runQuery, stripQueryPrefix } from './query';
+import { nextInSeries } from './series';
 import { normalizeTag, parseTags, rewriteTags } from './tags';
 import {
   childTypes,
@@ -614,6 +615,32 @@ export function createNode(
   recomputeParsedTags(ctx.tables, nid);
   ctx.index.rebuild(ctx.tables.node);
   return nid;
+}
+
+/**
+ * Fill series: add one sibling just below the last of ids (tree order) whose
+ * name continues the pattern in their names. Copies the last node's type and
+ * manual tags. Mirrors `ops.fill_series` in Python.
+ */
+export function fillSeries(
+  ctx: OpContext,
+  ids: number[],
+): { id: number; name: string; parentId: number | null; position: number; typeId: number; tags: string[] } {
+  if (ids.length === 0) throw new Error('nothing selected');
+  for (const i of ids) requireLive(ctx.index, i);
+  const names = ids.map((i) => getNode(ctx.tables, i).name);
+  const name = nextInSeries(names);
+  if (name === null) throw new Error(`no series pattern in '${names[names.length - 1]}'`);
+  const last = getNode(ctx.tables, ids[ids.length - 1]);
+  const parentId = last.parent_id;
+  const position = last.position + 1;
+  const typeId = last.type_id;
+  const tags = ctx.tables.node_tag
+    .filter((r) => r.node_id === last.id && r.source === 'manual')
+    .map((r) => r.tag);
+  const id = createNode(ctx, name, parentId, position, typeId);
+  for (const t of tags) ctx.tables.node_tag.push({ node_id: id, tag: t, source: 'manual' });
+  return { id, name, parentId, position, typeId, tags };
 }
 
 export function renameNode(ctx: OpContext, nodeId: number, name: string): void {

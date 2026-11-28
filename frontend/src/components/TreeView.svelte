@@ -465,6 +465,12 @@
   }
 
   function handleTreeKeydown(e: KeyboardEvent) {
+    if (e.key === '+' && !e.ctrlKey && !e.metaKey && !e.altKey && !ctrl.readonly) {
+      if (isEditableTarget(e.target)) return;
+      e.preventDefault();
+      void handleFillSeries();
+      return;
+    }
     if (e.key === 'F2' && !e.ctrlKey && !e.metaKey && !e.altKey && !ctrl.readonly) {
       if (isEditableTarget(e.target)) return;
       const targetId = onlySel?.id ?? (ctrl.current !== null && ctrl.index.isLive(ctrl.current) ? ctrl.current : null);
@@ -808,6 +814,42 @@
     );
     if (created) {
       ctrl.showToast(`cloned ${created.length} node(s)${deep ? '' : ' (shallow)'}`);
+    }
+  }
+
+  async function handleFillSeries() {
+    const ids =
+      liveSel.length > 0
+        ? [...liveSel].sort((a, b) => ctrl.index.compareOrderKey(a, b))
+        : ctrl.current !== null && ctrl.index.isLive(ctrl.current)
+          ? [ctrl.current]
+          : [];
+    if (ids.length === 0) {
+      ctrl.showToast('select a node to fill a series from', true);
+      return;
+    }
+    const created = await ctrl.mutate(
+      'Fill series',
+      (ctx) => {
+        const r = ops.fillSeries(ctx, ids);
+        return {
+          result: r,
+          syncType: 'node.create',
+          payload: {
+            temp_id: r.id,
+            name: r.name,
+            parent_id: r.parentId,
+            position: r.position,
+            type_id: r.typeId,
+            ...(r.tags.length > 0 ? { tags: r.tags } : {}),
+          },
+        };
+      },
+      '',
+    );
+    if (created) {
+      ctrl.current = created.id;
+      ctrl.showToast(`added '${created.name}'`);
     }
   }
 
@@ -1425,6 +1467,14 @@
                     title="Collapse selected subtrees"
                   >Collapse</button>
                 </div>
+                <button
+                  type="button"
+                  id="selection-fill-series"
+                  class="btn btn-xs btn-square"
+                  onclick={handleFillSeries}
+                  title="Fill series (+): add a sibling below continuing the name (next date, number…)"
+                  aria-label="Fill series"
+                ><Icons name="fill_series" /></button>
                 <div class="join">
                   <button
                     type="button"

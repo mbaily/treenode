@@ -10,6 +10,7 @@ from typing import Any
 from treenode.core import fields as F
 from treenode.core import typesys as T
 from treenode.core.fields import FieldDef, Kind
+from treenode.core.series import next_in_series
 from treenode.core.store import Store, Tx
 from treenode.core.tags import normalize_tag, parse_tags
 from treenode.db.schema import ROOT_TYPE_ID
@@ -423,6 +424,26 @@ def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
             pos = None if position is None else position + k
             out.append(_clone_tree(tx, r, kids, parent_id, pos))
         return out
+
+
+def fill_series(store: Store, ids: Iterable[int]) -> int:
+    """Add one sibling just below the last of ids (tree order) whose name
+    continues the pattern in their names (core/series.py). The new node gets
+    the last node's type and manual tags. Returns the new node id."""
+    ids = list(ids)
+    if not ids:
+        raise ValidationError("nothing selected")
+    with store.action("Fill series") as tx:
+        _require_all_live(tx, ids)
+        names = [_node(tx, i)["name"] for i in ids]
+        name = next_in_series(names)
+        if name is None:
+            raise ValidationError(f"no series pattern in {names[-1]!r}")
+        last = _node(tx, ids[-1])
+        nid = _create_node(tx, name, last["parent_id"], last["position"] + 1, last["type_id"])
+        for t in tx.read("SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual'", (ids[-1],)):
+            tx.insert("node_tag", {"node_id": nid, "tag": t["tag"], "source": "manual"})
+        return nid
 
 
 def _clone_tree(tx: Tx, src_root: int, kids: dict[int, list[int]],
