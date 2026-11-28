@@ -18,7 +18,7 @@ from treenode.core import ops
 from treenode.core.store import Store
 from treenode.web.server import create_server, default_name
 
-HX = {"HX-Request": "true"}
+SYNC_HDR = {"X-Requested-With": "treenode"}
 TOKEN = "s3cret-token"
 REPO = Path(__file__).resolve().parent.parent
 
@@ -78,13 +78,24 @@ def test_add_list_remove_and_serve(server, tmp_path):
     # each subpath serves its own file, simultaneously
     r = c.get("/work-notes/")
     assert '<base href="/work-notes/">' in r.text and "Path=/work-notes/" in r.headers["set-cookie"]
-    assert "in A" in c.get("/work-notes/tree").text and "in B" not in c.get("/work-notes/tree").text
-    assert "in B" in c.get("/bee/tree").text
+    snap_a = c.get("/work-notes/api/sync/full").json()
+    assert [n["name"] for n in snap_a["tables"]["node"]] == ["in A"]
+    snap_b = c.get("/bee/api/sync/full").json()
+    assert [n["name"] for n in snap_b["tables"]["node"]] == ["in B"]
     assert c.get("/bee", follow_redirects=False).headers["location"] == "/bee/"
-    ok = c.post("/work-notes/node/new", data={"name": "added to A"}, headers=HX)
-    assert ok.status_code == 200 and ok.headers.get("hx-trigger") == "changed"
-    assert "alert-error" in c.post("/bee/node/new", data={"name": "x"}, headers=HX).text  # read-only
-    assert c.get("/work-notes/static/htmx.min.js").status_code == 200
+    ok = c.post(
+        "/work-notes/api/sync/push",
+        json={"client_id": "t1", "ops": [{"op_id": "1", "type": "node.create", "ts": "2030-01-01T00:00:01Z", "payload": {"temp_id": -1, "name": "added to A", "parent_id": None}}]},
+        headers=SYNC_HDR,
+    )
+    assert ok.status_code == 200 and ok.json()["ok"] is True
+    ro_push = c.post(
+        "/bee/api/sync/push",
+        json={"client_id": "t1", "ops": [{"op_id": "2", "type": "node.create", "ts": "2030-01-01T00:00:02Z", "payload": {"temp_id": -1, "name": "x", "parent_id": None}}]},
+        headers=SYNC_HDR,
+    )
+    assert ro_push.status_code == 403  # read-only
+    assert c.get("/work-notes/static/app/app.js").status_code == 200
     index = c.get("/").text
     assert 'href="work-notes/"' in index and "read-only" in index
 
@@ -112,10 +123,9 @@ def test_add_list_remove_and_serve(server, tmp_path):
     assert r.json() == {"removed": "bee", "path": str(b)}
     with pytest.raises(Exception):
         store_b.read("SELECT 1")
-    assert c.get("/bee/tree").status_code == 404
+    assert c.get("/bee/api/sync/full").status_code == 404
     assert "Nothing is mounted at" in c.get("/bee/").text
-    poll = c.get("/bee/poll?v=1&g=1", headers=HX)
-    assert poll.status_code == 204 and poll.headers["HX-Refresh"] == "true"
+    assert c.get("/bee/api/meta").status_code == 404
     assert c.delete("/admin/mounts/bee", headers=auth()).status_code == 404
     check_b = Store.open(b)
     assert [check_b.index.get(i).name for i in check_b.index.roots()] == ["in B"]
@@ -136,7 +146,7 @@ def test_restore_after_restart(tmp_path):
     c = TestClient(s2)
     ms = c.get("/admin/mounts", headers=auth()).json()["mounts"]
     assert ms[0]["nodes"] == 1 and "does not exist" in ms[1]["error"]
-    assert "alpha" in c.get("/a/tree").text
+    assert any(n["name"] == "alpha" for n in c.get("/a/api/sync/full").json()["tables"]["node"])
     r = c.get("/b/")
     assert r.status_code == 503 and "could not be opened" in r.text
     c.delete("/admin/mounts/b", headers=auth())
@@ -222,8 +232,8 @@ def test_ctl_with_real_server(tmp_path):
         assert r.returncode == 0 and "0 node(s)" in r.stdout
         lines = srv.ctl("ls").stdout.strip().splitlines()
         assert [ln.split()[0] for ln in lines] == ["/a/", "/beta-docs/", "/new/"]
-        assert "alpha" in httpx.get(srv.url + "/a/tree").text
-        assert "beta" in httpx.get(srv.url + "/beta-docs/tree").text
+        assert any(n["name"] == "alpha" for n in httpx.get(srv.url + "/a/api/sync/full").json()["tables"]["node"])
+        assert any(n["name"] == "beta" for n in httpx.get(srv.url + "/beta-docs/api/sync/full").json()["tables"]["node"])
         r = srv.ctl("add", str(a), "again")
         assert r.returncode != 0 and "already mounted as 'a'" in r.stderr
         r = srv.ctl("rm", "new")
@@ -304,12 +314,15 @@ def test_behind_caddy_subpaths(behind_caddy):
         r = c.get("/treenode_web/work/")
         assert '<base href="/treenode_web/work/">' in r.text
         assert "Path=/treenode_web/work/" in r.headers["set-cookie"]
-        assert "work item" in c.get("/treenode_web/work/tree").text
+        assert any(n["name"] == "work item" for n in c.get("/treenode_web/work/api/sync/full").json()["tables"]["node"])
         r = c.get("/treenode_web/work", follow_redirects=False)
         assert r.status_code == 308 and r.headers["location"] == "/treenode_web/work/"
-        r = c.post("/treenode_web/work/node/new", data={"name": "posted via caddy"},
-                   headers=HX | {"Origin": base})
-        assert r.status_code == 200 and r.headers.get("hx-trigger") == "changed"
+        r = c.post(
+            "/treenode_web/work/api/sync/push",
+            json={"client_id": "caddy1", "ops": [{"op_id": "c1", "type": "node.create", "ts": "2030-01-01T00:00:01Z", "payload": {"temp_id": -1, "name": "posted via caddy", "parent_id": None}}]},
+            headers=SYNC_HDR | {"Origin": base},
+        )
+        assert r.status_code == 200 and r.json()["ok"] is True
         # a second database added from the command line appears at its own subpath
         assert srv.ctl("add", "--create", str(tmp / "home.db"), "home").returncode == 0
         assert c.get("/treenode_web/home/").status_code == 200
@@ -380,6 +393,6 @@ def test_unavailable_mount_recovers_when_file_appears(tmp_path, monkeypatch):
     c = TestClient(s2)
     assert c.get("/a/").status_code == 503
     hidden.rename(a)                                   # "unlocked"
-    assert c.get("/a/").status_code == 200 and "alpha" in c.get("/a/tree").text
+    assert c.get("/a/").status_code == 200 and any(n["name"] == "alpha" for n in c.get("/a/api/sync/full").json()["tables"]["node"])
     assert "error" not in c.get("/admin/mounts", headers=auth()).json()["mounts"][0]
     s2.registry.close_all()

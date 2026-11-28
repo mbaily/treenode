@@ -7,7 +7,7 @@ import * as ops from './domain/ops';
 import { getExpandedSync, getPref, setExpandedSync, setPref } from './idb';
 import { monotonicUtcNow, remapTables } from './lww';
 import { SyncEngine, type SyncStatus } from './sync';
-import type { DbTables, IdMap, LwwMap, UndoHistoryItem } from './types';
+import type { DbTables, IdMap, LwwMap, SyncConflictEntry, UndoHistoryItem } from './types';
 
 export interface LocalUndoEntry {
   id: number;
@@ -41,6 +41,8 @@ export class DbController {
   toastError = $state(false);
   pendingScrollHeading = $state<string | null>(null);
   shouldScrollCurrentIntoView = $state(false);
+  conflicts = $state<SyncConflictEntry[]>([]);
+  conflictNotify = $state(true);
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Local undo/redo (used for local-only DBs and offline synced edits)
@@ -84,8 +86,24 @@ export class DbController {
         this.remapViewState(ev.idMap);
         this.onRemapCb?.(ev.idMap);
         this.rev += 1;
-      } else if (ev.type === 'conflict' && ev.error) {
-        this.showToast(ev.error, true);
+      } else if (ev.type === 'conflict') {
+        if (ev.error) {
+          this.showToast(ev.error, true);
+        }
+        if (ev.skipped && ev.skipped.length > 0) {
+          const plain = [...ev.skipped, ...this.conflicts.map((c) => ({ ...c }))].slice(0, 50);
+          this.conflicts = plain;
+          void setPref(`conflicts:${this.engine.dbKey}`, plain);
+          if (this.conflictNotify) {
+            const n = ev.skipped.length;
+            this.showToast(
+              n === 1
+                ? `1 offline edit superseded by newer change (${ev.skipped[0].reason})`
+                : `${n} offline edits superseded by newer changes (see History)`,
+              true,
+            );
+          }
+        }
       } else if (ev.type === 'unmounted') {
         this.unmounted = true;
       }
@@ -186,6 +204,12 @@ export class DbController {
     if (Array.isArray(savedRowFields)) {
       this.rowFields = savedRowFields.filter((s) => typeof s === 'string' && s.trim() !== '');
     }
+    const savedNotify = await getPref<boolean>('conflictNotify', true);
+    this.conflictNotify = savedNotify !== false;
+    const savedConflicts = await getPref<SyncConflictEntry[]>(`conflicts:${this.engine.dbKey}`, []);
+    if (Array.isArray(savedConflicts) && savedConflicts.length > 0 && this.conflicts.length === 0) {
+      this.conflicts = savedConflicts.slice(0, 50);
+    }
     this.ready = true;
     this.rev += 1;
     this.engine.startPolling(1500);
@@ -195,6 +219,17 @@ export class DbController {
     this.unsub?.();
     this.engine.destroy();
     if (this.toastTimer) clearTimeout(this.toastTimer);
+  }
+
+  setConflictNotify(on: boolean): void {
+    this.conflictNotify = on;
+    void setPref('conflictNotify', on);
+  }
+
+  clearConflicts(): void {
+    this.conflicts = [];
+    this.engine.conflicts = [];
+    void setPref(`conflicts:${this.engine.dbKey}`, []);
   }
 
   showToast(msg: string, isError = false): void {

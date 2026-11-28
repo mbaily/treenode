@@ -109,7 +109,6 @@ self.addEventListener("install", (event) => {{
         // Ignore individual asset failures during install
       }}
     }}));
-    await self.skipWaiting();
   }})());
 }});
 

@@ -511,3 +511,40 @@ def test_phase2_sync_ops_tools_api_and_mounts_live_count(tmp_path):
         assert (tmp_path / bak.json()["filename"]).exists()
     finally:
         srv.registry.close_all()
+
+
+def test_sync_saved_search_shift_and_import_text(tmp_path):
+    p = tmp_path / "extra_ops.db"
+    s = Store.open(p)
+    try:
+        s1 = ops.save_search(s, "First", "#a")
+        s2 = ops.save_search(s, "Second", "#b")
+        s3 = ops.save_search(s, "Third", "#c")
+        r = S.apply_sync_ops(s, "c1", [
+            _op("sh1", "saved_search.shift", {"search_id": s1, "delta": 1}, "2030-01-01T00:00:01Z"),
+            _op("sh2", "saved_search.shift", {"search_id": s3, "delta": -1}, "2030-01-01T00:00:02Z"),
+        ])
+        assert all(x["status"] == "applied" for x in r["results"])
+        assert [row["id"] for row in s.read("SELECT id FROM saved_search ORDER BY position, id")] == [s2, s3, s1]
+
+        # Import OPML, Markdown, and CSV via node.import_text sync op
+        opml_text = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<opml version="2.0"><head><title>t</title></head><body>'
+            '<outline text="OpmlRoot" _note="Note1"><outline text="OpmlKid" /></outline>'
+            '</body></opml>'
+        )
+        md_text = "# MdRoot\n- MdKid\n"
+        csv_text = "path,type,tags,notes\nCsvRoot,Node,t1,hi\nCsvRoot/CsvKid,Node,,\n"
+        r2 = S.apply_sync_ops(s, "c1", [
+            _op("imp1", "node.import_text", {"fmt": "opml", "text": opml_text, "parent_id": None}, "2030-01-01T00:00:03Z"),
+            _op("imp2", "node.import_text", {"fmt": "md", "text": md_text, "parent_id": None}, "2030-01-01T00:00:04Z"),
+            _op("imp3", "node.import_text", {"fmt": "csv", "text": csv_text, "parent_id": None}, "2030-01-01T00:00:05Z"),
+        ])
+        assert all(x["status"] == "applied" for x in r2["results"])
+        all_names = [s.index.get(nid).name for nid in s.index.walk()]
+        assert "OpmlRoot" in all_names and "OpmlKid" in all_names
+        assert "MdRoot" in all_names and "MdKid" in all_names
+        assert "CsvRoot" in all_names and "CsvKid" in all_names
+    finally:
+        s.close()

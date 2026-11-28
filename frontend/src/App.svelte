@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import DbShell from './components/DbShell.svelte';
   import MountsPage from './components/MountsPage.svelte';
+  import { applyPwaUpdate, dismissPwaUpdate, onPwaUpdate } from './lib/pwa';
 
   interface Props {
     rootPrefix: string; // e.g. "" or "/treenode_web"
@@ -71,6 +72,8 @@
   }
 
   let route = $state<RouteTarget>(resolveRoute(true));
+  let pwaUpdateAvailable = $state(false);
+  let unsubPwaUpdate: (() => void) | null = null;
 
   $effect(() => {
     const baseEl = document.querySelector('base');
@@ -100,12 +103,38 @@
 
   onMount(() => {
     window.addEventListener('popstate', onPopState);
+    unsubPwaUpdate = onPwaUpdate((avail) => {
+      pwaUpdateAvailable = avail;
+    });
   });
 
   onDestroy(() => {
     window.removeEventListener('popstate', onPopState);
+    unsubPwaUpdate?.();
   });
 </script>
+
+{#if pwaUpdateAvailable}
+  <div
+    class="fixed bottom-3 right-3 z-50 flex items-center gap-2 bg-neutral-950 border border-primary/60 rounded-box shadow-2xl px-3 py-2 text-xs"
+    role="status"
+    data-pwa-update-banner
+  >
+    <span>New version available</span>
+    <button
+      type="button"
+      class="btn btn-xs btn-primary"
+      onclick={() => applyPwaUpdate()}
+    >Reload</button>
+    <button
+      type="button"
+      class="btn btn-xs btn-ghost btn-square"
+      onclick={() => dismissPwaUpdate()}
+      title="Dismiss"
+      aria-label="Dismiss update notification"
+    >✕</button>
+  </div>
+{/if}
 
 {#if route.kind === 'mounts'}
   <MountsPage

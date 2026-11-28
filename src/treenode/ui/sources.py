@@ -8,6 +8,7 @@ from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
 from treenode.core import versioning
+from treenode.core.query import QueryError, parse_query, run_query, strip_query_prefix
 from treenode.core.store import Store
 from treenode.errors import TreenodeError
 
@@ -51,11 +52,74 @@ class NodeSource:
         self.active_branches: dict[int, str] = {}
         self.check_slots = 0
         self._session: dict[int, bool] = {}   # fold state when read-only
+        self.filter_query: str = ""
+        self.filter_ids: list[int] = []
+        self.filter_matches: set[int] = set()
+        self.filter_ancestors: set[int] = set()
+        self.filter_sorted: bool = False
+        self._filter_root: int | None = None
+
+    @property
+    def filter_active(self) -> bool:
+        return bool(self.filter_query)
+
+    def clear_filter(self) -> None:
+        self.filter_query = ""
+        self.filter_ids = []
+        self.filter_matches = set()
+        self.filter_ancestors = set()
+        self.filter_sorted = False
+        self._filter_root = None
+
+    def set_filter(self, query: str, root: int | None = None) -> int:
+        """Set or clear the live hierarchical v2 tree filter. Raises QueryError on invalid syntax."""
+        q = strip_query_prefix(query)
+        if not q:
+            self.clear_filter()
+            return 0
+        parsed = parse_query(q)
+        idx = self.store.index
+        ids = [i for i in run_query(self.store, q, root=root) if idx.is_live(i)]
+        match_set = set(ids)
+        ancestors: set[int] = set()
+        is_sorted = bool(parsed.sorts)
+        if not is_sorted:
+            for nid in ids:
+                for a in idx.ancestors(nid):
+                    if a == root:
+                        break
+                    ancestors.add(a)
+        self.filter_query = q
+        self.filter_ids = ids
+        self.filter_matches = match_set
+        self.filter_ancestors = ancestors
+        self.filter_sorted = is_sorted
+        self._filter_root = root
+        return len(ids)
+
+    def recompute_filter(self, root: int | None = None) -> None:
+        if not self.filter_query:
+            return
+        try:
+            self.set_filter(self.filter_query, root=root)
+        except QueryError:
+            # e.g. a referenced type or node in `under:` was deleted while filter is active
+            self.filter_ids = []
+            self.filter_matches = set()
+            self.filter_ancestors = set()
+            self._filter_root = root
 
     def children(self, item_id: int | None) -> list[int]:
+        if self.filter_active:
+            if self.filter_sorted:
+                return list(self.filter_ids) if item_id == self._filter_root else []
+            vis = self.filter_matches | self.filter_ancestors
+            return [c for c in self.store.index.children(item_id) if c in vis]
         return self.store.index.children(item_id)
 
     def has_children(self, item_id: int) -> bool:
+        if self.filter_active:
+            return bool(self.children(item_id))
         return self.store.index.has_children(item_id)
 
     def parent(self, item_id: int) -> int | None:
@@ -67,6 +131,12 @@ class NodeSource:
     def expanded_ids(self) -> set[int]:
         self.types.clear()
         self.checkbox_cache.clear()
+        if self.filter_active:
+            if self.filter_sorted:
+                return set()
+            return set(self.filter_ancestors) | {
+                i for i in self.filter_matches if self.has_children(i)
+            }
         ids = {r["id"] for r in self.store.read("SELECT id FROM node WHERE expanded = 1")}
         for i, e in self._session.items():
             (ids.add if e else ids.discard)(i)
@@ -89,19 +159,23 @@ class NodeSource:
         store = self.store
         e = store.index.get(item_id)
         icon, style, type_tags = self.types.get(e.type_id)
+        is_context = self.filter_active and not self.filter_sorted and item_id not in self.filter_matches
+        row_style = Style(dim=True) if is_context else style
         t = Text()
         boxes = ops.checkbox_states(store, item_id, self.checkbox_cache)
         t.append("  " * max(0, self.check_slots - len(boxes)))   # keep names aligned
         for _, state in boxes:
             if state == F.CANCELLED:
-                t.append("☒ ", style="bold red")
+                t.append("☒ ", style="dim" if is_context else "bold red")
             elif state:
-                t.append("☑ ", style="bold green")
+                t.append("☑ ", style="dim" if is_context else "bold green")
             else:
-                t.append("☐ ")
+                t.append("☐ ", style="dim" if is_context else "")
         if icon:
-            t.append(icon + " ", style=style)
-        t.append(e.name, style=style)
+            t.append(icon + " ", style=row_style)
+        t.append(e.name, style=row_style)
+        if self.filter_active and self.filter_sorted and e.parent_id is not None and store.index.is_live(e.parent_id):
+            t.append(f"  ({store.index.path(e.parent_id)})", style="dim")
         if item_id in self.active_branches:
             t.append(f"  [⎇ {self.active_branches[item_id]}]", style="bold cyan")
         tree_cfg = self.config["tree"]

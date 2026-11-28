@@ -3,6 +3,7 @@
   import * as ops from '../lib/domain/ops';
   import { QUERY_HELP_LINES, runQuery } from '../lib/domain/query';
   import Icons from './Icons.svelte';
+  import QueryInput from './QueryInput.svelte';
 
   interface Props {
     ctrl: DbController;
@@ -141,6 +142,19 @@
     );
   }
 
+  async function shiftSearch(sid: number, delta: number) {
+    let moved = false;
+    await ctrl.mutate(
+      'Reorder saved search',
+      (ctx) => {
+        moved = ops.shiftSavedSearch(ctx, sid, delta);
+        return { result: moved, syncType: 'saved_search.shift', payload: { search_id: sid, delta } };
+      },
+      '',
+    );
+    ctrl.showToast(moved ? `moved saved search ${delta < 0 ? 'up' : 'down'}` : "can't move further");
+  }
+
   async function deleteSearch(sid: number) {
     await ctrl.mutate(
       'Delete saved search',
@@ -268,8 +282,24 @@
                 onSearchQuery(`?${s.query}`);
               }}
             >{s.name}</a>
-            <code class="text-xs opacity-60 bg-neutral-900 px-1.5 py-0.5 rounded">?{s.query}</code>
+            <code class="text-xs opacity-60 bg-neutral-900 px-1.5 py-0.5 rounded whitespace-pre-wrap">?{s.query}</code>
             <div class="flex items-center gap-1 ml-auto">
+              {#if !ctrl.readonly}
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost btn-square"
+                  onclick={() => shiftSearch(s.id, -1)}
+                  title="Move up"
+                  aria-label="Move saved search up"
+                >↑</button>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost btn-square"
+                  onclick={() => shiftSearch(s.id, 1)}
+                  title="Move down"
+                  aria-label="Move saved search down"
+                >↓</button>
+              {/if}
               <button type="button" class="btn btn-xs btn-ghost" onclick={() => onSearchQuery(`?${s.query}`)}>Run</button>
               {#if onFilterTree}
                 <button
@@ -301,9 +331,20 @@
           {#if !ctrl.readonly}
             <details class="text-xs">
               <summary class="cursor-pointer opacity-60 hover:opacity-100">Edit name / query</summary>
-              <form class="flex flex-wrap gap-1 items-center mt-1" onsubmit={(e) => updateSearch(s.id, e)}>
-                <input name="name" value={s.name} required class="input input-xs input-bordered bg-black w-40" placeholder="name" aria-label="Search name" />
-                <input name="query" value={s.query} required class="input input-xs input-bordered bg-black flex-1 min-w-[12rem] font-mono" placeholder="query" aria-label="Search query" />
+              <form class="flex flex-col sm:flex-row gap-1.5 items-stretch sm:items-start mt-1.5" onsubmit={(e) => updateSearch(s.id, e)}>
+                <input name="name" value={s.name} required class="input input-xs input-bordered bg-black sm:w-40" placeholder="name" aria-label="Search name" />
+                <QueryInput
+                  {ctrl}
+                  multiline
+                  rows={2}
+                  name="query"
+                  value={s.query}
+                  required
+                  placeholder="query (multi-line supported; Tab for autocomplete)"
+                  ariaLabel="Search query"
+                  className="textarea textarea-xs textarea-bordered bg-black font-mono"
+                  wrapperClass="flex-1 min-w-[12rem]"
+                />
                 <button class="btn btn-xs">Save</button>
               </form>
             </details>
@@ -315,9 +356,19 @@
     </ul>
 
     {#if !ctrl.readonly}
-      <form class="flex flex-wrap gap-1 mt-3 items-center" onsubmit={addSearch}>
-        <input bind:value={newSearchName} required class="input input-sm input-bordered bg-black w-44" placeholder="Search name" aria-label="New saved search name" />
-        <input bind:value={newSearchQuery} required class="input input-sm input-bordered bg-black flex-1 min-w-[14rem] font-mono" placeholder="Query (without ?), e.g. (#work OR #home) completed=false" aria-label="New saved search query" />
+      <form class="flex flex-col sm:flex-row gap-1.5 mt-3 items-stretch sm:items-start" onsubmit={addSearch}>
+        <input bind:value={newSearchName} required class="input input-sm input-bordered bg-black sm:w-44" placeholder="Search name" aria-label="New saved search name" />
+        <QueryInput
+          {ctrl}
+          multiline
+          rows={2}
+          bind:value={newSearchQuery}
+          required
+          placeholder="Query (without ?), e.g. (#work OR #home) completed=false"
+          ariaLabel="New saved search query"
+          className="textarea textarea-sm textarea-bordered bg-black font-mono"
+          wrapperClass="flex-1 min-w-[14rem]"
+        />
         <button class="btn btn-sm btn-primary">Save search</button>
       </form>
       <details class="text-xs opacity-80 mt-2">

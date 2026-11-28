@@ -100,6 +100,7 @@ TREE_KEYS: dict[str, list[str]] = {
     "search_next": ["n"],
     "search_prev": ["N"],
     "fuzzy_find": ["ctrl+p"],
+    "tree_filter": ["f"],
     "command": [":"],
     "add_sibling_below": ["o"],
     "add_sibling_above": ["O"],
@@ -160,7 +161,7 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "half_page_up": "half page up", "page_down": "page down", "page_up": "page up",
     "search_forward": "search names forward", "search_backward": "search names backward",
     "search_next": "next match", "search_prev": "previous match",
-    "fuzzy_find": "fuzzy find by path", "command": "command palette",
+    "fuzzy_find": "fuzzy find by path", "tree_filter": "live hierarchical tree filter (v2 query)", "command": "command palette",
     "add_sibling_below": "add sibling below", "add_sibling_above": "add sibling above",
     "add_child": "add child", "add_child_typed": "add child (choose type)", "rename": "rename", "details": "details screen",
     "toggle_checkbox": "toggle checkbox on current node",
@@ -202,7 +203,7 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "edit_tags": "edit manual tags", "toggle_select": "toggle selection",
     "visual": "visual (range) select", "select_subtree": "select subtree",
     "select_all": "select all visible", "invert_selection": "invert selection",
-    "escape": "end visual / clear selection", "delete": "delete to trash (d in visual; p/P to paste)",
+    "escape": "end visual / clear selection / clear tree filter", "delete": "delete to trash (d in visual; p/P to paste)",
     "delete_field": "delete custom field on selection",
     "cut": "cut (for move)", "yank": "yank (copy; also to clipboard)",
     "paste_child": "paste as children", "paste_sibling": "paste as siblings below",
@@ -225,6 +226,7 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "clear_query": "clear node query filter",
     "refine_query": "edit / refine current query",
     "open_tags": "open Tags browser scoped to this query",
+    "filter_tree": "filter main tree with this query",
 }
 
 LIST_KEYS: dict[str, list[str]] = {

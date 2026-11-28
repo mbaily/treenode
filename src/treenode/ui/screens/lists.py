@@ -10,7 +10,7 @@ from textual.app import ComposeResult
 
 from treenode.core import ops
 from treenode.core.check import Issue
-from treenode.core.query import QUERY_HELP_LINES, QueryError, combine_tag_query, run_query
+from treenode.core.query import QUERY_HELP_LINES, QueryError, combine_tag_query, run_query, strip_query_prefix
 from treenode.core.tagops import all_tags, rename_tag
 from treenode.errors import ValidationError
 from treenode.ui.base import BaseScreen
@@ -269,7 +269,7 @@ class TagBrowserScreen(ListScreen):
     def __init__(self, node_query: str = "") -> None:
         super().__init__()
         self.filter = ""
-        self.node_query = node_query.strip()
+        self.node_query = strip_query_prefix(node_query)
         self.matched_count: int | None = None
 
     def empty_text(self) -> str:
@@ -330,7 +330,7 @@ class TagBrowserScreen(ListScreen):
         v = await self.ask("Node query filter (blank to clear):", self.node_query)
         if v is None:
             return
-        q = v.strip()
+        q = strip_query_prefix(v)
         if q:
             run_query(self.store, q)  # validate before replacing current filter
         self.node_query = q
@@ -481,12 +481,12 @@ class BookmarksScreen(ListScreen):
 # ---- saved searches -----------------------------------------------------------------------
 
 class SavedSearchesScreen(ListScreen):
-    KEYMAP = LIST_KEYS | UNDO_KEYS | {"open": ["enter"], "add": ["a", "o"], "edit": ["e", "i"],
+    KEYMAP = LIST_KEYS | UNDO_KEYS | {"open": ["enter"], "filter_tree": ["f"], "add": ["a", "o"], "edit": ["e", "i"],
                                       "rename": ["r"], "delete": ["d d", "x"], "select": ["s"],
-                                      "open_tags": ["t"]}
+                                      "open_tags": ["t"], "move_down": ["J"], "move_up": ["K"]}
     SCREEN_NAME = "searches"
     TITLE_TEXT = "Saved searches"
-    HELP = "(enter: run · s: select · t: tags · a: add · e: edit query · r: rename · dd: delete · q: back)"
+    HELP = "(enter: run · f: filter tree · s: select · t: tags · a: add · e: edit · r: rename · J/K: reorder · dd: delete · q: back)"
 
     def empty_text(self) -> str:
         return "(no saved searches — press a to add one)"
@@ -505,6 +505,14 @@ class SavedSearchesScreen(ListScreen):
             self.app.push_screen(SearchResultsScreen(s["query"], run_query(self.store, s["query"]),
                                                      title=s["name"]))
 
+    def do_filter_tree(self) -> None:
+        s = self.current
+        if s:
+            q = s["query"]
+            run_query(self.store, q)
+            self.tapp.tree_screen.apply_tree_filter(q)
+            self.tapp.pop_to_tree()
+
     def do_select(self) -> None:
         s = self.current
         if s:
@@ -520,6 +528,9 @@ class SavedSearchesScreen(ListScreen):
         q = await self.ask("Query:")
         if not q:
             return
+        q = strip_query_prefix(q)
+        if not q:
+            return
         run_query(self.store, q)
         ops.save_search(self.store, name, q)
         self.reload()
@@ -529,6 +540,9 @@ class SavedSearchesScreen(ListScreen):
         if s:
             q = await self.ask("Query:", s["query"])
             if q:
+                q = strip_query_prefix(q)
+                if not q:
+                    return
                 run_query(self.store, q)
                 ops.save_search(self.store, s["name"], q)
                 self.reload()
@@ -547,6 +561,17 @@ class SavedSearchesScreen(ListScreen):
             ops.delete_search(self.store, s["id"])
             self.reload()
 
+    def _shift(self, d: int) -> None:
+        s = self.current
+        if s and ops.shift_search(self.store, s["id"], d):
+            self.reload(self.lst.cursor + d)
+
+    def do_move_down(self) -> None:
+        self._shift(1)
+
+    def do_move_up(self) -> None:
+        self._shift(-1)
+
     def do_open_tags(self) -> None:
         s = self.current
         if s:
@@ -557,9 +582,10 @@ class SavedSearchesScreen(ListScreen):
 
 class SearchResultsScreen(ListScreen):
     KEYMAP = LIST_KEYS | {"open": ["enter"], "select_all": ["a"], "toggle_select": ["space"],
-                          "save": ["S"], "details": ["e"], "refine_query": ["f"], "open_tags": ["T"]}
+                          "save": ["S"], "details": ["e"], "refine_query": ["f"],
+                          "filter_tree": ["F"], "open_tags": ["T"]}
     SCREEN_NAME = "results"
-    HELP = "(enter: jump · space: select · a: select all · e: details · f: edit query · T: tags · S: save · q: back)"
+    HELP = "(enter: jump · space: select · a: select all · e: details · f: edit · F: filter tree · T: tags · S: save · q: back)"
 
     def __init__(self, query: str, ids: list[int], title: str | None = None):
         super().__init__()
@@ -628,7 +654,7 @@ class SearchResultsScreen(ListScreen):
         v = await self.ask("Query:", self.query_text)
         if v is None:
             return
-        q = v.strip()
+        q = strip_query_prefix(v)
         if not q:
             return
         ids = run_query(self.store, q)
@@ -641,6 +667,14 @@ class SearchResultsScreen(ListScreen):
 
     def do_open_tags(self) -> None:
         self.app.push_screen(TagBrowserScreen(node_query=self.query_text))
+
+    def do_filter_tree(self) -> None:
+        q = strip_query_prefix(self.query_text)
+        if not q:
+            return
+        run_query(self.store, q)
+        self.tapp.tree_screen.apply_tree_filter(q)
+        self.tapp.pop_to_tree()
 
 
 # ---- undo history ------------------------------------------------------------------------------

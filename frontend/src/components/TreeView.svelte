@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
   import {
     ALL_KINDS,
@@ -9,7 +9,7 @@
   } from '../lib/domain/fields';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
   import * as ops from '../lib/domain/ops';
-  import { parseQuery, QueryError, runQuery } from '../lib/domain/query';
+  import { parseQuery, QueryError, runQuery, stripQueryPrefix } from '../lib/domain/query';
   import {
     defaultTags,
     effectiveColor,
@@ -20,6 +20,7 @@
   } from '../lib/domain/typesys';
   import type { FieldKind } from '../lib/types';
   import Icons from './Icons.svelte';
+  import QueryInput from './QueryInput.svelte';
 
   const MAX_TREE_ROWS = 3000;
 
@@ -64,6 +65,16 @@
   let lastQuickParentId: number | null | undefined = undefined;
   let lastBottomParentId: number | null | undefined = undefined;
 
+  // Inline node rename state
+  let editingNodeId = $state<number | null>(null);
+  let editingName = $state('');
+  let editInputEl = $state<HTMLInputElement | null>(null);
+  let cancelInlineRenameFlag = false;
+
+  // Drag-and-drop state
+  let dragIds = $state<number[]>([]);
+  let dropTarget = $state<{ id: number; zone: 'before' | 'inside' | 'after' } | null>(null);
+
   interface TreeRowVM {
     id: number;
     depth: number;
@@ -100,7 +111,7 @@
   });
 
   let filterState = $derived.by(() => {
-    const q = ctrl.treeFilter.trim();
+    const q = stripQueryPrefix(ctrl.treeFilter);
     if (!q) {
       return {
         active: false,
@@ -404,6 +415,189 @@
       .map((i) => ({ id: i, name: idx.get(i)!.name, path: idx.path(i) }));
   });
 
+  function isEditableTarget(el: EventTarget | null): boolean {
+    if (!(el instanceof HTMLElement)) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+  }
+
+  function startInlineRename(nid: number) {
+    if (ctrl.readonly || !ctrl.index.isLive(nid)) return;
+    editingNodeId = nid;
+    editingName = ctrl.index.get(nid)!.name;
+    cancelInlineRenameFlag = false;
+    void tick().then(() => {
+      editInputEl?.focus();
+      editInputEl?.select();
+    });
+  }
+
+  function cancelInlineRename() {
+    cancelInlineRenameFlag = true;
+    editingNodeId = null;
+    editingName = '';
+  }
+
+  async function commitInlineRename(nid: number) {
+    if (editingNodeId !== nid) return;
+    if (cancelInlineRenameFlag) {
+      cancelInlineRenameFlag = false;
+      return;
+    }
+    const trimmed = editingName.trim();
+    const orig = ctrl.index.get(nid)?.name ?? '';
+    editingNodeId = null;
+    editingName = '';
+    if (!trimmed || trimmed === orig) return;
+    await ctrl.mutate(
+      `Rename to '${trimmed}'`,
+      (ctx) => {
+        ops.renameNode(ctx, nid, trimmed);
+        return { result: undefined, syncType: 'node.rename', payload: { node_id: nid, name: trimmed } };
+      },
+      'renamed',
+    );
+  }
+
+  function handleTreeKeydown(e: KeyboardEvent) {
+    if (e.key === 'F2' && !e.ctrlKey && !e.metaKey && !e.altKey && !ctrl.readonly) {
+      if (isEditableTarget(e.target)) return;
+      const targetId = onlySel?.id ?? (ctrl.current !== null && ctrl.index.isLive(ctrl.current) ? ctrl.current : null);
+      if (targetId !== null) {
+        e.preventDefault();
+        startInlineRename(targetId);
+      }
+    }
+  }
+
+  // ---- Drag and drop --------------------------------------------------------
+
+  function canDropIdsOn(ids: number[], targetId: number): boolean {
+    if (ids.length === 0 || ctrl.readonly || filterState.active) return false;
+    if (!ctrl.index.isLive(targetId)) return false;
+    const blocked = new Set<number>(ids);
+    if (blocked.has(targetId)) return false;
+    for (const a of ctrl.index.ancestors(targetId)) {
+      if (blocked.has(a)) return false;
+    }
+    return true;
+  }
+
+  function computeDropZone(e: DragEvent, el: HTMLElement): 'before' | 'inside' | 'after' {
+    const rect = el.getBoundingClientRect();
+    const frac = (e.clientY - rect.top) / Math.max(1, rect.height);
+    if (frac < 0.25) return 'before';
+    if (frac > 0.75) return 'after';
+    return 'inside';
+  }
+
+  function handleRowDragStart(e: DragEvent, nid: number) {
+    if (ctrl.readonly || filterState.active || editingNodeId === nid) {
+      e.preventDefault();
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (target && target.closest('input, button, select, textarea, form')) {
+      e.preventDefault();
+      return;
+    }
+    const ids = ctrl.selection.has(nid) && liveSel.length > 0 ? [...liveSel] : [nid];
+    dragIds = ctrl.index.topmost(ids);
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', dragIds.join(','));
+    }
+  }
+
+  function handleRowDragOver(e: DragEvent, nid: number) {
+    const ids = dragIds;
+    if (!canDropIdsOn(ids, nid)) {
+      if (dropTarget?.id === nid) dropTarget = null;
+      return;
+    }
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    const zone = computeDropZone(e, e.currentTarget as HTMLElement);
+    if (!dropTarget || dropTarget.id !== nid || dropTarget.zone !== zone) {
+      dropTarget = { id: nid, zone };
+    }
+  }
+
+  function handleRowDragLeave(e: DragEvent, nid: number) {
+    const rel = e.relatedTarget as Node | null;
+    if (rel && (e.currentTarget as HTMLElement).contains(rel)) return;
+    if (dropTarget?.id === nid) dropTarget = null;
+  }
+
+  async function handleRowDrop(e: DragEvent, targetId: number) {
+    e.preventDefault();
+    let ids = dragIds;
+    if (ids.length === 0 && e.dataTransfer) {
+      const raw = e.dataTransfer.getData('text/plain') || '';
+      ids = raw
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n) && ctrl.index.isLive(n));
+    }
+    const zone =
+      dropTarget && dropTarget.id === targetId
+        ? dropTarget.zone
+        : computeDropZone(e, e.currentTarget as HTMLElement);
+    dragIds = [];
+    dropTarget = null;
+    if (!canDropIdsOn(ids, targetId)) return;
+
+    const targetEntry = ctrl.index.get(targetId);
+    if (!targetEntry) return;
+
+    let newParent: number | null;
+    let newPos: number | null;
+    if (zone === 'inside') {
+      newParent = targetId;
+      newPos = null;
+    } else if (zone === 'before') {
+      newParent = targetEntry.parent_id;
+      newPos = targetEntry.position;
+    } else {
+      newParent = targetEntry.parent_id;
+      newPos = targetEntry.position + 1;
+    }
+
+    const moved = await ctrl.mutate(
+      `Move ${ids.length} node${ids.length === 1 ? '' : 's'}`,
+      (ctx) => {
+        const res = ops.moveNodes(ctx, ids, newParent, newPos);
+        return {
+          result: res,
+          syncType: 'node.move',
+          payload: { ids, parent_id: newParent, position: newPos },
+        };
+      },
+      '',
+    );
+    if (moved) {
+      if (newParent !== null) ctrl.ensureExpanded([newParent]);
+      ctrl.showToast(
+        zone === 'inside'
+          ? `moved ${moved.length} node(s) under ${targetEntry.name}`
+          : `moved ${moved.length} node(s)`,
+      );
+    }
+  }
+
+  function handleRowDragEnd() {
+    dragIds = [];
+    dropTarget = null;
+  }
+
+  onMount(() => {
+    document.addEventListener('keydown', handleTreeKeydown);
+  });
+
+  onDestroy(() => {
+    document.removeEventListener('keydown', handleTreeKeydown);
+  });
+
   // Scroll current node into view ONLY when explicitly navigating back to tree
   $effect(() => {
     if (ctrl.shouldScrollCurrentIntoView) {
@@ -442,7 +636,7 @@
 
   async function handleSelectQuery(e: SubmitEvent, replace = false) {
     e.preventDefault();
-    const q = selectQueryText.trim();
+    const q = stripQueryPrefix(selectQueryText);
     if (!q) {
       ctrl.showToast('enter a query', true);
       return;
@@ -460,7 +654,7 @@
   }
 
   function applyToolbarQueryAsFilter() {
-    const q = selectQueryText.trim();
+    const q = stripQueryPrefix(selectQueryText);
     if (!q) {
       ctrl.showToast('enter a query to filter the tree', true);
       return;
@@ -471,7 +665,7 @@
   async function handleSaveTreeFilter(e: SubmitEvent) {
     e.preventDefault();
     const name = saveFilterName.trim();
-    const query = ctrl.treeFilter.trim();
+    const query = stripQueryPrefix(ctrl.treeFilter);
     if (!name || !query) return;
     const res = await ctrl.mutate(
       `Save search '${name}'`,
@@ -891,7 +1085,10 @@
     </div>
   {/if}
 
-  <div class="flex gap-1 flex-wrap items-center text-xs">
+  <div
+    data-tree-toolbar
+    class="sticky top-14 z-20 bg-black/95 backdrop-blur border-b border-neutral-800/70 py-1 px-0.5 flex gap-1 flex-wrap items-center text-xs"
+  >
     <button type="button" class="btn btn-xs btn-ghost btn-square" onclick={() => ctrl.expandAll()} title="Expand all" aria-label="Expand all"><Icons name="expand_all" /></button>
     <button type="button" class="btn btn-xs btn-ghost btn-square" onclick={() => ctrl.collapseAll()} title="Collapse all" aria-label="Collapse all"><Icons name="collapse_all" /></button>
     <button
@@ -936,37 +1133,70 @@
         title="Choose inline fields to show on tree rows"
       >Fields{#if ctrl.rowFields.length > 0} ({ctrl.rowFields.length}){/if}</button>
     {/if}
-    <form class="flex gap-1 items-center" onsubmit={(e) => handleSelectQuery(e, false)}>
-      <input
-        bind:value={selectQueryText}
-        name="q"
-        class="input input-xs input-bordered bg-black w-44 sm:w-52"
-        placeholder="select by query"
-        aria-label="select by query"
-      />
-      <button type="submit" class="btn btn-xs btn-ghost" title="Add query matches to selection">+Sel</button>
-      <button
-        type="button"
-        class="btn btn-xs btn-ghost"
-        onclick={() => {
-          const q = selectQueryText.trim();
-          if (!q) { ctrl.showToast('enter a query', true); return; }
-          try {
-            const ids = runQuery(ctrl.tables, q, { index: ctrl.index, root: hoistInfo?.id ?? null });
-            ctrl.replaceSelection(ids, `selected ${ids.length} node(s)`);
-          } catch (err) {
-            ctrl.showToast((err as Error).message, true);
-          }
-        }}
-        title="Replace selection with query matches"
-      >=Sel</button>
-      <button
-        type="button"
-        class="btn btn-xs btn-ghost"
-        onclick={applyToolbarQueryAsFilter}
-        title="Filter tree view to matching nodes"
-      >Filter</button>
-    </form>
+    <div class="flex items-center min-h-[1.75rem] flex-1 min-w-[14rem] max-w-2xl">
+      {#if onlySel && !ctrl.readonly}
+        <div id="quick-add" class="flex-1 min-w-0">
+          <form class="flex gap-1 items-center w-full" onsubmit={handleQuickAdd}>
+            <input
+              bind:this={quickAddInputEl}
+              bind:value={quickAddName}
+              name="name"
+              required
+              class="input input-xs input-bordered bg-black flex-1 min-w-0 h-7"
+              placeholder="child of {onlySel.name}"
+              aria-label="add child under selected"
+              autocomplete="off"
+            />
+            {#if allTypes.length > 1}
+              <select
+                bind:value={quickAddTypeId}
+                name="type_id"
+                class="select select-xs select-bordered bg-black max-w-[8rem] shrink-0 h-7"
+                aria-label="type for new child"
+                title="Type for new child"
+              >
+                {#each allTypes as t (t.id)}<option value={String(t.id)}>{t.label}</option>{/each}
+              </select>
+            {/if}
+            <button type="submit" class="btn btn-xs btn-primary btn-square h-7 w-7 min-h-0" title="Add child" aria-label="Add child"><Icons name="plus" /></button>
+          </form>
+        </div>
+      {:else}
+        <form class="flex gap-1 items-center flex-1 min-w-0" onsubmit={(e) => handleSelectQuery(e, false)}>
+          <QueryInput
+            {ctrl}
+            bind:value={selectQueryText}
+            name="q"
+            placeholder="select by query"
+            ariaLabel="select by query"
+            className="input input-xs input-bordered bg-black h-7"
+            wrapperClass="flex-1 min-w-[8rem] max-w-[14rem]"
+          />
+          <button type="submit" class="btn btn-xs btn-ghost h-7 min-h-0" title="Add query matches to selection">+Sel</button>
+          <button
+            type="button"
+            class="btn btn-xs btn-ghost h-7 min-h-0"
+            onclick={() => {
+              const q = stripQueryPrefix(selectQueryText);
+              if (!q) { ctrl.showToast('enter a query', true); return; }
+              try {
+                const ids = runQuery(ctrl.tables, q, { index: ctrl.index, root: hoistInfo?.id ?? null });
+                ctrl.replaceSelection(ids, `selected ${ids.length} node(s)`);
+              } catch (err) {
+                ctrl.showToast((err as Error).message, true);
+              }
+            }}
+            title="Replace selection with query matches"
+          >=Sel</button>
+          <button
+            type="button"
+            class="btn btn-xs btn-ghost h-7 min-h-0"
+            onclick={applyToolbarQueryAsFilter}
+            title="Filter tree view to matching nodes"
+          >Filter</button>
+        </form>
+      {/if}
+    </div>
   </div>
 
   {#if sortOpen && !onlySel && !ctrl.readonly}
@@ -1043,20 +1273,22 @@
       class="flex flex-col gap-1.5 bg-neutral-950 border border-info/40 rounded px-2.5 py-2 text-xs"
       data-tree-filter-bar
     >
-      <div class="flex flex-wrap items-center gap-1.5">
-        <span class="badge badge-info badge-xs shrink-0">Filter</span>
-        <input
+      <div class="flex flex-wrap items-start gap-1.5">
+        <span class="badge badge-info badge-xs shrink-0 mt-1">Filter</span>
+        <QueryInput
+          {ctrl}
           id="tree-filter-input"
-          type="search"
+          multiline
+          rows={1}
           value={ctrl.treeFilter}
-          oninput={(e) => onTreeFilterChange?.((e.currentTarget as HTMLInputElement).value)}
-          class="input input-xs input-bordered bg-black font-mono flex-1 min-w-[12rem]"
+          onInput={(v) => onTreeFilterChange?.(v)}
+          className="textarea textarea-xs textarea-bordered bg-black font-mono min-h-[1.75rem] py-0.5"
+          wrapperClass="flex-1 min-w-[12rem]"
           placeholder="Filter query… e.g. (#work OR #home) completed=false"
-          aria-label="Tree filter query"
-          autocomplete="off"
+          ariaLabel="Tree filter query"
         />
         {#if !filterState.error}
-          <span class="opacity-70 whitespace-nowrap" data-tree-filter-count>
+          <span class="opacity-70 whitespace-nowrap mt-0.5" data-tree-filter-count>
             {filterState.ids.length} match(es){#if filterState.sorted} · sorted{/if}
           </span>
           {#if filterState.ids.length > 0}
@@ -1070,7 +1302,7 @@
             <button
               type="button"
               class="btn btn-xs btn-ghost"
-              onclick={() => onOpenTags(ctrl.treeFilter.trim())}
+              onclick={() => onOpenTags(stripQueryPrefix(ctrl.treeFilter))}
             >Tags</button>
           {/if}
         {/if}
@@ -1101,35 +1333,6 @@
 
   <div id="tree">
     <div id="sel-zone">
-      {#if onlySel}
-        <div id="quick-add" class="fixed top-14 inset-x-0 z-20 bg-black/95 backdrop-blur border-b border-neutral-800">
-          <form class="flex gap-2 items-center max-w-6xl mx-auto px-3 py-2" onsubmit={handleQuickAdd}>
-            <input
-              bind:this={quickAddInputEl}
-              bind:value={quickAddName}
-              name="name"
-              required
-              class="input input-sm input-bordered bg-black flex-1 min-w-0"
-              placeholder="child of {onlySel.name}"
-              aria-label="add child under selected"
-              autocomplete="off"
-            />
-            {#if allTypes.length > 1}
-              <select
-                bind:value={quickAddTypeId}
-                name="type_id"
-                class="select select-sm select-bordered bg-black max-w-[8rem] shrink-0"
-                aria-label="type for new child"
-                title="Type for new child"
-              >
-                {#each allTypes as t (t.id)}<option value={String(t.id)}>{t.label}</option>{/each}
-              </select>
-            {/if}
-            <button type="submit" class="btn btn-sm btn-primary btn-square" title="Add child" aria-label="Add child"><Icons name="plus" /></button>
-          </form>
-        </div>
-      {/if}
-
       {#if liveSel.length > 0}
         <div id="selection-bar" class="fixed bottom-0 inset-x-0 z-40 border-t border-neutral-700 bg-neutral-950/95 backdrop-blur">
           <div class="max-w-6xl mx-auto p-2 flex flex-col gap-2 text-sm">
@@ -1385,9 +1588,18 @@
 
     <ul class="text-sm{ctrl.wrap ? ' tn-wrap' : ''}">
       {#each treeData.rows as r (r.id)}
+        {@const dz = dropTarget && dropTarget.id === r.id ? dropTarget.zone : null}
         <li
-          class="tn-row flex items-center gap-1 rounded px-1 {r.current ? 'tn-current bg-primary/30' : r.selected ? 'bg-secondary/25' : ''} {r.isContext ? 'opacity-50' : ''}"
+          class="tn-row group flex items-center gap-1 rounded px-1 {r.current ? 'tn-current bg-primary/30' : r.selected ? 'bg-secondary/25' : ''} {r.isContext ? 'opacity-50' : ''} {dragIds.includes(r.id) ? 'opacity-40' : ''} {dz === 'before' ? 'border-t-2 border-primary' : dz === 'after' ? 'border-b-2 border-primary' : dz === 'inside' ? 'ring-1 ring-primary bg-primary/20' : ''}"
           id="row-{r.id}"
+          data-node-id={r.id}
+          data-drop-zone={dz ?? undefined}
+          draggable={!ctrl.readonly && !filterState.active && editingNodeId !== r.id}
+          ondragstart={(e) => handleRowDragStart(e, r.id)}
+          ondragover={(e) => handleRowDragOver(e, r.id)}
+          ondragleave={(e) => handleRowDragLeave(e, r.id)}
+          ondrop={(e) => handleRowDrop(e, r.id)}
+          ondragend={handleRowDragEnd}
         >
           <input
             type="checkbox"
@@ -1422,17 +1634,73 @@
               {/each}
             </span>
           {/if}
-          <a
-            class="tn-node-name cursor-pointer hover:underline truncate"
-            href="node/{r.id}"
-            style={r.color ? `color: ${r.color}` : undefined}
-            onclick={(e) => {
-              if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+          {#if editingNodeId === r.id}
+            <form
+              class="flex items-center gap-1 flex-1 min-w-0 max-w-lg"
+              onsubmit={(e) => {
                 e.preventDefault();
-                onOpenNode(r.id);
-              }
-            }}
-          >{#if r.icon}{r.icon} {/if}{r.name}</a>
+                void commitInlineRename(r.id);
+              }}
+            >
+              <input
+                bind:this={editInputEl}
+                bind:value={editingName}
+                data-inline-rename-input
+                aria-label="Rename node"
+                class="input input-xs input-bordered bg-black flex-1 min-w-[8rem] h-6 min-h-0 px-1.5 text-sm"
+                onkeydown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    cancelInlineRename();
+                  }
+                }}
+                onblur={() => void commitInlineRename(r.id)}
+              />
+              <button
+                type="submit"
+                class="btn btn-xs btn-primary btn-square h-6 w-6 min-h-0"
+                title="Save name"
+                aria-label="Save rename"
+                onmousedown={(e) => e.preventDefault()}
+              ><Icons name="check" /></button>
+              <button
+                type="button"
+                class="btn btn-xs btn-ghost btn-square h-6 w-6 min-h-0"
+                title="Cancel rename"
+                aria-label="Cancel rename"
+                onmousedown={(e) => {
+                  e.preventDefault();
+                  cancelInlineRename();
+                }}
+              ><Icons name="x_mark" /></button>
+            </form>
+          {:else}
+            <a
+              class="tn-node-name cursor-pointer hover:underline truncate"
+              href="node/{r.id}"
+              style={r.color ? `color: ${r.color}` : undefined}
+              onclick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                  e.preventDefault();
+                  onOpenNode(r.id);
+                }
+              }}
+            >{#if r.icon}{r.icon} {/if}{r.name}</a>
+            {#if !ctrl.readonly}
+              <button
+                type="button"
+                class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 opacity-20 group-hover:opacity-100 focus:opacity-100 shrink-0"
+                data-inline-rename
+                title="Rename inline (F2)"
+                aria-label="Rename {r.name}"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  startInlineRename(r.id);
+                }}
+              ><Icons name="pencil" /></button>
+            {/if}
+          {/if}
           {#if r.missingReq.length > 0}
             <span
               class="badge badge-error badge-xs font-bold shrink-0"

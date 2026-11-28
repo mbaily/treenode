@@ -9,7 +9,7 @@ from treenode.core import check as checkmod
 from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
-from treenode.core.query import run_query
+from treenode.core.query import QueryError, run_query, strip_query_prefix
 from treenode.core.tags import normalize_tag
 from treenode.db.connection import backup
 from treenode.errors import NotFoundError, TreenodeError, ValidationError
@@ -51,6 +51,11 @@ class TreeScreen(BaseScreen):
     def tree(self) -> TreeView:
         return self.query_one("#tree", TreeView)
 
+    @property
+    def node_source(self) -> NodeSource:
+        assert isinstance(self.tree.source, NodeSource)
+        return self.tree.source
+
     def on_mount(self) -> None:
         super().on_mount()
         tree = self.tree
@@ -77,6 +82,12 @@ class TreeScreen(BaseScreen):
         tree = self.tree
         if tree.root is not None and not idx.is_live(tree.root):
             tree.root = None
+        src = self.node_source
+        if src.filter_active:
+            src.recompute_filter(tree.root)
+            tree.empty_text = f"(no nodes match filter: {src.filter_query} — press Esc or :filter to clear)"
+        else:
+            tree.empty_text = "(empty — press o to add a node)"
         tree.marked = app.selection
         tree.rebuild(keep)
         self._update_title()
@@ -85,10 +96,35 @@ class TreeScreen(BaseScreen):
     def _update_title(self) -> None:
         root = self.tree.root
         name = self.store.path.name if self.store.path else "treenode"
-        if root is None:
-            self.set_title(f"treenode — {name}")
-        else:
-            self.set_title(f"⌂ {self.store.index.path(root, ' / ')}")
+        base = f"treenode — {name}" if root is None else f"⌂ {self.store.index.path(root, ' / ')}"
+        src = self.node_source
+        if src.filter_active:
+            suffix = " · sorted" if src.filter_sorted else ""
+            base += f"   [filter: {src.filter_query} — {len(src.filter_ids)} match(es){suffix}]"
+        self.set_title(base)
+
+    def apply_tree_filter(self, query: str) -> int:
+        """Apply (or clear if blank) a live hierarchical v2 tree filter."""
+        src = self.node_source
+        q = strip_query_prefix(query)
+        if not q:
+            self.clear_tree_filter()
+            return 0
+        count = src.set_filter(q, root=self.tree.root)
+        self.visual_anchor = None
+        self.refresh_tree(keep=src.filter_ids[0] if src.filter_ids else None)
+        self.flash(f"filter: {_plural(count, 'match')} (Esc or :filter to clear)")
+        return count
+
+    def clear_tree_filter(self) -> None:
+        src = self.node_source
+        if not src.filter_active:
+            return
+        keep = self.cursor
+        src.clear_filter()
+        self.visual_anchor = None
+        self.refresh_tree(keep=keep)
+        self.flash("cleared tree filter")
 
     def info_text(self) -> str:
         parts = []
@@ -127,6 +163,10 @@ class TreeScreen(BaseScreen):
                 self.flash("node is not in the tree", error=True)
             return False
         tree = self.tree
+        src = self.node_source
+        if src.filter_active and node_id not in src.filter_matches and node_id not in src.filter_ancestors:
+            src.clear_filter()
+            self._update_title()
         if tree.root is not None and tree.root != node_id and tree.root not in idx.ancestors(node_id):
             tree.root = None
             self._update_title()
@@ -234,6 +274,36 @@ class TreeScreen(BaseScreen):
             PickerScreen("Find node", items, fuzzy=True))
         if nid is not None:
             self.goto(nid)
+
+    async def do_tree_filter(self) -> None:
+        src = self.node_source
+        prev_query = src.filter_query
+
+        def on_change(text: str) -> None:
+            q = strip_query_prefix(text)
+            if not q:
+                src.clear_filter()
+                self.refresh_tree()
+                self.status.set("")
+                return
+            try:
+                count = src.set_filter(q, root=self.tree.root)
+                self.refresh_tree(keep=src.filter_ids[0] if src.filter_ids else None)
+                self.status.set(f"{_plural(count, 'match')}")
+            except QueryError as e:
+                self.status.set(str(e), error=True)
+
+        v = await self.ask("Filter tree (blank to clear):", prev_query, on_change=on_change)
+        if v is None:
+            # Cancelled: restore previous filter
+            if prev_query:
+                src.set_filter(prev_query, root=self.tree.root)
+            else:
+                src.clear_filter()
+            self.refresh_tree()
+            self.status.set("")
+            return
+        self.apply_tree_filter(v)
 
     def do_jump_back(self) -> None:
         nid = self.tapp.jump_back(self.cursor)
@@ -548,6 +618,9 @@ class TreeScreen(BaseScreen):
         elif self.tapp.selection:
             self.tapp.selection.clear()
             self.tree.refresh()
+        elif self.node_source.filter_active:
+            self.clear_tree_filter()
+            return
         self.status.set("")
         self.update_info()
 
@@ -797,7 +870,7 @@ class TreeScreen(BaseScreen):
 
     def cmd_tags(self, args: list[str], rest: str) -> None:
         from treenode.ui.screens.lists import TagBrowserScreen
-        q = rest.strip()
+        q = strip_query_prefix(rest)
         if q:
             run_query(self.store, q)  # validate before opening
         self.app.push_screen(TagBrowserScreen(node_query=q))
@@ -826,23 +899,35 @@ class TreeScreen(BaseScreen):
             query = rest.split(None, 2)[2].strip() if len(rest.split(None, 2)) > 2 else ""
             if len(query) > 1 and query[0] == query[-1] == '"' and query.count('"') == 2:
                 query = query[1:-1]  # whole query quoted
+            query = strip_query_prefix(query)
+            if not query:
+                raise ValidationError("query cannot be empty")
             run_query(self.store, query)  # validate
             ops.save_search(self.store, name, query)
             self.flash(f"saved search {name!r}")
             return
-        if not rest:
+        q = strip_query_prefix(rest)
+        if not q:
             raise ValidationError("usage: search QUERY")
-        self.show_results(rest)
+        self.show_results(q)
 
     def show_results(self, query: str, title: str | None = None) -> None:
         from treenode.ui.screens.lists import SearchResultsScreen
-        ids = run_query(self.store, query, root=self.tree.root)
-        self.app.push_screen(SearchResultsScreen(query, ids, title))
+        q = strip_query_prefix(query)
+        ids = run_query(self.store, q, root=self.tree.root)
+        self.app.push_screen(SearchResultsScreen(q, ids, title))
+
+    def cmd_filter(self, args: list[str], rest: str) -> None:
+        self.apply_tree_filter(rest)
+
+    def cmd_unfilter(self, args: list[str], rest: str) -> None:
+        self.clear_tree_filter()
 
     def cmd_select(self, args: list[str], rest: str, replace: bool = False) -> None:
-        if not rest:
+        q = strip_query_prefix(rest)
+        if not q:
             raise ValidationError("usage: select QUERY")
-        ids = run_query(self.store, rest, root=self.tree.root)
+        ids = run_query(self.store, q, root=self.tree.root)
         sel = self.tapp.selection
         if replace:
             sel.clear()

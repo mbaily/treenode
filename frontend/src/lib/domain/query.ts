@@ -408,6 +408,11 @@ class QueryParser {
   }
 }
 
+export function stripQueryPrefix(raw: string): string {
+  const s = raw.trim();
+  return s.startsWith('?') ? s.slice(1).trim() : s;
+}
+
 export function parseQuery(text: string): ParsedQuery {
   return new QueryParser(lexQuery(text)).parse();
 }

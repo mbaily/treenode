@@ -29,6 +29,7 @@ import {
   type DbTables,
   type IdMap,
   type LwwMap,
+  type SyncConflictEntry,
   type SyncOp,
   type SyncPullResponse,
   type SyncPushResponse,
@@ -42,6 +43,7 @@ export interface SyncEvent {
   idMap?: IdMap;
   status?: SyncStatus;
   error?: string;
+  skipped?: SyncConflictEntry[];
 }
 
 type Listener = (ev: SyncEvent) => void;
@@ -63,6 +65,7 @@ export class SyncEngine {
   lww: LwwMap = {};
   idMap: IdMap = {};
   undoHistory: UndoHistoryItem[] = [];
+  conflicts: SyncConflictEntry[] = [];
   status: SyncStatus;
   lastError: string | null = null;
   generation: number | null = null;
@@ -350,6 +353,7 @@ export class SyncEngine {
           'db_snapshot.',
           'node.clone',
           'node.paste_outline',
+          'node.import_text',
           'node.sort',
           'tag.rename',
           'field_def.move_to_node',
@@ -410,6 +414,28 @@ export class SyncEngine {
         const opErr = data.results.find((r) => r.status === 'error');
         if (opErr) {
           this.emit({ type: 'conflict', error: opErr.error || 'Operation error' });
+        }
+
+        // Record & notify any LWW-skipped ops (offline edit superseded by a newer server edit)
+        const opById = new Map(batch.map((o) => [o.op_id, o]));
+        const skipped: SyncConflictEntry[] = [];
+        for (const r of data.results) {
+          if (r.status === 'lww_skipped') {
+            const orig = r.op_id ? opById.get(r.op_id) : undefined;
+            skipped.push({
+              id: `${r.op_id ?? 'op'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              at: new Date().toISOString(),
+              opId: r.op_id ?? '',
+              opType: orig?.type ?? 'unknown',
+              reason: r.reason || 'superseded by a newer change',
+            });
+          }
+        }
+        if (skipped.length > 0) {
+          this.conflicts = [...skipped, ...this.conflicts].slice(0, 50);
+          // Pull full state so local optimistic tables immediately reflect the server's winning values
+          forceFullPull = true;
+          this.emit({ type: 'conflict', skipped });
         }
       }
 

@@ -24,7 +24,7 @@ from treenode.errors import NameConflictError, ReadOnlyError, ValidationError
 from treenode.web.app import create_app
 from uihelp import run_ui
 
-HX = {"HX-Request": "true"}
+SYNC_HDR = {"X-Requested-With": "treenode"}
 CHROME = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chrome")
 
 
@@ -399,47 +399,57 @@ def test_web_api_branches_snapshots_and_diffs(store):
     sh_did = ops.add_field_def(store, "node", n, "Calc", Kind.SPREADSHEET)
     ops.update_sheet(store, n, sh_did, Sheet.empty().set_cell(0, 0, "1000"))
 
+    def push(c, op_type, payload, op_id, ts="2030-01-01T00:00:01Z"):
+        return c.post(
+            "/api/sync/push",
+            json={"client_id": "ver-test", "ops": [{"op_id": op_id, "type": op_type, "ts": ts, "payload": payload}]},
+            headers=SYNC_HDR,
+        )
+
     with TestClient(create_app(store)) as c:
         # Take node snapshot
-        r = c.post(f"/node/{n}/snapshot", data={"label": "initial"}, headers=HX)
-        assert r.status_code == 200
+        r = push(c, "node_snapshot.create", {"temp_id": -1, "node_id": n, "label": "initial"}, "v1", "2030-01-01T00:00:01Z")
+        assert r.status_code == 200 and r.json()["ok"] is True
         snaps = V.list_node_snapshots(store, n)
         assert len(snaps) == 1
 
         # Create branch 'stretch'
-        r = c.post(f"/node/{n}/branch", data={"name": "stretch"}, headers=HX)
+        r = push(c, "branch.create", {"temp_id": -2, "node_id": n, "name": "stretch", "switch": True}, "v2", "2030-01-01T00:00:02Z")
         assert r.status_code == 200
-        # Tree shows branch badge!
-        assert "⎇ stretch" in c.get("/tree", headers=HX).text
+        # Full snapshot includes active branch 'stretch'
+        snap = c.get("/api/sync/full").json()
+        assert any(b["name"] == "stretch" and b["is_active"] == 1 for b in snap["tables"]["node_branch"])
 
-        # Edit sheet on stretch branch and check branch diff HTML contains cell diff
+        # Edit sheet on stretch branch and check branch diff contains cell diff
         stretch_did = ops.spreadsheet_fields(store, n)[0].id
         ops.update_sheet(store, n, stretch_did, Sheet.empty().set_cell(0, 0, "2000"))
         brs = {b.name: b for b in V.list_branches(store, n)}
-        diff_html = c.get(f"/node/{n}/branch/{brs['stretch'].id}/diff", headers=HX).text
-        assert "1000" in diff_html and "2000" in diff_html and "A1" in diff_html
+        diff = V.diff_branches(store, n, brs["main"].id, brs["stretch"].id)
+        assert any(sc.coord == "A1" and sc.old_raw == "1000" and sc.new_raw == "2000"
+                   for nd in diff.nodes for fc in nd.field_diffs for sc in fc.sheet_cells)
 
-        # Node snapshot diff HTML
-        sdiff = c.get(f"/node/{n}/snapshot/{snaps[0].id}/diff", headers=HX).text
-        assert "2000" in sdiff
+        # Node snapshot diff
+        sdiff = V.diff_node_snapshot(store, snaps[0].id)
+        assert not sdiff.is_empty
 
         # Promote stretch -> main
-        r = c.post(f"/node/{n}/branch/{brs['stretch'].id}/promote", headers=HX)
+        r = push(c, "branch.promote", {"branch_id": brs["stretch"].id}, "v3", "2030-01-01T00:00:03Z")
         assert r.status_code == 200
         assert V.list_branches(store, n) == []
 
         # DB snapshot: create, list, diff, restore, undo
-        r = c.post("/snapshots", data={"label": "web-db-v1"}, headers=HX)
+        r = push(c, "db_snapshot.create", {"temp_id": -3, "label": "web-db-v1"}, "v4", "2030-01-01T00:00:04Z")
         assert r.status_code == 200
-        assert "web-db-v1" in c.get("/snapshots", headers=HX).text
+        snap2 = c.get("/api/sync/full").json()
+        assert any(s["label"] == "web-db-v1" for s in snap2["tables"]["db_snapshot"])
         db_sid = V.list_db_snapshots(store)[0].id
         ops.create_node(store, "AfterSnap")
-        assert "AfterSnap" in c.get(f"/snapshots/{db_sid}/diff", headers=HX).text
-        r = c.post(f"/snapshots/{db_sid}/restore", headers=HX)
+        assert not V.diff_db_snapshot(store, db_sid).is_empty
+        r = push(c, "db_snapshot.restore", {"snapshot_id": db_sid, "auto_snapshot": True}, "v5", "2030-01-01T00:00:05Z")
         assert r.status_code == 200
         assert "AfterSnap" not in [store.index.get(i).name for i in store.index.walk()]
         # Undo restores AfterSnap!
-        c.post("/undo", headers=HX)
+        push(c, "undo", {}, "v6", "2030-01-01T00:00:06Z")
         assert "AfterSnap" in [store.index.get(i).name for i in store.index.walk()]
 
 
@@ -477,15 +487,22 @@ def test_versioning_edge_cases_query_conflict_cross_node_and_complex_db_restore(
             a.undo()
         assert check(a) == []
 
-        # 4. Cross-node Web branch/snapshot ownership enforcement & inactive branch message
+        # 4. Sync snapshot exposes inactive branch membership & rejects unknown branch/snapshot ops
         other = ops.create_node(a, "Other")
         with TestClient(create_app(a)) as c:
-            r_bad = c.post(f"/node/{other}/branch/{b1}/delete", headers=HX)
-            assert "not found" in r_bad.text
-            r_bad_snap = c.post(f"/node/{other}/snapshot/{sid}/delete", headers=HX)
-            assert "not found" in r_bad_snap.text
-            r_inact = c.get(f"/node/{k1}", headers=HX)
-            assert "inactive branch" in r_inact.text
+            snap = c.get("/api/sync/full").json()
+            k1_row = next(r for r in snap["tables"]["node"] if r["id"] == k1)
+            assert k1_row["branch_id"] is not None
+            r_bad = c.post(
+                "/api/sync/push",
+                json={"client_id": "v-bad", "ops": [
+                    {"op_id": "b1", "type": "branch.delete", "ts": "2030-01-01T00:00:01Z", "payload": {"branch_id": 99999}},
+                    {"op_id": "s1", "type": "node_snapshot.delete", "ts": "2030-01-01T00:00:02Z", "payload": {"snapshot_id": 99999}},
+                ]},
+                headers=SYNC_HDR,
+            )
+            assert r_bad.status_code == 200
+            assert all(res["status"] in ("lww_skipped", "error") for res in r_bad.json()["results"])
 
         # 5. Complex DB snapshot restore with nested branches + node_link + child_type_id + undo/redo
         t1 = ops.create_type(a, "ProjectType")

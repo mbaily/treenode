@@ -227,6 +227,14 @@ export interface SyncPushResultItem {
   [k: string]: unknown;
 }
 
+export interface SyncConflictEntry {
+  id: string;
+  at: string;
+  opId: string;
+  opType: string;
+  reason: string;
+}
+
 export interface SyncPushResponse {
   ok: boolean;
   seq: number;

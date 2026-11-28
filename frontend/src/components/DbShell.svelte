@@ -3,7 +3,12 @@
   import { DbController } from '../lib/controller.svelte';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
   import * as ops from '../lib/domain/ops';
-  import { QUERY_HELP_LINES, QueryError, runQuery } from '../lib/domain/query';
+  import { QUERY_HELP_LINES, QueryError, runQuery, stripQueryPrefix } from '../lib/domain/query';
+  import {
+    applyQuerySuggestion,
+    getQuerySuggestions,
+    type QuerySuggestion,
+  } from '../lib/domain/query_complete';
   import { getOfflineOptIns, getOfflineOptInSync, hasOutboxSync } from '../lib/idb';
   import { remapUrlPath } from '../lib/lww';
   import BookmarksView from './BookmarksView.svelte';
@@ -12,6 +17,7 @@
   import Icons from './Icons.svelte';
   import NodeDetails from './NodeDetails.svelte';
   import SheetView from './SheetView.svelte';
+  import ShortcutsModal from './ShortcutsModal.svelte';
   import SnapshotsView from './SnapshotsView.svelte';
   import TagsView from './TagsView.svelte';
   import ToolsView from './ToolsView.svelte';
@@ -62,7 +68,9 @@
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let loadingTimer: ReturnType<typeof setTimeout> | null = null;
   let searchQuery = $state('');
+  let searchCursor = $state(0);
   let searchOpen = $state(false);
+  let shortcutsOpen = $state(false);
   let activeSearchIdx = $state(-1);
   let saveSearchName = $state('');
   let searchInputEl = $state<HTMLInputElement | null>(null);
@@ -162,8 +170,9 @@
     if (ctrl.wrap) {
       params.push('wrap=1');
     }
-    if (ctrl.treeFilter.trim()) {
-      params.push(`filter=${encodeURIComponent(ctrl.treeFilter.trim())}`);
+    const cleanFilter = stripQueryPrefix(ctrl.treeFilter);
+    if (cleanFilter) {
+      params.push(`filter=${encodeURIComponent(cleanFilter)}`);
     }
     return params.join('&');
   }
@@ -260,7 +269,7 @@
   }
 
   function handleTagsQueryChange(q: string) {
-    const trimmed = q.trim();
+    const trimmed = stripQueryPrefix(q);
     if (view.kind === 'tags') {
       view = { kind: 'tags', q };
     }
@@ -269,7 +278,7 @@
   }
 
   function goTagsWithQuery(q: string) {
-    const trimmed = q.trim();
+    const trimmed = stripQueryPrefix(q);
     searchOpen = false;
     view = { kind: 'tags', q: trimmed };
     const base = `${cleanBase()}/tags`;
@@ -278,7 +287,7 @@
 
   function goFilterTree(q: string) {
     if (!ctrl) return;
-    ctrl.treeFilter = q.trim();
+    ctrl.treeFilter = stripQueryPrefix(q);
     searchOpen = false;
     view = { kind: 'home' };
     pushUrl(buildHomeUrl(false));
@@ -361,6 +370,29 @@
     });
   }
 
+  let searchAc = $derived.by(() => {
+    if (!ctrl || !searchOpen) return null;
+    return getQuerySuggestions(ctrl.tables, ctrl.index, searchQuery, searchCursor, {
+      requirePrefix: true,
+      limit: 8,
+    });
+  });
+
+  function acceptSearchSuggestion(item: QuerySuggestion) {
+    if (!searchAc) return;
+    const next = applyQuerySuggestion(searchQuery, searchAc, item);
+    searchQuery = next.value;
+    searchCursor = next.cursor;
+    activeSearchIdx = -1;
+    void tick().then(() => {
+      alignSearchResults();
+      if (searchInputEl) {
+        searchInputEl.focus();
+        searchInputEl.setSelectionRange(next.cursor, next.cursor);
+      }
+    });
+  }
+
   function handleSearchKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       searchOpen = false;
@@ -369,6 +401,11 @@
       return;
     }
     if (!searchOpen) return;
+    if (e.key === 'Tab' && searchAc && searchAc.items.length > 0) {
+      e.preventDefault();
+      acceptSearchSuggestion(searchAc.items[0]);
+      return;
+    }
     const hits = searchResults.hits;
     if (e.key === 'ArrowDown' && hits.length > 0) {
       e.preventDefault();
@@ -518,6 +555,11 @@
       searchOpen = true;
       alignSearchResults();
       searchInputEl?.focus();
+      return;
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === '?') {
+      e.preventDefault();
+      shortcutsOpen = !shortcutsOpen;
     }
   }
 
@@ -697,9 +739,19 @@
         type="search"
         name="q"
         bind:value={searchQuery}
-        oninput={() => { searchOpen = true; activeSearchIdx = -1; alignSearchResults(); }}
+        oninput={(e) => {
+          searchCursor = (e.currentTarget as HTMLInputElement).selectionStart ?? searchQuery.length;
+          searchOpen = true;
+          activeSearchIdx = -1;
+          alignSearchResults();
+        }}
         onchange={(e) => { searchQuery = (e.currentTarget as HTMLInputElement).value; }}
-        onfocus={() => { if (searchQuery.trim() || savedSearches.length > 0) { searchOpen = true; alignSearchResults(); } }}
+        onclick={(e) => { searchCursor = (e.currentTarget as HTMLInputElement).selectionStart ?? searchQuery.length; }}
+        onkeyup={(e) => { searchCursor = (e.currentTarget as HTMLInputElement).selectionStart ?? searchQuery.length; }}
+        onfocus={(e) => {
+          searchCursor = (e.currentTarget as HTMLInputElement).selectionStart ?? searchQuery.length;
+          if (searchQuery.trim() || savedSearches.length > 0) { searchOpen = true; alignSearchResults(); }
+        }}
         onkeydown={handleSearchKeydown}
         placeholder="Fuzzy search (/ or ⌘K)…  or ?query: ?#tag completed=false (a OR b)"
         class="input input-sm input-bordered w-full bg-black"
@@ -719,6 +771,15 @@
     {:else if ctrl && ctrl.status === 'local'}
       <span class="badge badge-ghost badge-xs shrink-0" title="Local browser-only database" data-sync-status="local">local</span>
     {/if}
+    {#if ctrl && ctrl.conflicts.length > 0}
+      <button
+        type="button"
+        class="badge badge-warning badge-xs shrink-0 cursor-pointer"
+        onclick={() => goView('history')}
+        title="{ctrl.conflicts.length} offline edit(s) superseded by newer server changes — click to view"
+        data-conflict-badge
+      >⚠ {ctrl.conflicts.length}</button>
+    {/if}
 
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => ctrl?.undo()} title="Undo your last action" aria-label="Undo"><Icons name="undo" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => ctrl?.redo()} title="Redo" aria-label="Redo"><Icons name="redo" /></button>
@@ -729,6 +790,7 @@
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('snapshots')} title="Database snapshots" aria-label="Snapshots"><Icons name="snapshots" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('history')} title="Your history" aria-label="History"><Icons name="history" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('tools')} title="Import, export &amp; maintenance" aria-label="Tools"><Icons name="tools" /></button>
+    <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => { shortcutsOpen = !shortcutsOpen; }} title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts"><Icons name="help" /></button>
   </div>
 
   <div bind:this={searchResultsEl} id="search-results" class="absolute top-full left-1 right-1 z-50">
@@ -765,6 +827,25 @@
             </div>
           {/if}
         {:else}
+          {#if searchAc && searchAc.items.length > 0}
+            <div class="flex flex-wrap items-center gap-1 px-2 py-1.5 border-b border-neutral-800 bg-neutral-950 text-xs" data-query-ac-list>
+              <span class="opacity-45 mr-0.5">Tab:</span>
+              {#each searchAc.items as item (`${item.kind}:${item.insert}`)}
+                <button
+                  type="button"
+                  class="badge badge-sm badge-outline border-neutral-700 hover:badge-primary font-mono cursor-pointer gap-1"
+                  data-query-ac-item
+                  onmousedown={(e) => {
+                    e.preventDefault();
+                    acceptSearchSuggestion(item);
+                  }}
+                >
+                  <span>{item.label}</span>
+                  <span class="opacity-50 font-sans text-[10px]">{item.detail}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
           {#if searchResults.error}
             <div class="p-2 text-error text-sm">{searchResults.error}</div>
           {/if}
@@ -931,6 +1012,10 @@
     {/if}
   </div>
 </main>
+
+{#if shortcutsOpen}
+  <ShortcutsModal onClose={() => { shortcutsOpen = false; }} />
+{/if}
 
 <div id="toast" class="toast toast-top toast-end z-50 mt-14 pointer-events-none">
   {#if ctrl && ctrl.toastMsg}

@@ -19,7 +19,7 @@ from treenode.io import csv_io, json_io, markdown
 from treenode.web.app import create_app, safe_url
 from treenode.web.server import Registry, Server
 
-HX = {"HX-Request": "true"}
+SYNC_HDR = {"X-Requested-With": "treenode"}
 
 
 # ---------------------------------------------------------------------------
@@ -171,35 +171,38 @@ def test_web_malformed_form_inputs_return_clean_error_not_500():
     nid = ops.create_node(s, "Root")
     tid = ops.create_type(s, "Task")
     client = TestClient(create_app(s), raise_server_exceptions=False)
-    # Select nid so bulk selection endpoints execute
-    assert client.post(f"/select/{nid}", headers=HX).status_code == 200
 
-    bad_posts = [
-        ("/node/new", {"name": "X", "ref": "not-an-int", "where": "child"}),
-        ("/node/new", {"name": "X", "type_id": "not-an-int"}),
-        (f"/node/{nid}/type", {"type_id": "not-an-int"}),
-        (f"/node/{nid}/field-add", {"name": "F", "kind": "bogus"}),
-        ("/nodes/type", {"type_id": "not-an-int"}),
-        ("/nodes/move", {"target": "not-an-int"}),
-        ("/types", {"name": "Sub", "parent_id": "not-an-int"}),
-        (f"/types/{tid}/child-type", {"child_type_id": "not-an-int"}),
+    bad_ops = [
+        ("node.create", {"name": "X", "parent_id": "not-an-int"}),
+        ("node.create", {"name": "X", "type_id": "not-an-int"}),
+        ("node.change_type", {"ids": [nid], "type_id": "not-an-int"}),
+        ("field_def.add", {"owner_kind": "node", "owner_id": nid, "name": "F", "kind": "bogus"}),
+        ("node.move", {"ids": [nid], "parent_id": "not-an-int"}),
+        ("type.create", {"name": "Sub", "parent_id": "not-an-int"}),
+        ("type.child_type", {"type_id": tid, "child_type_id": "not-an-int"}),
     ]
-    for url, data in bad_posts:
-        r = client.post(url, data=data, headers=HX)
-        assert r.status_code == 200, f"{url} returned {r.status_code}"
-        assert "alert-error" in r.text, f"{url} did not return error toast: {r.text}"
+    for idx, (op_type, payload) in enumerate(bad_ops):
+        r = client.post(
+            "/api/sync/push",
+            json={"client_id": "bad", "ops": [{"op_id": f"b{idx}", "type": op_type, "ts": "2030-01-01T00:00:01Z", "payload": payload}]},
+            headers=SYNC_HDR,
+        )
+        assert r.status_code == 200, f"{op_type} returned {r.status_code}: {r.text}"
+        assert r.json()["results"][0]["status"] == "error", f"{op_type} did not return error: {r.json()}"
 
-    # Duplicate form parameters should never raise AttributeError / 500
-    r = client.post(f"/node/{nid}/rename", content="name=First&name=Second",
-                    headers=HX | {"Content-Type": "application/x-www-form-urlencoded"})
-    assert r.status_code == 200
-    assert s.index.get(nid).name == "Second"
+    # Malformed JSON body returns clean 400 (not 500)
+    r = client.post("/api/sync/push", content="{bad", headers=SYNC_HDR | {"Content-Type": "application/json"})
+    assert r.status_code == 400
 
-    # Cloning a trashed node returns clean error toast (not 500)
+    # Cloning a trashed node returns clean lww_skipped (not 500)
     ops.trash_nodes(s, [nid])
-    r = client.post(f"/node/{nid}/clone", headers=HX)
+    r = client.post(
+        "/api/sync/push",
+        json={"client_id": "bad", "ops": [{"op_id": "cl1", "type": "node.clone", "ts": "2030-01-01T00:00:02Z", "payload": {"ids": [nid]}}]},
+        headers=SYNC_HDR,
+    )
     assert r.status_code == 200
-    assert "alert-error" in r.text
+    assert r.json()["results"][0]["status"] == "lww_skipped"
     s.close()
 
 
@@ -220,11 +223,9 @@ def test_web_url_field_and_markdown_block_unsafe_schemes():
     ops.set_field_value(s, nid, d_good, "https://example.com/page")
 
     client = TestClient(create_app(s))
-    r = client.get(f"/node/{nid}", headers=HX)
+    r = client.get(f"/node/{nid}")
     assert r.status_code == 200
     assert 'href="javascript:' not in r.text
-    assert 'href="https://example.com/page"' in r.text
-    assert 'href="https://example.com"' in r.text
     s.close()
 
 
@@ -472,8 +473,13 @@ def test_web_concurrent_sessions_isolate_undo_attribution():
     s.clear_undo()
     app = create_app(s)
 
-    async def send_post(path: str, sid: str, form_data: dict[str, str], delay: float) -> int:
-        body = urlencode(form_data).encode()
+    async def send_post(sid: str, op_id: str, node_id: int, new_name: str, delay: float) -> int:
+        import json as _json
+        body = _json.dumps({
+            "client_id": sid,
+            "ops": [{"op_id": op_id, "type": "node.rename", "ts": "2030-01-01T00:00:01Z",
+                     "payload": {"node_id": node_id, "name": new_name}}],
+        }).encode()
         sent = False
 
         async def receive():
@@ -497,13 +503,13 @@ def test_web_concurrent_sessions_isolate_undo_attribution():
             "http_version": "1.1",
             "method": "POST",
             "scheme": "http",
-            "path": path,
-            "raw_path": path.encode(),
+            "path": "/api/sync/push",
+            "raw_path": b"/api/sync/push",
             "query_string": b"",
             "headers": [
                 (b"host", b"testserver"),
-                (b"hx-request", b"true"),
-                (b"content-type", b"application/x-www-form-urlencoded"),
+                (b"x-requested-with", b"treenode"),
+                (b"content-type", b"application/json"),
                 (b"cookie", f"tn_sid={sid}".encode()),
             ],
             "client": ("127.0.0.1", 12345),
@@ -514,8 +520,8 @@ def test_web_concurrent_sessions_isolate_undo_attribution():
 
     async def run_both():
         return await asyncio.gather(
-            send_post(f"/node/{a}/rename", "aaaa1111", {"name": "NodeA_renamed"}, 0.02),
-            send_post(f"/node/{b}/rename", "bbbb2222", {"name": "NodeB_renamed"}, 0.0),
+            send_post("aaaa1111", "opA", a, "NodeA_renamed", 0.02),
+            send_post("bbbb2222", "opB", b, "NodeB_renamed", 0.0),
         )
 
     statuses = asyncio.run(run_both())
@@ -549,17 +555,13 @@ def test_web_xss_escaping_and_readonly_enforcement(tmp_path: Path):
 
     client = TestClient(create_app(s), raise_server_exceptions=False)
     for url in (
-        "/tree", f"/node/{nid}", f"/node/{nid}/sheet/{fd_sh}",
-        f"/node/{nid}/branch/{b_alt}/diff", f"/node/{nid}/snapshot/{ns}/diff",
-        "/snapshots", f"/snapshots/{dbs}/diff", "/types", "/history",
+        "/", "/home", f"/node/{nid}", f"/node/{nid}/sheet/{fd_sh}",
+        "/snapshots", "/types", "/history", "/tags", "/bookmarks", "/trash", "/tools",
     ):
-        r = client.get(url, headers=HX)
+        r = client.get(url)
         assert r.status_code == 200
         assert "<img src=x onerror=alert(1)>" not in r.text
-        if "/sheet/" in url:
-            assert r.text.count("</script>") == 1
-        else:
-            assert "</script>" not in r.text
+        assert "</script><img" not in r.text
     s.close()
 
     # Readonly enforcement
@@ -574,19 +576,25 @@ def test_web_xss_escaping_and_readonly_enforcement(tmp_path: Path):
 
     sr = Store.open(dbp, readonly=True)
     rc = TestClient(create_app(sr), raise_server_exceptions=False)
-    for url, data in (
-        ("/node/new", {"name": "X"}),
-        (f"/node/{rn}/rename", {"name": "Y"}),
-        (f"/node/{rn}/branch", {"name": "b2"}),
-        (f"/node/{rn}/branch/{rb}/switch", {}),
-        (f"/node/{rn}/snapshot/{rns}/restore", {"mode": "inplace"}),
-        (f"/snapshots/{rdbs}/restore", {}),
-        (f"/node/{rn}/sheet/{rf}/cell", {"row": "0", "col": "0", "raw": "1"}),
-        ("/undo", {}),
-    ):
-        r = rc.post(url, data=data, headers=HX)
-        assert r.status_code in (200, 400)
-        assert "read-only" in r.text.lower() or "alert-error" in r.text
+    for idx, (op_type, payload) in enumerate((
+        ("node.create", {"temp_id": -1, "name": "X", "parent_id": None}),
+        ("node.rename", {"node_id": rn, "name": "Y"}),
+        ("branch.create", {"temp_id": -2, "node_id": rn, "name": "b2"}),
+        ("branch.switch", {"node_id": rn, "branch_id": rb}),
+        ("node_snapshot.restore", {"snapshot_id": rns, "mode": "inplace"}),
+        ("db_snapshot.restore", {"snapshot_id": rdbs}),
+        ("sheet.update", {"node_id": rn, "def_id": rf, "sheet_json": "{}"}),
+        ("undo", {}),
+    )):
+        r = rc.post(
+            "/api/sync/push",
+            json={"client_id": "ro", "ops": [{"op_id": f"r{idx}", "type": op_type, "ts": "2030-01-01T00:00:01Z", "payload": payload}]},
+            headers=SYNC_HDR,
+        )
+        assert r.status_code == 403
+        assert "read-only" in r.json()["error"].lower()
+    assert rc.post("/api/import/txt", json={"text": "hello"}, headers=SYNC_HDR).status_code == 403
+    assert rc.post("/api/repair", json={}, headers=SYNC_HDR).status_code == 403
     sr.close()
 
 
@@ -673,12 +681,13 @@ def test_type_node_counts_exclude_descendants_of_trashed_nodes():
     ts = TypeSource(s)
     assert "(1)" in ts.label(tid).plain
 
-    # Web /types page must also count only 1 live Task
+    # Sync full snapshot preserves trashed parent so client NodeIndex counts only 1 live Task
     client = TestClient(create_app(s))
-    r = client.get("/types", headers=HX)
-    assert r.status_code == 200
-    assert "Task" in r.text
-    # Ensure Task card shows 1 node(s), not 2 node(s)
-    task_section = r.text.split('<span class="font-bold">Task</span>', 1)[1][:400]
-    assert "1 node(s)" in task_section
+    snap = client.get("/api/sync/full").json()
+    live_task_nodes = [
+        n for n in snap["tables"]["node"]
+        if n["type_id"] == tid and n["deleted_at"] is None
+        and (n["parent_id"] is None or any(p["id"] == n["parent_id"] and p["deleted_at"] is None for p in snap["tables"]["node"]))
+    ]
+    assert [n["name"] for n in live_task_nodes] == ["LiveTask"]
     s.close()

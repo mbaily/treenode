@@ -7,8 +7,10 @@
     combineQueryClause,
     combineTagQuery,
     runQuery,
+    stripQueryPrefix,
   } from '../lib/domain/query';
   import { allTags } from '../lib/domain/tags';
+  import QueryInput from './QueryInput.svelte';
 
   interface Props {
     ctrl: DbController;
@@ -47,7 +49,7 @@
   );
 
   let scoped = $derived.by(() => {
-    const q = filterQuery.trim();
+    const q = stripQueryPrefix(filterQuery);
     if (!q) {
       return {
         active: false,
@@ -89,7 +91,7 @@
   });
 
   function activeFilterText(): string {
-    return scoped.active && !scoped.error ? filterQuery.trim() : '';
+    return scoped.active && !scoped.error ? stripQueryPrefix(filterQuery) : '';
   }
 
   function openTag(tag: string) {
@@ -125,7 +127,7 @@
 
   function insertExample(syntax: string) {
     const token = syntax.split(/\s+/)[0] || syntax;
-    const cur = filterQuery.trim();
+    const cur = stripQueryPrefix(filterQuery);
     updateFilter(cur ? `${cur} ${token}` : token);
   }
 
@@ -165,7 +167,7 @@
   async function handleSaveFilter(e: SubmitEvent) {
     e.preventDefault();
     const name = saveName.trim();
-    const query = filterQuery.trim();
+    const query = stripQueryPrefix(filterQuery);
     if (!name || !query) return;
     const res = await ctrl.mutate(
       `Save search '${name}'`,
@@ -192,23 +194,25 @@
     {/if}
   </div>
 
-  <div class="flex flex-wrap items-center gap-2">
-    <input
+  <div class="flex flex-wrap items-start gap-2">
+    <QueryInput
+      {ctrl}
       id="tags-query-filter"
-      type="search"
+      multiline
+      rows={1}
       value={filterQuery}
-      oninput={(e) => updateFilter((e.currentTarget as HTMLInputElement).value)}
+      onInput={updateFilter}
       placeholder="Filter nodes by query… e.g. completed=false, type:Task, (#work OR #home)"
-      aria-label="Filter tags by node query"
-      class="input input-sm input-bordered bg-black flex-1 min-w-[14rem]"
-      autocomplete="off"
+      ariaLabel="Filter tags by node query"
+      className="textarea textarea-sm textarea-bordered bg-black font-mono min-h-[2rem] py-1"
+      wrapperClass="flex-1 min-w-[14rem]"
     />
 
     {#if savedSearches.length > 0}
       <select
         class="select select-sm select-bordered bg-black max-w-[14rem]"
         aria-label="Filter tags by saved search"
-        value={savedSearches.some((s) => s.query === filterQuery.trim()) ? filterQuery.trim() : ''}
+        value={savedSearches.some((s) => s.query === stripQueryPrefix(filterQuery)) ? stripQueryPrefix(filterQuery) : ''}
         onchange={(e) => {
           const v = (e.currentTarget as HTMLSelectElement).value;
           if (v) updateFilter(v);
@@ -245,14 +249,14 @@
         <button
           type="button"
           class="btn btn-xs btn-ghost"
-          onclick={() => onFilterTree(filterQuery.trim())}
+          onclick={() => onFilterTree(stripQueryPrefix(filterQuery))}
           title="Filter the tree view to nodes matching this query"
         >Filter tree</button>
       {/if}
       <button
         type="button"
         class="btn btn-xs btn-ghost"
-        onclick={() => onSearchQuery(`?${filterQuery.trim()}`)}
+        onclick={() => onSearchQuery(`?${stripQueryPrefix(filterQuery)}`)}
         title="Show matching nodes in search dropdown"
       >Show nodes</button>
       <button

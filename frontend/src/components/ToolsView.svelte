@@ -2,6 +2,14 @@
   import type { DbController } from '../lib/controller.svelte';
   import { checkTables, repairTables, type CheckIssue } from '../lib/domain/check';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
+  import {
+    exportCsv,
+    exportMarkdown,
+    exportOpml,
+    importCsv,
+    importMarkdown,
+    importOpml,
+  } from '../lib/domain/io_formats';
   import * as ops from '../lib/domain/ops';
   import { exportTablesToJson, importJsonToTables } from '../lib/json_io';
 
@@ -83,8 +91,12 @@
       downloadText(exportTablesToJson(ctrl.tables), `${safeTitle}.json`, 'application/json;charset=utf-8');
     } else if (exportFmt === 'txt') {
       downloadText(ops.exportSubtreeText(ctrl.index, roots), `${safeTitle}.txt`, 'text/plain;charset=utf-8');
-    } else {
-      ctrl.showToast('OPML/Markdown/CSV export requires a server connection; use JSON or Indented text offline', true);
+    } else if (exportFmt === 'opml') {
+      downloadText(exportOpml(ctrl.tables, ctrl.index, roots, ctrl.title), `${safeTitle}.opml`, 'text/xml;charset=utf-8');
+    } else if (exportFmt === 'md') {
+      downloadText(exportMarkdown(ctrl.tables, ctrl.index, roots), `${safeTitle}.md`, 'text/markdown;charset=utf-8');
+    } else if (exportFmt === 'csv') {
+      downloadText(exportCsv(ctrl.tables, ctrl.index, roots), `${safeTitle}.csv`, 'text/csv;charset=utf-8');
     }
   }
 
@@ -156,6 +168,30 @@
           importText = '';
           ctrl.showToast(`imported ${ids.length} top-level node(s)`);
         }
+      } else if (importFmt === 'opml' || importFmt === 'md' || importFmt === 'csv') {
+        const fmt = importFmt;
+        const ids = await ctrl.mutate(
+          `Import ${fmt}`,
+          (ctx) => {
+            const created =
+              fmt === 'opml'
+                ? importOpml(ctx, data, importParentId)
+                : fmt === 'md'
+                  ? importMarkdown(ctx, data, importParentId)
+                  : importCsv(ctx, data, importParentId);
+            return {
+              result: created,
+              syncType: 'node.import_text',
+              payload: { fmt, parent_id: importParentId, text: data },
+            };
+          },
+          '',
+        );
+        if (ids) {
+          if (importParentId !== null) ctrl.ensureExpanded([importParentId]);
+          importText = '';
+          ctrl.showToast(`imported ${ids.length} top-level node(s)`);
+        }
       } else if (importFmt === 'json' && ctrl.engine.mode === 'local') {
         const { tables, nextId } = importJsonToTables(data);
         ctrl.engine.tables = tables;
@@ -166,7 +202,7 @@
         importText = '';
         ctrl.showToast('imported JSON database');
       } else {
-        ctrl.showToast('Importing OPML/Markdown/CSV requires a server connection; use Indented text offline', true);
+        ctrl.showToast('Full JSON database import while offline is only supported for local databases', true);
       }
     } catch (err) {
       ctrl.showToast((err as Error).message || 'Import failed', true);

@@ -1,9 +1,0 @@
-<div class="flex flex-col gap-3 max-w-xl">
-  <div class="alert alert-warning">{{ message or "This node is no longer in the tree (deleted, perhaps by another session)." }}</div>
-  <div class="flex gap-2">
-    {% if back_url %}
-    <button class="btn btn-sm btn-primary" hx-get="{{ back_url }}" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">{{ back_label or "Back" }}</button>
-    {% endif %}
-    <button class="btn btn-sm" hx-get="home" hx-target="#panel" hx-swap="outerHTML" hx-push-url="true">Back to the tree</button>
-  </div>
-</div>

@@ -364,4 +364,75 @@ describe('SyncEngine', () => {
 
     engine.destroy();
   });
+
+  it('records LWW conflicts and reconciles local tables when an offline edit loses a timestamp race', async () => {
+    const serverTables = emptyTables();
+    serverTables.node.push(makeNode({ id: 1, name: 'ServerWinner' }));
+    let fullCalls = 0;
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/sync/full')) {
+        fullCalls += 1;
+        return new Response(
+          JSON.stringify({
+            full: true,
+            title: 'work.db',
+            file_uuid: 'uuid-lww',
+            schema_version: 6,
+            readonly: false,
+            default_currency: 'AUD',
+            seq: 5,
+            min_seq: 1,
+            tables: serverTables,
+            lww: {},
+            undo_history: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/sync/push')) {
+        const body = JSON.parse(String(init?.body)) as { ops: SyncOp[] };
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            seq: 5,
+            id_map: {},
+            results: [{ op_id: body.ops[0].op_id, status: 'lww_skipped', reason: 'stale rename' }],
+            undo_history: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const engine = new SyncEngine({
+      dbKey: 'mount:lww',
+      mode: 'synced',
+      apiBase: '/lww',
+      fetchFn: mockFetch,
+    });
+    const skippedEvents: unknown[] = [];
+    engine.subscribe((ev) => {
+      if (ev.type === 'conflict' && ev.skipped) skippedEvents.push(...ev.skipped);
+    });
+
+    await engine.init();
+    expect(fullCalls).toBe(1);
+
+    // Apply optimistic stale rename locally and enqueue
+    engine.tables.node[0].name = 'StaleOfflineEdit';
+    await engine.enqueueOp('node.rename', { node_id: 1, name: 'StaleOfflineEdit' }, '2020-01-01T00:00:00.000000Z');
+
+    expect(engine.conflicts.length).toBe(1);
+    expect(engine.conflicts[0].opType).toBe('node.rename');
+    expect(engine.conflicts[0].reason).toBe('stale rename');
+    expect(skippedEvents.length).toBe(1);
+    // Forced full pull converged local state back to server winner
+    expect(fullCalls).toBe(2);
+    expect(engine.tables.node[0].name).toBe('ServerWinner');
+
+    engine.destroy();
+  });
 });

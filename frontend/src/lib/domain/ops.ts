@@ -32,7 +32,7 @@ import {
   YES_NO_KINDS,
   type ParsedFieldDef,
 } from './fields';
-import { resolveNodeRef, runQuery } from './query';
+import { resolveNodeRef, runQuery, stripQueryPrefix } from './query';
 import { normalizeTag, parseTags, rewriteTags } from './tags';
 import {
   childTypes,
@@ -1768,8 +1768,7 @@ export function deleteBookmark(ctx: OpContext, bookmarkId: number): void {
 export function saveSearch(ctx: OpContext, name: string, query: string): { id: number; hits: number[] } {
   const cleanName = name.trim();
   if (!cleanName) throw new Error('search name cannot be empty');
-  let cleanQ = query.trim();
-  if (cleanQ.startsWith('?')) cleanQ = cleanQ.slice(1).trim();
+  const cleanQ = stripQueryPrefix(query);
   if (!cleanQ) throw new Error('query cannot be empty');
   const hits = runQuery(ctx.tables, cleanQ, { index: ctx.index });
   const existing = ctx.tables.saved_search.find((s) => s.name === cleanName);
@@ -1796,14 +1795,29 @@ export function updateSavedSearch(
   const row = ctx.tables.saved_search.find((s) => s.id === searchId);
   if (!row) throw new Error('saved search not found');
   const cleanName = name.trim() || row.name;
-  let cleanQ = query.trim();
-  if (cleanQ.startsWith('?')) cleanQ = cleanQ.slice(1).trim();
+  const cleanQ = stripQueryPrefix(query);
   if (!cleanQ) throw new Error('query cannot be empty');
   runQuery(ctx.tables, cleanQ, { index: ctx.index });
   const clash = ctx.tables.saved_search.find((s) => s.name === cleanName && s.id !== searchId);
   if (clash) throw new Error(`a saved search named ${JSON.stringify(cleanName)} exists`);
   row.name = cleanName;
   row.query = cleanQ;
+}
+
+export function shiftSavedSearch(ctx: OpContext, searchId: number, delta: number): boolean {
+  const ordered = ctx.tables.saved_search
+    .slice()
+    .sort((a, b) => a.position - b.position || a.id - b.id);
+  const i = ordered.findIndex((s) => s.id === searchId);
+  if (i < 0) throw new Error('saved search not found');
+  const j = Math.max(0, Math.min(ordered.length - 1, i + delta));
+  if (i === j) return false;
+  const [item] = ordered.splice(i, 1);
+  ordered.splice(j, 0, item);
+  ordered.forEach((s, pos) => {
+    s.position = pos;
+  });
+  return true;
 }
 
 export function deleteSavedSearch(ctx: OpContext, searchId: number): void {

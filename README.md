@@ -32,7 +32,7 @@ with a message, if someone else has changed the same thing since).
   date, datetime, enum, url, node link — with required/default/min/max/regex/rollups
 - Node types in their own tree with field inheritance and per-subtype overrides
 - Incremental (substring) search everywhere; separate fuzzy path finder (`ctrl+p`)
-- Query language (v2 filter DSL) for saved searches, `:select`, and query-scoped Tags browser: `(#work OR #home) completed=false due<=+7d parent:(type:Project) sort:due`
+- Query language (v2 filter DSL) for live hierarchical tree filtering (`f` / `:filter` / `:unfilter`), saved searches (reorderable with `J`/`K`), `:select`, and query-scoped Tags browser: `(#work OR #home) completed=false due<=+7d parent:(type:Project) sort:due`
 - Import/export: JSON (full fidelity), OPML, Markdown, CSV, indented text; clipboard copy/paste
 - Trash with restore/purge, tag browser with rename/merge, integrity check & repair,
   automatic backup on start
@@ -44,13 +44,15 @@ with a pure-black DaisyUI theme and prebuilt assets (no Node required in product
 
 - **Online & opt-in offline sync**: Mounts work online by default through the Svelte 5 SPA (with server-inlined
   Frame-1 bootstrap and live ~1.5s sync), or can be toggled to **offline-cached mode** per database on `/`
-  with field-level LWW sync and multi-tab `BroadcastChannel` coordination.
-- **Standalone local browser databases** (`/local/<id>/`): Create, edit, export/import JSON completely offline in IndexedDB.
-- **Full TUI parity**: Tree folding/hoisting, live v2 DSL tree filtering, inline row fields & missing-required `!` indicators,
-  bulk move/indent/outdent/clone/tag/type/field ops, sort children, paste outline, full-screen Markdown reader with TOC & links,
-  interactive `[[wikilink]]` disambiguation & broken-link creation, spreadsheets with formula engine & column width persistence,
-  branches & node/DB snapshots with diffs, query-scoped Tags browser with rename/merge, Trash batch restore, Undo history jump/clear,
-  and Tools (JSON/OPML/Markdown/CSV/Text import & export, integrity check & repair, manual file backup).
+  with field-level LWW sync, optional Sync Conflict Log/notifications, PWA update prompt, and multi-tab `BroadcastChannel` coordination.
+- **Standalone local browser databases** (`/local/<id>/`): Create, edit, and export/import JSON, OPML, Markdown, CSV, and indented text completely offline in IndexedDB.
+- **Full TUI parity**: Tree folding/hoisting, live v2 DSL tree filtering with live query autocomplete & multi-line query editors,
+  inline node rename (`F2` or pencil button), drag-and-drop node reordering & reparenting, keyboard shortcuts reference (`?`),
+  inline row fields & missing-required `!` indicators, bulk move/indent/outdent/clone/tag/type/field ops, sort children, paste outline,
+  full-screen Markdown reader with TOC & links, interactive `[[wikilink]]` disambiguation & broken-link creation,
+  spreadsheets with formula engine & column width persistence, branches & node/DB snapshots with diffs,
+  query-scoped Tags browser with rename/merge, reorderable saved searches, Trash batch restore, Undo history jump/clear,
+  and Tools (JSON/OPML/Markdown/CSV/Text import & export offline & online, integrity check & repair, manual file backup).
 - Listens on `127.0.0.1:3109` by default and has no login of its own — publish it only behind an authenticating proxy.
 
 One server serves many databases, each at its own subpath. Manage the

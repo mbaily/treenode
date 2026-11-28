@@ -306,3 +306,42 @@ def test_tui_results_refine_and_tags_pivot(store):
         assert "archived" not in ui.screen.items
 
     run_ui(store, s)
+
+
+def test_saved_search_reorder_and_tree_filter_jump(store):
+    p = ops.create_node(store, "Folder")
+    ops.create_node(store, "One #a", p)
+    ops.create_node(store, "Two #b", p)
+    ops.save_search(store, "First", "?#a")
+    ops.save_search(store, "Second", "#b")
+    ops.save_search(store, "Third", "name:One")
+
+    async def s(ui):
+        # Leading '?' was stripped on save
+        assert [r["query"] for r in ui.store.read("SELECT query FROM saved_search ORDER BY position, id")] == ["#a", "#b", "name:One"]
+
+        await ui.cmd("searches")
+        assert [r["name"] for r in ui.screen.items] == ["First", "Second", "Third"]
+        # Move First down with J
+        await ui.press("J")
+        assert [r["name"] for r in ui.screen.items] == ["Second", "First", "Third"]
+        # Move First back up with K
+        await ui.press("K")
+        assert [r["name"] for r in ui.screen.items] == ["First", "Second", "Third"]
+        # Press f on First -> applies live Tree Filter and returns to TreeScreen
+        await ui.press("f")
+        assert ui.screen_name == "TreeScreen"
+        assert ui.screen.node_source.filter_query == "#a"
+        assert any("One #a" in v for v in ui.visible())
+        assert not any("Two #b" in v for v in ui.visible())
+
+        # From SearchResultsScreen, press F -> applies query as live Tree Filter
+        await ui.cmd("search ?#b")
+        assert ui.screen_name == "SearchResultsScreen"
+        await ui.press("F")
+        assert ui.screen_name == "TreeScreen"
+        assert ui.screen.node_source.filter_query == "#b"
+        assert any("Two #b" in v for v in ui.visible())
+        assert not any("One #a" in v for v in ui.visible())
+
+    run_ui(store, s)

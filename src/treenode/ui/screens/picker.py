@@ -201,6 +201,8 @@ COMMANDS: list[CommandSpec] = [
     CommandSpec("bookmark", "NAME", "bookmark cursor node with a name"),
     CommandSpec("searches", "", "saved searches"),
     CommandSpec("search", "QUERY | save NAME QUERY", "run a query / save it"),
+    CommandSpec("filter", "[QUERY]", "live hierarchical tree filter (blank clears)"),
+    CommandSpec("unfilter", "", "clear active tree filter"),
     CommandSpec("select", "QUERY", "add query matches to selection"),
     CommandSpec("select!", "QUERY", "replace selection with query matches"),
     CommandSpec("field", "add NAME KIND [VALUE] | delete [NAME]",

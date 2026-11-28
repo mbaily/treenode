@@ -1121,14 +1121,16 @@ def delete_bookmark(store: Store, bookmark_id: int) -> None:
 
 
 def save_search(store: Store, name: str, query: str) -> int:
+    from treenode.core.query import strip_query_prefix
+    q = strip_query_prefix(query)
     with store.action(f"Save search {name!r}") as tx:
         if not name.strip():
             raise ValidationError("search name cannot be empty")
         old = tx.read_one("SELECT id FROM saved_search WHERE name = ?", (name,))
         if old is not None:
-            tx.update("saved_search", old["id"], {"query": query})
+            tx.update("saved_search", old["id"], {"query": q})
             return old["id"]
-        return tx.insert("saved_search", {"name": name, "query": query,
+        return tx.insert("saved_search", {"name": name, "query": q,
                                           "position": _count(tx, "saved_search")})
 
 
@@ -1170,6 +1172,21 @@ def rename_search(store: Store, search_id: int, name: str) -> None:
         if other is not None and other["id"] != search_id:
             raise NameConflictError(f"a saved search named {name!r} exists")
         tx.update("saved_search", search_id, {"name": name})
+
+
+def shift_search(store: Store, search_id: int, delta: int) -> bool:
+    with store.action("Reorder saved search") as tx:
+        ids = [r["id"] for r in tx.read("SELECT id FROM saved_search ORDER BY position, id")]
+        if search_id not in ids:
+            raise NotFoundError(f"saved search {search_id} not found")
+        i = ids.index(search_id)
+        j = max(0, min(len(ids) - 1, i + delta))
+        if i == j:
+            return False
+        ids.insert(j, ids.pop(i))
+        for pos, s in enumerate(ids):
+            tx.update("saved_search", s, {"position": pos})
+        return True
 
 
 # =============================================================================

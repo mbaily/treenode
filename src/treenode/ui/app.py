@@ -90,11 +90,15 @@ class TreenodeApp(App[None]):
                 return s
         raise RuntimeError("no tree screen")
 
-    def goto_node(self, node_id: int) -> None:
-        """Return to the tree screen and put the cursor on node_id."""
+    def pop_to_tree(self) -> None:
+        """Return to the root TreeScreen without changing cursor/filter."""
         from treenode.ui.screens.tree import TreeScreen
         while not isinstance(self.screen, TreeScreen) and len(self.screen_stack) > 1:
             self.pop_screen()
+
+    def goto_node(self, node_id: int) -> None:
+        """Return to the tree screen and put the cursor on node_id."""
+        self.pop_to_tree()
         scr = self.tree_screen
         scr.refresh_tree()
         scr.goto(node_id)

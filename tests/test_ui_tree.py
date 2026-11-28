@@ -666,3 +666,60 @@ def test_tui_add_child_typed_and_delete_field_picker(store):
         assert ops.node_fields(ui.store, t2) == []
 
     run_ui(store, s)
+
+
+def test_tui_live_hierarchical_tree_filter(store):
+    t = ops.create_type(store, "Task")
+    d = ops.add_field_def(store, "type", t, "completed", "checkbox", default_value="false")
+    proj = ops.create_node(store, "Project")
+    sub = ops.create_node(store, "Sub", proj)
+    n1 = ops.create_node(store, "Alpha #urgent", sub, type_id=t)
+    n2 = ops.create_node(store, "Beta #urgent", sub, type_id=t)
+    ops.set_field_value(store, n2, d, True)
+    ops.create_node(store, "Unrelated")
+
+    async def s(ui):
+        # 1. Live filter via 'f' with leading '?' stripped automatically
+        await ui.press("f")
+        await ui.type("?#urgent completed=false")
+        # Live preview immediately filters tree while keeping ancestors for context
+        vis_live = [line.strip() for line in ui.visible()]
+        assert any("Project" in v for v in vis_live)
+        assert any("Sub" in v for v in vis_live)
+        assert any("Alpha #urgent" in v for v in vis_live)
+        assert not any("Unrelated" in v for v in vis_live)
+        assert not any("Beta #urgent" in v for v in vis_live)
+        await ui.press("enter")
+        assert ui.screen.node_source.filter_query == "#urgent completed=false"
+        assert "[filter: #urgent completed=false" in str(ui.screen.query_one("#title").render())
+
+        # 2. Live recompute when mutating a filtered node (check off Alpha -> 0 matches)
+        ops.set_field_value(ui.store, n1, d, True)
+        ui.screen.refresh_tree()
+        assert ui.screen.node_source.filter_matches == set()
+
+        # Restore n1 unchecked and test sort: flat filter mode via :filter
+        ops.set_field_value(ui.store, n1, d, False)
+        await ui.cmd("filter ?#urgent sort:name")
+        assert ui.screen.node_source.filter_sorted is True
+        vis_sorted = [line.strip() for line in ui.visible()]
+        assert len(vis_sorted) == 2
+        assert "Alpha #urgent" in vis_sorted[0]
+        assert "Beta #urgent" in vis_sorted[1]
+
+        # 3. Pressing Escape clears active filter (when selection & visual empty)
+        await ui.press("escape")
+        assert not ui.screen.node_source.filter_active
+        assert any("Unrelated" in v for v in ui.visible())
+
+        # 4. :filter and :unfilter commands + Escape cancel while typing restores previous filter
+        await ui.cmd("filter #urgent")
+        assert ui.screen.node_source.filter_query == "#urgent"
+        await ui.press("f")
+        await ui.type("Unrelated")
+        await ui.press("escape")
+        assert ui.screen.node_source.filter_query == "#urgent"
+        await ui.cmd("unfilter")
+        assert not ui.screen.node_source.filter_active
+
+    run_ui(store, s)

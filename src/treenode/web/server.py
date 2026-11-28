@@ -257,9 +257,6 @@ class Server:
                              tn_multi=True), receive, send)
 
     def missing(self, scope: dict, entry: MountEntry | None, prefix: str) -> Response:
-        if _header(scope, b"hx-request") == "true":
-            # an open page whose database was removed: reload to this message
-            return Response(status_code=204, headers={"HX-Refresh": "true"})
         accept = _header(scope, b"accept") or ""
         if "/api/" in scope["path"] or "application/json" in accept:
             return JSONResponse(

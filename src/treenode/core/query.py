@@ -392,6 +392,14 @@ class _Parser:
         return _parse_atomic(t.value, t.leading_quoted)
 
 
+def strip_query_prefix(text: str) -> str:
+    """Strip a single leading `?` prefix (copied from the navbar search box)."""
+    s = text.strip()
+    if s.startswith("?"):
+        return s[1:].strip()
+    return s
+
+
 def parse_query(text: str) -> ParsedQuery:
     """Parse a v2 filter query string into a `ParsedQuery(expr, sorts)`."""
     return _Parser(_lex(text)).parse()

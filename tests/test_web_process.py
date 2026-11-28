@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="needs a pty")
-HX = {"HX-Request": "true"}
+SYNC_HDR = {"X-Requested-With": "treenode"}
 
 
 def free_port() -> int:
@@ -78,22 +78,33 @@ def test_tui_web_and_browser_together(tmp_path):
             # the server mounted the file under its name
             assert 'href="together/"' in browser.get("/").text
             browser.base_url = base + "/together"
-            assert "Hello from TUI" in browser.get("/tree").text   # TUI's edit visible
-            r = browser.post("/node/new", data={"name": "Hello from web"}, headers=HX)
-            assert r.status_code == 200 and r.headers.get("hx-trigger") == "changed", r.text
+            def _live_names() -> list[str]:
+                snap = browser.get("/api/sync/full").json()
+                return [n["name"] for n in snap["tables"]["node"] if n["deleted_at"] is None]
+            assert "Hello from TUI" in _live_names()   # TUI's edit visible
+            r = browser.post(
+                "/api/sync/push",
+                json={"client_id": "browser1", "ops": [{"op_id": "p1", "type": "node.create", "ts": "2030-01-01T00:00:01Z", "payload": {"temp_id": -1, "name": "Hello from web", "parent_id": None}}]},
+                headers=SYNC_HDR,
+            )
+            assert r.status_code == 200 and r.json()["ok"] is True, r.text
 
             tui.pump(1.8)                        # TUI polls once a second
             tui.keys("G", "dd")                  # last row is now the web's node
             tui.keys("o", "TUI again\r")
-            assert "TUI again" in browser.get("/tree").text
-            assert "Hello from web" not in browser.get("/tree").text   # deleted by the TUI
+            assert "TUI again" in _live_names()
+            assert "Hello from web" not in _live_names()   # deleted by the TUI
 
             # each side undoes only its own work
-            r = browser.post("/undo", headers=HX)
-            assert "nothing to undo" not in r.text or "another session" in r.text
+            r = browser.post(
+                "/api/sync/push",
+                json={"client_id": "browser1", "ops": [{"op_id": "p2", "type": "undo", "ts": "2030-01-01T00:00:02Z", "payload": {}}]},
+                headers=SYNC_HDR,
+            )
+            assert r.status_code == 200
             tui.keys("u")                        # TUI undoes "TUI again"
-            tree = browser.get("/tree").text
-            assert "TUI again" not in tree and "Hello from TUI" in tree
+            names_after = _live_names()
+            assert "TUI again" not in names_after and "Hello from TUI" in names_after
     finally:
         web.terminate()
         web.wait(timeout=10)

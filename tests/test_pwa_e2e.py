@@ -659,3 +659,353 @@ def test_pwa_phase1_phase2_ux_and_parity(tmp_path):
         srv.should_exit = True
         th.join(timeout=5)
         reg.close_all()
+
+
+def test_pwa_backlog_ergonomics_ui_and_drag_drop(tmp_path):
+    """Real-Chrome E2E covering Phase 1 & 2 backlog features:
+    - Leading '?' stripping (Tree filter, Tags filter, Select-by-query)
+    - Multi-line <textarea> saved searches & ↑/↓ reordering
+    - Live query autocomplete (#tags, type:, under:, field names)
+    - Inline node rename (button + Esc cancel + Enter save)
+    - Drag-and-drop reorder (before) & reparent (inside)
+    - #quick-add non-overlap with tree toolbar & zero vertical row shift
+    - Keyboard shortcuts modal (?)
+    - PWA update prompt banner
+    """
+    from playwright.sync_api import sync_playwright
+
+    db = tmp_path / "ux.db"
+    seed = Store.open(db)
+    t_task = ops.create_type(seed, "Task")
+    d_prio = ops.add_field_def(seed, "type", t_task, "priority", "integer")
+    a = ops.create_node(seed, "Alpha #work", type_id=t_task)
+    ops.set_field_value(seed, a, d_prio, 1)
+    b = ops.create_node(seed, "Beta #home", type_id=t_task)
+    ops.set_field_value(seed, b, d_prio, 2)
+    c_id = ops.create_node(seed, "Gamma #work")
+    ops.save_search(seed, "Work", "#work")
+    ops.save_search(seed, "Home", "#home")
+    seed.close()
+
+    srv, th, reg, port = _start_multi_server({"ux": db})
+    base = f"http://127.0.0.1:{port}"
+    page_errors: list[str] = []
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=CHROME, headless=True)
+            ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+            pg = ctx.new_page()
+            pg.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            pg.goto(f"{base}/ux/", wait_until="networkidle")
+            pg.wait_for_selector(f"#row-{a}")
+
+            # 1. Leading '?' stripping in Select-by-query + #quick-add non-overlap & 0px row shift
+            row_c_before = pg.locator(f"#row-{c_id}").bounding_box()
+            assert row_c_before is not None
+
+            pg.fill("input[placeholder='select by query']", "?#home")
+            pg.locator("input[placeholder='select by query']").press("Enter")
+            pg.wait_for_selector("#quick-add input[name='name']")
+
+            row_c_after = pg.locator(f"#row-{c_id}").bounding_box()
+            assert row_c_after is not None
+            assert abs(row_c_after["y"] - row_c_before["y"]) < 0.5, (
+                f"tree row shifted vertically: {row_c_before['y']} -> {row_c_after['y']}"
+            )
+
+            # Verify #quick-add does not overlap toolbar buttons (Expand/Collapse, Wrap, Paste, Fields)
+            qa_box = pg.locator("#quick-add").bounding_box()
+            assert qa_box is not None
+            toolbar_selectors = [
+                "[data-tree-toolbar] button[aria-label='Expand all']",
+                "[data-tree-toolbar] button[aria-label='Collapse all']",
+                "[data-tree-toolbar] button[aria-label='Toggle word wrap']",
+                "[data-tree-toolbar] button:has-text('Paste')",
+                "[data-tree-toolbar] button:has-text('Fields')",
+            ]
+            for sel in toolbar_selectors:
+                btn = pg.locator(sel).first
+                if btn.is_visible():
+                    bb = btn.bounding_box()
+                    assert bb is not None
+                    overlaps_x = qa_box["x"] < bb["x"] + bb["width"] and qa_box["x"] + qa_box["width"] > bb["x"]
+                    overlaps_y = qa_box["y"] < bb["y"] + bb["height"] and qa_box["y"] + qa_box["height"] > bb["y"]
+                    assert not (overlaps_x and overlaps_y), f"#quick-add overlaps toolbar button {sel}"
+            # Actually click Wrap while #quick-add is open to verify no pointer interception
+            pg.click("[data-tree-toolbar] button[aria-label='Toggle word wrap']")
+            # Deselect Beta
+            pg.click(f"#row-{b} input[type='checkbox']")
+            pg.wait_for_selector("input[placeholder='select by query']")
+
+            # 2. Leading '?' stripping & live autocomplete in Tree filter
+            pg.click("button:has-text('Filter')")
+            tf = pg.locator("#tree-filter-input")
+            tf.wait_for(state="visible")
+            tf.fill("#wo")
+            pg.wait_for_selector("[data-query-ac-item]:has-text('#work')")
+            tf.press("Tab")
+            assert "#work" in tf.input_value()
+            tf.fill("?#work")
+            tf.press("Enter")
+            pg.wait_for_selector(f"#row-{a}")
+            pg.wait_for_selector(f"#row-{b}", state="detached")
+            # Clear tree filter
+            pg.click("button:has-text('Clear')")
+            pg.wait_for_selector(f"#row-{b}")
+
+            # 3. Live autocomplete in navbar #search (type:, field names)
+            sb = pg.locator("#search")
+            sb.fill("?type:Ta")
+            pg.wait_for_selector("#search-results [data-query-ac-item]:has-text('type:Task')")
+            sb.press("Tab")
+            assert "type:Task" in sb.input_value()
+            sb.fill("?prio")
+            pg.wait_for_selector("#search-results [data-query-ac-item]:has-text('priority')")
+            sb.fill("")
+            sb.press("Escape")
+
+            # 4. Tags filter strips leading '?'
+            pg.click("button[aria-label='Tags']")
+            pg.wait_for_selector("#tags-query-filter")
+            pg.fill("#tags-query-filter", "?#work")
+            pg.locator("#tags-query-filter").press("Enter")
+            pg.wait_for_selector("#panel a:has-text('#work')")
+            assert pg.query_selector("#panel a:has-text('#home')") is None
+
+            # 5. Saved searches: multi-line <textarea> + ↑/↓ reordering
+            pg.click("button[aria-label='Bookmarks']")
+            pg.wait_for_selector("textarea[aria-label='New saved search query']")
+            pg.fill("input[aria-label='New saved search name']", "Multi")
+            pg.fill("textarea[aria-label='New saved search query']", "?#work\npriority=1")
+            pg.click("button:has-text('Save search')")
+            pg.wait_for_selector("#panel a:has-text('Multi')")
+            # Reorder: move 'Work' (first) down once -> order becomes Home, Work, Multi
+            pg.locator("button[aria-label='Move saved search down']").first.click()
+            pg.wait_for_selector("#toast:has-text('moved saved search down')")
+            search_names = pg.eval_on_selector_all(
+                "#panel ul >> nth=1 >> li > div > a",
+                "els => els.map(e => e.textContent.trim())",
+            )
+            assert search_names == ["Home", "Work", "Multi"]
+
+            # Return to Tree
+            pg.click("button[aria-label='Tree']")
+            pg.wait_for_selector(f"#row-{a}")
+
+            # 6. Inline node rename via button + Esc cancel + Enter save
+            pg.locator(f"#row-{c_id} [data-inline-rename]").click(force=True)
+            inp = pg.locator(f"#row-{c_id} [data-inline-rename-input]")
+            inp.wait_for(state="visible")
+            inp.fill("CancelledName")
+            inp.press("Escape")
+            assert pg.locator(f"#row-{c_id} > a").inner_text().strip() == "Gamma #work"
+
+            pg.locator(f"#row-{c_id} [data-inline-rename]").click(force=True)
+            inp = pg.locator(f"#row-{c_id} [data-inline-rename-input]")
+            inp.fill("GammaRenamed #work")
+            inp.press("Enter")
+            pg.wait_for_selector(f"#row-{c_id} > a:has-text('GammaRenamed #work')")
+
+            # 7. Drag-and-drop: reorder GammaRenamed before Alpha, then reparent Beta inside Alpha
+            pg.evaluate(
+                """([srcId, dstId]) => {
+                    const src = document.getElementById('row-' + srcId);
+                    const dst = document.getElementById('row-' + dstId);
+                    const rect = dst.getBoundingClientRect();
+                    const dt = new DataTransfer();
+                    src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                    dst.dispatchEvent(new DragEvent('dragover', {
+                        bubbles: true, cancelable: true, dataTransfer: dt,
+                        clientX: rect.left + 10, clientY: rect.top + 2
+                    }));
+                    dst.dispatchEvent(new DragEvent('drop', {
+                        bubbles: true, cancelable: true, dataTransfer: dt,
+                        clientX: rect.left + 10, clientY: rect.top + 2
+                    }));
+                    src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+                }""",
+                [c_id, a],
+            )
+            pg.wait_for_timeout(200)
+            top_order = pg.eval_on_selector_all(
+                "#tree > ul > li > a",
+                "els => els.map(e => e.textContent.trim())",
+            )
+            assert top_order[0] == "GammaRenamed #work"
+
+            # Reparent Beta inside Alpha (middle 50% of Alpha)
+            pg.evaluate(
+                """([srcId, dstId]) => {
+                    const src = document.getElementById('row-' + srcId);
+                    const dst = document.getElementById('row-' + dstId);
+                    const rect = dst.getBoundingClientRect();
+                    const dt = new DataTransfer();
+                    src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                    dst.dispatchEvent(new DragEvent('dragover', {
+                        bubbles: true, cancelable: true, dataTransfer: dt,
+                        clientX: rect.left + 10, clientY: rect.top + rect.height / 2
+                    }));
+                    dst.dispatchEvent(new DragEvent('drop', {
+                        bubbles: true, cancelable: true, dataTransfer: dt,
+                        clientX: rect.left + 10, clientY: rect.top + rect.height / 2
+                    }));
+                    src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+                }""",
+                [b, a],
+            )
+            pg.wait_for_timeout(300)
+            a_box = pg.locator(f"#row-{a} > a").bounding_box()
+            b_box = pg.locator(f"#row-{b} > a").bounding_box()
+            assert a_box is not None and b_box is not None
+            assert b_box["x"] > a_box["x"] + 8, f"expected Beta indented under Alpha: {a_box} vs {b_box}"
+            verify_st = Store.open(db)
+            try:
+                assert verify_st.index.get(b).parent_id == a
+            finally:
+                verify_st.close()
+
+            # 8. Keyboard shortcuts modal (?)
+            pg.locator("body").click(position={"x": 5, "y": 5})
+            pg.keyboard.press("?")
+            pg.wait_for_selector("[data-shortcuts-modal]")
+            modal_text = pg.locator("[data-shortcuts-modal]").inner_text().lower()
+            assert "spreadsheet" in modal_text
+            assert "markdown reader" in modal_text
+            pg.keyboard.press("Escape")
+            pg.wait_for_selector("[data-shortcuts-modal]", state="detached")
+
+            # 9. PWA update prompt banner
+            pg.evaluate("window.dispatchEvent(new Event('tn-pwa-update'))")
+            pg.wait_for_selector("[data-pwa-update-banner]:has-text('New version available')")
+            pg.click("[data-pwa-update-banner] button[aria-label='Dismiss update notification']")
+            pg.wait_for_selector("[data-pwa-update-banner]", state="detached")
+
+            assert page_errors == []
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()
+
+
+def test_pwa_offline_io_formats_and_lww_conflict_log(tmp_path):
+    """Real-Chrome E2E covering Phase 3 Web features:
+    - Client-side OPML, Markdown, and CSV import & export on a local IndexedDB DB
+    - Optional LWW conflict notification & Sync Conflict Log on reconnect
+    """
+    from playwright.sync_api import sync_playwright
+
+    db = tmp_path / "conflict.db"
+    seed = Store.open(db)
+    alpha_id = ops.create_node(seed, "Alpha")
+    seed.close()
+
+    srv, th, reg, port = _start_multi_server({"conflict": db})
+    tui = Store.open(db, session="tui")
+    base = f"http://127.0.0.1:{port}"
+    page_errors: list[str] = []
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=CHROME, headless=True)
+            ctx = browser.new_context(accept_downloads=True, viewport={"width": 1280, "height": 800})
+            pg = ctx.new_page()
+            pg.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            # Part A: Standalone local DB — client-side OPML, Markdown, CSV import & export
+            pg.goto(f"{base}/", wait_until="networkidle")
+            pg.fill("input[aria-label='New local database name']", "OfflineIO")
+            pg.click("button:has-text('Create local DB')")
+            pg.wait_for_selector("a:has-text('OfflineIO')")
+            pg.click("a:has-text('OfflineIO')")
+            pg.wait_for_selector("button[aria-label='Tools']")
+            pg.click("button[aria-label='Tools']")
+            pg.wait_for_selector("[data-tools-import]")
+
+            # Import OPML
+            pg.select_option("select[aria-label='Import format']", "opml")
+            pg.fill(
+                "textarea[aria-label='Import text']",
+                '<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><head><title>x</title></head>'
+                '<body><outline text="OpmlItem" _note="NoteA"><outline text="OpmlChild" /></outline></body></opml>',
+            )
+            pg.click("[data-tools-import] button[type='submit']")
+            pg.wait_for_selector("#toast:has-text('imported 1 top-level node')")
+
+            # Import Markdown
+            pg.select_option("select[aria-label='Import format']", "md")
+            pg.fill("textarea[aria-label='Import text']", "# MdHeading\n- MdBullet\n")
+            pg.click("[data-tools-import] button[type='submit']")
+            pg.wait_for_selector("#toast:has-text('imported 1 top-level node')")
+
+            # Import CSV
+            pg.select_option("select[aria-label='Import format']", "csv")
+            pg.fill("textarea[aria-label='Import text']", "path,type,tags,notes\nCsvRoot,Node,t1,hello\n")
+            pg.click("[data-tools-import] button[type='submit']")
+            pg.wait_for_selector("#toast:has-text('imported 1 top-level node')")
+
+            # Export OPML, Markdown, and CSV client-side and verify contents
+            for fmt, needle in (("opml", "OpmlItem"), ("md", "MdHeading"), ("csv", "CsvRoot")):
+                pg.select_option("select[aria-label='Export format']", fmt)
+                with pg.expect_download() as dl_info:
+                    pg.click("[data-tools-export] button:has-text('Download export')")
+                dl_path = dl_info.value.path()
+                assert dl_path is not None
+                content = Path(dl_path).read_text(encoding="utf-8")
+                assert needle in content, f"{fmt} export missing {needle}"
+
+            # Verify imported nodes appear in tree
+            pg.click("button:has-text('← Tree')")
+            pg.wait_for_selector("#tree a:has-text('OpmlItem')")
+            pg.wait_for_selector("#tree a:has-text('MdHeading')")
+            pg.wait_for_selector("#tree a:has-text('CsvRoot')")
+
+            # Part B: Server DB offline LWW conflict log & notification
+            pg.goto(f"{base}/", wait_until="networkidle")
+            pg.wait_for_selector("a:has-text('conflict')")
+            pg.click("input[aria-label='Enable offline mode for conflict']")
+            pg.wait_for_selector("text=Offline mode enabled for conflict")
+            pg.click("a:has-text('conflict')")
+            pg.wait_for_selector(f"#row-{alpha_id}")
+
+            # Go offline and rename Alpha in browser (earlier LWW timestamp)
+            ctx.set_offline(True)
+            pg.locator(f"#row-{alpha_id} [data-inline-rename]").click(force=True)
+            inp = pg.locator(f"#row-{alpha_id} [data-inline-rename-input]")
+            inp.fill("Alpha Browser Older")
+            inp.press("Enter")
+            pg.wait_for_selector(f"#row-{alpha_id} > a:has-text('Alpha Browser Older')")
+
+            # Sleep briefly so TUI edit gets a strictly newer LWW timestamp
+            time.sleep(0.15)
+            tui.sync()
+            ops.rename_node(tui, alpha_id, "Alpha TUI Newer")
+
+            # Go back online -> sync pushes browser op -> server LWW skips it -> browser reconciles & logs conflict!
+            ctx.set_offline(False)
+            pg.wait_for_selector(f"#row-{alpha_id} > a:has-text('Alpha TUI Newer')", timeout=15000)
+            pg.wait_for_selector("[data-conflict-badge]", timeout=10000)
+
+            # Click conflict badge -> opens History view with Sync Conflict Log populated
+            pg.click("[data-conflict-badge]")
+            pg.wait_for_selector("[data-sync-conflicts] [data-conflict-row]")
+            assert "node.rename" in pg.locator("[data-sync-conflicts]").inner_text()
+
+            # Toggle notification checkbox & clear log
+            cb = pg.locator("[data-sync-conflicts] input[type='checkbox']")
+            assert cb.is_checked()
+            cb.uncheck()
+            assert not cb.is_checked()
+            pg.click("[data-sync-conflicts] button:has-text('Clear log')")
+            pg.wait_for_selector("[data-conflict-row]", state="detached")
+            pg.wait_for_selector("[data-conflict-badge]", state="detached")
+
+            assert page_errors == []
+            browser.close()
+    finally:
+        tui.close()
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()

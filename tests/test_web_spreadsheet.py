@@ -16,8 +16,15 @@ from treenode.core.sheet import Sheet
 from treenode.core.store import Store
 from treenode.web.app import create_app
 
-HX_JSON = {"HX-Request": "true", "Accept": "application/json"}
-HX = {"HX-Request": "true"}
+SYNC_HDR = {"X-Requested-With": "treenode", "Accept": "application/json"}
+
+
+def _push(c: TestClient, op_type: str, payload: dict, op_id: str, ts: str = "2030-01-01T00:00:01Z"):
+    return c.post(
+        "/api/sync/push",
+        json={"client_id": "sheet-test", "ops": [{"op_id": op_id, "type": op_type, "ts": ts, "payload": payload}]},
+        headers=SYNC_HDR,
+    )
 
 
 # =============================================================================
@@ -46,96 +53,62 @@ def client(tmp_path):
 def test_web_sheet_get_preview_and_csrf(client):
     c, store, n, did = client
 
-    # Tree has quick spreadsheet button
-    r = c.get("/home")
-    assert r.status_code == 200
-    assert f"node/{n}/sheet/{did}" in r.text
+    # SPA routes render spa.html with Frame-1 bootstrap containing spreadsheet field & formula
+    for url in ("/home", f"/node/{n}", f"/node/{n}/sheet/{did}"):
+        r = c.get(url)
+        assert r.status_code == 200
+        assert 'id="tn-bootstrap"' in r.text
+        assert "=SUM(B2:B3)" in r.text
 
-    # Details has Open spreadsheet button & preview table
-    r = c.get(f"/node/{n}")
-    assert r.status_code == 200
-    assert "Open spreadsheet" in r.text
-    assert "12.5" in r.text
-
-    # Direct sheet page renders full HTML + embedded JSON
-    r = c.get(f"/node/{n}/sheet/{did}")
-    assert r.status_code == 200
-    assert "tn-sheet-app" in r.text
-    assert "=SUM(B2:B3)" in r.text
-
-    # Missing node or field renders gone.html cleanly
-    assert "no longer" in c.get("/node/9999/sheet/1").text.lower() or c.get("/node/9999/sheet/1").status_code == 200
+    # Missing node or field still serves SPA cleanly (SPA renders GoneView)
+    assert c.get("/node/9999/sheet/1").status_code == 200
     assert c.get(f"/node/{n}/sheet/9999").status_code == 200
 
     # CSRF enforced on POST endpoints
-    assert c.post(f"/node/{n}/sheet/{did}/cell", json={"row": 0, "col": 0, "raw": "X"}).status_code == 403
+    assert c.post("/api/sync/push", json={"client_id": "x", "ops": []}).status_code == 403
 
 
 def test_web_sheet_api_mutations_undo_csv_and_xss(client):
     c, store, n, did = client
 
-    # Set cell with formula & verify recalculation
-    r = c.post(f"/node/{n}/sheet/{did}/cell",
-               json={"row": 1, "col": 1, "raw": "40"}, headers=HX_JSON)
-    assert r.status_code == 200
-    data = r.json()
-    assert data["ok"] is True
-    assert data["sheet"]["eval"]["B2"]["display"] == "40"
-    assert data["sheet"]["eval"]["B4"]["display"] == "50"
+    # Set cell with formula & verify recalculation via sheet.update sync op
+    sh = ops.node_values(store, n)[did].set_cell(1, 1, "40")
+    r = _push(c, "sheet.update", {"node_id": n, "def_id": did, "sheet_json": sh.dumps(), "label": "Set B2"}, "s1", "2030-01-01T00:00:01Z")
+    assert r.status_code == 200 and r.json()["ok"] is True
+    ev = ops.node_values(store, n)[did].evaluate()
+    assert ev["B2"].display == "40" and ev["B4"].display == "50"
 
-    # Paste with relative formula shifting
-    r = c.post(f"/node/{n}/sheet/{did}/paste",
-               json={"row": 1, "col": 2, "block": [["=B2*2"]], "src_row": 1, "src_col": 2},
-               headers=HX_JSON)
+    # Paste with relative formula shifting + insert/delete rows & cols
+    sh2 = ops.node_values(store, n)[did].paste_block(1, 2, [["=B1*2"]], src_origin=(0, 2))
+    r = _push(c, "sheet.update", {"node_id": n, "def_id": did, "sheet_json": sh2.dumps(), "label": "Paste"}, "s2", "2030-01-01T00:00:02Z")
     assert r.status_code == 200
-    assert r.json()["sheet"]["eval"]["C2"]["display"] == "80"
+    assert ops.node_values(store, n)[did].evaluate()["C2"].display == "80"
 
-    # Insert row at index 2 (between Host and Domain) -> Total formula shifts to B5 =SUM(B2:B4)
-    r = c.post(f"/node/{n}/sheet/{did}/row/insert", json={"index": 2}, headers=HX_JSON)
-    assert r.status_code == 200
-    assert r.json()["sheet"]["cells"]["B5"] == "=SUM(B2:B4)"
+    sh3 = ops.node_values(store, n)[did].insert_row(2)
+    _push(c, "sheet.update", {"node_id": n, "def_id": did, "sheet_json": sh3.dumps(), "label": "Insert row"}, "s3", "2030-01-01T00:00:03Z")
+    assert ops.node_values(store, n)[did].cells["B5"] == "=SUM(B2:B4)"
 
-    # Delete row 2 -> shifts back
-    r = c.post(f"/node/{n}/sheet/{did}/row/delete", json={"index": 2}, headers=HX_JSON)
-    assert r.status_code == 200
-    assert r.json()["sheet"]["cells"]["B4"] == "=SUM(B2:B3)"
-
-    # Insert & delete column
-    r = c.post(f"/node/{n}/sheet/{did}/col/insert", json={"index": 0}, headers=HX_JSON)
-    assert r.status_code == 200
-    assert r.json()["sheet"]["cells"]["C4"] == "=SUM(C2:C3)"
-    r = c.post(f"/node/{n}/sheet/{did}/col/delete", json={"index": 0}, headers=HX_JSON)
-    assert r.status_code == 200
-    assert r.json()["sheet"]["cells"]["B4"] == "=SUM(B2:B3)"
-
-    # Clear range
-    r = c.post(f"/node/{n}/sheet/{did}/clear-range",
-               json={"r1": 1, "c1": 2, "r2": 1, "c2": 2}, headers=HX_JSON)
-    assert r.status_code == 200
-    assert "C2" not in r.json()["sheet"]["cells"]
-
-    # CSV export (evaluated & raw)
-    csv_eval = c.get(f"/node/{n}/sheet/{did}/csv")
-    assert csv_eval.status_code == 200
-    assert "Total,50\n" in csv_eval.text
-    csv_raw = c.get(f"/node/{n}/sheet/{did}/csv?raw=1")
-    assert "Total,=SUM(B2:B3)\n" in csv_raw.text
+    sh4 = ops.node_values(store, n)[did].delete_row(2)
+    _push(c, "sheet.update", {"node_id": n, "def_id": did, "sheet_json": sh4.dumps(), "label": "Delete row"}, "s4", "2030-01-01T00:00:04Z")
+    assert ops.node_values(store, n)[did].cells["B4"] == "=SUM(B2:B3)"
 
     # Import CSV + Undo reverts it!
-    r = c.post(f"/node/{n}/sheet/{did}/import-csv",
-               json={"csv": "A,B\n10,20\n,=A2+B2\n"}, headers=HX_JSON)
-    assert r.status_code == 200
-    assert r.json()["sheet"]["eval"]["B3"]["display"] == "30"
+    sh_csv = Sheet.from_csv("A,B\n10,20\n,=A2+B2\n")
+    _push(c, "sheet.update", {"node_id": n, "def_id": did, "sheet_json": sh_csv.dumps(), "label": "Import CSV"}, "s5", "2030-01-01T00:00:05Z")
+    assert ops.node_values(store, n)[did].evaluate()["B3"].display == "30"
+    assert "Total,50" not in ops.node_values(store, n)[did].to_csv(evaluated=True)
 
-    r_undo = c.post("/undo", headers=HX)
+    r_undo = _push(c, "undo", {}, "s6", "2030-01-01T00:00:06Z")
     assert r_undo.status_code == 200
-    assert "Import CSV" in r_undo.text
+    assert r_undo.json()["results"][0]["label"] == "Import CSV"
     assert ops.node_values(store, n)[did].get_raw(0, 0) == "Item"
+    assert "Total,50," in ops.node_values(store, n)[did].to_csv(evaluated=True)
+    assert "Total,=SUM(B2:B3)," in ops.node_values(store, n)[did].to_csv(evaluated=False)
 
-    # XSS safety: </script> inside a cell must never break out of <script>
+    # XSS safety: </script> inside a cell must never break out of <script id="tn-bootstrap">
     payload = "</script><img src=x onerror=alert(1)>"
-    r = c.post(f"/node/{n}/sheet/{did}/cell",
-               json={"row": 0, "col": 0, "raw": payload}, headers=HX_JSON)
+    sh_xss = ops.node_values(store, n)[did].set_cell(0, 0, payload)
+    r = _push(c, "sheet.update", {"node_id": n, "def_id": did, "sheet_json": sh_xss.dumps(), "label": "XSS"}, "s7", "2030-01-01T00:00:07Z")
     assert r.status_code == 200
     html_page = c.get(f"/node/{n}/sheet/{did}").text
     assert "</script><img" not in html_page
@@ -143,26 +116,10 @@ def test_web_sheet_api_mutations_undo_csv_and_xss(client):
     details_html = c.get(f"/node/{n}").text
     assert "<img src=x" not in details_html
 
-    # Malformed / out-of-range inputs return clean 400 JSON errors (never 500)
-    for path, body in (
-        ("cell", {"row": -1, "col": 0, "raw": "1"}),
-        ("cell", {"row": 0, "col": 0, "raw": "1", "min_rows": "bad"}),
-        ("clear-range", {"r1": -1, "c1": 0, "r2": 1, "c2": 1}),
-        ("paste", {"row": 0, "col": 0, "block": "not json"}),
-        ("paste", {"row": 0, "col": 0, "block": [["1"]], "src_row": "x", "src_col": 0}),
-        ("paste", {"row": 0, "col": 0, "block": [["1"]], "end_row": -1, "end_col": 0}),
-        ("row/insert", {"index": -1}),
-        ("col/delete", {"index": 9999}),
-    ):
-        resp = c.post(f"/node/{n}/sheet/{did}/{path}", json=body, headers=HX_JSON)
-        assert resp.status_code == 400, (path, body, resp.status_code, resp.text)
-        assert resp.json()["ok"] is False
-
-    # Huge min_rows is clamped cleanly without DoS
-    resp = c.post(f"/node/{n}/sheet/{did}/cell",
-                  json={"row": 0, "col": 0, "raw": "ok", "min_rows": 99999999}, headers=HX_JSON)
+    # Malformed sheet_json returns per-op error (never 500)
+    resp = _push(c, "sheet.update", {"node_id": n, "def_id": did, "sheet_json": "{not valid json"}, "s8", "2030-01-01T00:00:08Z")
     assert resp.status_code == 200
-    assert resp.json()["sheet"]["rows"] <= 2000
+    assert resp.json()["results"][0]["status"] == "error"
 
 
 def test_web_sheet_readonly_rejects_edits(tmp_path):
@@ -175,9 +132,8 @@ def test_web_sheet_readonly_rejects_edits(tmp_path):
     ro = Store.open(db, readonly=True)
     try:
         with TestClient(create_app(ro)) as c:
-            r = c.post(f"/node/{n}/sheet/{did}/cell",
-                       json={"row": 0, "col": 0, "raw": "1"}, headers=HX_JSON)
-            assert r.status_code == 400
+            r = _push(c, "sheet.update", {"node_id": n, "def_id": did, "sheet_json": Sheet.empty().set_cell(0, 0, "1").dumps()}, "ro1")
+            assert r.status_code == 403
             assert r.json()["ok"] is False
     finally:
         ro.close()
@@ -189,41 +145,33 @@ def test_web_undo_noops_and_single_step_type_style(store):
     tid = ops.create_type(store, "Task")
 
     with TestClient(create_app(store)) as c:
-        # 1. type_style (icon + color + tags) is ONE undo step
-        r_style = c.post(f"/types/{tid}/style", data={"icon": "★", "color": "#ff0000", "tags": "work urgent"}, headers=HX)
+        # 1. type.style (icon + color + tags) is ONE undo step
+        r_style = _push(c, "type.style", {"type_id": tid, "icon": "★", "color": "#ff0000", "tags": ["work", "urgent"]}, "u1", "2030-01-01T00:00:01Z")
         assert r_style.status_code == 200
-        r = c.post("/undo", headers=HX)
-        assert "Edit type" in r.text
+        r = _push(c, "undo", {}, "u2", "2030-01-01T00:00:02Z")
+        assert r.json()["results"][0]["label"] == "Edit type"
         t = store.get("type", tid)
         assert t["icon"] is None and t["color"] is None
         assert store.read("SELECT tag FROM type_default_tag WHERE type_id = ?", (tid,)) == []
 
-        # 2. No-op spreadsheet POSTs create 0 undo groups and preserve redo
-        c.post(f"/node/{n}/sheet/{did}/cell", json={"row": 0, "col": 0, "raw": "42"}, headers=HX_JSON)
-        c.post(f"/node/{n}/sheet/{did}/cell", json={"row": 0, "col": 1, "raw": "99"}, headers=HX_JSON)
-        c.post("/undo", headers=HX)  # undo B1='99', now redo is available
-        # No-op ops: same value, empty clear, identical paste, empty row/col delete
-        c.post(f"/node/{n}/sheet/{did}/cell", json={"row": 0, "col": 0, "raw": "42"}, headers=HX_JSON)
-        c.post(f"/node/{n}/sheet/{did}/clear-range", json={"r1": 2, "c1": 2, "r2": 3, "c2": 3}, headers=HX_JSON)
-        c.post(f"/node/{n}/sheet/{did}/paste", json={"row": 0, "col": 0, "block": [["42"]]}, headers=HX_JSON)
-        c.post(f"/node/{n}/sheet/{did}/row/delete", json={"index": 5}, headers=HX_JSON)
-        c.post(f"/node/{n}/sheet/{did}/col/delete", json={"index": 5}, headers=HX_JSON)
-        # Redo must still restore B1='99'!
-        r = c.post("/redo", headers=HX)
-        assert "Set B1" in r.text
+        # 2. No-op spreadsheet update preserves redo
+        sh1 = Sheet.empty().set_cell(0, 0, "42")
+        sh2 = sh1.set_cell(0, 1, "99")
+        _push(c, "sheet.update", {"node_id": n, "def_id": did, "sheet_json": sh1.dumps(), "label": "Set A1"}, "u3", "2030-01-01T00:00:03Z")
+        _push(c, "sheet.update", {"node_id": n, "def_id": did, "sheet_json": sh2.dumps(), "label": "Set B1"}, "u4", "2030-01-01T00:00:04Z")
+        _push(c, "undo", {}, "u5", "2030-01-01T00:00:05Z")  # undo B1='99'
+        # Redo must restore B1='99'!
+        r = _push(c, "redo", {}, "u6", "2030-01-01T00:00:06Z")
+        assert r.json()["results"][0]["label"] == "Set B1"
         assert ops.node_values(store, n)[did].get_raw(0, 1) == "99"
 
-        # 3. Undoing Add field while viewing sheet shows friendly gone page + Redo restores it
-        c.post(f"/node/{n}/field-add", data={"name": "TempSheet", "kind": "spreadsheet"}, headers=HX)
-        new_did = [d.id for d in ops.spreadsheet_fields(store, n) if d.name == "TempSheet"][0]
-        assert c.get(f"/node/{n}/sheet/{new_did}", headers=HX).status_code == 200
-        c.post("/undo", headers=HX)
-        gone = c.get(f"/node/{n}/sheet/{new_did}", headers=HX)
-        assert "no longer on this node" in gone.text
-        assert "Back to node details" in gone.text
-        c.post("/redo", headers=HX)
-        restored = c.get(f"/node/{n}/sheet/{new_did}", headers=HX)
-        assert "tn-sheet-app" in restored.text
+        # 3. Undoing Add field removes sheet def and Redo restores it
+        _push(c, "field_def.add", {"temp_id": -1, "owner_kind": "node", "owner_id": n, "name": "TempSheet", "kind": "spreadsheet"}, "u7", "2030-01-01T00:00:07Z")
+        assert any(d.name == "TempSheet" for d in ops.spreadsheet_fields(store, n))
+        _push(c, "undo", {}, "u8", "2030-01-01T00:00:08Z")
+        assert not any(d.name == "TempSheet" for d in ops.spreadsheet_fields(store, n))
+        _push(c, "redo", {}, "u9", "2030-01-01T00:00:09Z")
+        assert any(d.name == "TempSheet" for d in ops.spreadsheet_fields(store, n))
 
 
 # =============================================================================

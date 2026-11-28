@@ -512,6 +512,20 @@ def _apply_one(
         new_ids = import_text(store, "txt", text, parent_id=parent_id)
         return _res(ids=new_ids)
 
+    if op_type == "node.import_text":
+        from treenode.io import FORMATS as IO_FORMATS, import_text
+        fmt = str(p.get("fmt") or "").lower().strip()
+        if fmt not in IO_FORMATS:
+            raise ValidationError(f"unknown import format {fmt!r}")
+        parent_id = mapper.resolve("node", p.get("parent_id"))
+        if parent_id is not None and not store.index.is_live(parent_id):
+            parent_id = None
+        text = str(p.get("text") or "")
+        if not text.strip():
+            return _res("lww_skipped", reason="empty import")
+        new_ids = import_text(store, fmt, text, parent_id=parent_id)
+        return _res(ids=new_ids)
+
     if op_type == "node.change_type":
         ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
         tid = mapper.resolve("type", p.get("type_id"))
@@ -1095,6 +1109,18 @@ def _apply_one(
             if name and name != row["name"]:
                 ops.rename_search(store, sid, name)
             ops.save_search(store, name or row["name"], query)
+        return _res()
+
+    if op_type == "saved_search.shift":
+        sid = mapper.resolve("saved_search", p.get("search_id"))
+        assert sid is not None
+        if store.get("saved_search", sid) is None:
+            return _res("lww_skipped", reason="saved search deleted")
+        if not lww_wins(store, f"ss:{sid}", ts, writer):
+            return _res("lww_skipped", reason="stale saved search shift")
+        delta = int(p.get("delta", 0))
+        with _action("Reorder saved search"):
+            ops.shift_search(store, sid, delta)
         return _res()
 
     if op_type == "saved_search.delete":
