@@ -285,8 +285,11 @@ export function setHasOutboxSync(dbKey: string, has: boolean): void {
   const ls = safeLS();
   if (!ls) return;
   try {
-    if (has) ls.setItem(`tn:hasOutbox:${dbKey}`, '1');
-    else ls.removeItem(`tn:hasOutbox:${dbKey}`);
+    // Called on every save: skip no-op writes (storage wear on phones).
+    const key = `tn:hasOutbox:${dbKey}`;
+    if (has === (ls.getItem(key) === '1')) return;
+    if (has) ls.setItem(key, '1');
+    else ls.removeItem(key);
   } catch {
     // ignore
   }
@@ -369,9 +372,24 @@ export interface SavedState {
   rows: Map<string, string>;
   /** entity_key -> JSON.stringify([ts, writer]) */
   lww: Map<string, string>;
+  /** JSON of the meta record without lastSyncedAt (see META_STAMP_INTERVAL_MS) */
   meta: string;
+  /** lastSyncedAt as stored */
+  syncedAt: string | null;
   outbox: string;
   idMap: string;
+}
+
+/**
+ * Sync polls run every 1.5s and each one bumps meta.lastSyncedAt. Writing that
+ * alone would commit an IndexedDB transaction per poll (flash wear on phones),
+ * so a lastSyncedAt-only change is stored at most this often. It is only shown
+ * as "Synced N min ago" on the databases page.
+ */
+export const META_STAMP_INTERVAL_MS = 5 * 60 * 1000;
+
+function metaFingerprint(meta: DbMetaRecord): string {
+  return JSON.stringify({ ...meta, lastSyncedAt: null });
 }
 
 export interface DbWritePlan {
@@ -409,7 +427,8 @@ export function savedStateOf(bundle: CachedDbBundle): SavedState {
   return {
     rows: rowFingerprints(bundle.tables),
     lww: lwwFingerprints(bundle.lww),
-    meta: JSON.stringify(bundle.meta),
+    meta: metaFingerprint(bundle.meta),
+    syncedAt: bundle.meta.lastSyncedAt,
     outbox: JSON.stringify(bundle.outbox),
     idMap: JSON.stringify(bundle.idMap),
   };
@@ -445,12 +464,19 @@ export function planDbWrite(
   }
   const outbox = prev?.outbox === next.outbox ? null : (JSON.parse(next.outbox) as SyncOp[]);
   const idMap = prev?.idMap === next.idMap ? null : (JSON.parse(next.idMap) as IdMap);
+  // Write meta when a real field changed, or when lastSyncedAt is due a refresh.
+  let writeMeta = !prev || prev.meta !== next.meta;
+  if (!writeMeta && prev && next.syncedAt !== prev.syncedAt) {
+    const age = Date.parse(next.syncedAt ?? '') - Date.parse(prev.syncedAt ?? '');
+    writeMeta = prev.syncedAt === null || !(age < META_STAMP_INTERVAL_MS);
+  }
+  if (!writeMeta && prev) next.syncedAt = prev.syncedAt; // storage keeps the older stamp
   const plan: DbWritePlan = {
     dbKey,
     replace: prev === null,
     puts,
     deletes,
-    meta: prev?.meta === next.meta ? null : (JSON.parse(next.meta) as DbMetaRecord),
+    meta: writeMeta ? (JSON.parse(JSON.stringify(bundle.meta)) as DbMetaRecord) : null,
     outbox,
     idMap,
     dataChanged: prev === null || puts.length > 0 || deletes.length > 0 || outbox !== null || idMap !== null,

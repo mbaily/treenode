@@ -211,9 +211,12 @@ export class SyncEngine {
           this.applyBundle(cached);
           this.emit({ type: 'updated' });
         } else {
-          // Server bootstrap is at least as fresh and outbox is empty -> persist to IDB
+          // Server bootstrap is at least as fresh and outbox is empty -> persist to IDB.
+          // Diff against what is cached so opening the app rewrites only rows that
+          // changed on the server, not the whole database.
           this.meta.nextTempId = cached.meta.nextTempId;
           this.idMap = cached.idMap;
+          this.saved = savedStateOf(cached);
           await this.persist();
         }
       } else if (this.bootstrapped) {

@@ -407,6 +407,99 @@ describe('Per-row IndexedDB storage', () => {
   });
 });
 
+describe('Storage writes (phone flash wear)', () => {
+  /** Count IndexedDB readwrite transactions and put() calls while fn runs. */
+  async function countWrites(fn: () => Promise<void>): Promise<{ txs: number; puts: number }> {
+    const proto = IDBDatabase.prototype as unknown as { transaction: (...a: unknown[]) => IDBTransaction };
+    const putProto = IDBObjectStore.prototype as unknown as { put: (...a: unknown[]) => IDBRequest };
+    const origTx = proto.transaction;
+    const origPut = putProto.put;
+    const n = { txs: 0, puts: 0 };
+    proto.transaction = function (this: IDBDatabase, ...a: unknown[]) {
+      if (a[1] === 'readwrite') n.txs += 1;
+      return origTx.apply(this, a);
+    };
+    putProto.put = function (this: IDBObjectStore, ...a: unknown[]) {
+      n.puts += 1;
+      return origPut.apply(this, a);
+    };
+    try {
+      await fn();
+    } finally {
+      proto.transaction = origTx;
+      putProto.put = origPut;
+    }
+    return n;
+  }
+
+  function serverWith(nodes: NodeRow[]) {
+    const tables = emptyTables();
+    tables.node.push(...nodes);
+    const snap = {
+      full: true as const, title: 'w.db', file_uuid: 'uuid-w', schema_version: 6, readonly: false,
+      default_currency: 'AUD', seq: 7, min_seq: 1, tables, lww: {}, undo_history: [],
+    };
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const body = url.includes('/api/sync/full')
+        ? snap
+        : { full: false, title: 'w.db', file_uuid: 'uuid-w', readonly: false, seq: 7, changes: [], lww: {},
+            undo_history: [] };
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    return { snap, fetchFn };
+  }
+
+  const manyNodes = () => Array.from({ length: 200 }, (_, i) => makeNode({ id: i + 2, name: `n${i}`, position: i }));
+
+  it('idle sync polls write nothing; the synced-at stamp is refreshed at most every few minutes', async () => {
+    const { fetchFn } = serverWith(manyNodes());
+    const engine = new SyncEngine({ dbKey: 'mount:w', mode: 'synced', apiBase: '/w', fetchFn });
+    await engine.init();
+    const idle = await countWrites(async () => {
+      for (let i = 0; i < 5; i++) await engine.syncNow();
+    });
+    expect(fetchFn.mock.calls.length).toBeGreaterThan(5);
+    expect(idle).toEqual({ txs: 0, puts: 0 });
+
+    // Once the stored stamp is old enough, one small meta write (no rows).
+    const realNow = Date.now;
+    Date.now = () => realNow() + 6 * 60 * 1000;
+    const spy = vi.spyOn(Date.prototype, 'toISOString').mockReturnValue(
+      new Date(realNow() + 6 * 60 * 1000).toJSON(),
+    );
+    try {
+      const later = await countWrites(() => engine.syncNow());
+      expect(later).toEqual({ txs: 1, puts: 1 });
+    } finally {
+      Date.now = realNow;
+      spy.mockRestore();
+    }
+    engine.destroy();
+  });
+
+  it('reopening an offline-cached database writes only what changed on the server', async () => {
+    const nodes = manyNodes();
+    const first = serverWith(nodes);
+    const e1 = new SyncEngine({ dbKey: 'mount:w', mode: 'synced', apiBase: '/w', fetchFn: first.fetchFn });
+    await e1.init();
+    e1.destroy();
+
+    // Server changed one node since; the page bootstraps with the fresh snapshot.
+    const changed = nodes.map((n) => (n.id === 5 ? { ...n, name: 'renamed on server' } : { ...n }));
+    const second = serverWith(changed);
+    const e2 = new SyncEngine({ dbKey: 'mount:w', mode: 'synced', apiBase: '/w', fetchFn: second.fetchFn });
+    const reopen = await countWrites(async () => {
+      e2.applyBootstrap(second.snap);
+      await e2.init();
+    });
+    expect(reopen.txs).toBe(1);
+    expect(reopen.puts).toBeLessThanOrEqual(2); // the changed node (+ meta stamp)
+    expect((await loadDbBundle('mount:w'))!.tables.node.find((n) => n.id === 5)!.name).toBe('renamed on server');
+    e2.destroy();
+  });
+});
+
 describe('SyncEngine', () => {
   it('queues ops offline, persists to IDB, pushes & remaps IDs on reconnect', async () => {
     let online = true;
