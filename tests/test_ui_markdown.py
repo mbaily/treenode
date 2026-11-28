@@ -1,8 +1,6 @@
 """Markdown viewer screen: viewing notes and text fields, Vim scrolling, TOC,
 $EDITOR live-reload, undo/redo, and link handling."""
 
-from textual.widgets import Markdown
-
 from treenode.core import ops
 from treenode.ui.screens.markdown import EMPTY_FIELD_MD, EMPTY_NOTES_MD
 from uihelp import run_ui
@@ -17,15 +15,15 @@ def test_view_notes_from_tree_and_empty_state(store):
         await ui.press("v")
         assert ui.screen_name == "MarkdownScreen"
         assert "WithNotes" in str(ui.screen.query_one("#title").render())
-        assert "# Heading" in ui.screen.viewer.document.source
-        assert ui.screen.viewer.show_table_of_contents is False
+        assert "# Heading" in ui.screen.viewer.source
+        assert ui.screen.toc_visible is False
         await ui.press("q")
         assert ui.screen_name == "TreeScreen"
 
         # Node with empty notes shows hint
         await ui.press("j", "v")
         assert ui.screen_name == "MarkdownScreen"
-        assert ui.screen.viewer.document.source == EMPTY_NOTES_MD
+        assert ui.screen.viewer.source == EMPTY_NOTES_MD
         await ui.press("escape")
         assert ui.screen_name == "TreeScreen"
 
@@ -46,15 +44,15 @@ def test_edit_in_viewer_reloads_and_supports_undo_redo(store):
         await ui.press("E")
         assert seen == ["# Initial"]
         assert ui.store.get("node", n)["notes"] == "# Updated\n\n- item one\n- item two #fromviewer"
-        assert "# Updated" in ui.screen.viewer.document.source
+        assert "# Updated" in ui.screen.viewer.source
         assert "fromviewer" in ops.effective_tags(ui.store, n)
 
         # Undo and redo live-reload inside viewer
         await ui.press("u")
         assert ui.store.get("node", n)["notes"] == "# Initial"
-        assert "# Initial" in ui.screen.viewer.document.source
+        assert "# Initial" in ui.screen.viewer.source
         await ui.press("ctrl+r")
-        assert "# Updated" in ui.screen.viewer.document.source
+        assert "# Updated" in ui.screen.viewer.source
 
     run_ui(store, s, editor=editor)
 
@@ -66,11 +64,12 @@ def test_toc_toggle_and_vim_scrolling(store):
     async def s(ui):
         await ui.press("v")
         viewer = ui.screen.viewer
-        assert viewer.show_table_of_contents is False
+        assert ui.screen.toc_visible is False
         await ui.press("t")
-        assert viewer.show_table_of_contents is True
+        assert ui.screen.toc_visible is True
+        assert ui.screen.toc.row_count() == 40
         await ui.press("t")
-        assert viewer.show_table_of_contents is False
+        assert ui.screen.toc_visible is False
 
         assert viewer.scroll_y == 0
         await ui.press("j", "j", "j")
@@ -108,7 +107,7 @@ def test_details_screen_views_text_field_or_notes(store):
         await ui.press("v")
         assert ui.screen_name == "MarkdownScreen"
         assert ui.screen.field_def_id is None
-        assert "# Node Notes" in ui.screen.viewer.document.source
+        assert "# Node Notes" in ui.screen.viewer.source
         await ui.press("q")
 
         # Cursor on non-text field (string) -> v views node notes
@@ -117,7 +116,7 @@ def test_details_screen_views_text_field_or_notes(store):
         await ui.settle()
         await ui.press("v")
         assert ui.screen.field_def_id is None
-        assert "# Node Notes" in ui.screen.viewer.document.source
+        assert "# Node Notes" in ui.screen.viewer.source
         await ui.press("q")
 
         # Cursor on text field -> v views and E edits that field
@@ -127,10 +126,10 @@ def test_details_screen_views_text_field_or_notes(store):
         await ui.press("v")
         assert ui.screen.field_def_id == d_text
         assert "body" in str(ui.screen.query_one("#title").render())
-        assert "## Field Heading" in ui.screen.viewer.document.source
+        assert "## Field Heading" in ui.screen.viewer.source
         await ui.press("E")
         assert ops.node_values(ui.store, n)[d_text].endswith("Appended.")
-        assert "Appended." in ui.screen.viewer.document.source
+        assert "Appended." in ui.screen.viewer.source
         await ui.press("q")
 
         # Empty text field shows empty field hint
@@ -138,7 +137,7 @@ def test_details_screen_views_text_field_or_notes(store):
         ui.screen.lst.move_cursor(idx_empty)
         await ui.settle()
         await ui.press("v")
-        assert ui.screen.viewer.document.source == EMPTY_FIELD_MD
+        assert ui.screen.viewer.source == EMPTY_FIELD_MD
 
     run_ui(store, s, editor=editor)
 
@@ -148,19 +147,25 @@ def test_markdown_link_handling_and_help(store):
 
     async def s(ui):
         await ui.press("v")
-        md = ui.screen.viewer.document
-        md.post_message(Markdown.LinkClicked(md, "https://example.com"))
+        # Every rendered link is clickable: its text carries an @click action
+        viewer = ui.screen.viewer
+        assert viewer.links == ["https://example.com", "#top"]
+        clicks = {seg.style.meta["@click"] for line in viewer.lines for seg in line
+                  if seg.style is not None and seg.style.meta.get("@click")}
+        assert clicks == {"screen.click_link(0)", "screen.click_link(1)"}
+
+        ui.screen.action_click_link(0)
         await ui.settle()
         assert ui.opened == ["https://example.com"]
         assert "opening https://example.com" in ui.status
 
         # Internal heading anchor works without calling url_opener or crashing
-        md.post_message(Markdown.LinkClicked(md, "#top"))
+        ui.screen.action_click_link(1)
         await ui.settle()
         assert ui.opened == ["https://example.com"]
 
         # Unsupported relative link flashes error instead of crashing
-        md.post_message(Markdown.LinkClicked(md, "local.md"))
+        ui.screen.open_href("local.md")
         await ui.settle()
         assert "unsupported link" in ui.status
 
@@ -229,8 +234,7 @@ def test_wikilink_navigation_history_backlinks_and_goto_tree(store):
         assert ui.opened == ["https://example.com"]
 
         # Follow wiki link via mouse LinkClicked event
-        md = ui.screen.viewer.document
-        md.post_message(Markdown.LinkClicked(md, "treenode-wiki://0"))
+        ui.screen.open_href("treenode-wiki://0")
         await ui.settle()
         assert ui.screen.node_id == beta
 
@@ -298,7 +302,7 @@ def test_wikilink_ambiguous_and_broken_create(store):
 
         # Going back to Home shows the link is now resolved (no [?] marker)
         await ui.press("ctrl+o")
-        assert "NewChild [?]" not in ui.screen.viewer.document.source
+        assert "NewChild [?]" not in ui.screen.viewer.source
 
     run_ui(store, s)
 
@@ -313,5 +317,50 @@ def test_wikilink_readonly_does_not_offer_create(store):
         await ui.press("enter")
         assert "unresolved link" in ui.status
         assert "Create node" not in ui.status
+
+    run_ui(store, s)
+
+
+def test_render_markdown_headings_and_links():
+    import io
+
+    from rich.console import Console
+
+    from treenode.ui.screens.markdown import render_markdown
+
+    src = ("Intro with [ref link][r].\n\n# One\n\ntext\n\n```\n# not a heading\n```\n\n"
+           "## Two\n\n- [web](https://a.example)\n\n[r]: https://r.example\n")
+    console = Console(file=io.StringIO(), width=80)
+    lines, heads, links = render_markdown(console, src, 60)
+    plain = ["".join(s.text for s in line) for line in lines]
+    assert [(h.level, h.text, h.slug) for h in heads] == [(1, "One", "one"), (2, "Two", "two")]
+    for h in heads:
+        assert h.text in plain[h.line]            # line numbers point at the heading
+    assert not any(h.text == "not a heading" for h in heads)
+    assert links == ["https://r.example", "https://a.example"]   # reference link survives the split
+
+
+def test_heading_picker_and_toc_click(store):
+    body = "\n\n".join(f"## Section {i}\n\n" + "\n\n".join(f"Para {i}.{j}" for j in range(5))
+                       for i in range(20))
+    ops.create_node(store, "Long", notes=body)
+
+    async def s(ui):
+        await ui.press("v")
+        viewer = ui.screen.viewer
+        target = viewer.headings[12]
+        await ui.press("T")
+        assert ui.screen_name == "PickerScreen"
+        await ui.type("Section 12")
+        await ui.press("enter")
+        assert ui.screen_name == "MarkdownScreen"
+        assert viewer.scroll_y == target.line
+
+        await ui.press("g", "g")
+        await ui.press("t")
+        ui.screen._on_toc_click(5)
+        await ui.settle()
+        assert viewer.scroll_y == viewer.headings[5].line
+        assert ui.screen.toc.cursor == 5          # TOC follows the scroll position
 
     run_ui(store, s)

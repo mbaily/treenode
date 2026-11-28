@@ -170,6 +170,7 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "edit_notes": "edit notes in $EDITOR",
     "edit_in_editor": "edit name, tags, notes & text fields in $EDITOR",
     "toggle_toc": "toggle table of contents",
+    "jump_heading": "jump to heading (picker)",
     "follow_link": "follow link (picker)",
     "backlinks": "show backlinks to this node",
     "goto_tree": "jump to this node in tree",

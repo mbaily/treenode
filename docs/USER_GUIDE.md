@@ -636,7 +636,8 @@ a `text` field shows that field.
 | Key | Action |
 |-----|--------|
 | `j` / `k`, `ctrl+d` / `ctrl+u`, `PageDown` / `PageUp`, `g g` / `G` | scroll |
-| `t` | toggle the table of contents |
+| `t` | Toggle the table of contents on the left. It highlights the section you're reading; click an entry to jump there. |
+| `T` | **Jump to a heading** with a picker (type to filter). |
 | `f` / `g f` / `Enter` | **Follow a link.** A picker lists every link in the document: wiki links (with their status), heading anchors and URLs. |
 | `b` | **Backlinks.** Lists the nodes whose notes or text fields link to this node; pick one to open it. |
 | `g d` | go to this node in the tree |
