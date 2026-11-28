@@ -85,11 +85,17 @@
     }
   }
 
+  // The reader covers the page: stop the page behind it scrolling too, or it
+  // shows a second (outer) scrollbar beside the reader's own.
+  let prevOverflow = '';
   onMount(() => {
     document.addEventListener('keydown', handleKeydown);
+    prevOverflow = document.documentElement.style.overflow;
+    document.documentElement.style.overflow = 'hidden';
   });
   onDestroy(() => {
     document.removeEventListener('keydown', handleKeydown);
+    document.documentElement.style.overflow = prevOverflow;
   });
 </script>
 
