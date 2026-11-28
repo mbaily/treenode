@@ -227,6 +227,26 @@ def test_pwa_offline_crud_sheet_versioning_hard_reload_and_lww_converge(tmp_path
         tui.close()
 
 
+def _wait_idb_has_node(pg, name: str) -> None:
+    """Wait until a node with this name is stored in the PWA's IndexedDB."""
+    pg.wait_for_function(
+        """name => new Promise(resolve => {
+            const req = indexedDB.open('treenode_pwa_v1');
+            req.onerror = () => resolve(false);
+            req.onsuccess = () => {
+                const db = req.result;
+                const all = db.transaction('data', 'readonly').objectStore('data').getAll();
+                all.onerror = () => { db.close(); resolve(false); };
+                all.onsuccess = () => {
+                    db.close();
+                    resolve(all.result.some(r => (r.tables?.node ?? []).some(n => n.name === name)));
+                };
+            };
+        })""",
+        arg=name,
+    )
+
+
 def test_pwa_opt_out_cache_clear_and_standalone_local_db_offline(tmp_path):
     from playwright.sync_api import sync_playwright
 
@@ -280,6 +300,9 @@ def test_pwa_opt_out_cache_clear_and_standalone_local_db_offline(tmp_path):
             pg.fill("input[aria-label='new top-level node']", "Local Idea")
             pg.click("button[aria-label='Add node']")
             pg.wait_for_selector("#tree a:has-text('Local Idea')")
+            # The row renders before the IndexedDB write commits; reloading
+            # earlier would abort that transaction.
+            _wait_idb_has_node(pg, "Local Idea")
 
             # Go OFFLINE and HARD RELOAD the standalone local DB!
             context.set_offline(True)

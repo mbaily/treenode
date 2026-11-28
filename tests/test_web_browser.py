@@ -81,6 +81,31 @@ def nid(store, name):
     return next(i for i in store.index.walk() if store.index.get(i).name == name)
 
 
+def wait_until(fn, timeout=6.0, interval=0.05):
+    """Poll fn() until truthy. The PWA is local-first: the UI updates before
+    the edit reaches the server, so server-side checks must wait for the push."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if fn():
+            return
+        time.sleep(interval)
+    assert fn()
+
+
+def wait_names(store, parent, expected):
+    wait_until(lambda: names(store, parent) == expected)
+    assert names(store, parent) == expected
+
+
+def row_id(pg, store, name):
+    """Server id of a node created in the browser, once its tree row has been
+    re-keyed from the temporary client id (#row--1) to that server id."""
+    wait_until(lambda: any(store.index.get(i).name == name for i in (store.sync(), store.index.walk())[1]))
+    i = nid(store, name)
+    pg.wait_for_selector(f"#row-{i}", state="attached")
+    return i
+
+
 def wait_tree(pg, text, present=True, timeout=6000):
     expr = ("t => { const e = document.querySelector('#tree'); return e && e.innerText.includes(t); }"
             if present else
@@ -255,7 +280,7 @@ def test_bulk_select_move_and_delete(page):
     pg.fill("#tree input[placeholder^='Move selected']", "inb")
     pg.click("#pick-results a:has-text('Inbox')")
     pg.wait_for_function("() => !document.querySelector('#tree').innerText.includes('selected')")
-    assert names(store, nid(store, "Inbox")) == ["Alpha", "Beta"]
+    wait_names(store, nid(store, "Inbox"), ["Alpha", "Beta"])
     pg.wait_for_load_state("networkidle")   # let the post-move refresh land before typing
     pg.fill("input[placeholder='select by query']", "name:o")   # Projects, Inbox
     pg.press("input[placeholder='select by query']", "Enter")
@@ -440,8 +465,7 @@ def test_quick_add_keeps_focus_for_several_children(page):
         pg.keyboard.press("Enter")
         wait_tree(pg, name)
         pg.wait_for_function("() => document.activeElement && document.activeElement.closest('#quick-add')")
-    pg.wait_for_load_state("networkidle")
-    assert names(store, inbox) == ["one", "two", "three"]
+    wait_names(store, inbox, ["one", "two", "three"])
 
 
 def test_quick_add_plus_button_and_no_top_level_toast(page):
@@ -528,7 +552,7 @@ def test_todo_type_picker_and_custom_field_delete_chips(page):
     pg.fill("#quick-add input[name=name]", "Do task")
     pg.click("#quick-add button[aria-label='Add child']")
     wait_tree(pg, "Do task")
-    do_task = nid(store, "Do task")
+    do_task = row_id(pg, store, "Do task")
     assert pg.query_selector(f"#row-{do_task} input[aria-label='Completed']") is not None
 
     # Switch type picker to Node -> add a plain note without checkbox
@@ -536,7 +560,7 @@ def test_todo_type_picker_and_custom_field_delete_chips(page):
     pg.fill("#quick-add input[name=name]", "Polling hours")
     pg.click("#quick-add button[aria-label='Add child']")
     wait_tree(pg, "Polling hours")
-    note_id = nid(store, "Polling hours")
+    note_id = row_id(pg, store, "Polling hours")
     assert pg.query_selector(f"#row-{note_id} input[aria-label='Completed']") is None
 
     # Add another Todo child and check it so one is unchecked and one is checked
@@ -544,7 +568,7 @@ def test_todo_type_picker_and_custom_field_delete_chips(page):
     pg.fill("#quick-add input[name=name]", "Checked task")
     pg.click("#quick-add button[aria-label='Add child']")
     wait_tree(pg, "Checked task")
-    checked_id = nid(store, "Checked task")
+    checked_id = row_id(pg, store, "Checked task")
     pg.click(f"#row-{checked_id} input[aria-label='Completed']")
     pg.wait_for_selector(f"#row-{checked_id} input[aria-label='Completed'][data-state='checked']")
 
@@ -563,8 +587,8 @@ def test_todo_type_picker_and_custom_field_delete_chips(page):
     pg.once("dialog", lambda d: d.accept())
     pg.click("#selection-bar [data-custom-fields-bar] button[aria-label='Delete field Completed']")
     pg.wait_for_selector(f"#row-{checked_id} input[aria-label='Completed']", state="detached")
-    assert ops.node_fields(store, do_task) == []
-    assert ops.node_fields(store, checked_id) == []
+    wait_until(lambda: (store.sync(), ops.node_fields(store, do_task) == []
+                                     and ops.node_fields(store, checked_id) == [])[1])
 
 
 def test_no_horizontal_scroll(page):
