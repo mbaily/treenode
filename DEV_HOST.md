@@ -16,7 +16,7 @@ Lightweight work (reading/editing files, `git`, small one-off scripts) stays loc
 |--------------|-----------------------------------------|
 | SSH target   | `192.168.1.245`                         |
 | Repo path    | `~/other_git/treenode_tui`              |
-| Toolchain    | Python 3.14 via `uv`, Node v24 + npm v12, Chrome for Playwright |
+| Toolchain    | `uv` in `~/.local/bin` (it installs Python 3.14 itself; the system Python is 3.13 with no pip), Node v24 + npm v12 in `/opt/ci/node/bin`, Playwright Chromium in `~/.cache/ms-playwright` |
 
 ## Workflow
 
@@ -26,6 +26,8 @@ run the command there, and pull back only generated build artifacts.
 ```bash
 DEV_HOST=192.168.1.245
 DEV_PATH=other_git/treenode_tui
+# Non-interactive SSH does not load the shell profile, so put the tools on PATH
+REMOTE_ENV='export PATH=$HOME/.local/bin:/opt/ci/node/bin:$PATH'
 
 # 1. Sync working tree to the host (never sync venvs, node_modules, or local DBs)
 rsync -az --delete \
@@ -34,13 +36,21 @@ rsync -az --delete \
   ./ "$DEV_HOST:$DEV_PATH/"
 
 # 2. Run the CPU-heavy command remotely
-ssh "$DEV_HOST" "cd $DEV_PATH && uv run pytest -q"
-ssh "$DEV_HOST" "cd $DEV_PATH/frontend && npm test && npm run check && npm run build"
-ssh "$DEV_HOST" "cd $DEV_PATH && uv run python tools/build_css.py"
+ssh "$DEV_HOST" "$REMOTE_ENV; cd $DEV_PATH && uv run pytest -q"
+ssh "$DEV_HOST" "$REMOTE_ENV; cd $DEV_PATH/frontend && npm test && npm run check && npm run build"
+ssh "$DEV_HOST" "$REMOTE_ENV; cd $DEV_PATH && uv run python tools/build_css.py"
 
 # 3. Pull back build outputs that are committed to the repo
 rsync -az "$DEV_HOST:$DEV_PATH/src/treenode/web/static/app/" src/treenode/web/static/app/
 rsync -az "$DEV_HOST:$DEV_PATH/src/treenode/web/static/app.css" src/treenode/web/static/app.css
+```
+
+## One-time setup (already done on this host)
+
+```bash
+ssh "$DEV_HOST" 'curl -LsSf https://astral.sh/uv/install.sh | sh'
+ssh "$DEV_HOST" "$REMOTE_ENV; cd $DEV_PATH && uv sync && uv run python -m playwright install chromium"
+ssh "$DEV_HOST" "$REMOTE_ENV; cd $DEV_PATH/frontend && npm ci"
 ```
 
 ## Rules
