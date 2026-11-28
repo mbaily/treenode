@@ -437,6 +437,64 @@ def test_pwa_upgrades_v1_indexeddb_to_per_row_storage(tmp_path):
         reg.close_all()
 
 
+def test_debug_api_window_treenode(tmp_path):
+    """With treenode-web --debug-api, window.treenode drives the open database
+    from the console and reports IndexedDB writes; without it, it is absent."""
+    from playwright.sync_api import sync_playwright
+
+    from treenode.web.app import set_client_options
+
+    db = tmp_path / "x.db"
+    s = Store.open(db)
+    ops.create_node(s, "Existing")
+    s.close()
+    srv, th, reg, port = _start_multi_server({"x": db})
+    base = f"http://127.0.0.1:{port}"
+    page_errors: list[str] = []
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            pg = browser.new_page()
+            pg.on("pageerror", lambda e: page_errors.append(str(e)))
+            pg.goto(f"{base}/")
+            pg.wait_for_selector("a:has-text('x')")
+            assert pg.evaluate("() => typeof window.treenode") == "undefined"
+
+            set_client_options(debug_api=True)
+            pg.reload()
+            pg.wait_for_selector("input[aria-label='Enable offline mode for x']")
+            pg.click("input[aria-label='Enable offline mode for x']")
+            pg.wait_for_selector("text=Offline mode enabled for x")
+            pg.click("a:has-text('x')")
+            pg.wait_for_selector("#tree a:has-text('Existing')")
+            _wait_idb_has(pg, "Existing")
+            assert "measure(fn)" in pg.evaluate("() => window.treenode.help()")
+
+            r = pg.evaluate("""async () => {
+                const t = window.treenode;
+                const res = await t.measure((c) => c.createNode('From console'));
+                t.find('From console');
+                const usage = await t.storage();
+                return { res, usage };
+            }""")
+            assert r["res"]["commits"] >= 1 and r["res"]["puts"] >= 2, r["res"]
+            assert any(t["target"] == "rows:node" for t in r["res"]["targets"]), r["res"]
+            assert any(u["table"] == "node" and u["records"] == 2 for u in r["usage"]), r["usage"]
+            pg.wait_for_selector("#tree a:has-text('From console')")
+            st = Store.open(db)
+            try:
+                assert any(st.index.get(i).name == "From console" for i in st.index.walk())
+            finally:
+                st.close()
+            assert page_errors == []
+            browser.close()
+    finally:
+        set_client_options()
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()
+
+
 def test_write_stats_counter_on_databases_page(tmp_path):
     """With treenode-web --write-stats the databases page shows a local write
     counter that grows as the app writes to IndexedDB."""

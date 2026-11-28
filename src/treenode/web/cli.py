@@ -41,6 +41,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--write-stats", action="store_true",
                    help="show on the databases page how much the browser app has written to the "
                         "device's local storage (IndexedDB/localStorage), to watch flash wear")
+    p.add_argument("--debug-api", action="store_true",
+                   help="expose window.treenode in the browser console: the app's editing client, "
+                        "a storage write probe and storage usage (see frontend/src/lib/debug.ts)")
     p.add_argument("--version", action="version", version=f"treenode-web {__version__}")
     args = p.parse_args(argv)
     config = load_config()
@@ -52,7 +55,8 @@ def main(argv: list[str] | None = None) -> int:
                            mounts_file=args.mounts_file or paths.mounts_file(),
                            default_currency=config["default_currency"],
                            undo_depth=config["undo_depth"],
-                           write_stats=args.write_stats)
+                           write_stats=args.write_stats,
+                           debug_api=args.debug_api)
     reg = server.registry
     for problem in reg.restore():
         print(f"treenode-web: warning: {problem}", file=sys.stderr)

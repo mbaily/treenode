@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { DbController } from '../lib/controller.svelte';
+  import { setDebugController } from '../lib/debug';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
   import { QUERY_HELP_LINES, QueryError, runQuery, stripQueryPrefix } from '../lib/domain/query';
   import {
@@ -565,7 +566,7 @@
   }
 
   function createController(mode: 'online' | 'synced' | 'local'): DbController {
-    return new DbController({
+    const c = new DbController({
       dbKey,
       mode,
       apiBase: cleanBase(),
@@ -588,6 +589,8 @@
         }
       },
     });
+    setDebugController(c);
+    return c;
   }
 
   function consumeInlineBootstrap() {

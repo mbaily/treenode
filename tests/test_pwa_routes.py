@@ -80,6 +80,23 @@ def test_write_stats_option_reaches_every_page(tmp_path):
             for path in ("/", "/notes/", "/local/abc/", "/nope/"):
                 html = c.get(path).text
                 assert ('data-write-stats="1"' in html) is on, (on, path)
+                assert 'data-debug-api="1"' not in html
+        finally:
+            srv.registry.close_all()
+    create_server(token="t", mounts_file=tmp_path / "m.json")  # back to the default (off)
+
+
+def test_debug_api_option_reaches_every_page(tmp_path):
+    """treenode-web --debug-api exposes window.treenode in the browser."""
+    db = tmp_path / "notes.db"
+    Store.open(db).close()
+    for on in (False, True):
+        srv = create_server(token="t", mounts_file=tmp_path / "m.json", debug_api=on)
+        srv.registry.add(db, "notes")
+        try:
+            c = TestClient(srv)
+            for path in ("/", "/notes/", "/local/abc/"):
+                assert ('data-debug-api="1"' in c.get(path).text) is on, (on, path)
         finally:
             srv.registry.close_all()
     create_server(token="t", mounts_file=tmp_path / "m.json")  # back to the default (off)

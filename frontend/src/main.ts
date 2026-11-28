@@ -1,5 +1,6 @@
 import { mount } from 'svelte';
 import App from './App.svelte';
+import { enableDebugApi } from './lib/debug';
 import { enableWriteStats } from './lib/idb';
 import { registerServiceWorker } from './lib/pwa';
 
@@ -13,6 +14,8 @@ if (target) {
   const missingError = target.dataset.missingError || null;
   // Server option `treenode-web --write-stats`: count local storage writes.
   enableWriteStats(target.dataset.writeStats === '1');
+  // Server option `treenode-web --debug-api`: window.treenode in the console.
+  if (target.dataset.debugApi === '1') enableDebugApi();
 
   void registerServiceWorker(rootPrefix);
   target.innerHTML = '';

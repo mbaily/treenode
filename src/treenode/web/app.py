@@ -60,11 +60,14 @@ class WebState:
 env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=select_autoescape(["html"]))
 # Server-wide options passed to the browser app on every page (data-* attributes).
 env.globals["write_stats"] = False
+env.globals["debug_api"] = False
 
 
-def set_client_options(*, write_stats: bool = False) -> None:
-    """write_stats: show a counter of bytes this browser app writes to local storage."""
+def set_client_options(*, write_stats: bool = False, debug_api: bool = False) -> None:
+    """write_stats: show a counter of bytes this browser app writes to local storage.
+    debug_api: expose `window.treenode` (client, storage probe) in the browser console."""
     env.globals["write_stats"] = write_stats
+    env.globals["debug_api"] = debug_api
 
 
 def render(name: str, **ctx: Any) -> str:
