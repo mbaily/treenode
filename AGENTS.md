@@ -28,3 +28,26 @@ This file is automatically loaded by Antigravity sessions and subagents working 
   - Python 3.14 via `uv` (`uv run pytest`).
   - Node v24 + npm v12 locally (`cd frontend && npm test && npm run check && npm run build`).
   - Cross-engine Python-vs-JS parity tests (`parity.test.ts`, `sheet.test.ts`, `versioning.test.ts`), randomized multi-client sync fuzz tests (`tests/test_sync_fuzz.py`), and real Chrome/Playwright E2E tests (`tests/test_web_browser.py`, `tests/test_web_spreadsheet.py`, `tests/test_versioning.py`, `tests/test_pwa_e2e.py`).
+
+---
+
+## Known Gaps & Backlog
+
+- **Query & Search Ergonomics:**
+  - Strip leading `?` automatically in Tags filter, Tree filter, and Select-by-query (Saved Searches already strips it) so queries copy/paste seamlessly from the navbar search box.
+  - Multi-line `<textarea>` editor for long v2 queries in Saved Searches (`BookmarksView.svelte`) and filter bars.
+  - Live autocomplete for `#tags`, `type:`, `under:`, and field names in v2 query inputs.
+  - Saved search reordering (`↑`/`↓` in Web & TUI using existing `saved_search.position`).
+- **Web UI Daily-Use & Polish:**
+  - Inline node rename directly on tree rows (`TreeView.svelte`) without opening Node Details.
+  - Drag-and-drop node reordering/reparenting in `TreeView.svelte`.
+  - Resolve `#quick-add` bar overlapping the top tree toolbar (`Paste`, `Fields`, `Wrap`, `Expand/Collapse all`) when 1 node is selected without causing vertical layout shift on tree rows.
+  - Web keyboard-shortcuts reference modal (`?`) documenting `/`, `⌘K`, `'<letter>`, spreadsheet, and Markdown reader keys.
+  - PWA update prompt ("New version available — Reload") when a new Service Worker installs (`frontend/src/lib/pwa.ts`).
+- **Offline, TUI Parity & Maintenance:**
+  - TUI live hierarchical Tree Filter mode (matching Web's `?filter=...` tree view rather than flat `SearchResultsScreen` only).
+  - Client-side OPML, Markdown, and CSV import/export in `ToolsView.svelte` for offline/local-only DBs (currently JSON + indented text offline; all 5 formats online).
+  - Optional conflict notification/log when an offline LWW edit loses a timestamp race on reconnect.
+  - Legacy htmx cleanup: `src/treenode/web/app.py`, ~20 Jinja fragment templates, and `htmx.min.js` are still maintained alongside the Svelte 5 SPA (primarily exercised by `tests/test_web.py`).
+- **Intentionally TUI-Native:**
+  - Full Vim modal navigation (`j/k/h/l`, `V` visual range, jump list, custom `config.json` keybindings) and `$EDITOR` / `Ctrl+G` editing.
