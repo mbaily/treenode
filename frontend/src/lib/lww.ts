@@ -10,7 +10,26 @@ let _lastEpochMs = 0;
 let _subMsCounter = 0;
 
 /** Generate a strictly monotonic 27-char ISO-8601 UTC microsecond timestamp. */
+let _fixedNow: string | null = null;
+
+/**
+ * Run fn with monotonicUtcNow() returning ts. Used while applying one edit
+ * locally so its row stamps (created_at, modified_at, ...) equal the edit's
+ * sync timestamp, which the server also uses as its row stamp (store.row_stamp):
+ * the server's echo then matches the local rows and needs no second write.
+ */
+export function withFixedNow<T>(ts: string, fn: () => T): T {
+  const prev = _fixedNow;
+  _fixedNow = ts;
+  try {
+    return fn();
+  } finally {
+    _fixedNow = prev;
+  }
+}
+
 export function monotonicUtcNow(): string {
+  if (_fixedNow !== null) return _fixedNow;
   const nowMs = Date.now();
   if (nowMs > _lastEpochMs) {
     _lastEpochMs = nowMs;

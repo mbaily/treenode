@@ -14,7 +14,7 @@
 
 import { CANCELLED } from './domain/fields';
 import * as ops from './domain/ops';
-import { monotonicUtcNow, remapTables } from './lww';
+import { monotonicUtcNow, remapTables, withFixedNow } from './lww';
 import { SyncEngine, type FetchLike } from './sync';
 import type { DbTables, IdMap, SyncOp, UndoHistoryItem } from './types';
 
@@ -134,7 +134,8 @@ export class TreenodeClient {
     let payload: Record<string, unknown>;
     let after: DbTables;
     try {
-      ({ result, syncType, payload } = localFn(this.makeOpCtx()));
+      // Row stamps = the edit's sync timestamp (the server stamps with it too).
+      ({ result, syncType, payload } = withFixedNow(ts, () => localFn(this.makeOpCtx())));
       after = JSON.parse(JSON.stringify(this.engine.tables)) as DbTables;
     } catch (err) {
       this.engine.tables = before;

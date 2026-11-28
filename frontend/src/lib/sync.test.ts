@@ -20,6 +20,7 @@ import {
   saveDbBundle,
   savedStateOf,
   setOfflineOptIn,
+  storageUsage,
 } from './idb';
 import { NodeIndex } from './index';
 import { exportTablesToJson, importJsonToTables } from './json_io';
@@ -289,7 +290,7 @@ describe('Per-row IndexedDB storage', () => {
     bundle.tables.node_tag.push({ node_id: 2, tag: 'daily', source: 'manual' });
     bundle.lww['node:2:name'] = ['2026-01-01T00:00:00.000000Z', 'c1'];
     await saveDbBundle(bundle);
-    expect(await rowCount(meta.dbKey)).toBe(53); // built-in Node type + 50 nodes + 1 tag + 1 lww entry
+    expect(await rowCount(meta.dbKey)).toBe(54); // built-in Node type + 50 nodes + 1 tag + 1 lww entry + _state
 
     const loaded = (await loadDbBundle(meta.dbKey))!;
     expect(loaded.tables.node).toHaveLength(50);
@@ -430,6 +431,88 @@ describe('Per-row IndexedDB storage', () => {
     expect(loaded.idMap).toEqual({ node: { '-1': 10, '-2': 11 }, type: { '-3': 4 } });
     expect(await getOutboxCount(dbKey)).toBe(3);
     expect(await listOutboxCounts()).toEqual({ [dbKey]: 3 });
+  });
+
+  it('keeps node notes in their own records: node changes do not rewrite them', async () => {
+    const meta = await createLocalDb('Notes');
+    const bundle = (await loadDbBundle(meta.dbKey))!;
+    const long = 'A line of notes.\n'.repeat(2000);
+    bundle.tables.node.push(makeNode({ id: 2, name: 'With notes', notes: long }), makeNode({ id: 3, name: 'Plain' }));
+    await saveDbBundle(bundle);
+    const loaded = (await loadDbBundle(meta.dbKey))!;
+    expect(loaded.tables.node.find((n) => n.id === 2)!.notes).toBe(long);
+    expect(loaded.tables.node.find((n) => n.id === 3)!.notes).toBe('');
+    const usage = await storageUsage(meta.dbKey);
+    expect(usage.find((u) => u.table === '_notes')!.records).toBe(1);
+    expect(usage.find((u) => u.table === 'node')!.bytes).toBeLessThan(1000);
+
+    // rename + modified_at: only the small node row
+    const base = savedStateOf(loaded);
+    const n2 = loaded.tables.node.find((n) => n.id === 2)!;
+    n2.name = 'Renamed';
+    n2.modified_at = '2026-02-02T00:00:00.000000Z';
+    let { plan, next } = planDbWrite(loaded, base);
+    expect(plan.puts.map(([k]) => (k as unknown[])[1])).toEqual(['node']);
+    expect(JSON.stringify(plan.puts[0][1]).length).toBeLessThan(1000);
+    await applyDbWrite(plan);
+
+    // notes edit: only the notes record; clearing notes deletes it
+    n2.notes = long + 'more';
+    ({ plan, next } = planDbWrite(loaded, next));
+    expect(plan.puts.map(([k]) => (k as unknown[])[1])).toEqual(['_notes']);
+    await applyDbWrite(plan);
+    n2.notes = '';
+    ({ plan } = planDbWrite(loaded, next));
+    expect(plan.puts).toEqual([]);
+    expect(plan.deletes).toEqual([[meta.dbKey, '_notes', 2]]);
+    await applyDbWrite(plan);
+    expect((await loadDbBundle(meta.dbKey))!.tables.node.find((n) => n.id === 2)!.notes).toBe('');
+  });
+
+  it('upgrading from v3 moves notes out of stored node rows', async () => {
+    const dbKey = 'local:v3';
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open('treenode_pwa_v1', 3);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore('meta', { keyPath: 'dbKey' });
+        db.createObjectStore('prefs', { keyPath: 'key' });
+        db.createObjectStore('rows');
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(['meta', 'rows'], 'readwrite');
+        tx.objectStore('meta').put({
+          dbKey, kind: 'local', localId: 'v3', title: 'V3', fileUuid: 'u', seq: 0, readonly: false,
+          defaultCurrency: 'AUD', lastSyncedAt: null, createdAt: '2026-01-01T00:00:00Z', nextTempId: 5,
+        });
+        tx.objectStore('rows').put(makeNode({ id: 2, name: 'N', notes: 'old notes' }), [dbKey, 'node', 2]);
+        tx.objectStore('rows').put(makeNode({ id: 3, name: 'M' }), [dbKey, 'node', 3]);
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+    resetIdbConnectionForTests();
+    const loaded = (await loadDbBundle(dbKey))!;
+    expect(loaded.tables.node.map((n) => [n.name, n.notes])).toEqual([['N', 'old notes'], ['M', '']]);
+    const usage = await storageUsage(dbKey);
+    expect(usage.find((u) => u.table === '_notes')!.records).toBe(1);
+    // the stored node row no longer carries the notes
+    const stored = await new Promise<{ notes: string }>((resolve) => {
+      const req = indexedDB.open('treenode_pwa_v1');
+      req.onsuccess = () => {
+        const g = req.result.transaction('rows').objectStore('rows').get([dbKey, 'node', 2]);
+        g.onsuccess = () => {
+          req.result.close();
+          resolve(g.result);
+        };
+      };
+    });
+    expect(stored.notes).toBe('');
   });
 
   it('local engine: overlapping saves end with IndexedDB equal to memory', async () => {

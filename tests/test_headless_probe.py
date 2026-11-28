@@ -42,7 +42,9 @@ def server(tmp_path):
     t = ops.create_type(s, "Todo")
     ops.add_field_def(s, "type", t, "Done", "checkbox", default_value="false")
     for i in range(30):
-        ops.create_node(s, f"Task {i}", type_id=t)
+        n = ops.create_node(s, f"Task {i}", type_id=t)
+        if i == 7:
+            ops.set_notes(s, n, "A line of markdown notes for the probe test.\n" * 1200)  # ~55 KB
     s.close()
     reg = Registry()
     reg.add(db, "w")
@@ -60,10 +62,10 @@ def server(tmp_path):
     reg.close_all()
 
 
-def _probe(url: str, mode: str, clicks: int = 3) -> dict:
+def _probe(url: str, mode: str, clicks: int = 3, node: str = "Task 5") -> dict:
     out = subprocess.run(
         [NPX, "vite-node", "scripts/probe_checkbox.ts", "--", "--url", url, "--mount", "w",
-         "--mode", mode, "--clicks", str(clicks), "--node", "Task 5", "--json"],
+         "--mode", mode, "--clicks", str(clicks), "--node", node, "--json"],
         cwd=FRONTEND, capture_output=True, text=True, timeout=120, check=True,
     )
     return json.loads(out.stdout.strip().splitlines()[-1])
@@ -79,11 +81,14 @@ def test_offline_mode_checkbox_writes(server):
     t = _targets(s)
     # Per click: save the edit (+ queued op), then save what the server sent back.
     assert s["commits"] == 2 * 3
-    assert t["rows:node"]["puts"] == 2 * 3          # local edit, then the server's modified_at
+    # The server stamps rows with the edit's own timestamp, so its echo matches
+    # the local row: one node write per click, not two.
+    assert t["rows:node"]["puts"] == 3
     assert t["rows:field_value"]["puts"] == 3
     assert t["rows:_outbox"]["puts"] == t["rows:_outbox"]["deletes"] == 3  # queued, then sent
-    assert t["meta"]["puts"] == 3                    # sync position moved
-    assert s["bytes"] < 3 * 1500
+    assert t["rows:_state"]["puts"] == 3             # sync position moved: small record...
+    assert "meta" not in t                           # ...not the whole meta record
+    assert s["bytes"] < 3 * 900
     # and the server really got the clicks: 3 toggles from unchecked -> checked
     st = Store.open(db)
     try:
@@ -91,6 +96,15 @@ def test_offline_mode_checkbox_writes(server):
         assert any(v is True for v in ops.node_values(st, node).values())
     finally:
         st.close()
+
+
+def test_checkbox_on_node_with_long_notes_does_not_rewrite_notes(server):
+    url, _ = server
+    s = _probe(url, "synced", node="Task 7")
+    t = _targets(s)
+    assert "rows:_notes" not in t                    # the ~55 KB notes stay put
+    assert t["rows:node"]["bytes"] < 3 * 400
+    assert s["bytes"] < 3 * 900
 
 
 def test_online_mode_writes_no_database_data(server):

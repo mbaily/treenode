@@ -11,6 +11,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,28 @@ def _pk(table: str, pk: dict | int) -> dict:
 def _where(table: str, pk: dict) -> tuple[str, list]:
     keys = TABLE_KEYS[table]
     return " AND ".join(f"{_q(k)} = ?" for k in keys), [pk[k] for k in keys]
+
+
+# How far ahead of the server's clock a client edit's timestamp may be and
+# still be used for row stamps (created_at, modified_at, ...).
+MAX_CLIENT_CLOCK_AHEAD = timedelta(minutes=5)
+
+
+def row_stamp(edit_ts: str, now: str) -> str:
+    """Row timestamp for an edit synced from a client: the edit's own timestamp
+    (normalized, 27-char UTC), so the client's optimistic rows and the server's
+    rows are identical and the client need not store them twice. Falls back to
+    the server's `now` if edit_ts is unparsable or too far in the future."""
+    try:
+        s = edit_ts.strip()
+        dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+        dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        server = datetime.fromisoformat(now[:-1] + "+00:00")
+    except ValueError:
+        return now
+    if dt > server + MAX_CLIENT_CLOCK_AHEAD:
+        return now
+    return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 class Tx(_Reader):
@@ -256,6 +279,8 @@ class Store(_Reader):
             yield self._tx
             return
         tx = Tx(self)
+        if lww_ts:
+            tx.now = row_stamp(lww_ts, tx.now)
         self._tx = tx
         self.conn.execute("BEGIN IMMEDIATE")
         try:

@@ -548,3 +548,39 @@ def test_sync_saved_search_shift_and_import_text(tmp_path):
         assert "CsvRoot" in all_names and "CsvKid" in all_names
     finally:
         s.close()
+
+
+def test_synced_edits_stamp_rows_with_the_edit_timestamp(tmp_path):
+    """The server stamps rows of a synced edit with the edit's own timestamp, so
+    the client's optimistic rows equal the server's echo (no second local write).
+    A timestamp too far in the future falls back to the server clock."""
+    from datetime import UTC, datetime, timedelta
+
+    from treenode.db.schema import utc_now
+
+    s = Store.open(tmp_path / "stamps.db")
+    try:
+        r = S.apply_sync_ops(s, "c1", [
+            _op("c", "node.create", {"temp_id": -1, "name": "N"}, "2026-03-04T05:06:07.123456Z"),
+        ])
+        nid = r["id_map"]["node"]["-1"]
+        row = s.get("node", nid)
+        assert row["created_at"] == row["modified_at"] == "2026-03-04T05:06:07.123456Z"
+
+        S.apply_sync_ops(s, "c1", [
+            _op("r", "node.rename", {"node_id": nid, "name": "M"}, "2026-03-04T05:06:08Z"),
+        ])
+        assert s.get("node", nid)["modified_at"] == "2026-03-04T05:06:08.000000Z"
+
+        future = (datetime.now(UTC) + timedelta(days=2)).isoformat().replace("+00:00", "Z")
+        before = utc_now()
+        S.apply_sync_ops(s, "c1", [_op("f", "node.rename", {"node_id": nid, "name": "F"}, future)])
+        stamp = s.get("node", nid)["modified_at"]
+        assert before <= stamp <= utc_now()
+
+        # Edits made directly on the server (TUI) keep using the server clock.
+        before = utc_now()
+        ops.rename_node(s, nid, "Local")
+        assert before <= s.get("node", nid)["modified_at"] <= utc_now()
+    finally:
+        s.close()

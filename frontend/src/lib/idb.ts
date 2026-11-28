@@ -15,10 +15,13 @@ const IDB_NAME = 'treenode_pwa_v1';
  * v1: one record per database holding every table (`data`), the whole LWW map
  *     (`lww`), the whole outbox (`outbox`) and the whole id map (`idmap`).
  * v2: tables and LWW entries one record per row in `rows`.
+ * v4: node notes in their own [dbKey, '_notes', id] records, so changing a
+ *     node (checkbox, rename, move: all touch modified_at) does not rewrite
+ *     its notes, which can be large.
  * v3: outbox and id map one record per entry in `rows` too, so queueing or
  *     sending an edit writes one small record (phone flash wear).
  */
-const IDB_VERSION = 3;
+const IDB_VERSION = 4;
 
 export const STORE_META = 'meta';
 export const STORE_ROWS = 'rows';
@@ -35,6 +38,30 @@ const OLD_STORE_IDMAP = 'idmap';
  *   [dbKey, '_idmap', kind, client_id] -> server id
  */
 const LWW_TABLE = '_lww';
+/**
+ * Meta fields that change during normal use (sync position, temp-id counter,
+ * last-synced time) live in the small record [dbKey, '_state'] in `rows`, so a
+ * sync rewrites ~90 bytes instead of the whole ~250-byte meta record. Readers
+ * overlay it on the meta record (older databases without it still read fine).
+ */
+const STATE_TABLE = '_state';
+/** Node notes, kept out of the node row: [dbKey, '_notes', node_id] -> notes text (non-empty only). */
+const NOTES_TABLE = '_notes';
+
+/** A node row as stored: notes moved to their own record (see NOTES_TABLE). */
+function splitNotes(row: Record<string, unknown>): [Record<string, unknown>, string] {
+  const notes = typeof row.notes === 'string' ? row.notes : '';
+  return [notes ? { ...row, notes: '' } : row, notes];
+}
+type DbState = Pick<DbMetaRecord, 'seq' | 'nextTempId' | 'lastSyncedAt'>;
+
+function stateOf(meta: DbMetaRecord): DbState {
+  return { seq: meta.seq, nextTempId: meta.nextTempId, lastSyncedAt: meta.lastSyncedAt };
+}
+
+function withState(meta: DbMetaRecord, state: DbState | undefined): DbMetaRecord {
+  return state ? { ...meta, ...state } : meta;
+}
 const OUTBOX_TABLE = '_outbox';
 const IDMAP_TABLE = '_idmap';
 
@@ -63,15 +90,18 @@ export function openIdb(): Promise<IDBDatabase> {
   if (_dbPromise) return _dbPromise;
   _dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(IDB_NAME, IDB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (ev) => {
       const db = req.result;
       const upgradeTx = req.transaction!;
+      const hadRows = db.objectStoreNames.contains(STORE_ROWS);
       if (!db.objectStoreNames.contains(STORE_META)) db.createObjectStore(STORE_META, { keyPath: 'dbKey' });
       if (!db.objectStoreNames.contains(STORE_PREFS)) db.createObjectStore(STORE_PREFS, { keyPath: 'key' });
-      if (!db.objectStoreNames.contains(STORE_ROWS)) {
+      if (!hadRows) {
         // Out-of-line array keys: [dbKey, table, ...primary key values]
         db.createObjectStore(STORE_ROWS);
       }
+      // v2-v3 `rows` hold node rows with notes inside: move the notes out (v4).
+      if (hadRows && ev.oldVersion < 4) splitStoredNotes(upgradeTx);
       migrateOldStores(db, upgradeTx);
     };
     req.onsuccess = () => {
@@ -113,8 +143,15 @@ function migrateOldStores(db: IDBDatabase, tx: IDBTransaction): void {
   each(OLD_STORE_DATA, (rec) => {
     const tables = rec.tables as DbTables | undefined;
     for (const table of TABLE_NAMES) {
-      for (const row of tables?.[table] ?? []) {
-        rows.put(row, rowKey(rec.dbKey, table, row as unknown as Record<string, unknown>));
+      for (const raw of tables?.[table] ?? []) {
+        const key = rowKey(rec.dbKey, table, raw as unknown as Record<string, unknown>);
+        if (table === 'node') {
+          const [row, notes] = splitNotes(raw as unknown as Record<string, unknown>);
+          rows.put(row, key);
+          if (notes) rows.put(notes, [rec.dbKey, NOTES_TABLE, (raw as { id: number }).id]);
+        } else {
+          rows.put(raw, key);
+        }
       }
     }
   });
@@ -130,6 +167,25 @@ function migrateOldStores(db: IDBDatabase, tx: IDBTransaction): void {
       for (const [cid, sid] of Object.entries(m)) rows.put(sid, [rec.dbKey, IDMAP_TABLE, kind, cid]);
     }
   });
+}
+
+/** v4 upgrade: move notes out of stored node rows into their own records. */
+function splitStoredNotes(tx: IDBTransaction): void {
+  const rows = tx.objectStore(STORE_ROWS);
+  const cur = rows.openCursor();
+  cur.onsuccess = () => {
+    const c = cur.result;
+    if (!c) return;
+    const key = c.key as IDBValidKey[];
+    if (key[1] === 'node') {
+      const [row, notes] = splitNotes(c.value as Record<string, unknown>);
+      if (notes) {
+        rows.put(notes, [key[0], NOTES_TABLE, key[2]]);
+        c.update(row);
+      }
+    }
+    c.continue();
+  };
 }
 
 function rowKey(dbKey: string, table: TableName, row: Record<string, unknown>): IDBValidKey {
@@ -504,16 +560,28 @@ export async function setOfflineOptIn(dbKey: string, enabled: boolean): Promise<
 // ---- Database Bundles -------------------------------------------------------
 
 export async function listDbMetas(): Promise<DbMetaRecord[]> {
-  return runTx<DbMetaRecord[]>(STORE_META, 'readonly', (tx, set) => {
+  return runTx<DbMetaRecord[]>([STORE_META, STORE_ROWS], 'readonly', (tx, set) => {
     const req = tx.objectStore(STORE_META).getAll();
-    req.onsuccess = () => set((req.result as DbMetaRecord[]) || []);
+    req.onsuccess = () => {
+      const metas = (req.result as DbMetaRecord[]) || [];
+      const out = [...metas];
+      set(out);
+      metas.forEach((m, i) => {
+        const st = tx.objectStore(STORE_ROWS).get([m.dbKey, STATE_TABLE]);
+        st.onsuccess = () => { out[i] = withState(m, st.result as DbState | undefined); };
+      });
+    };
   });
 }
 
 export async function getDbMeta(dbKey: string): Promise<DbMetaRecord | null> {
-  return runTx<DbMetaRecord | null>(STORE_META, 'readonly', (tx, set) => {
+  return runTx<DbMetaRecord | null>([STORE_META, STORE_ROWS], 'readonly', (tx, set) => {
     const req = tx.objectStore(STORE_META).get(dbKey);
-    req.onsuccess = () => set((req.result as DbMetaRecord | undefined) ?? null);
+    const st = tx.objectStore(STORE_ROWS).get([dbKey, STATE_TABLE]);
+    st.onsuccess = () => {
+      const m = req.result as DbMetaRecord | undefined;
+      set(m ? withState(m, st.result as DbState | undefined) : null);
+    };
   });
 }
 
@@ -530,6 +598,10 @@ export async function loadDbBundle(dbKey: string): Promise<CachedDbBundle | null
     const rm = tx.objectStore(STORE_META).get(dbKey);
     rm.onsuccess = () => { meta = rm.result; };
     const rows = tx.objectStore(STORE_ROWS);
+    const rs = rows.get([dbKey, STATE_TABLE]);
+    rs.onsuccess = () => {
+      if (meta) meta = withState(meta, rs.result as DbState | undefined);
+    };
     for (const table of TABLE_NAMES) {
       const r = rows.getAll(tableRange(dbKey, table));
       r.onsuccess = () => { (tables as unknown as Record<string, unknown[]>)[table] = r.result; };
@@ -544,6 +616,12 @@ export async function loadDbBundle(dbKey: string): Promise<CachedDbBundle | null
         if (last) set(meta ? { meta, tables, outbox, outboxSeqs, lww, idMap } : null);
       };
     };
+    let nodeById: Map<unknown, { notes: string }> | null = null;
+    keyed(NOTES_TABLE, ([id], v) => {
+      nodeById ??= new Map(tables.node.map((r) => [r.id, r]));
+      const n = nodeById.get(id);
+      if (n) n.notes = v as string;
+    });
     keyed(LWW_TABLE, ([k], v) => { lww[k as string] = v as [string, string]; });
     keyed(IDMAP_TABLE, ([kind, cid], v) => {
       (idMap[kind as string] ??= {})[cid as string] = v as number;
@@ -571,8 +649,10 @@ export interface SavedState {
   entries: Map<string, string>;
   /** outbox op_id -> its stored sequence number */
   outboxSeq: Map<string, number>;
-  /** JSON of the meta record without lastSyncedAt (see META_STAMP_INTERVAL_MS) */
+  /** JSON of the meta record without its _state fields */
   meta: string;
+  /** JSON of the _state record without lastSyncedAt (see META_STAMP_INTERVAL_MS) */
+  state: string;
   /** lastSyncedAt as stored */
   syncedAt: string | null;
 }
@@ -586,7 +666,11 @@ export interface SavedState {
 export const META_STAMP_INTERVAL_MS = 5 * 60 * 1000;
 
 function metaFingerprint(meta: DbMetaRecord): string {
-  return JSON.stringify({ ...meta, lastSyncedAt: null });
+  return JSON.stringify({ ...meta, seq: null, nextTempId: null, lastSyncedAt: null });
+}
+
+function stateFingerprint(meta: DbMetaRecord): string {
+  return JSON.stringify([meta.seq, meta.nextTempId]);
 }
 
 export interface DbWritePlan {
@@ -596,7 +680,8 @@ export interface DbWritePlan {
   puts: [IDBValidKey, unknown][];
   deletes: IDBValidKey[];
   meta: DbMetaRecord | null;
-  /** Any rows/LWW/outbox/id-map record changed (meta-only saves don't make other tabs reload). */
+  state: DbState | null;
+  /** Any rows/LWW/outbox/id-map record changed (meta/state-only saves don't make other tabs reload). */
   dataChanged: boolean;
 }
 
@@ -604,8 +689,15 @@ function fingerprints(bundle: CachedDbBundle, outboxSeq: Map<string, number>): M
   const out = new Map<string, string>();
   for (const table of TABLE_NAMES) {
     const pk = TABLE_PKS[table];
-    for (const row of bundle.tables[table] as unknown as Record<string, unknown>[]) {
-      out.set(JSON.stringify([table, ...pk.map((c) => row[c])]), JSON.stringify(row));
+    for (const raw of bundle.tables[table] as unknown as Record<string, unknown>[]) {
+      const key = [table, ...pk.map((c) => raw[c])];
+      if (table === 'node') {
+        const [row, notes] = splitNotes(raw);
+        out.set(JSON.stringify(key), JSON.stringify(row));
+        if (notes) out.set(JSON.stringify([NOTES_TABLE, raw.id]), JSON.stringify(notes));
+      } else {
+        out.set(JSON.stringify(key), JSON.stringify(raw));
+      }
     }
   }
   for (const [k, v] of Object.entries(bundle.lww)) out.set(JSON.stringify([LWW_TABLE, k]), JSON.stringify(v));
@@ -644,6 +736,7 @@ export function savedStateOf(bundle: CachedDbBundle): SavedState {
     entries: fingerprints(bundle, outboxSeq),
     outboxSeq,
     meta: metaFingerprint(bundle.meta),
+    state: stateFingerprint(bundle.meta),
     syncedAt: bundle.meta.lastSyncedAt,
   };
 }
@@ -664,6 +757,7 @@ export function planDbWrite(
     entries: fingerprints(bundle, outboxSeq),
     outboxSeq,
     meta: metaFingerprint(bundle.meta),
+    state: stateFingerprint(bundle.meta),
     syncedAt: bundle.meta.lastSyncedAt,
   };
   const puts: [IDBValidKey, unknown][] = [];
@@ -676,26 +770,29 @@ export function planDbWrite(
       if (!next.entries.has(k)) deletes.push([dbKey, ...(JSON.parse(k) as IDBValidKey[])]);
     }
   }
-  // Write meta when a real field changed, or when lastSyncedAt is due a refresh.
-  let writeMeta = !prev || prev.meta !== next.meta;
-  if (!writeMeta && prev && next.syncedAt !== prev.syncedAt) {
+  // The full meta record only when a static field changed (title, ...); the
+  // small _state record when seq/nextTempId changed or lastSyncedAt is due.
+  const writeMeta = !prev || prev.meta !== next.meta;
+  let writeState = !prev || prev.state !== next.state;
+  if (!writeState && prev && next.syncedAt !== prev.syncedAt) {
     const age = Date.parse(next.syncedAt ?? '') - Date.parse(prev.syncedAt ?? '');
-    writeMeta = prev.syncedAt === null || !(age < META_STAMP_INTERVAL_MS);
+    writeState = prev.syncedAt === null || !(age < META_STAMP_INTERVAL_MS);
   }
-  if (!writeMeta && prev) next.syncedAt = prev.syncedAt; // storage keeps the older stamp
+  if (!writeState && prev) next.syncedAt = prev.syncedAt; // storage keeps the older stamp
   const plan: DbWritePlan = {
     dbKey,
     replace: prev === null,
     puts,
     deletes,
     meta: writeMeta ? (JSON.parse(JSON.stringify(bundle.meta)) as DbMetaRecord) : null,
+    state: writeState ? (JSON.parse(JSON.stringify(stateOf(bundle.meta))) as DbState) : null,
     dataChanged: prev === null || puts.length > 0 || deletes.length > 0,
   };
   return { plan, next };
 }
 
 export function planIsEmpty(plan: DbWritePlan): boolean {
-  return !plan.dataChanged && plan.meta === null;
+  return !plan.dataChanged && plan.meta === null && plan.state === null;
 }
 
 /** Apply a write plan atomically in one WebKit-safe transaction. */
@@ -706,6 +803,7 @@ export async function applyDbWrite(plan: DbWritePlan): Promise<void> {
     if (plan.replace) rows.delete(dbRange(plan.dbKey));
     for (const k of plan.deletes) rows.delete(k);
     for (const [k, v] of plan.puts) rows.put(v, k);
+    if (plan.state) rows.put(plan.state, [plan.dbKey, STATE_TABLE]);
     if (plan.meta) tx.objectStore(STORE_META).put(plan.meta);
   });
 }
