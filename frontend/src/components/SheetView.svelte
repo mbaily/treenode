@@ -1,6 +1,7 @@
 <script lang="ts">
   import { flushSync, onDestroy, onMount, tick, untrack } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
+  import type { Toast } from '../lib/toasts';
   import * as ops from '../lib/domain/ops';
   import {
     MAX_COLS,
@@ -211,14 +212,14 @@
 
   // ---- Persistence via DbController -----------------------------------------
 
-  async function commitSheet(next: Sheet, label: string, toastMsg = ''): Promise<boolean> {
+  async function commitSheet(next: Sheet, label: string, toast: Toast | '' = ''): Promise<boolean> {
     if (!node || !fieldDef || ctrl.readonly) return false;
     const prevJson = sheet.dumps();
     const nextJson = next.dumps();
     if (nextJson === prevJson) return true; // no-op: do not pollute undo stack
     const nid = node.id;
     const did = fieldDef.id;
-    const ok = await ctrl.run(() => ctrl.client.updateSheet(nid, did, nextJson, { label }), toastMsg);
+    const ok = await ctrl.run(() => ctrl.client.updateSheet(nid, did, nextJson, { label }), toast);
     return ok !== null;
   }
 
@@ -667,7 +668,7 @@
       }
       const rangeLabel =
         r1 !== r2 || c1 !== c2 ? `${formatCoord(r1, c1)}:${formatCoord(r2, c2)}` : formatCoord(r1, c1);
-      ctrl.showToast(`copied ${rangeLabel}`);
+      ctrl.showToast('sheet.copied', `copied ${rangeLabel}`);
       return;
     }
 
@@ -896,7 +897,7 @@
 
   async function handleImportApply() {
     const next = Sheet.fromCsv(importText);
-    const ok = await commitSheet(next, 'Import CSV', `imported CSV (${next.summary()})`);
+    const ok = await commitSheet(next, 'Import CSV', ['sheet.csv_imported', `imported CSV (${next.summary()})`]);
     if (ok) {
       importOpen = false;
       importText = '';

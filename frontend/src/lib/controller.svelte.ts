@@ -9,6 +9,7 @@ import { TreenodeClient, type HistoryResult, type LocalOpResult } from './client
 import type * as ops from './domain/ops';
 import { getExpandedSync, getPref, setExpandedSync, setPref } from './idb';
 import { getSettings } from './settings';
+import { toastEnabled, type Toast, type ToastId } from './toasts';
 import type { SyncEngine, SyncStatus } from './sync';
 import type { DbTables, IdMap, LwwMap, SyncConflictEntry, UndoHistoryItem } from './types';
 
@@ -50,7 +51,7 @@ export class DbController {
 
   private expandedInitialized = false;
   /** Toast to show when the running command's edit is applied (see run). */
-  private applyToast: string | undefined = undefined;
+  private applyToast: Toast | '' | undefined = undefined;
   private unsub: (() => void) | null = null;
   private onRemapCb?: (idMap: IdMap) => void;
 
@@ -80,7 +81,8 @@ export class DbController {
     this.client.onLocalChange = () => {
       this.rev += 1;
       if (this.applyToast !== undefined) {
-        this.showToast(this.applyToast);
+        if (this.applyToast === '') this.showToast(null, '');
+        else this.showToast(...this.applyToast);
         this.applyToast = undefined;
       }
     };
@@ -100,7 +102,7 @@ export class DbController {
         this.rev += 1;
       } else if (ev.type === 'conflict') {
         if (ev.error) {
-          this.showToast(ev.error, true);
+          this.showToast('sync.error', ev.error, true);
         }
         if (ev.skipped && ev.skipped.length > 0) {
           const plain = [...ev.skipped, ...this.conflicts.map((c) => ({ ...c }))].slice(0, 50);
@@ -109,6 +111,7 @@ export class DbController {
           if (this.conflictNotify) {
             const n = ev.skipped.length;
             this.showToast(
+              'sync.conflict',
               n === 1
                 ? `1 offline edit superseded by newer change (${ev.skipped[0].reason})`
                 : `${n} offline edits superseded by newer changes (see History)`,
@@ -233,7 +236,10 @@ export class DbController {
     void setPref(`conflicts:${this.engine.dbKey}`, []);
   }
 
-  showToast(msg: string, isError = false): void {
+  /** Show toast `id` (unless the server config switches it off); id null
+   * with an empty message just clears the current toast. */
+  showToast(id: ToastId | null, msg: string, isError = false): void {
+    if (id !== null && !toastEnabled(id)) return;
     if (this.toastTimer) clearTimeout(this.toastTimer);
     if (!msg) {
       this.toastMsg = '';
@@ -273,7 +279,8 @@ export class DbController {
       }
       ta.remove();
     }
-    this.showToast(ok ? `Copied path: ${text}` : 'Could not copy to clipboard', !ok);
+    if (ok) this.showToast('clipboard.copied', `Copied path: ${text}`);
+    else this.showToast('clipboard.failed', 'Could not copy to clipboard', true);
   }
 
   /**
@@ -350,7 +357,7 @@ export class DbController {
     }
     this.expanded = next;
     this.persistExpanded();
-    this.showToast('expanded all');
+    this.showToast('tree.expanded_all', 'expanded all');
   }
 
   collapseAll(): void {
@@ -364,7 +371,7 @@ export class DbController {
       this.expanded = new Set();
     }
     this.persistExpanded();
-    this.showToast('collapsed all');
+    this.showToast('tree.collapsed_all', 'collapsed all');
   }
 
   expandSubtree(ids: number[]): void {
@@ -379,7 +386,7 @@ export class DbController {
     }
     this.expanded = next;
     this.persistExpanded();
-    this.showToast('expanded subtree');
+    this.showToast('tree.expanded_subtree', 'expanded subtree');
   }
 
   collapseSubtree(ids: number[]): void {
@@ -392,7 +399,7 @@ export class DbController {
     }
     this.expanded = next;
     this.persistExpanded();
-    this.showToast('collapsed subtree');
+    this.showToast('tree.collapsed_subtree', 'collapsed subtree');
   }
 
   selectSubtree(ids: number[]): void {
@@ -407,13 +414,13 @@ export class DbController {
       }
     }
     this.selection = next;
-    this.showToast(`selected subtree (${this.selection.size} total, +${added})`);
+    this.showToast('selection.subtree', `selected subtree (${this.selection.size} total, +${added})`);
   }
 
   selectAllVisible(visibleIds: number[]): void {
     const live = visibleIds.filter((i) => this.engine.index.isLive(i));
     this.selection = new Set(live);
-    this.showToast(`selected ${live.length} visible node(s)`);
+    this.showToast('selection.visible', `selected ${live.length} visible node(s)`);
   }
 
   invertSelection(visibleIds: number[]): void {
@@ -424,7 +431,7 @@ export class DbController {
       else next.add(id);
     }
     this.selection = next;
-    this.showToast(`inverted selection (${next.size} selected)`);
+    this.showToast('selection.inverted', `inverted selection (${next.size} selected)`);
   }
 
   setRowFields(fields: string[]): void {
@@ -435,7 +442,7 @@ export class DbController {
 
   toggleSelect(nid: number): void {
     if (!this.engine.index.isLive(nid)) {
-      this.showToast('node is not in the tree', true);
+      this.showToast('selection.not_in_tree', 'node is not in the tree', true);
       return;
     }
     const next = new Set(this.selection);
@@ -446,19 +453,19 @@ export class DbController {
 
   clearSelection(): void {
     this.selection = new Set();
-    this.showToast('selection cleared');
+    this.showToast('selection.cleared', 'selection cleared');
   }
 
-  addToSelection(ids: number[], msg?: string): void {
+  addToSelection(ids: number[], toast?: Toast): void {
     const next = new Set(this.selection);
     for (const i of ids) next.add(i);
     this.selection = next;
-    if (msg) this.showToast(msg);
+    if (toast) this.showToast(...toast);
   }
 
-  replaceSelection(ids: number[], msg?: string): void {
+  replaceSelection(ids: number[], toast?: Toast): void {
     this.selection = new Set(ids);
-    if (msg) this.showToast(msg);
+    if (toast) this.showToast(...toast);
   }
 
   private pruneViewState(): void {
@@ -509,23 +516,24 @@ export class DbController {
   async mutate<T>(
     label: string,
     localFn: (ctx: ops.OpContext) => LocalOpResult<T>,
-    toastText?: string,
+    toast?: Toast | '',
     recordUndo = true,
   ): Promise<T | null> {
-    return this.run(() => this.client.mutate(label, localFn, { recordUndo }), toastText);
+    return this.run(() => this.client.mutate(label, localFn, { recordUndo }), toast);
   }
 
   /**
-   * Run a client command for the UI: `toastText` is shown when the edit is
-   * applied locally (undefined: leave the toast alone; '' clears it); errors
-   * become error toasts. Returns the command's result, or null if it failed.
+   * Run a client command for the UI: `toast` ([id, message]) is shown when
+   * the edit is applied locally (undefined: leave the toast alone; '' clears
+   * it); errors become error toasts. Returns the command's result, or null if
+   * it failed.
    */
-  async run<T>(cmd: () => Promise<T>, toastText?: string): Promise<T | null> {
+  async run<T>(cmd: () => Promise<T>, toast?: Toast | ''): Promise<T | null> {
     if (this.engine.meta.readonly) {
-      this.showToast('database is read-only', true);
+      this.showToast('db.readonly', 'database is read-only', true);
       return null;
     }
-    this.applyToast = toastText;
+    this.applyToast = toast;
     let p: Promise<T>;
     try {
       p = cmd(); // the local edit is applied synchronously inside
@@ -535,7 +543,7 @@ export class DbController {
     try {
       return await p;
     } catch (err) {
-      this.showToast((err as Error).message || 'Operation failed', true);
+      this.showToast('op.failed', (err as Error).message || 'Operation failed', true);
       return null;
     } finally {
       this.pendingCount = this.engine.outbox.length;
@@ -543,30 +551,30 @@ export class DbController {
     }
   }
 
-  private async history(fn: () => Promise<HistoryResult>): Promise<void> {
+  private async history(id: ToastId, fn: () => Promise<HistoryResult>): Promise<void> {
     if (this.engine.meta.readonly) {
-      this.showToast('database is read-only', true);
+      this.showToast('db.readonly', 'database is read-only', true);
       return;
     }
     const r = await fn();
     this.pendingCount = this.engine.outbox.length;
     this.rev += 1;
-    this.showToast(r.message, !r.ok);
+    this.showToast(id, r.message, !r.ok);
   }
 
   async undo(): Promise<void> {
-    await this.history(() => this.client.undo(this.status));
+    await this.history('history.undo', () => this.client.undo(this.status));
   }
 
   async redo(): Promise<void> {
-    await this.history(() => this.client.redo(this.status));
+    await this.history('history.redo', () => this.client.redo(this.status));
   }
 
   async undoTo(groupId: number): Promise<void> {
-    await this.history(() => this.client.undoTo(groupId, this.status));
+    await this.history('history.undo_to', () => this.client.undoTo(groupId, this.status));
   }
 
   async clearUndo(): Promise<void> {
-    await this.history(() => this.client.clearUndo(this.status));
+    await this.history('history.cleared', () => this.client.clearUndo(this.status));
   }
 }

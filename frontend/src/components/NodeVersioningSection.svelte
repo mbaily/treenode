@@ -42,13 +42,13 @@
   function handleDiffBranchPair(e: SubmitEvent) {
     e.preventDefault();
     if (!diffLeftId || !diffRightId || diffLeftId === diffRightId) {
-      ctrl.showToast('pick two different branches to compare', true);
+      ctrl.showToast('branch.compare_needs_two', 'pick two different branches to compare', true);
       return;
     }
     try {
       activeDiff = V.diffBranches(ctrl.tables, nodeId, Number(diffLeftId), Number(diffRightId));
     } catch (err) {
-      ctrl.showToast((err as Error).message, true);
+      ctrl.showToast('branch.compare_failed', (err as Error).message, true);
     }
   }
 
@@ -56,7 +56,7 @@
     e.preventDefault();
     const name = newBranchName.trim();
     if (!name) return;
-    const bid = await ctrl.run(() => ctrl.client.createBranch(nodeId, name), `created and switched to branch '${name}'`);
+    const bid = await ctrl.run(() => ctrl.client.createBranch(nodeId, name), ['branch.created', `created and switched to branch '${name}'`]);
     if (bid !== null) {
       newBranchName = '';
       activeDiff = null;
@@ -64,7 +64,7 @@
   }
 
   async function handleSwitchBranch(b: V.BranchInfo) {
-    await ctrl.run(() => ctrl.client.switchBranch(nodeId, b.id, { label: `Switch branch to '${b.name}'` }), `switched to branch '${b.name}'`);
+    await ctrl.run(() => ctrl.client.switchBranch(nodeId, b.id, { label: `Switch branch to '${b.name}'` }), ['branch.switched', `switched to branch '${b.name}'`]);
     activeDiff = null;
   }
 
@@ -72,7 +72,7 @@
     try {
       const others = branches.filter((x) => x.id !== b.id);
       if (others.length === 0) {
-        ctrl.showToast('need at least two branches to diff', true);
+        ctrl.showToast('branch.diff_needs_two', 'need at least two branches to diff', true);
         return;
       }
       let leftId: number;
@@ -88,7 +88,7 @@
       }
       activeDiff = V.diffBranches(ctrl.tables, nodeId, leftId, rightId);
     } catch (err) {
-      ctrl.showToast((err as Error).message, true);
+      ctrl.showToast('branch.diff_failed', (err as Error).message, true);
     }
   }
 
@@ -96,13 +96,13 @@
     e.preventDefault();
     const name = renameDraft.trim();
     if (!name) return;
-    const ok = await ctrl.run(() => ctrl.client.renameBranch(b.id, name), `renamed branch to '${name}'`);
+    const ok = await ctrl.run(() => ctrl.client.renameBranch(b.id, name), ['branch.renamed', `renamed branch to '${name}'`]);
     if (ok !== null) renamingBranchId = null;
   }
 
   async function handlePromoteBranch(b: V.BranchInfo) {
     if (!confirm(`Promote '${b.name}' to main? Old main will be snapshotted first.`)) return;
-    await ctrl.run(() => ctrl.client.promoteBranch(b.id, { label: `Promote branch '${b.name}' to main` }), 'promoted branch to main (old main saved as snapshot)');
+    await ctrl.run(() => ctrl.client.promoteBranch(b.id, { label: `Promote branch '${b.name}' to main` }), ['branch.promoted', 'promoted branch to main (old main saved as snapshot)']);
     activeDiff = null;
   }
 
@@ -111,20 +111,20 @@
     if (newId !== null) {
       const realId = ctrl.resolveId('node', newId);
       const name = ctrl.index.get(realId)?.name ?? 'copy';
-      ctrl.showToast(`forked to sibling '${name}'`);
+      ctrl.showToast('branch.forked', `forked to sibling '${name}'`);
     }
   }
 
   async function handleDeleteBranch(b: V.BranchInfo) {
     if (!confirm(`Delete branch '${b.name}'?`)) return;
-    await ctrl.run(() => ctrl.client.deleteBranch(b.id, { label: `Delete branch '${b.name}'` }), 'branch deleted');
+    await ctrl.run(() => ctrl.client.deleteBranch(b.id, { label: `Delete branch '${b.name}'` }), ['branch.deleted', 'branch deleted']);
     activeDiff = null;
   }
 
   async function handleCreateSnapshot(e: SubmitEvent) {
     e.preventDefault();
     const label = newSnapLabel.trim();
-    const sid = await ctrl.run(() => ctrl.client.createNodeSnapshot(nodeId, label), 'snapshot saved');
+    const sid = await ctrl.run(() => ctrl.client.createNodeSnapshot(nodeId, label), ['snapshot.node_saved', 'snapshot saved']);
     if (sid !== null) newSnapLabel = '';
   }
 
@@ -132,7 +132,7 @@
     try {
       activeDiff = V.diffNodeSnapshot(ctrl.tables, s.id);
     } catch (err) {
-      ctrl.showToast((err as Error).message, true);
+      ctrl.showToast('snapshot.node_save_failed', (err as Error).message, true);
     }
   }
 
@@ -151,7 +151,7 @@
             ? `restored snapshot into branch '${bname}'`
             : 'restored snapshot into new branch'
           : 'restored snapshot as sibling copy';
-    await ctrl.run(() => ctrl.client.restoreNodeSnapshot(s.id, mode, bname, { label: `Restore snapshot '${s.label}'` }), msg);
+    await ctrl.run(() => ctrl.client.restoreNodeSnapshot(s.id, mode, bname, { label: `Restore snapshot '${s.label}'` }), ['snapshot.node_restored', msg]);
     restoreBranchSnapId = null;
     restoreBranchNameDraft = '';
     activeDiff = null;
@@ -159,7 +159,7 @@
 
   async function handleDeleteSnapshot(s: V.SnapshotInfo) {
     if (!confirm(`Delete snapshot '${s.label}'?`)) return;
-    await ctrl.run(() => ctrl.client.deleteNodeSnapshot(s.id, { label: `Delete snapshot '${s.label}'` }), 'snapshot deleted');
+    await ctrl.run(() => ctrl.client.deleteNodeSnapshot(s.id, { label: `Delete snapshot '${s.label}'` }), ['snapshot.node_deleted', 'snapshot deleted']);
     activeDiff = null;
   }
 </script>

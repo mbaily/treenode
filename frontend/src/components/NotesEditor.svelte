@@ -84,7 +84,7 @@
     if (!dirty || readonly) return true;
     saving = true;
     const clean = draft.replace(/\r\n/g, '\n');
-    const r = await ctrl.run(() => ctrl.client.setNotes(id, clean), 'notes saved');
+    const r = await ctrl.run(() => ctrl.client.setNotes(id, clean), ['node.notes_saved', 'notes saved']);
     saving = false;
     if (r === null) return false;
     original = clean;
@@ -172,7 +172,7 @@
       return;
     }
     const missingFile = missingFileLinkMessage(t);
-    if (missingFile) ctrl.showToast(missingFile, true);
+    if (missingFile) ctrl.showToast('link.file_missing', missingFile, true);
   }
 
   function handleTextareaKeydown(e: KeyboardEvent) {

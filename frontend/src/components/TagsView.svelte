@@ -112,16 +112,16 @@
     const combined = combineTagQuery(tag, activeFilterText());
     try {
       const ids = runQuery(ctrl.tables, combined, { index: ctrl.index });
-      ctrl.addToSelection(ids, `selected ${ids.length} node(s) matching ${combined}`);
+      ctrl.addToSelection(ids, ['selection.from_tags', `selected ${ids.length} node(s) matching ${combined}`]);
     } catch (err) {
-      ctrl.showToast((err as Error).message, true);
+      ctrl.showToast('query.error', (err as Error).message, true);
     }
   }
 
   function selectScopedMatches() {
     if (!scoped.active || scoped.error) return;
     const live = scoped.matchedIds.filter((i) => ctrl.index.isLive(i));
-    ctrl.addToSelection(live, `selected ${live.length} node(s)`);
+    ctrl.addToSelection(live, ['selection.from_tags', `selected ${live.length} node(s)`]);
   }
 
   function insertExample(syntax: string) {
@@ -146,7 +146,7 @@
     const changed = await ctrl.run(() => ctrl.client.renameTag(oldTag, rawNew, inc), '');
     if (changed !== null) {
       renamingTag = null;
-      ctrl.showToast(
+      ctrl.showToast('tag.renamed',
         `${merging ? 'merged' : 'renamed'} #${oldTag} → #${rawNew.toLowerCase()} on ${changed} node(s)`,
       );
     }
@@ -160,7 +160,7 @@
     const res = await ctrl.run(() => ctrl.client.saveSearch(name, query), '');
     if (res) {
       saveName = '';
-      ctrl.showToast(`saved search '${name}' (${res.hits.length} match(es))`);
+      ctrl.showToast('search.saved', `saved search '${name}' (${res.hits.length} match(es))`);
     }
   }
 </script>

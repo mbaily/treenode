@@ -3,6 +3,7 @@ import App from './App.svelte';
 import { enableDebugApi } from './lib/debug';
 import { enableWriteStats } from './lib/idb';
 import { registerServiceWorker } from './lib/pwa';
+import { setToastsOff } from './lib/toasts';
 
 const target = document.getElementById('tn-app');
 if (target) {
@@ -12,6 +13,12 @@ if (target) {
   const initialReadonly = target.dataset.readonly === '1';
   const missing = target.dataset.missing || null;
   const missingError = target.dataset.missingError || null;
+  // ~/.config/treenode/web-toasts.json on the server: toast ids switched off
+  try {
+    setToastsOff(JSON.parse(target.dataset.toastsOff || '[]'));
+  } catch {
+    // a bad value leaves every toast on
+  }
   // Server option `treenode-web --write-stats`: count local storage writes.
   enableWriteStats(target.dataset.writeStats === '1');
   // Server option `treenode-web --debug-api`: window.treenode in the console.

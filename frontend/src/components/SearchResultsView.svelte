@@ -83,18 +83,18 @@
   async function togglePin() {
     if (!saved) return;
     const on = !saved.pinned;
-    await ctrl.run(() => ctrl.client.setSearchPinned(saved!.id, on), on ? `pinned '${saved!.name}'` : `unpinned '${saved!.name}'`);
+    await ctrl.run(() => ctrl.client.setSearchPinned(saved!.id, on), ['search.pinned', on ? `pinned '${saved!.name}'` : `unpinned '${saved!.name}'`]);
   }
 
   async function saveQuery() {
     const name = prompt('Name for this saved search:')?.trim();
     if (!name) return;
-    const r = await ctrl.run(() => ctrl.client.saveSearch(name, q), `saved search '${name}'`);
+    const r = await ctrl.run(() => ctrl.client.saveSearch(name, q), ['search.saved', `saved search '${name}'`]);
     if (r) onSaved(ctrl.resolveId('saved_search', r.id));
   }
 
   function selectAll() {
-    ctrl.replaceSelection(result.ids, `selected ${result.ids.length} node(s)`);
+    ctrl.replaceSelection(result.ids, ['selection.from_search', `selected ${result.ids.length} node(s)`]);
   }
 
   function moveCursor(id: number) {

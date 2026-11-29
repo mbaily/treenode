@@ -115,12 +115,12 @@
   async function handleImportSubmit(e: SubmitEvent) {
     e.preventDefault();
     if (ctrl.readonly) {
-      ctrl.showToast('database is read-only', true);
+      ctrl.showToast('db.readonly', 'database is read-only', true);
       return;
     }
     const data = importText;
     if (!data.trim()) {
-      ctrl.showToast('paste text or choose a file to import', true);
+      ctrl.showToast('import.nothing', 'paste text or choose a file to import', true);
       return;
     }
     importBusy = true;
@@ -138,13 +138,13 @@
         });
         const res = await resp.json();
         if (!resp.ok || !res.ok) {
-          ctrl.showToast(res.error || `Import failed (${resp.status})`, true);
+          ctrl.showToast('import.failed', res.error || `Import failed (${resp.status})`, true);
           return;
         }
         if (importParentId !== null) ctrl.ensureExpanded([importParentId]);
         await ctrl.engine.syncNow();
         importText = '';
-        ctrl.showToast(`imported ${res.count} top-level node(s)`);
+        ctrl.showToast('import.done', `imported ${res.count} top-level node(s)`);
         return;
       }
 
@@ -153,7 +153,7 @@
         if (ids) {
           if (importParentId !== null) ctrl.ensureExpanded([importParentId]);
           importText = '';
-          ctrl.showToast(`imported ${ids.length} top-level node(s)`);
+          ctrl.showToast('import.done', `imported ${ids.length} top-level node(s)`);
         }
       } else if (importFmt === 'opml' || importFmt === 'md' || importFmt === 'csv') {
         const fmt = importFmt;
@@ -161,7 +161,7 @@
         if (ids) {
           if (importParentId !== null) ctrl.ensureExpanded([importParentId]);
           importText = '';
-          ctrl.showToast(`imported ${ids.length} top-level node(s)`);
+          ctrl.showToast('import.done', `imported ${ids.length} top-level node(s)`);
         }
       } else if (importFmt === 'json' && ctrl.engine.mode === 'local') {
         const { tables, nextId } = importJsonToTables(data);
@@ -171,12 +171,12 @@
         await ctrl.engine.persist();
         ctrl.rev += 1;
         importText = '';
-        ctrl.showToast('imported JSON database');
+        ctrl.showToast('import.json_done', 'imported JSON database');
       } else {
-        ctrl.showToast('Full JSON database import while offline is only supported for local databases', true);
+        ctrl.showToast('import.json_offline', 'Full JSON database import while offline is only supported for local databases', true);
       }
     } catch (err) {
-      ctrl.showToast((err as Error).message || 'Import failed', true);
+      ctrl.showToast('import.failed', (err as Error).message || 'Import failed', true);
     } finally {
       importBusy = false;
     }
@@ -192,7 +192,7 @@
         });
         const data = await resp.json();
         if (!resp.ok || !data.ok) {
-          ctrl.showToast(data.error || 'Check failed', true);
+          ctrl.showToast('check.failed', data.error || 'Check failed', true);
           return;
         }
         checkIssues = data.issues as CheckIssue[];
@@ -200,10 +200,10 @@
         checkIssues = checkTables(ctrl.tables, ctrl.index);
       }
       if (checkIssues.length === 0) {
-        ctrl.showToast('integrity check: no issues found');
+        ctrl.showToast('check.clean', 'integrity check: no issues found');
       }
     } catch (err) {
-      ctrl.showToast((err as Error).message || 'Check failed', true);
+      ctrl.showToast('check.failed', (err as Error).message || 'Check failed', true);
     } finally {
       checkBusy = false;
     }
@@ -211,7 +211,7 @@
 
   async function handleRepair() {
     if (ctrl.readonly) {
-      ctrl.showToast('database is read-only', true);
+      ctrl.showToast('db.readonly', 'database is read-only', true);
       return;
     }
     checkBusy = true;
@@ -229,12 +229,12 @@
         });
         const data = await resp.json();
         if (!resp.ok || !data.ok) {
-          ctrl.showToast(data.error || 'Repair failed', true);
+          ctrl.showToast('repair.failed', data.error || 'Repair failed', true);
           return;
         }
         checkIssues = data.issues as CheckIssue[];
         await ctrl.engine.syncNow();
-        ctrl.showToast(
+        ctrl.showToast('repair.done',
           `repaired ${data.repaired} issue(s)` +
             (checkIssues.length > 0 ? `; ${checkIssues.length} need manual fixing` : ''),
         );
@@ -243,13 +243,13 @@
         await ctrl.engine.persist();
         ctrl.rev += 1;
         checkIssues = res.remaining;
-        ctrl.showToast(
+        ctrl.showToast('repair.done',
           `repaired ${res.repaired} issue(s)` +
             (checkIssues.length > 0 ? `; ${checkIssues.length} need manual fixing` : ''),
         );
       }
     } catch (err) {
-      ctrl.showToast((err as Error).message || 'Repair failed', true);
+      ctrl.showToast('repair.failed', (err as Error).message || 'Repair failed', true);
     } finally {
       checkBusy = false;
     }
@@ -257,7 +257,7 @@
 
   async function handleBackup() {
     if (!isServerOnline) {
-      ctrl.showToast('file backups are only available for online server databases', true);
+      ctrl.showToast('backup.unavailable', 'file backups are only available for online server databases', true);
       return;
     }
     backupBusy = true;
@@ -274,13 +274,13 @@
       });
       const data = await resp.json();
       if (!resp.ok || !data.ok) {
-        ctrl.showToast(data.error || 'Backup failed', true);
+        ctrl.showToast('backup.failed', data.error || 'Backup failed', true);
         return;
       }
       lastBackupName = data.filename;
-      ctrl.showToast(`backed up to ${data.filename}`);
+      ctrl.showToast('backup.done', `backed up to ${data.filename}`);
     } catch (err) {
-      ctrl.showToast((err as Error).message || 'Backup failed', true);
+      ctrl.showToast('backup.failed', (err as Error).message || 'Backup failed', true);
     } finally {
       backupBusy = false;
     }

@@ -100,7 +100,7 @@
     error = null;
     if (!empty) {
       saving = true;
-      const r = await ctrl.run(() => ctrl.client.editSubtree(rootId, text, baseText), 'subtree notes saved');
+      const r = await ctrl.run(() => ctrl.client.editSubtree(rootId, text, baseText), ['subtree.notes_saved', 'subtree notes saved']);
       saving = false;
       if (r === null) return false; // failed (toast shown)
     }
@@ -173,7 +173,7 @@
       return;
     }
     const missingFile = missingFileLinkMessage(t);
-    if (missingFile) ctrl.showToast(missingFile, true);
+    if (missingFile) ctrl.showToast('link.file_missing', missingFile, true);
   }
 
   onMount(() => {

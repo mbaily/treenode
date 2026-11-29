@@ -484,9 +484,9 @@
     if (!ctrl || searchResults.error) return;
     const live = searchResults.ids.filter((i) => ctrl!.index.isLive(i));
     if (replace) {
-      ctrl.replaceSelection(live, `selected ${live.length} node(s)`);
+      ctrl.replaceSelection(live, ['selection.from_search', `selected ${live.length} node(s)`]);
     } else {
-      ctrl.addToSelection(live, `selected ${live.length} node(s)`);
+      ctrl.addToSelection(live, ['selection.from_search', `selected ${live.length} node(s)`]);
     }
     searchOpen = false;
     goHome(false);
@@ -612,7 +612,7 @@
     const res = await c.run(() => c.client.saveSearch(name, query), '');
     if (res) {
       saveSearchName = '';
-      ctrl.showToast(`saved search '${name}' (${res.hits.length} match(es))`);
+      ctrl.showToast('search.saved', `saved search '${name}' (${res.hits.length} match(es))`);
     }
   }
 
@@ -665,9 +665,9 @@
         if (bm && ctrl.index.isLive(bm.node_id)) {
           e.preventDefault();
           goNode(bm.node_id, true);
-          ctrl.showToast(`jumped to '${e.key} (${bm.name})`);
+          ctrl.showToast('bookmark.jumped', `jumped to '${e.key} (${bm.name})`);
         } else {
-          ctrl.showToast(`no live bookmark '${e.key}`, true);
+          ctrl.showToast('bookmark.jump_missing', `no live bookmark '${e.key}`, true);
         }
         return;
       }
@@ -978,7 +978,7 @@
                       aria-pressed={s.pinned ? 'true' : 'false'}
                       onclick={() => {
                         const c = ctrl!;
-                        void c.run(() => c.client.setSearchPinned(s.id, !s.pinned), s.pinned ? `unpinned '${s.name}'` : `pinned '${s.name}'`);
+                        void c.run(() => c.client.setSearchPinned(s.id, !s.pinned), ['search.pinned', s.pinned ? `unpinned '${s.name}'` : `pinned '${s.name}'`]);
                       }}
                     ><Icons name="star" /></button>
                   {/if}

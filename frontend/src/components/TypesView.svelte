@@ -124,7 +124,7 @@
     e.preventDefault();
     const name = newTypeName.trim();
     const parentId = Number(newTypeParent || '1');
-    const tid = await ctrl.run(() => ctrl.client.createType(name, parentId), `created type '${name}'`);
+    const tid = await ctrl.run(() => ctrl.client.createType(name, parentId), ['type.created', `created type '${name}'`]);
     if (tid !== null) newTypeName = '';
   }
 
@@ -132,7 +132,7 @@
     e.preventDefault();
     const fd = new FormData(e.currentTarget as HTMLFormElement);
     const name = String(fd.get('name') ?? '').trim();
-    await ctrl.run(() => ctrl.client.renameType(tid, name), `renamed type to '${name}'`);
+    await ctrl.run(() => ctrl.client.renameType(tid, name), ['type.renamed', `renamed type to '${name}'`]);
   }
 
   async function handleMoveType(tid: number, e: SubmitEvent) {
@@ -140,17 +140,17 @@
     const fd = new FormData(e.currentTarget as HTMLFormElement);
     const parentId = Number(fd.get('parent_id') || '1');
     const pName = getType(ctrl.tables, parentId).name;
-    await ctrl.run(() => ctrl.client.moveType(tid, parentId), `moved type under '${pName}'`);
+    await ctrl.run(() => ctrl.client.moveType(tid, parentId), ['type.moved', `moved type under '${pName}'`]);
   }
 
   async function handleShiftType(tid: number, dir: 'up' | 'down') {
     const moved = await ctrl.run(() => ctrl.client.shiftType(tid, dir), '');
-    ctrl.showToast(moved ? `moved type ${dir}` : "can't move further");
+    ctrl.showToast('type.shifted', moved ? `moved type ${dir}` : "can't move further");
   }
 
   async function handleDeleteType(tid: number, name: string) {
     if (!confirm(`Delete type '${name}'? Its nodes get the parent type.`)) return;
-    await ctrl.run(() => ctrl.client.deleteType(tid), 'type deleted (its nodes now use the parent type)');
+    await ctrl.run(() => ctrl.client.deleteType(tid), ['type.deleted', 'type deleted (its nodes now use the parent type)']);
   }
 
   async function handleStyle(tid: number, e: SubmitEvent) {
@@ -159,13 +159,13 @@
     const icon = String(fd.get('icon') ?? '').trim() || null;
     const color = String(fd.get('color') ?? '').trim() || null;
     const tags = String(fd.get('tags') ?? '').trim().split(/\s+/).filter(Boolean);
-    await ctrl.run(() => ctrl.client.setTypeStyle(tid, icon, color, tags), 'type saved');
+    await ctrl.run(() => ctrl.client.setTypeStyle(tid, icon, color, tags), ['type.saved', 'type saved']);
   }
 
   async function handleChildType(tid: number, tname: string, val: string) {
     const ctid = val ? Number(val) : null;
     const what = ctid !== null ? getType(ctrl.tables, ctid).name : 'inherited / Node';
-    await ctrl.run(() => ctrl.client.setTypeChildType(tid, ctid), `new children of ${tname}: ${what}`);
+    await ctrl.run(() => ctrl.client.setTypeChildType(tid, ctid), ['type.child_type_set', `new children of ${tname}: ${what}`]);
   }
 
   async function handleAddField(tid: number, e: SubmitEvent) {
@@ -175,7 +175,7 @@
     const name = String(fd.get('name') ?? '').trim();
     const kind = String(fd.get('kind') ?? 'string') as FieldKind;
     const opts = parseOptsFromForm(fd, kind);
-    const did = await ctrl.run(() => ctrl.client.addFieldDef('type', tid, name, kind, opts), `added field '${name}'`);
+    const did = await ctrl.run(() => ctrl.client.addFieldDef('type', tid, name, kind, opts), ['field.added', `added field '${name}'`]);
     if (did !== null) form.reset();
   }
 
@@ -185,7 +185,7 @@
     const name = String(fd.get('name') ?? '').trim();
     const kind = String(fd.get('kind') ?? 'string') as FieldKind;
     const opts = parseOptsFromForm(fd, kind);
-    const ok = await ctrl.run(() => ctrl.client.updateFieldDef(did, name, kind, opts), `updated field '${name}'`);
+    const ok = await ctrl.run(() => ctrl.client.updateFieldDef(did, name, kind, opts), ['field.updated', `updated field '${name}'`]);
     if (ok !== null) {
       const next = new Set(openFieldEdits);
       next.delete(did);
@@ -195,14 +195,14 @@
 
   async function handleDeleteField(did: number, name: string) {
     if (!confirm(`Delete field '${name}' and all its values?`)) return;
-    await ctrl.run(() => ctrl.client.deleteFieldDef(did), 'field deleted');
+    await ctrl.run(() => ctrl.client.deleteFieldDef(did), ['field.deleted', 'field deleted']);
   }
 
   async function handleOverride(tid: number, base: ParsedFieldDef, e: SubmitEvent) {
     e.preventDefault();
     const fd = new FormData(e.currentTarget as HTMLFormElement);
     const opts = parseOptsFromForm(fd, base.kind);
-    const ok = await ctrl.run(() => ctrl.client.setFieldOverride(tid, base.id, opts), `saved override for '${base.name}'`);
+    const ok = await ctrl.run(() => ctrl.client.setFieldOverride(tid, base.id, opts), ['field.override_saved', `saved override for '${base.name}'`]);
     if (ok !== null) {
       const next = new Set(openOverrides);
       next.delete(`${tid}-${base.id}`);
@@ -211,7 +211,7 @@
   }
 
   async function handleResetOverride(tid: number, base: ParsedFieldDef) {
-    await ctrl.run(() => ctrl.client.setFieldOverride(tid, base.id, null), `reset override for '${base.name}'`);
+    await ctrl.run(() => ctrl.client.setFieldOverride(tid, base.id, null), ['field.override_reset', `reset override for '${base.name}'`]);
   }
 
   function toggleFieldEdit(did: number) {

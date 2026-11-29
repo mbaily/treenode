@@ -343,12 +343,12 @@
   async function handleBrokenWikilink(target: string, raw: string) {
     if (!node) return;
     if (ctrl.readonly) {
-      ctrl.showToast(`Unresolved link: ${raw}`, true);
+      ctrl.showToast('link.unresolved', `Unresolved link: ${raw}`, true);
       return;
     }
     const clean = target.trim();
     if (!clean || clean.startsWith('#')) {
-      ctrl.showToast(`Unresolved link: ${raw}`, true);
+      ctrl.showToast('link.unresolved', `Unresolved link: ${raw}`, true);
       return;
     }
     const isAbs = clean.startsWith('/');
@@ -361,7 +361,7 @@
     if (!confirm(`Node '${leafName}' not found. Create '${leafName}' ${whereLabel} and open it?`)) {
       return;
     }
-    const nid = await ctrl.run(() => ctrl.client.createNode(leafName, { parentId }), `created '${leafName}'`);
+    const nid = await ctrl.run(() => ctrl.client.createNode(leafName, { parentId }), ['node.created', `created '${leafName}'`]);
     if (nid !== null) {
       const realId = ctrl.resolveId('node', nid);
       if (parentId !== null) ctrl.ensureExpanded([parentId]);
@@ -382,7 +382,7 @@
     const missingFile = missingFileLinkMessage(target);
     if (missingFile) {
       e.preventDefault();
-      ctrl.showToast(missingFile, true);
+      ctrl.showToast('link.file_missing', missingFile, true);
       return;
     }
     const wiki = target.closest('[data-wiki-node]') as HTMLElement | null;
@@ -415,7 +415,7 @@
     if (!node) return;
     const nid = node.id;
     const next = nameDraft;
-    const ok = await ctrl.run(() => ctrl.client.renameNode(nid, next), 'renamed');
+    const ok = await ctrl.run(() => ctrl.client.renameNode(nid, next), ['node.renamed', 'renamed']);
     if (ok !== null) nameDirty = false;
   }
 
@@ -424,7 +424,7 @@
     if (!node) return;
     const nid = node.id;
     const clean = notesDraft.replace(/\r\n/g, '\n');
-    const ok = await ctrl.run(() => ctrl.client.setNotes(nid, clean), 'notes saved');
+    const ok = await ctrl.run(() => ctrl.client.setNotes(nid, clean), ['node.notes_saved', 'notes saved']);
     if (ok !== null) {
       notesDirty = false;
       notesEditing = clean.trim() === '';
@@ -436,7 +436,7 @@
     if (!node) return;
     const nid = node.id;
     const rawList = tagsDraft.trim().split(/\s+/).filter(Boolean);
-    const ok = await ctrl.run(() => ctrl.client.setManualTags(nid, rawList), 'tags saved');
+    const ok = await ctrl.run(() => ctrl.client.setManualTags(nid, rawList), ['node.tags_saved', 'tags saved']);
     if (ok !== null) tagsDirty = false;
   }
 
@@ -445,7 +445,7 @@
     const nid = node.id;
     const tid = Number(val);
     const tname = getType(ctrl.tables, tid).name;
-    await ctrl.run(() => ctrl.client.changeNodeType([nid], tid), `type set to ${tname}`);
+    await ctrl.run(() => ctrl.client.changeNodeType([nid], tid), ['node.type_changed', `type set to ${tname}`]);
   }
 
   async function handleMove(how: 'up' | 'down' | 'indent' | 'outdent') {
@@ -454,13 +454,13 @@
     if (how === 'up' || how === 'down') {
       const delta = how === 'up' ? -1 : 1;
       const moved = await ctrl.run(() => ctrl.client.shiftNodes([nid], delta), '');
-      ctrl.showToast(moved ? `moved ${how}` : "can't move further");
+      ctrl.showToast('node.shifted', moved ? `moved ${how}` : "can't move further");
     } else if (how === 'indent') {
-      await ctrl.run(() => ctrl.client.indentNodes([nid]), 'moved indent');
+      await ctrl.run(() => ctrl.client.indentNodes([nid]), ['node.indented', 'moved indent']);
       const p = ctrl.index.get(nid)?.parent_id;
       if (p !== null && p !== undefined) ctrl.ensureExpanded([p]);
     } else {
-      await ctrl.run(() => ctrl.client.outdentNodes([nid]), 'moved outdent');
+      await ctrl.run(() => ctrl.client.outdentNodes([nid]), ['node.outdented', 'moved outdent']);
     }
   }
 
@@ -468,7 +468,7 @@
     if (!node) return;
     const nid = node.id;
     const e = ctrl.index.get(nid)!;
-    const created = await ctrl.run(() => ctrl.client.cloneNodes([nid], e.parent_id, e.position + 1, deep, { label: 'Clone 1 node' }), deep ? 'cloned' : 'cloned (shallow)');
+    const created = await ctrl.run(() => ctrl.client.cloneNodes([nid], e.parent_id, e.position + 1, deep, { label: 'Clone 1 node' }), ['node.cloned', deep ? 'cloned' : 'cloned (shallow)']);
     if (created && created.length > 0) ctrl.current = ctrl.resolveId('node', created[0]);
   }
 
@@ -476,7 +476,7 @@
     if (!node) return;
     if (!confirm(`Move '${node.name}' and everything below it to trash?`)) return;
     const nid = node.id;
-    const ok = await ctrl.run(() => ctrl.client.trashNodes([nid]), 'moved to trash');
+    const ok = await ctrl.run(() => ctrl.client.trashNodes([nid]), ['node.trashed', 'moved to trash']);
     if (ok !== null) {
       if (ctrl.current === nid) ctrl.current = null;
       onHome();
@@ -487,11 +487,11 @@
     if (!node) return;
     if (bookmark) {
       const bid = bookmark.id;
-      await ctrl.run(() => ctrl.client.deleteBookmark(bid), 'bookmark removed');
+      await ctrl.run(() => ctrl.client.deleteBookmark(bid), ['bookmark.removed', 'bookmark removed']);
     } else {
       const nid = node.id;
       const nname = node.name;
-      await ctrl.run(() => ctrl.client.setBookmark(nid), `bookmarked '${nname}'`);
+      await ctrl.run(() => ctrl.client.setBookmark(nid), ['bookmark.added', `bookmarked '${nname}'`]);
     }
   }
 
@@ -504,7 +504,7 @@
     const did = f.d.id;
     const raw = (fieldDrafts[did] ?? '').replace(/\r\n/g, '\n');
     if (raw.trim() === '' && f.kind !== 'text') {
-      const ok = await ctrl.run(() => ctrl.client.clearFieldValue(nid, did), `${f.d.name} cleared`);
+      const ok = await ctrl.run(() => ctrl.client.clearFieldValue(nid, did), ['field.cleared', `${f.d.name} cleared`]);
       if (ok !== null) {
         const next = new Set(fieldDirty);
         next.delete(did);
@@ -513,7 +513,7 @@
       return;
     }
     if (raw === '' && f.kind === 'text') {
-      const ok = await ctrl.run(() => ctrl.client.clearFieldValue(nid, did), `${f.d.name} cleared`);
+      const ok = await ctrl.run(() => ctrl.client.clearFieldValue(nid, did), ['field.cleared', `${f.d.name} cleared`]);
       if (ok !== null) {
         const next = new Set(fieldDirty);
         next.delete(did);
@@ -521,7 +521,7 @@
       }
       return;
     }
-    const ok = await ctrl.run(() => ctrl.client.setFieldValue(nid, did, raw), `${f.d.name} saved`);
+    const ok = await ctrl.run(() => ctrl.client.setFieldValue(nid, did, raw), ['field.saved', `${f.d.name} saved`]);
     if (ok !== null) {
       const next = new Set(fieldDirty);
       next.delete(did);
@@ -533,7 +533,7 @@
     if (!node) return;
     const nid = node.id;
     const did = f.d.id;
-    await ctrl.run(() => ctrl.client.setFieldValue(nid, did, val), `${f.d.name} saved`);
+    await ctrl.run(() => ctrl.client.setFieldValue(nid, did, val), ['field.saved', `${f.d.name} saved`]);
   }
 
   async function handleFieldToggle(f: FieldRowVM, el?: HTMLInputElement) {
@@ -555,7 +555,7 @@
     if (!node) return;
     const nid = node.id;
     const did = f.d.id;
-    await ctrl.run(() => ctrl.client.clearFieldValue(nid, did), 'cleared');
+    await ctrl.run(() => ctrl.client.clearFieldValue(nid, did), ['field.cleared', 'cleared']);
   }
 
   async function handleFieldPromote(f: FieldRowVM, targetTypeId?: number) {
@@ -569,14 +569,14 @@
       openFieldPromotes = next;
       const def = ctrl.tables.field_def.find((d) => d.id === realDefId);
       const tname = def ? getType(ctrl.tables, def.owner_id).name : 'type';
-      ctrl.showToast(`'${f.d.name}' is now a field of ${tname}`);
+      ctrl.showToast('field.promoted', `'${f.d.name}' is now a field of ${tname}`);
     }
   }
 
   async function handleFieldDelete(f: FieldRowVM) {
     if (!confirm(`Delete field '${f.d.name}'?`)) return;
     const did = f.d.id;
-    await ctrl.run(() => ctrl.client.deleteFieldDef(did), `deleted field '${f.d.name}'`);
+    await ctrl.run(() => ctrl.client.deleteFieldDef(did), ['field.deleted', `deleted field '${f.d.name}'`]);
   }
 
   async function handleFieldEditDef(f: FieldRowVM, e: SubmitEvent) {
@@ -601,7 +601,7 @@
               .filter(Boolean) || null
           : null,
     };
-    const ok = await ctrl.run(() => ctrl.client.updateFieldDef(f.d.id, name, kind, opts), `updated field '${name}'`);
+    const ok = await ctrl.run(() => ctrl.client.updateFieldDef(f.d.id, name, kind, opts), ['field.updated', `updated field '${name}'`]);
     if (ok !== null) {
       const next = new Set(openFieldEdits);
       next.delete(f.d.id);
@@ -613,7 +613,7 @@
     if (!node) return;
     const nid = node.id;
     const dstName = ctrl.index.get(dstId)?.name ?? `#${dstId}`;
-    const ok = await ctrl.run(() => ctrl.client.moveFieldToNode(nid, f.d.id, dstId), `moved '${f.d.name}' to ${dstName}`);
+    const ok = await ctrl.run(() => ctrl.client.moveFieldToNode(nid, f.d.id, dstId), ['field.moved', `moved '${f.d.name}' to ${dstName}`]);
     if (ok !== null) {
       const next = new Set(openFieldMoves);
       next.delete(f.d.id);
@@ -637,14 +637,14 @@
         .map((v) => v.trim())
         .filter(Boolean);
       if (vals.length === 0) {
-        ctrl.showToast('enum fields need allowed values (comma-separated)', true);
+        ctrl.showToast('field.enum_needs_values', 'enum fields need allowed values (comma-separated)', true);
         return;
       }
       opts.enum_values = vals;
     } else if (kind === 'checkbox' && fd.get('allow_cancelled')) {
       opts.allow_cancelled = true;
     }
-    const did = await ctrl.run(() => ctrl.client.addFieldDef('node', nid, name, kind, opts, val || undefined), `added field '${name}'`);
+    const did = await ctrl.run(() => ctrl.client.addFieldDef('node', nid, name, kind, opts, val || undefined), ['field.added', `added field '${name}'`]);
     if (did !== null) form.reset();
   }
 
@@ -671,7 +671,7 @@
     if (!name) return;
     const pos = newSiblingWhere === 'before' ? entry.position : entry.position + 1;
     const typeId = allTypeOpts.length > 1 && newSiblingTypeId ? Number(newSiblingTypeId) : null;
-    const sid = await ctrl.run(() => ctrl.client.createNode(name, { parentId: entry.parent_id, position: pos, typeId }), `created '${name}'`);
+    const sid = await ctrl.run(() => ctrl.client.createNode(name, { parentId: entry.parent_id, position: pos, typeId }), ['node.created', `created '${name}'`]);
     if (sid !== null) newSiblingName = '';
   }
 
@@ -681,7 +681,7 @@
     const nid = node.id;
     const key = childSortKey.trim() || 'name';
     const desc = childSortDesc;
-    await ctrl.run(() => ctrl.client.sortChildren(nid, key, desc), `sorted children by ${key}${desc ? ' (desc)' : ''}`);
+    await ctrl.run(() => ctrl.client.sortChildren(nid, key, desc), ['node.children_sorted', `sorted children by ${key}${desc ? ' (desc)' : ''}`]);
   }
 
   function moveHitsFor(did: number) {
@@ -1423,7 +1423,7 @@
       onOpenNode={(id, heading) => openNodeWithHeading(id, heading)}
       onBrokenWikilink={(target, raw) => void handleBrokenWikilink(target, raw)}
       onAmbiguousWikilink={(cands, heading) => handleAmbiguousWikilink(cands, heading)}
-      onToast={(msg) => ctrl.showToast(msg, true)}
+      onToast={(msg) => ctrl.showToast('link.file_missing', msg, true)}
     />
   {/if}
 {/if}

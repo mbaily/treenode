@@ -1452,3 +1452,35 @@ def test_move_picker_phone_keyboard_and_pair(tmp_path):
         srv.should_exit = True
         th.join(timeout=5)
         reg.close_all()
+
+
+def test_toasts_off_hides_only_those_toasts(tmp_path):
+    """web-toasts.json: a switched-off toast is not shown, others are."""
+    from playwright.sync_api import sync_playwright
+
+    from treenode.web.app import set_client_options
+
+    db = tmp_path / "m.db"
+    s = Store.open(db)
+    a = ops.create_node(s, "Alpha")
+    s.close()
+    srv, th, reg, port = _start_multi_server({"m": db})
+    set_client_options(toasts_off=["selection.cleared"])
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            pg = browser.new_page()
+            pg.goto(f"http://127.0.0.1:{port}/m/")
+            pg.click(f"#row-{a} input[aria-label=select]")
+            pg.click("button[aria-label='Clear selection']")
+            pg.wait_for_timeout(500)
+            assert not pg.is_visible("[role=alert]:has-text('selection cleared')")
+            pg.click(f"#row-{a} input[aria-label=select]")
+            pg.click("#selection-bar button:has-text('Clone')")   # tree.cloned is still on
+            pg.wait_for_selector("[role=alert]:has-text('cloned 1 node(s)')")
+            browser.close()
+    finally:
+        set_client_options()
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()

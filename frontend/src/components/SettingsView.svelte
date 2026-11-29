@@ -14,7 +14,7 @@
   function setWrap(on: boolean) {
     settings = setSetting('wrapByDefault', on);
     ctrl.wrap = on; // apply now
-    ctrl.showToast(on ? 'word wrap is on by default' : 'word wrap is off by default');
+    ctrl.showToast('settings.wrap', on ? 'word wrap is on by default' : 'word wrap is off by default');
   }
 </script>
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { toastEnabled, type ToastId } from '../lib/toasts';
   import { onMount } from 'svelte';
   import {
     createLocalDb,
@@ -55,7 +56,8 @@
   let statusError = $state(false);
   let busyKey = $state<string | null>(null);
 
-  function showToast(msg: string, isErr = false) {
+  function showToast(id: ToastId, msg: string, isErr = false) {
+    if (!toastEnabled(id)) return;
     statusMsg = msg;
     statusError = isErr;
     setTimeout(() => {
@@ -157,14 +159,14 @@
           lww: snap.lww || {},
           idMap: {},
         });
-        showToast(`Offline mode enabled for ${m.name}`);
+        showToast('mounts.offline_enabled', `Offline mode enabled for ${m.name}`);
       } else {
         await deleteDbBundle(dbKey);
-        showToast(`Offline cache cleared for ${m.name}`);
+        showToast('mounts.offline_disabled', `Offline cache cleared for ${m.name}`);
       }
       await refreshAll();
     } catch (e) {
-      showToast((e as Error).message || 'Failed to update offline setting', true);
+      showToast('mounts.offline_failed', (e as Error).message || 'Failed to update offline setting', true);
     } finally {
       busyKey = null;
     }
@@ -180,7 +182,7 @@
     try {
       await setOfflineOptIn(dbKey, false);
       await deleteDbBundle(dbKey);
-      showToast(`Cleared local cache for ${m.name}`);
+      showToast('mounts.cache_cleared', `Cleared local cache for ${m.name}`);
       await refreshAll();
     } finally {
       busyKey = null;
@@ -194,17 +196,17 @@
     try {
       await createLocalDb(title);
       newLocalName = '';
-      showToast(`Created browser database '${title}'`);
+      showToast('mounts.local_created', `Created browser database '${title}'`);
       await refreshAll();
     } catch (err) {
-      showToast((err as Error).message, true);
+      showToast('mounts.local_create_failed', (err as Error).message, true);
     }
   }
 
   async function handleDeleteLocal(meta: DbMetaRecord) {
     if (!confirm(`Delete local browser database '${meta.title}'? This cannot be undone.`)) return;
     await deleteDbBundle(meta.dbKey);
-    showToast(`Deleted '${meta.title}'`);
+    showToast('mounts.local_deleted', `Deleted '${meta.title}'`);
     await refreshAll();
   }
 
@@ -232,10 +234,10 @@
       const meta = await createLocalDb(baseName);
       meta.nextTempId = nextId;
       await saveDbBundle({ meta, tables, outbox: [], lww: {}, idMap: {} });
-      showToast(`Imported '${baseName}'`);
+      showToast('mounts.local_imported', `Imported '${baseName}'`);
       await refreshAll();
     } catch (err) {
-      showToast((err as Error).message || 'Import failed', true);
+      showToast('mounts.local_import_failed', (err as Error).message || 'Import failed', true);
     } finally {
       input.value = '';
     }

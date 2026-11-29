@@ -19,7 +19,7 @@
   async function handleTakeSnapshot(e: SubmitEvent) {
     e.preventDefault();
     const label = snapLabel.trim();
-    const sid = await ctrl.run(() => ctrl.client.createDbSnapshot(label), 'database snapshot saved');
+    const sid = await ctrl.run(() => ctrl.client.createDbSnapshot(label), ['snapshot.db_saved', 'database snapshot saved']);
     if (sid !== null) snapLabel = '';
   }
 
@@ -27,7 +27,7 @@
     try {
       activeDiff = V.diffDbSnapshot(ctrl.tables, s.id);
     } catch (err) {
-      ctrl.showToast((err as Error).message, true);
+      ctrl.showToast('snapshot.db_save_failed', (err as Error).message, true);
     }
   }
 
@@ -39,13 +39,13 @@
     ) {
       return;
     }
-    await ctrl.run(() => ctrl.client.restoreDbSnapshot(s.id, { label: `Restore DB snapshot '${s.label}'` }), 'database restored (safety snapshot saved; undoable)');
+    await ctrl.run(() => ctrl.client.restoreDbSnapshot(s.id, { label: `Restore DB snapshot '${s.label}'` }), ['snapshot.db_restored', 'database restored (safety snapshot saved; undoable)']);
     activeDiff = null;
   }
 
   async function handleDelete(s: V.DbSnapshotInfo) {
     if (!confirm(`Delete database snapshot '${s.label}'?`)) return;
-    await ctrl.run(() => ctrl.client.deleteDbSnapshot(s.id, { label: `Delete DB snapshot '${s.label}'` }), 'database snapshot deleted');
+    await ctrl.run(() => ctrl.client.deleteDbSnapshot(s.id, { label: `Delete DB snapshot '${s.label}'` }), ['snapshot.db_deleted', 'database snapshot deleted']);
     activeDiff = null;
   }
 </script>

@@ -499,7 +499,7 @@
     editingNodeId = null;
     editingName = '';
     if (!trimmed || trimmed === orig) return;
-    await ctrl.run(() => ctrl.client.renameNode(nid, trimmed), 'renamed');
+    await ctrl.run(() => ctrl.client.renameNode(nid, trimmed), ['node.renamed', 'renamed']);
   }
 
   // ---- Pinned saved searches: shortcut chips above the tree ------------------
@@ -717,7 +717,7 @@
     const moved = await ctrl.run(() => ctrl.client.moveNodes(ids, newParent, newPos), '');
     if (moved) {
       if (newParent !== null) ctrl.ensureExpanded([newParent]);
-      ctrl.showToast(
+      ctrl.showToast('node.dropped',
         zone === 'inside'
           ? `moved ${moved.length} node(s) under ${targetEntry.name}`
           : `moved ${moved.length} node(s)`,
@@ -773,25 +773,25 @@
     e.preventDefault();
     const q = stripQueryPrefix(selectQueryText);
     if (!q) {
-      ctrl.showToast('enter a query', true);
+      ctrl.showToast('query.empty', 'enter a query', true);
       return;
     }
     try {
       const ids = runQuery(ctrl.tables, q, { index: ctrl.index, root: hoistInfo?.id ?? null });
       if (replace) {
-        ctrl.replaceSelection(ids, `selected ${ids.length} node(s)`);
+        ctrl.replaceSelection(ids, ['selection.from_query', `selected ${ids.length} node(s)`]);
       } else {
-        ctrl.addToSelection(ids, `selected ${ids.length} node(s)`);
+        ctrl.addToSelection(ids, ['selection.from_query', `selected ${ids.length} node(s)`]);
       }
     } catch (err) {
-      ctrl.showToast((err as Error).message, true);
+      ctrl.showToast('query.error', (err as Error).message, true);
     }
   }
 
   function applyToolbarQueryAsFilter() {
     const q = stripQueryPrefix(selectQueryText);
     if (!q) {
-      ctrl.showToast('enter a query to filter the tree', true);
+      ctrl.showToast('query.empty', 'enter a query to filter the tree', true);
       return;
     }
     onTreeFilterChange?.(q);
@@ -805,7 +805,7 @@
     const res = await ctrl.run(() => ctrl.client.saveSearch(name, query), '');
     if (res) {
       saveFilterName = '';
-      ctrl.showToast(`saved search '${name}' (${res.hits.length} match(es))`);
+      ctrl.showToast('search.saved', `saved search '${name}' (${res.hits.length} match(es))`);
     }
   }
 
@@ -834,7 +834,7 @@
   async function handleQuickAdd(e: SubmitEvent) {
     e.preventDefault();
     if (!onlySel) {
-      ctrl.showToast('select exactly one node to add a child under it', true);
+      ctrl.showToast('node.add_child_needs_one', 'select exactly one node to add a child under it', true);
       return;
     }
     const parentId = onlySel.id;
@@ -858,12 +858,12 @@
 
   async function handleShiftSelected(delta: number) {
     if (liveSel.length === 0) {
-      ctrl.showToast('nothing selected', true);
+      ctrl.showToast('selection.empty', 'nothing selected', true);
       return;
     }
     const ids = [...liveSel];
     const moved = await ctrl.run(() => ctrl.client.shiftNodes(ids, delta), '');
-    ctrl.showToast(moved ? `moved ${delta < 0 ? 'up' : 'down'}` : "can't move further");
+    ctrl.showToast('node.shifted', moved ? `moved ${delta < 0 ? 'up' : 'down'}` : "can't move further");
   }
 
   async function handleIndentSelected(outdent = false) {
@@ -873,14 +873,14 @@
     if (outdent && hoistId !== null) {
       // never move a node out of the hoisted subtree (it would vanish from view)
       const kept = ids.filter((id) => ctrl.index.get(id)?.parent_id !== hoistId);
-      if (kept.length < ids.length) ctrl.showToast("can't outdent past the hoisted node", true);
+      if (kept.length < ids.length) ctrl.showToast('node.outdent_hoist', "can't outdent past the hoisted node", true);
       ids = kept;
       if (ids.length === 0) return;
     }
     await ctrl.run(() => {
       const label = `${outdent ? 'Outdent' : 'Indent'} ${ids.length} node(s)`;
       return outdent ? ctrl.client.outdentNodes(ids, { label }) : ctrl.client.indentNodes(ids, { label });
-    }, outdent ? 'outdented selected' : 'indented selected');
+    }, outdent ? ['node.outdented', 'outdented selected'] : ['node.indented', 'indented selected']);
     if (!outdent) {
       const parents = ids
         .map((id) => ctrl.index.get(id)?.parent_id)
@@ -896,7 +896,7 @@
     const first = ctrl.index.get(roots[0])!;
     const created = await ctrl.run(() => ctrl.client.cloneNodes(roots, first.parent_id, first.position + 1, deep), '');
     if (created) {
-      ctrl.showToast(`cloned ${created.length} node(s)${deep ? '' : ' (shallow)'}`);
+      ctrl.showToast('node.cloned', `cloned ${created.length} node(s)${deep ? '' : ' (shallow)'}`);
     }
   }
 
@@ -908,13 +908,13 @@
           ? [ctrl.current]
           : [];
     if (ids.length === 0) {
-      ctrl.showToast('select a node to fill a series from', true);
+      ctrl.showToast('series.needs_node', 'select a node to fill a series from', true);
       return;
     }
     const created = await ctrl.run(() => ctrl.client.fillSeries(ids), '');
     if (created) {
       ctrl.current = created.id;
-      ctrl.showToast(`added '${created.name}'`);
+      ctrl.showToast('series.added', `added '${created.name}'`);
     }
   }
 
@@ -923,7 +923,7 @@
     if (liveSel.length === 0) return;
     const toks = bulkTagsInput.trim().split(/\s+/).filter(Boolean);
     if (toks.length === 0) {
-      ctrl.showToast('enter +tag or -tag (e.g. +urgent -later)', true);
+      ctrl.showToast('tags.bulk_bad_input', 'enter +tag or -tag (e.g. +urgent -later)', true);
       return;
     }
     const add: string[] = [];
@@ -937,7 +937,7 @@
     const ok = await ctrl.run(() => ctrl.client.bulkEditTags(ids, add, remove), '');
     if (ok) {
       bulkTagsInput = '';
-      ctrl.showToast(`updated tags on ${ids.length} node(s)`);
+      ctrl.showToast('tags.bulk_updated', `updated tags on ${ids.length} node(s)`);
     }
   }
 
@@ -946,7 +946,7 @@
     const targetParent = onlySel ? onlySel.id : hoistInfo?.id ?? null;
     const key = sortKey.trim() || 'name';
     const desc = sortDesc;
-    const ok = await ctrl.run(() => ctrl.client.sortChildren(targetParent, key, desc), `sorted children by ${key}${desc ? ' (desc)' : ''}`);
+    const ok = await ctrl.run(() => ctrl.client.sortChildren(targetParent, key, desc), ['node.children_sorted', `sorted children by ${key}${desc ? ' (desc)' : ''}`]);
     if (ok !== null) sortOpen = false;
   }
 
@@ -954,7 +954,7 @@
     e.preventDefault();
     const text = pasteOutlineText;
     if (!text.trim()) {
-      ctrl.showToast('paste indented lines first', true);
+      ctrl.showToast('paste.nothing', 'paste indented lines first', true);
       return;
     }
     const targetParent = onlySel ? onlySel.id : hoistInfo?.id ?? null;
@@ -963,7 +963,7 @@
       if (targetParent !== null) ctrl.ensureExpanded([targetParent]);
       pasteOutlineText = '';
       pasteOutlineOpen = false;
-      ctrl.showToast(`pasted ${created.length} top-level node(s)`);
+      ctrl.showToast('paste.done', `pasted ${created.length} top-level node(s)`);
     }
   }
 
@@ -979,12 +979,12 @@
 
   async function handleDeleteSelected() {
     if (liveSel.length === 0) {
-      ctrl.showToast('nothing selected', true);
+      ctrl.showToast('selection.empty', 'nothing selected', true);
       return;
     }
     if (!confirm(`Move ${liveSel.length} node(s) to trash?`)) return;
     const ids = [...liveSel];
-    const ok = await ctrl.run(() => ctrl.client.trashNodes(ids), `moved ${ids.length} node(s) to trash`);
+    const ok = await ctrl.run(() => ctrl.client.trashNodes(ids), ['node.trashed', `moved ${ids.length} node(s) to trash`]);
     if (ok !== null) ctrl.selection = new Set();
   }
 
@@ -997,7 +997,7 @@
       if (targetId !== null) ctrl.ensureExpanded([targetId]);
       ctrl.selection = new Set();
       movePickQuery = '';
-      ctrl.showToast(`moved ${moved.length} node(s) ${where}`);
+      ctrl.showToast('node.moved', `moved ${moved.length} node(s) ${where}`);
     }
   }
 
@@ -1042,30 +1042,30 @@
     if (moved) {
       ctrl.ensureExpanded([pair.dst.id]);
       ctrl.selection = new Set();
-      ctrl.showToast(`moved ${pair.src.name} under ${pair.dst.name}`);
+      ctrl.showToast('node.moved', `moved ${pair.src.name} under ${pair.dst.name}`);
     }
   }
 
   async function handleBulkType(e: SubmitEvent) {
     e.preventDefault();
     if (liveSel.length === 0) {
-      ctrl.showToast('nothing selected', true);
+      ctrl.showToast('selection.empty', 'nothing selected', true);
       return;
     }
     if (!bulkTypeId) {
-      ctrl.showToast('choose a type', true);
+      ctrl.showToast('type.choose', 'choose a type', true);
       return;
     }
     const tid = Number(bulkTypeId);
     const ids = [...liveSel];
     const tname = getType(ctrl.tables, tid).name;
-    await ctrl.run(() => ctrl.client.changeNodeType(ids, tid), `${ids.length} node(s) are now ${tname}`);
+    await ctrl.run(() => ctrl.client.changeNodeType(ids, tid), ['node.type_changed', `${ids.length} node(s) are now ${tname}`]);
   }
 
   async function handleBulkFieldAdd(e: SubmitEvent) {
     e.preventDefault();
     if (liveSel.length === 0) {
-      ctrl.showToast('nothing selected', true);
+      ctrl.showToast('selection.empty', 'nothing selected', true);
       return;
     }
     const form = e.currentTarget as HTMLFormElement;
@@ -1080,7 +1080,7 @@
         .map((v) => v.trim())
         .filter(Boolean);
       if (vals.length === 0) {
-        ctrl.showToast('enum fields need allowed values (comma-separated)', true);
+        ctrl.showToast('field.enum_needs_values', 'enum fields need allowed values (comma-separated)', true);
         return;
       }
       opts.enum_values = vals;
@@ -1093,13 +1093,13 @@
       form.reset();
       let msg = `added field '${name}' to ${res.added} node(s)`;
       if (res.skipped > 0) msg += `; ${res.skipped} already had a field of that name`;
-      ctrl.showToast(msg);
+      ctrl.showToast('field.bulk_added', msg);
     }
   }
 
   async function handleBulkFieldDeleteName(name: string, count: number, nonEmpty: number) {
     if (liveSel.length === 0) {
-      ctrl.showToast('nothing selected', true);
+      ctrl.showToast('selection.empty', 'nothing selected', true);
       return;
     }
     const valNote = nonEmpty > 0 ? ` (${nonEmpty} with value${nonEmpty === 1 ? '' : 's'})` : '';
@@ -1112,7 +1112,7 @@
     }
     const ids = [...liveSel];
     const n = await ctrl.run(() => ctrl.client.deleteAdhocFieldFromMany(ids, name), '');
-    if (n !== null) ctrl.showToast(`deleted field '${name}' from ${n} node(s)`);
+    if (n !== null) ctrl.showToast('field.bulk_deleted', `deleted field '${name}' from ${n} node(s)`);
   }
 </script>
 
@@ -1282,12 +1282,12 @@
             class="btn btn-xs btn-ghost h-7 min-h-0"
             onclick={() => {
               const q = stripQueryPrefix(selectQueryText);
-              if (!q) { ctrl.showToast('enter a query', true); return; }
+              if (!q) { ctrl.showToast('query.empty', 'enter a query', true); return; }
               try {
                 const ids = runQuery(ctrl.tables, q, { index: ctrl.index, root: hoistInfo?.id ?? null });
-                ctrl.replaceSelection(ids, `selected ${ids.length} node(s)`);
+                ctrl.replaceSelection(ids, ['selection.from_query', `selected ${ids.length} node(s)`]);
               } catch (err) {
-                ctrl.showToast((err as Error).message, true);
+                ctrl.showToast('query.error', (err as Error).message, true);
               }
             }}
             title="Replace selection with query matches"
@@ -1399,7 +1399,7 @@
             <button
               type="button"
               class="btn btn-xs btn-ghost"
-              onclick={() => ctrl.addToSelection(filterState.ids, `selected ${filterState.ids.length} node(s)`)}
+              onclick={() => ctrl.addToSelection(filterState.ids, ['selection.from_filter', `selected ${filterState.ids.length} node(s)`])}
             >Select all</button>
           {/if}
           {#if onOpenTags}

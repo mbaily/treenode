@@ -15,6 +15,7 @@ from treenode import __version__
 from treenode.config import load_config
 from treenode.errors import TreenodeError
 from treenode.web import paths
+from treenode.web.toasts import list_toasts, sync_toasts_file
 
 
 def _is_loopback(host: str) -> bool:
@@ -44,9 +45,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--debug-api", action="store_true",
                    help="expose window.treenode in the browser console: the app's editing client, "
                         "a storage write probe and storage usage (see frontend/src/lib/debug.ts)")
+    p.add_argument("--toasts-file", type=Path, default=None,
+                   help=f"which toasts the web app shows (default {paths.toasts_file()}); "
+                        "created and kept up to date at startup")
+    p.add_argument("--list-toasts", action="store_true",
+                   help="list the web app's toasts, marking those switched off, and exit")
     p.add_argument("--version", action="version", version=f"treenode-web {__version__}")
     args = p.parse_args(argv)
     config = load_config()
+    tfile = args.toasts_file or paths.toasts_file()
+    if args.list_toasts:
+        print(list_toasts(tfile))
+        return 0
+    toasts_off, toast_warnings = sync_toasts_file(tfile)
+    for w in [*config.warnings, *toast_warnings]:
+        print(f"treenode-web: warning: {w}", file=sys.stderr)
     token = paths.ensure_token(args.token_file or paths.token_file())
 
     from treenode.web.server import create_server
@@ -56,7 +69,8 @@ def main(argv: list[str] | None = None) -> int:
                            default_currency=config["default_currency"],
                            undo_depth=config["undo_depth"],
                            write_stats=args.write_stats,
-                           debug_api=args.debug_api)
+                           debug_api=args.debug_api,
+                           toasts_off=toasts_off)
     reg = server.registry
     for problem in reg.restore():
         print(f"treenode-web: warning: {problem}", file=sys.stderr)

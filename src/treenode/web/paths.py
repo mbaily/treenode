@@ -21,6 +21,12 @@ def mounts_file() -> Path:
     return config_dir() / "web-mounts.json"
 
 
+def toasts_file() -> Path:
+    """Which web app toasts are shown: one entry per toast id, kept up to date
+    by treenode-web (new toasts are added as on; your choices are kept)."""
+    return config_dir() / "web-toasts.json"
+
+
 def default_url() -> str:
     return os.environ.get("TREENODE_WEB_URL") or f"http://127.0.0.1:{DEFAULT_PORT}"
 

@@ -33,27 +33,27 @@
   });
 
   async function restore(id: number) {
-    const fb = await ctrl.run(() => ctrl.client.restoreNodes([id]), 'restored');
-    if (fb && fb.length > 0) ctrl.showToast('restored to top level');
+    const fb = await ctrl.run(() => ctrl.client.restoreNodes([id]), ['trash.restored', 'restored']);
+    if (fb && fb.length > 0) ctrl.showToast('trash.restored_to_top', 'restored to top level');
   }
 
   async function restoreBatch(batch: number) {
     const res = await ctrl.run(() => ctrl.client.restoreBatch(batch), '');
     if (res) {
       const fbNote = res.fallback.length > 0 ? `; ${res.fallback.length} to top level` : '';
-      ctrl.showToast(`restored batch [${batch}] (${res.ids.length} item(s)${fbNote})`);
+      ctrl.showToast('trash.batch_restored', `restored batch [${batch}] (${res.ids.length} item(s)${fbNote})`);
     }
   }
 
   async function purge(id: number, name: string) {
     if (!confirm(`Permanently delete '${name}'?`)) return;
-    await ctrl.run(() => ctrl.client.purgeNodes([id]), 'permanently deleted (undo still possible)');
+    await ctrl.run(() => ctrl.client.purgeNodes([id]), ['trash.purged', 'permanently deleted (undo still possible)']);
   }
 
   async function emptyAll() {
     if (!confirm('Permanently delete everything in the trash?')) return;
     const n = await ctrl.run(() => ctrl.client.emptyTrash(), '');
-    if (n !== null) ctrl.showToast(`purged ${n} item(s)`);
+    if (n !== null) ctrl.showToast('trash.emptied', `purged ${n} item(s)`);
   }
 </script>
 

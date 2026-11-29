@@ -43,7 +43,7 @@
 
   async function shiftBm(bid: number, delta: number) {
     const moved = await ctrl.run(() => ctrl.client.shiftBookmark(bid, delta), '');
-    ctrl.showToast(moved ? `moved bookmark ${delta < 0 ? 'up' : 'down'}` : "can't move further");
+    ctrl.showToast('bookmark.shifted', moved ? `moved bookmark ${delta < 0 ? 'up' : 'down'}` : "can't move further");
   }
 
   async function renameBm(bid: number, e: SubmitEvent) {
@@ -51,20 +51,20 @@
     const form = e.currentTarget as HTMLFormElement;
     const fd = new FormData(form);
     const name = String(fd.get('name') ?? '').trim();
-    await ctrl.run(() => ctrl.client.renameBookmark(bid, name), 'bookmark renamed');
+    await ctrl.run(() => ctrl.client.renameBookmark(bid, name), ['bookmark.renamed', 'bookmark renamed']);
   }
 
   async function setBmLetter(b: { id: number; node_id: number; name: string }, letterRaw: string) {
     const letter = letterRaw.trim() || null;
     if (letter !== null && !/^[A-Za-z]$/.test(letter)) {
-      ctrl.showToast('enter a single letter A–Z or a–z (or leave blank to clear)', true);
+      ctrl.showToast('bookmark.bad_letter', 'enter a single letter A–Z or a–z (or leave blank to clear)', true);
       return;
     }
-    await ctrl.run(() => ctrl.client.setBookmarkLetter(b.id, letter), letter ? `assigned shortcut '${letter} (press '${letter} anywhere to jump)` : 'shortcut cleared');
+    await ctrl.run(() => ctrl.client.setBookmarkLetter(b.id, letter), ['bookmark.letter_set', letter ? `assigned shortcut '${letter} (press '${letter} anywhere to jump)` : 'shortcut cleared']);
   }
 
   async function deleteBm(bid: number) {
-    await ctrl.run(() => ctrl.client.deleteBookmark(bid), 'bookmark removed');
+    await ctrl.run(() => ctrl.client.deleteBookmark(bid), ['bookmark.removed', 'bookmark removed']);
   }
 
   async function addSearch(e: SubmitEvent) {
@@ -75,7 +75,7 @@
     if (res) {
       newSearchName = '';
       newSearchQuery = '';
-      ctrl.showToast(`saved search '${name}' (${res.hits.length} match(es))`);
+      ctrl.showToast('search.saved', `saved search '${name}' (${res.hits.length} match(es))`);
     }
   }
 
@@ -84,24 +84,24 @@
     const fd = new FormData(e.currentTarget as HTMLFormElement);
     const name = String(fd.get('name') ?? '').trim();
     const query = String(fd.get('query') ?? '').trim();
-    await ctrl.run(() => ctrl.client.updateSavedSearch(sid, name, query), `updated saved search '${name}'`);
+    await ctrl.run(() => ctrl.client.updateSavedSearch(sid, name, query), ['search.updated', `updated saved search '${name}'`]);
   }
 
   async function shiftSearch(sid: number, delta: number) {
     const moved = await ctrl.run(() => ctrl.client.shiftSavedSearch(sid, delta), '');
-    ctrl.showToast(moved ? `moved saved search ${delta < 0 ? 'up' : 'down'}` : "can't move further");
+    ctrl.showToast('search.shifted', moved ? `moved saved search ${delta < 0 ? 'up' : 'down'}` : "can't move further");
   }
 
   async function deleteSearch(sid: number) {
-    await ctrl.run(() => ctrl.client.deleteSavedSearch(sid), 'saved search deleted');
+    await ctrl.run(() => ctrl.client.deleteSavedSearch(sid), ['search.deleted', 'saved search deleted']);
   }
 
   function selectFromSearch(name: string, query: string) {
     try {
       const ids = runQuery(ctrl.tables, query, { index: ctrl.index });
-      ctrl.addToSelection(ids, `selected ${ids.length} node(s) from '${name}'`);
+      ctrl.addToSelection(ids, ['selection.from_search', `selected ${ids.length} node(s) from '${name}'`]);
     } catch (err) {
-      ctrl.showToast((err as Error).message, true);
+      ctrl.showToast('query.error', (err as Error).message, true);
     }
   }
 </script>
@@ -234,7 +234,7 @@
                 <button
                   type="button"
                   class="btn btn-xs btn-ghost btn-square {s.pinned ? 'text-warning' : 'opacity-50'}"
-                  onclick={() => void ctrl.run(() => ctrl.client.setSearchPinned(s.id, !s.pinned), s.pinned ? `unpinned '${s.name}'` : `pinned '${s.name}'`)}
+                  onclick={() => void ctrl.run(() => ctrl.client.setSearchPinned(s.id, !s.pinned), ['search.pinned', s.pinned ? `unpinned '${s.name}'` : `pinned '${s.name}'`])}
                   title={s.pinned ? 'Unpin (remove the shortcut above the tree)' : 'Pin as a shortcut above the tree (all devices)'}
                   aria-label={s.pinned ? `Unpin ${s.name}` : `Pin ${s.name}`}
                   aria-pressed={s.pinned ? 'true' : 'false'}

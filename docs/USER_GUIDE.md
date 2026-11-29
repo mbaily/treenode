@@ -1117,6 +1117,28 @@ when treenode starts, and the default is used instead.
 | `confirm_bulk_delete_over` | deleting more than this many selected nodes asks to confirm (deleting a subtree always asks) |
 | `keybindings` | key overrides; see below |
 
+### Web app toasts (`~/.config/treenode/web-toasts.json`)
+
+Every toast in the web app (the short message after an action, e.g. "renamed")
+has an id. `treenode-web` keeps a list of them in
+`~/.config/treenode/web-toasts.json`, one per line with an example message:
+
+```json
+{
+  "node.notes_saved": {"on": true, "example": "notes saved"},
+  "node.renamed": {"on": false, "example": "renamed"},
+  "selection.cleared": {"on": false, "example": "selection cleared"},
+  ...
+}
+```
+
+Set `"on": false` for the toasts you don't want (error toasts too), then
+restart the server (`sudo systemctl restart treenode-web`) and reload the
+page. The server creates the file on first start and updates it at each
+start: new toasts are added as on, your choices are kept. An entry for a toast
+that no longer exists is kept and reported in the server log.
+`treenode-web --list-toasts` prints the list with the ones switched off marked.
+
 ### Rebinding keys
 
 Override bindings by action name. A key of the form `screen.action` affects one

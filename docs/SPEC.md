@@ -353,6 +353,14 @@ Location: `$XDG_CONFIG_HOME/treenode/config.json` (default `~/.config/treenode/c
 }
 ```
 
+Web app toasts: every toast has an id (`src/treenode/web/toasts.json`, id →
+example message, shared with `frontend/src/lib/toasts.ts`).
+`~/.config/treenode/web-toasts.json` (`treenode-web --toasts-file`) holds
+`{"id": {"on": bool, "example": "…"}}` per toast; treenode-web creates it and
+brings it up to date at startup (new toasts added as on, choices kept,
+examples refreshed, unknown ids kept and reported, unreadable file left alone)
+and passes the ids switched off to every page as `data-toasts-off`.
+
 Every action has a stable id; `keybindings` maps action id → list of keys, overriding defaults.
 
 ---

@@ -61,13 +61,17 @@ env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=select_autoesca
 # Server-wide options passed to the browser app on every page (data-* attributes).
 env.globals["write_stats"] = False
 env.globals["debug_api"] = False
+env.globals["toasts_off"] = "[]"
 
 
-def set_client_options(*, write_stats: bool = False, debug_api: bool = False) -> None:
+def set_client_options(*, write_stats: bool = False, debug_api: bool = False,
+                       toasts_off: list[str] | None = None) -> None:
     """write_stats: show a counter of bytes this browser app writes to local storage.
-    debug_api: expose `window.treenode` (client, storage probe) in the browser console."""
+    debug_api: expose `window.treenode` (client, storage probe) in the browser console.
+    toasts_off: toast ids (or `prefix.*`, `*`) the browser app does not show."""
     env.globals["write_stats"] = write_stats
     env.globals["debug_api"] = debug_api
+    env.globals["toasts_off"] = json.dumps(list(toasts_off or []))
 
 
 def render(name: str, **ctx: Any) -> str:
