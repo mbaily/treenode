@@ -1,14 +1,18 @@
 """Toasts of the browser app and which of them are shown.
 
-toasts.json (in this package) lists every toast id with an example message;
-the frontend types its ids from the same file (frontend/src/lib/toasts.ts).
+toasts.json (in this package) lists every toast id with an example message
+and, for toasts shown as errors, a kind ("error": something failed, "cant":
+can't do that yet, e.g. nothing selected). The frontend types its ids from the
+same file (frontend/src/lib/toasts.ts).
 
 ~/.config/treenode/web-toasts.json (paths.toasts_file()) holds your choice per
-toast, `{"node.renamed": {"on": false, "example": "renamed"}, ...}`.
-treenode-web keeps it up to date at startup: every toast is listed (new ones
-as on), your on/off choices are kept, examples are refreshed, and entries for
-toasts that no longer exist are kept but reported. The ids switched off reach
-every page as data-toasts-off."""
+toast, `"node.renamed": {"on": false, "example": "renamed"}`. treenode-web
+keeps it up to date at startup: every toast is listed (new ones as on), your
+on/off choices are kept, examples are refreshed, and entries for toasts that
+no longer exist are kept but reported. It is written in sections (messages,
+errors, can't-do-that) under `//` comment lines, which the reader skips (JSON
+itself has no comments). The ids switched off reach every page as
+data-toasts-off."""
 
 import json
 import os
@@ -17,11 +21,31 @@ from pathlib import Path
 
 _REGISTRY = Path(__file__).with_name("toasts.json")
 
+SECTIONS = [
+    ("info", "Messages after an action"),
+    ("error", "Errors: something failed or is broken (shown in red)"),
+    ("cant", "Errors: can't do that yet, e.g. nothing selected, no query (shown in red)"),
+]
+
 
 @cache
+def _registry() -> dict[str, dict]:
+    return dict(sorted(json.loads(_REGISTRY.read_text()).items()))
+
+
 def toast_ids() -> dict[str, str]:
     """Every toast id -> an example message, sorted by id."""
-    return dict(sorted(json.loads(_REGISTRY.read_text()).items()))
+    return {tid: e["example"] for tid, e in _registry().items()}
+
+
+def toast_kind(tid: str) -> str:
+    """"info", "error" (something failed) or "cant" (can't do that yet)."""
+    return _registry().get(tid, {}).get("kind", "info")
+
+
+def _strip_comments(text: str) -> str:
+    """Blank out whole-line // comments (the file's section headings)."""
+    return "\n".join("" if ln.lstrip().startswith("//") else ln for ln in text.split("\n"))
 
 
 def _read(path: Path) -> tuple[dict | None, list[str]]:
@@ -29,7 +53,7 @@ def _read(path: Path) -> tuple[dict | None, list[str]]:
     if not path.exists():
         return None, []
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(_strip_comments(path.read_text()))
     except (ValueError, OSError) as e:
         return None, [f"could not read {path}: {e}; showing every toast (file left as it is)"]
     if not isinstance(data, dict):
@@ -68,10 +92,23 @@ def plan(path: Path) -> tuple[dict | None, list[str], list[str]]:
 
 
 def _dump(data: dict) -> str:
-    # one toast per line, so the file is easy to scan and edit
-    rows = [f"  {json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}"
-            for k, v in data.items()]
-    return "{\n" + ",\n".join(rows) + "\n}\n"
+    """One toast per line, in sections under // headings."""
+    ids = toast_ids()
+    groups = [(title, [t for t in data if t in ids and toast_kind(t) == kind]) for kind, title in SECTIONS]
+    groups.append(("No longer used (kept, has no effect; delete if you like)", [t for t in data if t not in ids]))
+    last = [k for _, ks in groups for k in ks][-1]
+    lines = ["{",
+             "  // Toasts of the treenode web app. Set \"on\": false to hide one, then restart",
+             "  // treenode-web and reload the page. treenode-web rewrites this file at startup:",
+             "  // new toasts are added as on, your choices are kept (comments are its own)."]
+    for title, ks in groups:
+        if not ks:
+            continue
+        lines += ["", f"  // ---- {title} ----"]
+        for k in ks:
+            row = f"  {json.dumps(k, ensure_ascii=False)}: {json.dumps(data[k], ensure_ascii=False)}"
+            lines.append(row if k == last else row + ",")
+    return "\n".join([*lines, "}", ""])
 
 
 def sync_toasts_file(path: Path) -> tuple[list[str], list[str]]:
@@ -94,11 +131,14 @@ def sync_toasts_file(path: Path) -> tuple[list[str], list[str]]:
 
 def list_toasts(path: Path) -> str:
     """Every toast with its status in `path` (read only)."""
-    want, off, warnings = plan(path)
+    _, off, warnings = plan(path)
     ids = toast_ids()
     width = max(map(len, ids))
     lines = [f"Toasts of the web app. Switch one off: set \"on\": false in {path}",
-             "then restart treenode-web. off = switched off now.", ""]
-    for tid, example in ids.items():
-        lines.append(f"{'off' if tid in off else '   '}  {tid:<{width}}  {example}")
+             "then restart treenode-web. off = switched off now."]
+    for kind, title in SECTIONS:
+        lines += ["", f"{title}:"]
+        for tid, example in ids.items():
+            if toast_kind(tid) == kind:
+                lines.append(f"{'off' if tid in off else '   '}  {tid:<{width}}  {example}")
     return "\n".join([*lines, *(f"warning: {w}" for w in warnings)])

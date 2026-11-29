@@ -5,13 +5,19 @@ every page as data-toasts-off."""
 import html
 import json
 import re
+from pathlib import Path
 
 from starlette.testclient import TestClient
 
 from treenode.core.store import Store
 from treenode.web import cli
 from treenode.web.server import create_server
-from treenode.web.toasts import list_toasts, sync_toasts_file, toast_ids
+from treenode.web.toasts import _strip_comments, list_toasts, sync_toasts_file, toast_ids, toast_kind
+
+
+def load(f):
+    """The file as the server reads it (its // headings skipped)."""
+    return json.loads(_strip_comments(f.read_text()))
 
 
 def test_registry_ids_are_well_formed():
@@ -26,11 +32,33 @@ def test_file_is_created_with_every_toast_on(tmp_path):
     f = tmp_path / "sub" / "web-toasts.json"
     off, warns = sync_toasts_file(f)
     assert off == [] and warns == []
-    data = json.loads(f.read_text())
-    assert list(data) == list(toast_ids())
+    data = load(f)
+    assert set(data) == set(toast_ids())
     assert data["node.renamed"] == {"on": True, "example": "renamed"}
-    # one toast per line
-    assert f.read_text().count("\n") == len(data) + 2
+    text = f.read_text()
+    # one toast per line, in sections under // headings: messages, then errors
+    entries = [ln for ln in text.splitlines() if ln.startswith('  "')]
+    assert len(entries) == len(data)
+    heads = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("// ----")]
+    assert [h.split(":")[0] for h in heads] == ["// ---- Messages after an action ----", "// ---- Errors", "// ---- Errors"]
+    order = [ln.split('"')[1] for ln in entries]
+    kinds = [toast_kind(t) for t in order]
+    assert kinds == sorted(kinds, key=["info", "error", "cant"].index)
+    assert text.index('"op.failed"') > text.index("// ---- Errors: something failed")
+    assert text.index('"selection.empty"') > text.index("// ---- Errors: can't do that")
+    assert text.index('"node.renamed"') < text.index("// ---- Errors")
+
+
+def test_every_red_toast_is_listed_as_an_error():
+    """Toasts the frontend shows as errors (isError true) have kind error/cant."""
+    src = Path(__file__).parent.parent / "frontend" / "src"
+    red = set()
+    for f in [*src.glob("components/*.svelte"), src / "lib" / "controller.svelte.ts"]:
+        for m in re.finditer(r"showToast\('([a-z_.]+)',(.*?)\);", f.read_text(), re.S):
+            if re.search(r",\s*true,?\s*$", m.group(2)):
+                red.add(m.group(1))
+    assert len(red) > 30
+    assert {t for t in red if toast_kind(t) == "info"} == set()
 
 
 def test_choices_kept_new_toasts_added_unknown_reported(tmp_path):
@@ -44,7 +72,7 @@ def test_choices_kept_new_toasts_added_unknown_reported(tmp_path):
     off, warns = sync_toasts_file(f)
     assert off == ["node.renamed", "selection.cleared"]
     assert any("node.moved" in w for w in warns) and any("gone.toast" in w for w in warns)
-    data = json.loads(f.read_text())
+    data = load(f)
     assert data["node.renamed"] == {"on": False, "example": "renamed"}  # example refreshed
     assert data["selection.cleared"]["on"] is False
     assert data["node.moved"]["on"] is True

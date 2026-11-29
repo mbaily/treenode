@@ -1121,13 +1121,23 @@ when treenode starts, and the default is used instead.
 
 Every toast in the web app (the short message after an action, e.g. "renamed")
 has an id. `treenode-web` keeps a list of them in
-`~/.config/treenode/web-toasts.json`, one per line with an example message:
+`~/.config/treenode/web-toasts.json`, one per line with an example message,
+in sections: messages after an action, then error toasts (something failed),
+then "can't do that yet" toasts (e.g. nothing selected). The section headings
+are `//` comment lines; plain JSON has no comments, but treenode-web skips
+them when it reads the file:
 
-```json
+```jsonc
 {
+  // ---- Messages after an action ----
   "node.notes_saved": {"on": true, "example": "notes saved"},
   "node.renamed": {"on": false, "example": "renamed"},
-  "selection.cleared": {"on": false, "example": "selection cleared"},
+  ...
+  // ---- Errors: something failed or is broken (shown in red) ----
+  "op.failed": {"on": true, "example": "an edit failed: its error message"},
+  ...
+  // ---- Errors: can't do that yet, e.g. nothing selected, no query (shown in red) ----
+  "selection.empty": {"on": true, "example": "nothing selected"},
   ...
 }
 ```
@@ -1135,7 +1145,8 @@ has an id. `treenode-web` keeps a list of them in
 Set `"on": false` for the toasts you don't want (error toasts too), then
 restart the server (`sudo systemctl restart treenode-web`) and reload the
 page. The server creates the file on first start and updates it at each
-start: new toasts are added as on, your choices are kept. An entry for a toast
+start: new toasts are added as on, your choices are kept (comments you add
+yourself are not). An entry for a toast
 that no longer exists is kept and reported in the server log.
 `treenode-web --list-toasts` prints the list with the ones switched off marked.
 
