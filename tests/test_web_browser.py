@@ -429,7 +429,7 @@ def test_selection_bar_moves_siblings(page):
     wait_tree(pg, "Gamma")
     up = pg.get_by_role("button", name="Move selected up")
     down = pg.get_by_role("button", name="Move selected down")
-    rows = pg.locator("#tree li > a.tn-node-name")
+    rows = pg.locator("#tree li a.tn-node-name")
 
     pg.click(f"#row-{nid(store, 'Beta')} input[aria-label=select]")
     for arrow in (up, down):
@@ -987,3 +987,30 @@ def test_settings_page_word_wrap_default(page):
     pg.reload()
     pg.wait_for_selector("#tree li")
     assert pg.query_selector("#tree ul.tn-wrap") is None
+
+
+def test_word_wrap_flows_notes_icon_and_tags_with_the_name(page):
+    """In word-wrap mode the notes icon and #tags follow the name's last
+    word on the same wrapping line, not in a separate column beside it."""
+    pg, store, tui, base = page
+    long = "A rather long node name that certainly needs several lines on a phone screen to show fully"
+    n = ops.create_node(store, long)
+    ops.set_notes(store, n, "some notes")
+    ops.add_manual_tags(store, [n], ["flowtag"])
+    pg.set_viewport_size({"width": 390, "height": 760})
+    pg.reload()
+    pg.wait_for_selector("#tree ul.tn-wrap")                    # wrap is on by default
+    name = pg.locator(f"#row-{n} a.tn-node-name").bounding_box()
+    icon = pg.locator(f"#row-{n} [aria-label='Edit notes']").bounding_box()
+    tag = pg.locator(f"#row-{n} button:has-text('#flowtag')").bounding_box()
+    assert name["height"] > 30                                  # the name really wraps
+    for b in (icon, tag):
+        # on the name's last line (bottom band), not beside the whole name block
+        assert b["y"] >= name["y"] + name["height"] - 24, (b, name)
+
+    # without wrap: still one line, name cut off with the icon and tag after it
+    pg.click("button[aria-label='Toggle word wrap']")
+    pg.wait_for_selector("#tree ul.tn-wrap", state="detached")
+    name = pg.locator(f"#row-{n} a.tn-node-name").bounding_box()
+    icon = pg.locator(f"#row-{n} [aria-label='Edit notes']").bounding_box()
+    assert name["height"] < 30 and abs(icon["y"] - name["y"]) < 12

@@ -32,6 +32,13 @@
     .tn-wrap .tn-row { align-items: flex-start; }
     .tn-wrap .tn-row > input[type=checkbox] { margin-top: 2px; }
     .tn-wrap .tn-node-name { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; min-width: 0; }
+    /* word wrap: the name, notes icon, tags etc. flow as one wrapping line of text */
+    .tn-wrap .tn-row-main { display: block; line-height: 1.25rem; }
+    /* top-aligned so the 1.25rem icon buttons do not make lines (rows) taller */
+    .tn-wrap .tn-row-main > * { display: inline; vertical-align: top; margin-right: 0.25rem; }
+    .tn-wrap .tn-row-main > .btn, .tn-wrap .tn-row-main > .badge { display: inline-flex; }
+    .tn-wrap .tn-row-main > form { display: flex; }
+    .tn-wrap .tn-row-main > .truncate { max-width: none; white-space: normal; }
     main:has(#tree) { max-width: none; padding-left: 2px; padding-right: 2px; padding-top: 0.25rem; }
     main:has(#selection-bar) { padding-bottom: 13rem; }
     #tree .tn-row { padding-left: 0; padding-right: 0; }

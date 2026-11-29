@@ -1643,113 +1643,116 @@
               {/each}
             </span>
           {/if}
-          {#if editingNodeId === r.id}
-            <form
-              class="flex items-center gap-1 flex-1 min-w-0 max-w-lg"
-              onsubmit={(e) => {
-                e.preventDefault();
-                void commitInlineRename(r.id);
-              }}
-            >
-              <input
-                bind:this={editInputEl}
-                bind:value={editingName}
-                data-inline-rename-input
-                aria-label="Rename node"
-                class="input input-xs input-bordered bg-black flex-1 min-w-[8rem] h-6 min-h-0 px-1.5 text-sm"
-                onkeydown={(e) => {
-                  if (e.key === 'Escape') {
+          <!-- name + notes icon + tags: one line; flows as wrapping text in word-wrap mode -->
+          <span class="tn-row-main flex items-center gap-1 flex-1 min-w-0">
+            {#if editingNodeId === r.id}
+              <form
+                class="flex items-center gap-1 flex-1 min-w-0 max-w-lg"
+                onsubmit={(e) => {
+                  e.preventDefault();
+                  void commitInlineRename(r.id);
+                }}
+              >
+                <input
+                  bind:this={editInputEl}
+                  bind:value={editingName}
+                  data-inline-rename-input
+                  aria-label="Rename node"
+                  class="input input-xs input-bordered bg-black flex-1 min-w-[8rem] h-6 min-h-0 px-1.5 text-sm"
+                  onkeydown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cancelInlineRename();
+                    }
+                  }}
+                  onblur={() => void commitInlineRename(r.id)}
+                />
+                <button
+                  type="submit"
+                  class="btn btn-xs btn-primary btn-square h-6 w-6 min-h-0"
+                  title="Save name"
+                  aria-label="Save rename"
+                  onmousedown={(e) => e.preventDefault()}
+                ><Icons name="check" /></button>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost btn-square h-6 w-6 min-h-0"
+                  title="Cancel rename"
+                  aria-label="Cancel rename"
+                  onmousedown={(e) => {
                     e.preventDefault();
-                    e.stopPropagation();
                     cancelInlineRename();
+                  }}
+                ><Icons name="x_mark" /></button>
+              </form>
+            {:else}
+              <a
+                class="tn-node-name cursor-pointer hover:underline truncate"
+                href="node/{r.id}"
+                style={r.color ? `color: ${r.color}` : undefined}
+                onclick={(e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                    e.preventDefault();
+                    onOpenNode(r.id);
                   }
                 }}
-                onblur={() => void commitInlineRename(r.id)}
-              />
-              <button
-                type="submit"
-                class="btn btn-xs btn-primary btn-square h-6 w-6 min-h-0"
-                title="Save name"
-                aria-label="Save rename"
-                onmousedown={(e) => e.preventDefault()}
-              ><Icons name="check" /></button>
+              >{#if r.icon}{r.icon} {/if}{r.name}</a>
+              <a
+                href="home?reveal={r.id}&notes=1"
+                class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {r.hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
+                title={r.hasNotes ? 'Edit notes (full screen)' : 'Add notes (full screen)'}
+                aria-label="Edit notes"
+                data-has-notes={r.hasNotes ? '1' : '0'}
+                onclick={(e) => {
+                  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; // new tab
+                  e.preventDefault();
+                  ctrl.current = r.id;
+                  openNotesEditor(r.id);
+                }}
+              ><Icons name="notes" /></a>
+            {/if}
+            {#if r.missingReq.length > 0}
+              <span
+                class="badge badge-error badge-xs font-bold shrink-0"
+                data-missing-req
+                title="Missing required field(s): {r.missingReq.join(', ')}"
+              >!</span>
+            {/if}
+            {#if r.pathHint}
+              <span class="text-xs opacity-45 truncate max-w-[14rem] shrink-0" title={r.pathHint}>{r.pathHint}</span>
+            {/if}
+            {#each r.inlineFields as [fname, fval] (fname)}
+              <span class="text-xs opacity-65 shrink-0 font-mono" data-row-field={fname}>
+                <span class="opacity-60">{fname}:</span>{fval}
+              </span>
+            {/each}
+            {#if r.branch}
+              <span class="badge badge-info badge-outline badge-xs shrink-0" title="Active branch">⎇ {r.branch}</span>
+            {/if}
+            {#each r.sheets as [did, sname] (did)}
+              <a
+                class="btn btn-xs btn-ghost px-1 min-h-0 h-5 opacity-70 hover:opacity-100 shrink-0"
+                href="node/{r.id}/sheet/{did}"
+                title="Open spreadsheet: {sname}"
+                aria-label="Open spreadsheet {sname}"
+                onclick={(e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                    e.preventDefault();
+                    onOpenSheet(r.id, did);
+                  }
+                }}
+              >⊞</a>
+            {/each}
+            {#each r.tags as t (t)}
               <button
                 type="button"
-                class="btn btn-xs btn-ghost btn-square h-6 w-6 min-h-0"
-                title="Cancel rename"
-                aria-label="Cancel rename"
-                onmousedown={(e) => {
-                  e.preventDefault();
-                  cancelInlineRename();
-                }}
-              ><Icons name="x_mark" /></button>
-            </form>
-          {:else}
-            <a
-              class="tn-node-name cursor-pointer hover:underline truncate"
-              href="node/{r.id}"
-              style={r.color ? `color: ${r.color}` : undefined}
-              onclick={(e) => {
-                if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
-                  e.preventDefault();
-                  onOpenNode(r.id);
-                }
-              }}
-            >{#if r.icon}{r.icon} {/if}{r.name}</a>
-            <a
-              href="home?reveal={r.id}&notes=1"
-              class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {r.hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
-              title={r.hasNotes ? 'Edit notes (full screen)' : 'Add notes (full screen)'}
-              aria-label="Edit notes"
-              data-has-notes={r.hasNotes ? '1' : '0'}
-              onclick={(e) => {
-                if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; // new tab
-                e.preventDefault();
-                ctrl.current = r.id;
-                openNotesEditor(r.id);
-              }}
-            ><Icons name="notes" /></a>
-          {/if}
-          {#if r.missingReq.length > 0}
-            <span
-              class="badge badge-error badge-xs font-bold shrink-0"
-              data-missing-req
-              title="Missing required field(s): {r.missingReq.join(', ')}"
-            >!</span>
-          {/if}
-          {#if r.pathHint}
-            <span class="text-xs opacity-45 truncate max-w-[14rem] shrink-0" title={r.pathHint}>{r.pathHint}</span>
-          {/if}
-          {#each r.inlineFields as [fname, fval] (fname)}
-            <span class="text-xs opacity-65 shrink-0 font-mono" data-row-field={fname}>
-              <span class="opacity-60">{fname}:</span>{fval}
-            </span>
-          {/each}
-          {#if r.branch}
-            <span class="badge badge-info badge-outline badge-xs shrink-0" title="Active branch">⎇ {r.branch}</span>
-          {/if}
-          {#each r.sheets as [did, sname] (did)}
-            <a
-              class="btn btn-xs btn-ghost px-1 min-h-0 h-5 opacity-70 hover:opacity-100 shrink-0"
-              href="node/{r.id}/sheet/{did}"
-              title="Open spreadsheet: {sname}"
-              aria-label="Open spreadsheet {sname}"
-              onclick={(e) => {
-                if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
-                  e.preventDefault();
-                  onOpenSheet(r.id, did);
-                }
-              }}
-            >⊞</a>
-          {/each}
-          {#each r.tags as t (t)}
-            <button
-              type="button"
-              class="badge badge-ghost badge-xs shrink-0 cursor-pointer hover:badge-primary"
-              title="Search #{t}"
-              onclick={() => onSearchQuery?.(`?#${t}`)}
-            >#{t}</button>
-          {/each}
+                class="badge badge-ghost badge-xs shrink-0 cursor-pointer hover:badge-primary"
+                title="Search #{t}"
+                onclick={() => onSearchQuery?.(`?#${t}`)}
+              >#{t}</button>
+            {/each}
+          </span>
         </li>
       {/each}
     </ul>

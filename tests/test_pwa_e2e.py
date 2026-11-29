@@ -1039,14 +1039,14 @@ def test_pwa_backlog_ergonomics_ui_and_drag_drop(tmp_path):
             inp.wait_for(state="visible")
             inp.fill("CancelledName")
             inp.press("Escape")
-            assert pg.locator(f"#row-{c_id} > a.tn-node-name").inner_text().strip() == "Gamma #work"
+            assert pg.locator(f"#row-{c_id} a.tn-node-name").inner_text().strip() == "Gamma #work"
 
             pg.keyboard.press("F2")
             inp = pg.locator(f"#row-{c_id} [data-inline-rename-input]")
             inp.wait_for(state="visible")
             inp.fill("GammaRenamed #work")
             inp.press("Enter")
-            pg.wait_for_selector(f"#row-{c_id} > a:has-text('GammaRenamed #work')")
+            pg.wait_for_selector(f"#row-{c_id} a.tn-node-name:has-text('GammaRenamed #work')")
             pg.click(f"#row-{c_id} input[type='checkbox']")
 
             # 6b. Mobile viewport (360px): New top-level node form fits with zero horizontal overflow
@@ -1083,7 +1083,7 @@ def test_pwa_backlog_ergonomics_ui_and_drag_drop(tmp_path):
             )
             pg.wait_for_timeout(200)
             top_order = pg.eval_on_selector_all(
-                "#tree > ul > li > a.tn-node-name",
+                "#tree > ul > li a.tn-node-name",
                 "els => els.map(e => e.textContent.trim())",
             )
             assert top_order[0] == "GammaRenamed #work"
@@ -1109,8 +1109,8 @@ def test_pwa_backlog_ergonomics_ui_and_drag_drop(tmp_path):
                 [b, a],
             )
             pg.wait_for_timeout(300)
-            a_box = pg.locator(f"#row-{a} > a.tn-node-name").bounding_box()
-            b_box = pg.locator(f"#row-{b} > a.tn-node-name").bounding_box()
+            a_box = pg.locator(f"#row-{a} a.tn-node-name").bounding_box()
+            b_box = pg.locator(f"#row-{b} a.tn-node-name").bounding_box()
             assert a_box is not None and b_box is not None
             assert b_box["x"] > a_box["x"] + 8, f"expected Beta indented under Alpha: {a_box} vs {b_box}"
             verify_st = Store.open(db)
@@ -1231,7 +1231,7 @@ def test_pwa_offline_io_formats_and_lww_conflict_log(tmp_path):
             inp.wait_for(state="visible")
             inp.fill("Alpha Browser Older")
             inp.press("Enter")
-            pg.wait_for_selector(f"#row-{alpha_id} > a:has-text('Alpha Browser Older')")
+            pg.wait_for_selector(f"#row-{alpha_id} a.tn-node-name:has-text('Alpha Browser Older')")
 
             # Sleep briefly so TUI edit gets a strictly newer LWW timestamp
             time.sleep(0.15)
@@ -1240,7 +1240,7 @@ def test_pwa_offline_io_formats_and_lww_conflict_log(tmp_path):
 
             # Go back online -> sync pushes browser op -> server LWW skips it -> browser reconciles & logs conflict!
             ctx.set_offline(False)
-            pg.wait_for_selector(f"#row-{alpha_id} > a:has-text('Alpha TUI Newer')", timeout=15000)
+            pg.wait_for_selector(f"#row-{alpha_id} a.tn-node-name:has-text('Alpha TUI Newer')", timeout=15000)
             pg.wait_for_selector("[data-conflict-badge]", timeout=10000)
 
             # Click conflict badge -> opens History view with Sync Conflict Log populated
