@@ -130,6 +130,8 @@
           if (ctrl.hoist !== null && rid !== ctrl.hoist && !ctrl.index.ancestors(rid).includes(ctrl.hoist)) {
             ctrl.hoist = null;
           }
+          // home?reveal=ID&notes=1 (the notes buttons' link): open its notes editor
+          if (qp.get('notes') === '1') ctrl.pendingNotesEdit = rid;
         }
       }
     }

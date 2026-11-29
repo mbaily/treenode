@@ -36,6 +36,8 @@ export class DbController {
   toastError = $state(false);
   pendingScrollHeading = $state<string | null>(null);
   shouldScrollCurrentIntoView = $state(false);
+  /** Open the full-screen notes editor on this node when the tree shows (URL ?notes=1). */
+  pendingNotesEdit = $state<number | null>(null);
   conflicts = $state<SyncConflictEntry[]>([]);
   conflictNotify = $state(true);
   private toastTimer: ReturnType<typeof setTimeout> | null = null;

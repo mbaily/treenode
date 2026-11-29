@@ -480,8 +480,23 @@
     notesEditorId = id;
   }
 
+  // Opened from a link (home?reveal=ID&notes=1, e.g. in a new tab)
+  $effect(() => {
+    const p = ctrl.pendingNotesEdit;
+    if (p !== null) {
+      ctrl.pendingNotesEdit = null;
+      openNotesEditor(p);
+    }
+  });
+
   function closeNotesEditor(lastId: number) {
     notesEditorId = null;
+    // drop ?notes=1 so a reload does not reopen the editor
+    const u = new URL(window.location.href);
+    if (u.searchParams.has('notes')) {
+      u.searchParams.delete('notes');
+      window.history.replaceState(null, '', u.pathname + u.search);
+    }
     if (ctrl.index.isLive(lastId)) {
       const p = ctrl.index.ancestors(lastId);
       ctrl.ensureExpanded(p.filter((a) => a !== hoistInfo?.id));
@@ -1681,17 +1696,19 @@
                 }
               }}
             >{#if r.icon}{r.icon} {/if}{r.name}</a>
-            <button
-              type="button"
+            <a
+              href="home?reveal={r.id}&notes=1"
               class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {r.hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
               title={r.hasNotes ? 'Edit notes (full screen)' : 'Add notes (full screen)'}
               aria-label="Edit notes"
               data-has-notes={r.hasNotes ? '1' : '0'}
-              onclick={() => {
+              onclick={(e) => {
+                if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; // new tab
+                e.preventDefault();
                 ctrl.current = r.id;
                 openNotesEditor(r.id);
               }}
-            ><Icons name="notes" /></button>
+            ><Icons name="notes" /></a>
           {/if}
           {#if r.missingReq.length > 0}
             <span

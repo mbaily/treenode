@@ -88,6 +88,13 @@
     if (await save()) await load(target);
   }
 
+  /** Plain left click: handle in place; modified/middle clicks open the link in a new tab. */
+  function plainClick(e: MouseEvent): boolean {
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
+    e.preventDefault();
+    return true;
+  }
+
   function close() {
     if (dirty && !confirm('Discard your changes to these notes?')) return;
     onClose(id);
@@ -232,20 +239,20 @@
       <span class="truncate text-sm" data-notes-path>{path}</span>
       {#if readonly}<span class="badge badge-ghost badge-xs shrink-0">read-only</span>{/if}
     </div>
-    <button
-      type="button"
+    <a
+      href="home?reveal={id}"
       class="btn btn-sm btn-ghost btn-square shrink-0"
-      onclick={() => void showInTree()}
+      onclick={(e) => { if (plainClick(e)) void showInTree(); }}
       title="Show this node in the tree"
       aria-label="Show in tree"
-    ><Icons name="tree" /></button>
-    <button
-      type="button"
+    ><Icons name="tree" /></a>
+    <a
+      href="node/{id}"
       class="btn btn-sm btn-ghost btn-square shrink-0"
-      onclick={() => void openNode()}
+      onclick={(e) => { if (plainClick(e)) void openNode(); }}
       title="Open this node's page"
       aria-label="Open node"
-    ><Icons name="open_node" /></button>
+    ><Icons name="open_node" /></a>
     <button
       type="button"
       class="btn btn-sm btn-square shrink-0 {preview ? 'btn-active' : 'btn-ghost'}"

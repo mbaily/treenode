@@ -429,7 +429,7 @@ def test_selection_bar_moves_siblings(page):
     wait_tree(pg, "Gamma")
     up = pg.get_by_role("button", name="Move selected up")
     down = pg.get_by_role("button", name="Move selected down")
-    rows = pg.locator("#tree li > a")
+    rows = pg.locator("#tree li > a.tn-node-name")
 
     pg.click(f"#row-{nid(store, 'Beta')} input[aria-label=select]")
     for arrow in (up, down):
@@ -908,3 +908,43 @@ def test_notes_editor_from_details_page_with_outline(page):
     pg.click("[data-notes-editor] [aria-label='Show in tree']")
     pg.wait_for_selector("#tree .tn-current")
     assert "Doc" in pg.inner_text("#tree .tn-current")
+
+
+def test_notes_links_open_in_new_tabs(page):
+    """Ctrl/Cmd-click (or middle-click) on the notes buttons and on the
+    editor's open-node / show-in-tree buttons opens them in a new tab."""
+    pg, store, tui, base = page
+    n = ops.create_node(store, "TabNode")
+    ops.set_notes(store, n, "tab notes")
+    pg.reload()
+    pg.wait_for_selector("#tree a:has-text('TabNode')")
+    row_btn = f"#row-{n} a[aria-label='Edit notes']"
+    assert pg.get_attribute(row_btn, "href") == f"home?reveal={n}&notes=1"
+
+    with pg.context.expect_page() as info:
+        pg.click(row_btn, modifiers=["Control"])
+    tab = info.value
+    tab.wait_for_selector("[data-notes-editor]")              # opens straight into the editor
+    assert tab.inner_text("[data-notes-path]").endswith("TabNode")
+    assert tab.input_value("[data-notes-editor] textarea") == "tab notes"
+    assert pg.query_selector("[data-notes-editor]") is None   # this tab is unchanged
+
+    # in the editor, open-node and show-in-tree are links too
+    assert tab.get_attribute("[data-notes-editor] a[aria-label='Open node']", "href") == f"node/{n}"
+    assert tab.get_attribute("[data-notes-editor] a[aria-label='Show in tree']", "href") == f"home?reveal={n}"
+    with tab.context.expect_page() as info2:
+        tab.click("[data-notes-editor] a[aria-label='Open node']", modifiers=["Control"])
+    info2.value.wait_for_selector("#panel input[aria-label=name][value='TabNode']")
+    assert tab.query_selector("[data-notes-editor]")          # the editor stays open here
+    with tab.context.expect_page() as info3:
+        tab.click("[data-notes-editor] a[aria-label='Show in tree']", modifiers=["Control"])
+    info3.value.wait_for_selector(f"#row-{n}.tn-current")
+
+    # closing drops ?notes=1, so a reload does not reopen the editor
+    tab.keyboard.press("Escape")
+    tab.wait_for_selector("[data-notes-editor]", state="detached")
+    assert "notes=1" not in tab.url
+
+    # the node page's full-screen button is a link too
+    open_node(pg, store, "TabNode")
+    assert pg.get_attribute("[data-notes-fullscreen]", "href") == f"home?reveal={n}&notes=1"

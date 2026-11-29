@@ -833,14 +833,18 @@
       <div class="flex items-center justify-between">
         <h3 class="font-bold">Notes</h3>
         <div class="flex items-center gap-1">
-          <button
-            type="button"
+          <a
+            href="home?reveal={node.id}&notes=1"
             class="btn btn-xs btn-ghost btn-square"
             data-notes-fullscreen
-            onclick={() => { notesEditorOpen = true; }}
+            onclick={(e) => {
+              if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; // new tab
+              e.preventDefault();
+              notesEditorOpen = true;
+            }}
             title="Edit notes full screen (◀ ▶ step through nodes)"
             aria-label="Edit notes full screen"
-          ><Icons name="notes" /></button>
+          ><Icons name="notes" /></a>
         {#if hasNotes}
             <button
               type="button"

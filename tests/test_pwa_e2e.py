@@ -1039,7 +1039,7 @@ def test_pwa_backlog_ergonomics_ui_and_drag_drop(tmp_path):
             inp.wait_for(state="visible")
             inp.fill("CancelledName")
             inp.press("Escape")
-            assert pg.locator(f"#row-{c_id} > a").inner_text().strip() == "Gamma #work"
+            assert pg.locator(f"#row-{c_id} > a.tn-node-name").inner_text().strip() == "Gamma #work"
 
             pg.keyboard.press("F2")
             inp = pg.locator(f"#row-{c_id} [data-inline-rename-input]")
@@ -1083,7 +1083,7 @@ def test_pwa_backlog_ergonomics_ui_and_drag_drop(tmp_path):
             )
             pg.wait_for_timeout(200)
             top_order = pg.eval_on_selector_all(
-                "#tree > ul > li > a",
+                "#tree > ul > li > a.tn-node-name",
                 "els => els.map(e => e.textContent.trim())",
             )
             assert top_order[0] == "GammaRenamed #work"
@@ -1109,8 +1109,8 @@ def test_pwa_backlog_ergonomics_ui_and_drag_drop(tmp_path):
                 [b, a],
             )
             pg.wait_for_timeout(300)
-            a_box = pg.locator(f"#row-{a} > a").bounding_box()
-            b_box = pg.locator(f"#row-{b} > a").bounding_box()
+            a_box = pg.locator(f"#row-{a} > a.tn-node-name").bounding_box()
+            b_box = pg.locator(f"#row-{b} > a.tn-node-name").bounding_box()
             assert a_box is not None and b_box is not None
             assert b_box["x"] > a_box["x"] + 8, f"expected Beta indented under Alpha: {a_box} vs {b_box}"
             verify_st = Store.open(db)
