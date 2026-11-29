@@ -21,6 +21,8 @@
   import SnapshotsView from './SnapshotsView.svelte';
   import TagsView from './TagsView.svelte';
   import ToolsView from './ToolsView.svelte';
+  import SettingsView from './SettingsView.svelte';
+  import { getSettings } from '../lib/settings';
   import TrashView from './TrashView.svelte';
   import TreeView from './TreeView.svelte';
   import TypesView from './TypesView.svelte';
@@ -57,7 +59,8 @@
     | { kind: 'types' }
     | { kind: 'snapshots' }
     | { kind: 'history' }
-    | { kind: 'tools' };
+    | { kind: 'tools' }
+    | { kind: 'settings' };
 
   let ctrl = $state<DbController | null>(null);
   let view = $state<ViewState>({ kind: 'home' });
@@ -113,7 +116,7 @@
         const wv = (qp.get('wrap') || '').toLowerCase();
         ctrl.wrap = ['1', 'true', 'yes', 'on'].includes(wv);
       } else if (rel === '' || rel === 'home' || rel === 'welcome') {
-        ctrl.wrap = false;
+        ctrl.wrap = getSettings().wrapByDefault; // Settings page
       }
 
       if (qp.has('filter')) {
@@ -160,6 +163,7 @@
     if (rel === 'snapshots') { view = { kind: 'snapshots' }; return; }
     if (rel === 'history') { view = { kind: 'history' }; return; }
     if (rel === 'tools') { view = { kind: 'tools' }; return; }
+    if (rel === 'settings') { view = { kind: 'settings' }; return; }
     view = { kind: 'home' };
   }
 
@@ -169,8 +173,9 @@
     if (ctrl.hoist !== null && ctrl.index.isLive(ctrl.hoist)) {
       params.push(`hoist=${ctrl.hoist}`);
     }
-    if (ctrl.wrap) {
-      params.push('wrap=1');
+    // only when it differs from the user's default (Settings page)
+    if (ctrl.wrap !== getSettings().wrapByDefault) {
+      params.push(`wrap=${ctrl.wrap ? 1 : 0}`);
     }
     const cleanFilter = stripQueryPrefix(ctrl.treeFilter);
     if (cleanFilter) {
@@ -261,7 +266,7 @@
     replaceUrl(buildHomeUrl(true));
   }
 
-  function goView(kindName: 'trash' | 'bookmarks' | 'tags' | 'types' | 'snapshots' | 'history' | 'tools') {
+  function goView(kindName: 'trash' | 'bookmarks' | 'tags' | 'types' | 'snapshots' | 'history' | 'tools' | 'settings') {
     if (kindName === 'tags') {
       view = { kind: 'tags', q: '' };
     } else {
@@ -1004,7 +1009,9 @@
     {:else if view.kind === 'snapshots'}
       <SnapshotsView {ctrl} onHome={() => goHome(true)} />
     {:else if view.kind === 'tools'}
-      <ToolsView {ctrl} onHome={() => goHome(true)} onOpenNode={(id) => goNode(id, true)} />
+      <ToolsView {ctrl} onHome={() => goHome(true)} onOpenNode={(id) => goNode(id, true)} onOpenSettings={() => goView('settings')} />
+    {:else if view.kind === 'settings'}
+      <SettingsView {ctrl} onHome={() => goHome(true)} />
     {:else}
       <GoneView onHome={() => goHome(true)} />
     {/if}

@@ -8,6 +8,7 @@
 import { TreenodeClient, type HistoryResult, type LocalOpResult } from './client';
 import type * as ops from './domain/ops';
 import { getExpandedSync, getPref, setExpandedSync, setPref } from './idb';
+import { getSettings } from './settings';
 import type { SyncEngine, SyncStatus } from './sync';
 import type { DbTables, IdMap, LwwMap, SyncConflictEntry, UndoHistoryItem } from './types';
 
@@ -27,7 +28,7 @@ export class DbController {
   selection = $state<Set<number>>(new Set());
   current = $state<number | null>(null);
   hoist = $state<number | null>(null);
-  wrap = $state(false);
+  wrap = $state(getSettings().wrapByDefault);
   treeFilter = $state('');
   rowFields = $state<string[]>([]);
 

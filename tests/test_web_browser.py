@@ -745,6 +745,11 @@ def test_copy_path_buttons(page):
 def test_hoist_and_wrap_persisted_in_url_across_reload_and_back(page):
     pg, store, tui, base = page
     p = nid(store, "Projects")
+    # This test is about a user whose default is "no wrap" (Settings page)
+    pg.evaluate("() => localStorage.setItem('tn:settings', JSON.stringify({ wrapByDefault: false }))")
+    pg.goto(f"{base}/")
+    pg.wait_for_selector("#tree li")
+    assert pg.query_selector("#tree ul.tn-wrap") is None
 
     # Toggle wrap on -> URL gains ?wrap=1 and survives a full browser reload
     pg.click("button[aria-label='Toggle word wrap']")
@@ -948,3 +953,37 @@ def test_notes_links_open_in_new_tabs(page):
     # the node page's full-screen button is a link too
     open_node(pg, store, "TabNode")
     assert pg.get_attribute("[data-notes-fullscreen]", "href") == f"home?reveal={n}&notes=1"
+
+
+def test_settings_page_word_wrap_default(page):
+    """Word wrap is on by default; the Settings page (linked from Import,
+    Export & Maintenance) turns the default off, and it sticks across reloads."""
+    pg, store, tui, base = page
+    pg.wait_for_selector("#tree ul.tn-wrap")                  # on by default
+    assert "wrap=" not in pg.url
+
+    pg.click("button[aria-label='Tools']")
+    assert pg.get_attribute("[data-open-settings]", "href") == "settings"
+    pg.click("[data-open-settings]")
+    pg.wait_for_selector("[data-settings]")
+    assert pg.url.endswith("/settings")
+    assert pg.is_checked("[data-setting-wrap]")
+    pg.click("[data-setting-wrap]")
+    assert not pg.is_checked("[data-setting-wrap]")
+
+    pg.goto(f"{base}/")
+    pg.wait_for_selector("#tree li")
+    assert pg.query_selector("#tree ul.tn-wrap") is None      # new default applies
+    pg.goto(f"{base}/settings")
+    pg.wait_for_selector("[data-settings]")
+    assert not pg.is_checked("[data-setting-wrap]")           # remembered
+    pg.click("[data-setting-wrap]")
+    pg.goto(f"{base}/")
+    pg.wait_for_selector("#tree ul.tn-wrap")
+    # the tree's wrap button overrides it for this view, recorded in the URL
+    pg.click("button[aria-label='Toggle word wrap']")
+    pg.wait_for_selector("#tree ul.tn-wrap", state="detached")
+    assert pg.url.endswith("?wrap=0")
+    pg.reload()
+    pg.wait_for_selector("#tree li")
+    assert pg.query_selector("#tree ul.tn-wrap") is None

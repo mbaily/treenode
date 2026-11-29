@@ -14,9 +14,10 @@
     ctrl: DbController;
     onHome: () => void;
     onOpenNode: (id: number) => void;
+    onOpenSettings?: () => void;
   }
 
-  let { ctrl, onHome, onOpenNode }: Props = $props();
+  let { ctrl, onHome, onOpenNode, onOpenSettings }: Props = $props();
 
   const FORMATS = [
     { id: 'json', label: 'JSON (full fidelity)', ext: '.json' },
@@ -289,7 +290,19 @@
 <div class="flex flex-col gap-6 max-w-4xl">
   <div class="flex items-center justify-between gap-2">
     <h2 class="text-xl font-bold">Import, Export &amp; Maintenance</h2>
-    <button type="button" class="btn btn-sm btn-ghost" onclick={onHome}>← Tree</button>
+    <div class="flex items-center gap-1">
+      <a
+        href="settings"
+        class="btn btn-sm btn-ghost"
+        data-open-settings
+        onclick={(e) => {
+          if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; // new tab
+          e.preventDefault();
+          onOpenSettings?.();
+        }}
+      >Settings</a>
+      <button type="button" class="btn btn-sm btn-ghost" onclick={onHome}>← Tree</button>
+    </div>
   </div>
 
   <section class="border border-neutral-800 rounded p-4 bg-neutral-950 flex flex-col gap-3" data-tools-export>
