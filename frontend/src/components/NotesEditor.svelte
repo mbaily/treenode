@@ -24,9 +24,15 @@
     onOpenNode: (id: number) => void;
     /** Show this node in the tree view (default: just close). */
     onShowInTree?: (id: number) => void;
+    /** ◀ ▶ moved to another node (DbShell keeps the URL node/ID/edit in step). */
+    onNodeChange?: (id: number) => void;
+    /** Unsaved changes appeared/went (so the back button can ask first). */
+    onDirtyChange?: (dirty: boolean) => void;
+    /** Hands out save() so the host can save on Back. */
+    registerSave?: (save: () => Promise<boolean>) => void;
   }
 
-  let { ctrl, nodeId, order, onClose, onOpenNode, onShowInTree }: Props = $props();
+  let { ctrl, nodeId, order, onClose, onOpenNode, onShowInTree, onNodeChange, onDirtyChange, registerSave }: Props = $props();
 
   let id = $state(0);
   let original = $state('');
@@ -38,6 +44,7 @@
   let rootEl = $state<HTMLDivElement | null>(null);
 
   let dirty = $derived(draft !== original);
+  $effect(() => onDirtyChange?.(dirty));
   let path = $derived.by(() => {
     void ctrl.rev;
     return ctrl.index.isLive(id) ? ctrl.index.path(id, ' / ') : `#${id}`;
@@ -58,6 +65,7 @@
 
   async function load(nid: number) {
     id = nid;
+    onNodeChange?.(nid);
     original = notesOf(nid);
     draft = original;
     outlineOpen = false;
@@ -82,6 +90,9 @@
     draft = clean;
     return true;
   }
+
+  // svelte-ignore state_referenced_locally
+  registerSave?.(() => save());
 
   async function step(target: number | null) {
     if (target === null || saving) return;

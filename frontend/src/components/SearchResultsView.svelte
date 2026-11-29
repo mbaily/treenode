@@ -9,7 +9,6 @@
   import type { DbController } from '../lib/controller.svelte';
   import { runQuery, stripQueryPrefix } from '../lib/domain/query';
   import Icons from './Icons.svelte';
-  import NotesEditor from './NotesEditor.svelte';
 
   interface Props {
     ctrl: DbController;
@@ -54,7 +53,11 @@
   });
 
   let cursor = $state<number | null>(null);
-  let notesEditorId = $state<number | null>(null);
+  /** Full-screen notes editor (DbShell, URL node/ID/edit): ◀ ▶ step through these results. */
+  function openNotes(id: number) {
+    cursor = id;
+    ctrl.openNotes(id, { order: () => result.ids, onClose: (last) => moveCursor(last) });
+  }
 
   function plain(e: MouseEvent): boolean {
     if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false; // new tab
@@ -85,7 +88,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (notesEditorId !== null || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (document.querySelector('[data-tn-modal]')) return;
     const t = e.target as HTMLElement | null;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
@@ -95,7 +98,7 @@
     if (e.key === 'ArrowDown' || e.key === 'j') moveCursor(ids[Math.min(ids.length - 1, i + 1)]);
     else if (e.key === 'ArrowUp' || e.key === 'k') moveCursor(ids[Math.max(0, i - 1)]);
     else if (e.key === 'Enter' && cursor !== null && !t?.closest('a, button')) onOpenNode(cursor);
-    else if (e.key === 'e' && cursor !== null) notesEditorId = cursor;
+    else if (e.key === 'e' && cursor !== null) openNotes(cursor);
     else return;
     e.preventDefault();
   }
@@ -104,25 +107,6 @@
   onDestroy(() => document.removeEventListener('keydown', handleKeydown));
 </script>
 
-{#if notesEditorId !== null}
-  <NotesEditor
-    {ctrl}
-    nodeId={notesEditorId}
-    order={() => result.ids}
-    onClose={(last) => {
-      notesEditorId = null;
-      moveCursor(last);
-    }}
-    onOpenNode={(id) => {
-      notesEditorId = null;
-      onOpenNode(id);
-    }}
-    onShowInTree={(id) => {
-      notesEditorId = null;
-      onRevealInTree(id);
-    }}
-  />
-{/if}
 
 <div class="flex flex-col gap-3 max-w-4xl" data-search-page>
   <div class="flex flex-wrap items-center gap-2">
@@ -168,11 +152,11 @@
             onclick={(e) => { if (plain(e)) onOpenNode(r.id); }}
           >{r.name}</a>
           <a
-            href="home?reveal={r.id}&notes=1"
+            href="node/{r.id}/edit"
             class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {r.hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
             title={r.hasNotes ? 'Edit notes (full screen; ◀ ▶ step through these results)' : 'Add notes (full screen)'}
             aria-label="Edit notes"
-            onclick={(e) => { if (plain(e)) { cursor = r.id; notesEditorId = r.id; } }}
+            onclick={(e) => { if (plain(e)) openNotes(r.id); }}
           ><Icons name="notes" /></a>
           {#if r.parent}<span class="text-xs opacity-50 truncate min-w-0" title={r.parent}>{r.parent}</span>{/if}
         </li>

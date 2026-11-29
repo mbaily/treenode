@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
-  import { DbController } from '../lib/controller.svelte';
+  import { DbController, type OpenNotesOpts } from '../lib/controller.svelte';
   import { setDebugController } from '../lib/debug';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
   import { QUERY_HELP_LINES, QueryError, runQuery, stripQueryPrefix } from '../lib/domain/query';
@@ -24,6 +24,7 @@
   import SettingsView from './SettingsView.svelte';
   import SearchResultsView from './SearchResultsView.svelte';
   import SubtreeNotesView from './SubtreeNotesView.svelte';
+  import NotesEditor from './NotesEditor.svelte';
   import { getSettings } from '../lib/settings';
   import TrashView from './TrashView.svelte';
   import TreeView from './TreeView.svelte';
@@ -97,6 +98,38 @@
     rel = rel.replace(/^\/+/, '').replace(/\/+$/, '');
     const qp = new URLSearchParams(window.location.search);
 
+    // Old notes-editor links (home?reveal=ID&notes=1) now go to node/ID/edit
+    if ((rel === '' || rel === 'home') && qp.get('notes') === '1' && /^-?\d+$/.test(qp.get('reveal') ?? '')) {
+      replaceUrl(notesUrl(Number(qp.get('reveal'))));
+      parseLocation();
+      return;
+    }
+
+    // The full-screen notes editor has its own URL; it covers the current view.
+    const editMatch = /^node\/(-?\d+)\/edit$/.exec(rel);
+    if (editMatch) {
+      if (notesEdit === null) {
+        // opened from its URL (new tab, reload, forward): the tree is behind it
+        const nid = Number(editMatch[1]);
+        notesLastId = nid;
+        notesEdit = { id: nid, order: () => ctrl?.visibleOrder() ?? [], pushed: false };
+        if (ctrl && ctrl.index.isLive(nid)) {
+          ctrl.current = nid;
+          ctrl.ensureExpanded(ctrl.index.ancestors(nid));
+        }
+      }
+      return;
+    }
+    if (notesEdit !== null) {
+      // Back button (or any navigation) away from the editor closes it,
+      // saving unsaved changes first (a confirm here is unreliable in browsers)
+      if (notesDirty) void notesSave?.();
+      const closed = notesEdit;
+      notesEdit = null;
+      notesDirty = false;
+      closed.onClose?.(notesLastId);
+    }
+
     if (ctrl) {
       if (qp.get('unhoist') || qp.get('hoist') === '0') {
         ctrl.hoist = null;
@@ -137,8 +170,6 @@
           if (ctrl.hoist !== null && rid !== ctrl.hoist && !ctrl.index.ancestors(rid).includes(ctrl.hoist)) {
             ctrl.hoist = null;
           }
-          // home?reveal=ID&notes=1 (the notes buttons' link): open its notes editor
-          if (qp.get('notes') === '1') ctrl.pendingNotesEdit = rid;
         }
       }
     }
@@ -244,6 +275,47 @@
   function goSubtreeNotes(id: number) {
     view = { kind: 'subtree', id };
     pushUrl(`${cleanBase()}/node/${id}/notes`);
+  }
+
+  // ---- Full-screen notes editor (URL node/ID/edit) ---------------------------
+
+  type NotesEditState = { id: number; order: () => number[]; onClose?: (lastId: number) => void; pushed: boolean };
+  let notesEdit = $state<NotesEditState | null>(null);
+  let notesLastId = 0; // the node whose notes are open (◀ ▶ change it)
+  let notesDirty = false;
+  let notesSave: (() => Promise<boolean>) | null = null; // the open editor's save
+
+  function notesUrl(id: number): string {
+    return `${cleanBase()}/node/${id}/edit`;
+  }
+
+  /** ctrl.openNotes(): push the editor's URL so Back closes it. */
+  function openNotes(id: number, opts: OpenNotesOpts) {
+    if (!ctrl || !ctrl.index.isLive(id)) return;
+    notesLastId = id;
+    notesDirty = false;
+    notesEdit = { id, order: opts.order ?? (() => ctrl?.visibleOrder() ?? []), onClose: opts.onClose, pushed: true };
+    pushUrl(notesUrl(id));
+  }
+
+  /** The editor's ✕ / Esc (it has already confirmed discarding changes). */
+  function closeNotes(lastId: number) {
+    notesLastId = lastId;
+    notesDirty = false;
+    if (notesEdit?.pushed) {
+      window.history.back(); // popstate closes it, back on the page it was opened from
+      return;
+    }
+    // opened from its URL: the tree, showing that node
+    leaveNotesTo(`${cleanBase()}/home?reveal=${lastId}`);
+  }
+
+  /** Close the editor and replace its history entry with url. */
+  function leaveNotesTo(url: string) {
+    notesEdit = null;
+    notesDirty = false;
+    replaceUrl(url);
+    parseLocation();
   }
 
   function goSheet(nid: number, did: number) {
@@ -607,6 +679,7 @@
       title: initialTitle,
       readonly: initialReadonly,
       onRemap: (idMap) => {
+        if (notesEdit && idMap.node?.[String(notesLastId)] !== undefined) notesLastId = idMap.node[String(notesLastId)];
         const curUrl = window.location.pathname + window.location.search;
         const nextUrl = remapUrlPath(curUrl, idMap);
         if (nextUrl !== curUrl) {
@@ -624,6 +697,7 @@
       },
     });
     setDebugController(c);
+    c.openNotesHandler = openNotes;
     return c;
   }
 
@@ -1106,6 +1180,25 @@
     {/if}
   </div>
 </main>
+
+{#if notesEdit && ctrl && ctrl.ready}
+  {#key notesEdit}
+    <NotesEditor
+      {ctrl}
+      nodeId={notesEdit.id}
+      order={notesEdit.order}
+      onClose={closeNotes}
+      onNodeChange={(id) => {
+        notesLastId = id;
+        replaceUrl(notesUrl(id));
+      }}
+      onDirtyChange={(d) => { notesDirty = d; }}
+      registerSave={(fn) => { notesSave = fn; }}
+      onShowInTree={(id) => leaveNotesTo(`${cleanBase()}/home?reveal=${id}`)}
+      onOpenNode={(id) => leaveNotesTo(`${cleanBase()}/node/${id}`)}
+    />
+  {/key}
+{/if}
 
 {#if shortcutsOpen}
   <ShortcutsModal onClose={() => { shortcutsOpen = false; }} />

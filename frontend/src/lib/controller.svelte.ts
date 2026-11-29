@@ -14,6 +14,11 @@ import type { DbTables, IdMap, LwwMap, SyncConflictEntry, UndoHistoryItem } from
 
 export type { LocalUndoEntry } from './client';
 
+export interface OpenNotesOpts {
+  order?: () => number[];
+  onClose?: (lastId: number) => void;
+}
+
 export class DbController {
   readonly client: TreenodeClient;
   readonly engine: SyncEngine;
@@ -37,8 +42,8 @@ export class DbController {
   toastError = $state(false);
   pendingScrollHeading = $state<string | null>(null);
   shouldScrollCurrentIntoView = $state(false);
-  /** Open the full-screen notes editor on this node when the tree shows (URL ?notes=1). */
-  pendingNotesEdit = $state<number | null>(null);
+  /** Set by DbShell: opens the full-screen notes editor (its own URL, node/ID/edit). */
+  openNotesHandler: ((id: number, opts: OpenNotesOpts) => void) | null = null;
   conflicts = $state<SyncConflictEntry[]>([]);
   conflictNotify = $state(true);
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -276,6 +281,16 @@ export class DbController {
    * expanded nodes, from the hoisted node if any): the order the notes
    * editor's previous/next steps through.
    */
+  /**
+   * Open the full-screen notes editor on a node. It gets its own URL
+   * (node/ID/edit), so the browser's back button closes it. `order` is what
+   * ◀ ▶ step through (default: the tree's visible rows); `onClose` runs with
+   * the node whose notes were last open.
+   */
+  openNotes(id: number, opts: OpenNotesOpts = {}): void {
+    this.openNotesHandler?.(id, opts);
+  }
+
   visibleOrder(): number[] {
     const idx = this.engine.index;
     const out: number[] = [];

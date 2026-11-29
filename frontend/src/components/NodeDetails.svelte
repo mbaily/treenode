@@ -22,7 +22,6 @@
   import GoneView from './GoneView.svelte';
   import Icons from './Icons.svelte';
   import MarkdownReaderModal from './MarkdownReaderModal.svelte';
-  import NotesEditor from './NotesEditor.svelte';
   import NodeVersioningSection from './NodeVersioningSection.svelte';
 
   interface Props {
@@ -87,7 +86,6 @@
   let notesDraft = $state('');
   let notesDirty = $state(false);
   let notesEditing = $state(false);
-  let notesEditorOpen = $state(false);
   let tagsDraft = $state('');
   let tagsDirty = $state(false);
 
@@ -837,13 +835,13 @@
         <h3 class="font-bold">Notes</h3>
         <div class="flex items-center gap-1">
           <a
-            href="home?reveal={node.id}&notes=1"
+            href="node/{node.id}/edit"
             class="btn btn-xs btn-ghost btn-square"
             data-notes-fullscreen
             onclick={(e) => {
               if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; // new tab
               e.preventDefault();
-              notesEditorOpen = true;
+              ctrl.openNotes(node!.id);
             }}
             title="Edit notes full screen (◀ ▶ step through nodes)"
             aria-label="Edit notes full screen"
@@ -1407,22 +1405,6 @@
     </div>
   {/if}
 
-  {#if notesEditorOpen && node}
-    <NotesEditor
-      {ctrl}
-      nodeId={node.id}
-      order={() => ctrl.visibleOrder()}
-      onClose={() => { notesEditorOpen = false; }}
-      onShowInTree={(id) => {
-        notesEditorOpen = false;
-        onRevealInTree(id);
-      }}
-      onOpenNode={(id) => {
-        notesEditorOpen = false;
-        onOpenNode(id);
-      }}
-    />
-  {/if}
   {#if readerModal}
     <MarkdownReaderModal
       title={readerModal.title}

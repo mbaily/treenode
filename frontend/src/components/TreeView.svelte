@@ -20,7 +20,6 @@
   } from '../lib/domain/typesys';
   import type { FieldKind } from '../lib/types';
   import Icons from './Icons.svelte';
-  import NotesEditor from './NotesEditor.svelte';
   import QueryInput from './QueryInput.svelte';
 
   const MAX_TREE_ROWS = 3000;
@@ -486,8 +485,6 @@
 
   // ---- Keyboard navigation & the full-screen notes editor --------------------
 
-  let notesEditorId = $state<number | null>(null);
-
   /** Rows the cursor and the notes editor's ◀ ▶ step through (context rows of a filter excluded). */
   function navRows(): number[] {
     return treeData.rows.filter((r) => !r.isContext).map((r) => r.id);
@@ -498,28 +495,12 @@
     void tick().then(() => document.getElementById(`row-${id}`)?.scrollIntoView({ block: 'nearest' }));
   }
 
+  /** Full-screen notes editor (DbShell, URL node/ID/edit): ◀ ▶ step through the tree rows. */
   function openNotesEditor(id: number) {
-    if (!ctrl.index.isLive(id)) return;
-    notesEditorId = id;
+    ctrl.openNotes(id, { order: navRows, onClose: closeNotesEditor });
   }
 
-  // Opened from a link (home?reveal=ID&notes=1, e.g. in a new tab)
-  $effect(() => {
-    const p = ctrl.pendingNotesEdit;
-    if (p !== null) {
-      ctrl.pendingNotesEdit = null;
-      openNotesEditor(p);
-    }
-  });
-
   function closeNotesEditor(lastId: number) {
-    notesEditorId = null;
-    // drop ?notes=1 so a reload does not reopen the editor
-    const u = new URL(window.location.href);
-    if (u.searchParams.has('notes')) {
-      u.searchParams.delete('notes');
-      window.history.replaceState(null, '', u.pathname + u.search);
-    }
     if (ctrl.index.isLive(lastId)) {
       const p = ctrl.index.ancestors(lastId);
       ctrl.ensureExpanded(p.filter((a) => a !== hoistInfo?.id));
@@ -534,7 +515,7 @@
     const afterMark = prevKey === "'" || prevKey === '`'; // 'x jumps to bookmark x (DbShell)
     prevKey = e.key;
     if (afterMark) return false;
-    if (e.ctrlKey || e.metaKey || e.altKey || notesEditorId !== null) return false;
+    if (e.ctrlKey || e.metaKey || e.altKey) return false;
     // Enter / Space keep their meaning on a focused button or link
     const t = e.target as HTMLElement | null;
     if (e.key === 'Enter' && t?.closest('a, button, summary, [role="button"]')) return false;
@@ -1044,19 +1025,6 @@
   }
 </script>
 
-{#if notesEditorId !== null}
-  <NotesEditor
-    {ctrl}
-    nodeId={notesEditorId}
-    order={navRows}
-    onClose={closeNotesEditor}
-    onShowInTree={closeNotesEditor}
-    onOpenNode={(id) => {
-      notesEditorId = null;
-      onOpenNode(id);
-    }}
-  />
-{/if}
 
 <div class="flex flex-col gap-2">
   {#if pinnedSearches.length > 0}
@@ -1743,7 +1711,7 @@
                 }}
               >{#if r.icon}{r.icon} {/if}{r.name}</a>
               <a
-                href="home?reveal={r.id}&notes=1"
+                href="node/{r.id}/edit"
                 class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {r.hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
                 title={r.hasNotes ? 'Edit notes (full screen)' : 'Add notes (full screen)'}
                 aria-label="Edit notes"

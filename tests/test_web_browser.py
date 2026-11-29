@@ -924,7 +924,7 @@ def test_notes_links_open_in_new_tabs(page):
     pg.reload()
     pg.wait_for_selector("#tree a:has-text('TabNode')")
     row_btn = f"#row-{n} a[aria-label='Edit notes']"
-    assert pg.get_attribute(row_btn, "href") == f"home?reveal={n}&notes=1"
+    assert pg.get_attribute(row_btn, "href") == f"node/{n}/edit"
 
     with pg.context.expect_page() as info:
         pg.click(row_btn, modifiers=["Control"])
@@ -945,14 +945,65 @@ def test_notes_links_open_in_new_tabs(page):
         tab.click("[data-notes-editor] a[aria-label='Show in tree']", modifiers=["Control"])
     info3.value.wait_for_selector(f"#row-{n}.tn-current")
 
-    # closing drops ?notes=1, so a reload does not reopen the editor
+    assert tab.url.endswith(f"/node/{n}/edit")
+    # opened from its URL, closing goes to the tree (and leaves the editor's URL)
     tab.keyboard.press("Escape")
     tab.wait_for_selector("[data-notes-editor]", state="detached")
-    assert "notes=1" not in tab.url
+    tab.wait_for_selector(f"#row-{n}.tn-current")
+    assert "/edit" not in tab.url
 
     # the node page's full-screen button is a link too
     open_node(pg, store, "TabNode")
-    assert pg.get_attribute("[data-notes-fullscreen]", "href") == f"home?reveal={n}&notes=1"
+    assert pg.get_attribute("[data-notes-fullscreen]", "href") == f"node/{n}/edit"
+
+
+def test_notes_editor_url_and_back_button(page):
+    """The full-screen notes editor has its own URL (node/ID/edit, kept in
+    step by ◀ ▶) and the browser's Back button closes it, back on the page it
+    was opened from; unsaved changes are saved first. Old
+    home?reveal=ID&notes=1 links still open it."""
+    pg, store, tui, base = page
+    a = ops.create_node(store, "BackA", notes="a notes")
+    b = ops.create_node(store, "BackB")
+    pg.reload()
+    pg.wait_for_selector("#tree a:has-text('BackB')")
+    home_url = pg.url
+
+    # from the tree
+    pg.click(f"#row-{a} a[aria-label='Edit notes']")
+    pg.wait_for_selector("[data-notes-editor]")
+    assert pg.url.endswith(f"/node/{a}/edit")
+    pg.click("[data-notes-editor] [aria-label='Next node']")
+    pg.wait_for_function(f"() => location.pathname.endsWith('/node/{b}/edit')")
+    pg.go_back()
+    pg.wait_for_selector("[data-notes-editor]", state="detached")
+    assert pg.url == home_url
+    pg.wait_for_selector(f"#row-{b}.tn-current")      # the last node edited is current
+    pg.go_forward()                                    # forward reopens it
+    pg.wait_for_selector("[data-notes-editor]")
+    assert pg.inner_text("[data-notes-path]").endswith("BackB")
+    pg.keyboard.press("Escape")
+    pg.wait_for_selector("[data-notes-editor]", state="detached")
+
+    # from a node page: Back returns to that page, saving unsaved changes
+    open_node(pg, store, "BackA")
+    node_url = pg.url
+    pg.click("[data-notes-fullscreen]")
+    pg.wait_for_selector("[data-notes-editor]")
+    pg.fill("[data-notes-editor] textarea", "changed")
+    pg.go_back()
+    wait_until(lambda: (store.sync(), store.get("node", a)["notes"] == "changed")[1])
+    pg.wait_for_selector("[data-notes-editor]", state="detached")
+    pg.wait_for_function(f"() => location.href === {node_url!r}")
+    pg.wait_for_selector("#panel input[aria-label=name][value='BackA']")
+
+    # direct and old-style links open the editor
+    pg.goto(f"{base}/node/{b}/edit")
+    pg.wait_for_selector("[data-notes-editor]")
+    assert pg.inner_text("[data-notes-path]").endswith("BackB")
+    pg.goto(f"{base}/home?reveal={a}&notes=1")
+    pg.wait_for_selector("[data-notes-editor]")
+    assert pg.url.endswith(f"/node/{a}/edit")
 
 
 def test_settings_page_word_wrap_default(page):
