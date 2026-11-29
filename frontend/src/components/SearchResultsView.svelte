@@ -7,7 +7,7 @@
    */
   import { onDestroy, onMount, tick } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
-  import { runQuery, stripQueryPrefix } from '../lib/domain/query';
+  import { groupResults, parseQuery, runQuery, stripQueryPrefix, type ResultGroup } from '../lib/domain/query';
   import Icons from './Icons.svelte';
 
   interface Props {
@@ -32,24 +32,37 @@
     return ctrl.tables.saved_search.find((s) => s.id === sid) ?? null;
   });
   let q = $derived(stripQueryPrefix(saved ? saved.query : query));
-  let result = $derived.by(() => {
+  type Result = { ids: number[]; groups: ResultGroup[] | null; error: string | null };
+  let result = $derived.by((): Result => {
     void ctrl.rev;
-    if (searchId !== null && !saved) return { ids: [] as number[], error: 'This saved search no longer exists.' };
-    if (!q) return { ids: [] as number[], error: 'No query.' };
+    if (searchId !== null && !saved) return { ids: [], groups: null, error: 'This saved search no longer exists.' };
+    if (!q) return { ids: [], groups: null, error: 'No query.' };
     try {
-      return { ids: runQuery(ctrl.tables, q, { index: ctrl.index }).filter((i) => ctrl.index.isLive(i)), error: null };
+      const parsed = parseQuery(q);
+      const ids = runQuery(ctrl.tables, q, { index: ctrl.index }).filter((i) => ctrl.index.isLive(i));
+      const groups = parsed.group ? groupResults(ctrl.tables, parsed, ids, { index: ctrl.index }) : null;
+      // group:tag can list a node in several groups: step through it once, in group order
+      const order = groups ? [...new Set(groups.flatMap((g) => g.ids))] : ids;
+      return { ids: order, groups, error: null };
     } catch (err) {
-      return { ids: [] as number[], error: (err as Error).message };
+      return { ids: [], groups: null, error: (err as Error).message };
     }
   });
-  let rows = $derived.by(() => {
+  type Row = { id: number; name: string; parent: string; hasNotes: boolean; first: boolean };
+  /** Sections to show: one per group, or a single unlabelled one. */
+  let sections = $derived.by(() => {
     void ctrl.rev;
     const withNotes = new Set(ctrl.tables.node.filter((n) => n.notes && n.notes.trim() !== '').map((n) => n.id));
-    return result.ids.map((id) => {
+    const seen = new Set<number>();
+    const row = (id: number): Row => {
+      const first = !seen.has(id);
+      seen.add(id);
       const e = ctrl.index.get(id)!;
       const parent = e.parent_id !== null && ctrl.index.isLive(e.parent_id) ? ctrl.index.path(e.parent_id, ' / ') : '';
-      return { id, name: e.name, parent, hasNotes: withNotes.has(id) };
-    });
+      return { id, name: e.name, parent, hasNotes: withNotes.has(id), first };
+    };
+    const groups = result.groups ?? [{ label: '', keys: [], ids: result.ids }];
+    return groups.map((g) => ({ label: g.label, rows: g.ids.map(row) }));
   });
 
   let cursor = $state<number | null>(null);
@@ -123,6 +136,7 @@
       ><Icons name="star" /></button>
     {/if}
     <span class="badge badge-ghost" data-search-count>{result.ids.length} match{result.ids.length === 1 ? '' : 'es'}</span>
+    {#if result.groups}<span class="badge badge-ghost" data-search-group-count>{result.groups.length} group{result.groups.length === 1 ? '' : 's'}</span>{/if}
     <div class="ml-auto flex items-center gap-1">
       <button type="button" class="btn btn-sm btn-ghost" onclick={() => onFilterTree(q)} disabled={!q}>Filter tree</button>
       <button type="button" class="btn btn-sm btn-ghost" onclick={selectAll} disabled={result.ids.length === 0}>Select all</button>
@@ -136,31 +150,41 @@
 
   {#if result.error}
     <p class="text-error text-sm">{result.error}</p>
-  {:else if rows.length === 0}
+  {:else if result.ids.length === 0}
     <p class="opacity-60 text-sm">No matches.</p>
   {:else}
-    <ul class="flex flex-col text-sm" data-search-results>
-      {#each rows as r (r.id)}
-        <li
-          id="result-{r.id}"
-          class="flex items-center gap-2 rounded px-1 py-0.5 {cursor === r.id ? 'bg-primary/30' : 'hover:bg-neutral-900'}"
-          data-result={r.id}
-        >
-          <a
-            href="node/{r.id}"
-            class="link link-hover font-medium min-w-0 break-words"
-            onclick={(e) => { if (plain(e)) onOpenNode(r.id); }}
-          >{r.name}</a>
-          <a
-            href="node/{r.id}/edit"
-            class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {r.hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
-            title={r.hasNotes ? 'Edit notes (full screen; ◀ ▶ step through these results)' : 'Add notes (full screen)'}
-            aria-label="Edit notes"
-            onclick={(e) => { if (plain(e)) openNotes(r.id); }}
-          ><Icons name="notes" /></a>
-          {#if r.parent}<span class="text-xs opacity-50 truncate min-w-0" title={r.parent}>{r.parent}</span>{/if}
-        </li>
-      {/each}
-    </ul>
+    {#each sections as sec, gi (gi)}
+      <section class="flex flex-col" data-search-group={sec.label || null}>
+        {#if sec.label}
+          <h3 class="flex items-baseline gap-2 font-semibold text-sm mt-2 pb-0.5 border-b border-neutral-800" data-search-group-label>
+            <span class="min-w-0 break-words">{sec.label}</span>
+            <span class="text-xs opacity-50 font-normal shrink-0">{sec.rows.length}</span>
+          </h3>
+        {/if}
+        <ul class="flex flex-col text-sm" data-search-results>
+          {#each sec.rows as r (r.id)}
+            <li
+              id={r.first ? `result-${r.id}` : undefined}
+              class="flex items-center gap-2 rounded px-1 py-0.5 {cursor === r.id ? 'bg-primary/30' : 'hover:bg-neutral-900'}"
+              data-result={r.id}
+            >
+              <a
+                href="node/{r.id}"
+                class="link link-hover font-medium min-w-0 break-words"
+                onclick={(e) => { if (plain(e)) onOpenNode(r.id); }}
+              >{r.name}</a>
+              <a
+                href="node/{r.id}/edit"
+                class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {r.hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
+                title={r.hasNotes ? 'Edit notes (full screen; ◀ ▶ step through these results)' : 'Add notes (full screen)'}
+                aria-label="Edit notes"
+                onclick={(e) => { if (plain(e)) openNotes(r.id); }}
+              ><Icons name="notes" /></a>
+              {#if r.parent}<span class="text-xs opacity-50 truncate min-w-0" title={r.parent}>{r.parent}</span>{/if}
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/each}
   {/if}
 </div>

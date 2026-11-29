@@ -21,7 +21,7 @@ import {
 import { fuzzyScore, fuzzySearchNodes } from './fuzzy';
 import { extractMarkdownOutline, renderMarkdown } from './markdown';
 import * as ops from './ops';
-import { combineQueryClause, combineTagQuery, runQuery } from './query';
+import { combineQueryClause, combineTagQuery, runGroupedQuery, runQuery } from './query';
 import { rollups } from './rollup';
 import { allTags, normalizeTag, normalizeTagPattern, parseTags, tagMatches } from './tags';
 import { effectiveTypeFields } from './typesys';
@@ -37,6 +37,7 @@ interface PyFixture {
   fuzzy_queries: Record<string, number[]>;
   queries: Record<string, number[]>;
   combine_tag_queries: Record<string, string>;
+  grouped_queries: Record<string, { label: string; keys: string[]; ids: number[] }[]>;
   rollups: Record<string, { field: string; func: string; count: number; formatted: string }[]>;
   all_tags: [string, number][];
   scoped_all_tags: [string, number][];
@@ -87,6 +88,10 @@ f_num2 = ops.add_field_def(s, "node", b, "score", "integer")
 ops.set_field_value(s, b, f_num2, "20")
 ops.add_manual_tags(s, [c], ["home/chores"])
 ops.set_bookmark(s, a, name="top")
+
+# overlapping tag sets for group:tag / group:tagset
+ops.add_manual_tags(s, [a], ["errand", "home/chores"])
+ops.add_manual_tags(s, [d], ["home/chores"])
 
 # Fixed timestamps for deterministic created/modified parity
 s.conn.execute("UPDATE node SET created_at=?, modified_at=? WHERE id=?", ("2026-06-01T10:00:00Z", "2026-06-15T11:30:00Z", p1))
@@ -178,7 +183,21 @@ query_cases = [
     "sort:-cost sort:name",
     "type:Task sort:-done sort:name",
 ]
+group_cases = [
+    "(#urgent OR #errand OR #home/*) group:tagset",
+    "(#urgent OR #errand OR #home/*) group:-tagset",
+    "(#urgent OR #errand OR #home/*) group:tag sort:name",
+    "#* group:tag",
+    "group:tagset",
+    "is:leaf group:type",
+    "is:leaf group:-parent",
+    "type:Task group:done",
+    "group:score",
+    "group:due sort:-name",
+]
 combine_cases = [
+    ("work", "done=false group:tagset"),
+    ("work", "#a OR #b group:-tag sort:name"),
     ("work", ""),
     ("work", "done=false"),
     ("work", "#a OR #b"),
@@ -209,6 +228,11 @@ out = {
     "fuzzy_queries": {q: fuzzy.fuzzy_search_nodes(s.index, q) for q in fuzzy_q},
     "queries": {q: query.run_query(s, q, now=fixed_now) for q in query_cases},
     "combine_tag_queries": {f"{t}|{f}": query.combine_tag_query(t, f) for t, f in combine_cases},
+    "grouped_queries": {
+        q: [{"label": g.label, "keys": list(g.keys), "ids": list(g.ids)}
+            for g in query.run_grouped_query(s, q, now=fixed_now)]
+        for q in group_cases
+    },
     "rollups": {
         str(nid): [{"field": r.field, "func": r.func, "count": r.count, "formatted": r.format()}
                    for r in rollup.rollups(s, nid)]
@@ -320,6 +344,9 @@ describe('Python-vs-JS Cross-Engine Parity', () => {
     for (const [key, expected] of Object.entries(py.combine_tag_queries)) {
       const [tag, filter] = key.split('|');
       expect(combineTagQuery(tag, filter), `combine: ${key}`).toBe(expected);
+    }
+    for (const [q, expected] of Object.entries(py.grouped_queries)) {
+      expect(runGroupedQuery(py.tables, q, { index: idx, now: fixedNow }), `grouped: ${q}`).toEqual(expected);
     }
   });
 

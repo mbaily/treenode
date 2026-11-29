@@ -68,9 +68,16 @@ interface SortMarkerExpr {
 
 export type Expr = TermExpr | NotExpr | AndExpr | OrExpr | RelExpr | SortMarkerExpr;
 
+/** group:KEY — tag, tagset, type, parent, or a field name (see groupResults). */
+export interface GroupSpec {
+  key: string;
+  desc: boolean;
+}
+
 export interface ParsedQuery {
   expr: Expr | null;
   sorts: SortSpec[];
+  group?: GroupSpec | null;
 }
 
 // ---- Lexer ------------------------------------------------------------------
@@ -85,7 +92,7 @@ interface LexTok {
 }
 
 const CMP_RE = /^([^:=<>!~"]+?)\s*(<=|>=|!=|=|<|>|~)\s*(.*)$/s;
-const PREFIXES = new Set(['type', 'name', 'notes', 'under', 'has', 'defined', 'is', 'sort']);
+const PREFIXES = new Set(['type', 'name', 'notes', 'under', 'has', 'defined', 'is', 'sort', 'group']);
 const REL_PREFIXES = new Set(['parent', 'child', 'ancestor', 'descendant']);
 const IS_FLAGS = new Set(['trashed', 'tagged', 'leaf', 'root', 'bookmarked']);
 const REL_DATE_RE = /^([+-])(\d+)([hdwmy])$/i;
@@ -103,6 +110,8 @@ export const QUERY_HELP_LINES: readonly [string, string][] = [
   ['due<=+7d  modified>=today  depth<=2', 'Relative dates (today/yesterday/tomorrow/±Nd/w/m/y/h) & metadata'],
   ['parent:(...)  child:(...)  ancestor:(...)  descendant:(...)', 'Tree-relational subqueries'],
   ['sort:due  sort:-modified', 'Sort results ascending or descending (missing values last)'],
+  ['group:tagset  group:tag', 'Group results by the exact set of matching tags (most tags first) or by each tag'],
+  ['group:type  group:status', "Group results by type, parent, or any field's value (group:-key reverses)"],
 ];
 
 function lexQuery(text: string): LexTok[] {
@@ -196,6 +205,9 @@ function parsePositiveAtomic(tok: string): Expr {
         if (!IS_FLAGS.has(flag)) throw new QueryError(`unknown is:${rest}`);
         return { node: 'term', kind: 'is', value: flag };
       }
+      if (p === 'group') {
+        throw new QueryError('group: can only be used once, at the top level of a query');
+      }
       if (p === 'sort') {
         const desc = rest.startsWith('-');
         const key = (desc ? rest.slice(1) : rest).trim();
@@ -262,6 +274,22 @@ class QueryParser {
     return ci !== -1 && t.value.slice(0, ci).toLowerCase() === 'sort';
   }
 
+  private isGroupTok(offset = 0): boolean {
+    const t = this.peek(offset);
+    if (!t || t.kind !== 'WORD' || t.leadingQuoted) return false;
+    const ci = t.value.indexOf(':');
+    return ci !== -1 && t.value.slice(0, ci).toLowerCase() === 'group';
+  }
+
+  private consumeGroup(): GroupSpec {
+    const t = this.consume();
+    const rest = t.value.slice(t.value.indexOf(':') + 1);
+    const desc = rest.startsWith('-');
+    const key = (desc ? rest.slice(1) : rest).trim();
+    if (!key) throw new QueryError('group: needs a key (tag, tagset, type, parent or a field name)');
+    return { key, desc };
+  }
+
   private consumeSort(): SortSpec {
     const t = this.consume();
     const rest = t.value.slice(t.value.indexOf(':') + 1);
@@ -273,19 +301,23 @@ class QueryParser {
   }
 
   parse(): ParsedQuery {
-    if (this.tokens.length === 0) return { expr: null, sorts: [] };
+    if (this.tokens.length === 0) return { expr: null, sorts: [], group: null };
     const sorts: SortSpec[] = [];
     const parts: Expr[] = [];
+    let group: GroupSpec | null = null;
     while (this.peek() !== undefined) {
       if (this.isSortTok()) {
         sorts.push(this.consumeSort());
+      } else if (this.isGroupTok()) {
+        if (group) throw new QueryError('group: can only be used once, at the top level of a query');
+        group = this.consumeGroup();
       } else {
         parts.push(this.parseOr());
       }
     }
-    if (parts.length === 0) return { expr: null, sorts };
-    if (parts.length === 1) return { expr: parts[0], sorts };
-    return { expr: { node: 'and', items: parts }, sorts };
+    if (parts.length === 0) return { expr: null, sorts, group };
+    if (parts.length === 1) return { expr: parts[0], sorts, group };
+    return { expr: { node: 'and', items: parts }, sorts, group };
   }
 
   private parseOr(): Expr {
@@ -309,7 +341,7 @@ class QueryParser {
     while (true) {
       const nxt = this.peek();
       if (!nxt || nxt.kind === 'RPAREN' || this.isKw('OR')) break;
-      if (this.parenDepth === 0 && this.isSortTok()) break;
+      if (this.parenDepth === 0 && (this.isSortTok() || this.isGroupTok())) break;
       if (this.isKw('AND')) {
         this.consume();
         const nxt2 = this.peek();
@@ -417,6 +449,12 @@ export function parseQuery(text: string): ParsedQuery {
   return new QueryParser(lexQuery(text)).parse();
 }
 
+function formatGroup(g: GroupSpec): string {
+  const prefix = g.desc ? '-' : '';
+  if (/[\s()]/.test(g.key)) return `group:${prefix}"${g.key}"`;
+  return `group:${prefix}${g.key}`;
+}
+
 function formatSort(s: SortSpec): string {
   const prefix = s.desc ? '-' : '';
   if (/[\s()]/.test(s.key)) return `sort:${prefix}"${s.key}"`;
@@ -429,11 +467,11 @@ export function combineQueryClause(clause: string, filterQuery = ''): string {
   if (!q) return c;
   if (!c) return q;
   const parsed = parseQuery(q);
-  if (parsed.sorts.length === 0) {
+  if (parsed.sorts.length === 0 && !parsed.group) {
     if (parsed.expr?.node === 'or') return `${c} (${q})`;
     return `${c} ${q}`;
   }
-  const sortsText = parsed.sorts.map(formatSort).join(' ');
+  const sortsText = [...parsed.sorts.map(formatSort), ...(parsed.group ? [formatGroup(parsed.group)] : [])].join(' ');
   if (parsed.expr === null) return `${c} ${sortsText}`;
 
   const rawToks = lexQuery(q);
@@ -444,7 +482,7 @@ export function combineQueryClause(clause: string, filterQuery = ''): string {
     else if (t.kind === 'RPAREN') depth = Math.max(0, depth - 1);
     else if (depth === 0 && !t.leadingQuoted) {
       const ci = t.value.indexOf(':');
-      if (ci !== -1 && t.value.slice(0, ci).toLowerCase() === 'sort') {
+      if (ci !== -1 && ['sort', 'group'].includes(t.value.slice(0, ci).toLowerCase())) {
         cuts.push([t.start, t.end]);
       }
     }
@@ -1165,4 +1203,157 @@ function sortIds(ctx: EvalCtx, ids: number[], sorts: SortSpec[]): number[] {
   }
 
   return result;
+}
+
+
+// ---- Grouping (group:KEY) — mirrors group_results in core/query.py ----------
+
+export const NO_TAG_LABEL = '(no tag)';
+export const NO_VALUE_LABEL = '(none)';
+export const TOP_LEVEL_LABEL = '(top level)';
+
+export interface ResultGroup {
+  /** "#bank #errand", "Task", "(no tag)"... */
+  label: string;
+  /** the tags (tag/tagset), else [label]; [] for the "none" group */
+  keys: string[];
+  /** in result order */
+  ids: number[];
+}
+
+/** Positive #tag patterns of a query (not under NOT or in relational subqueries). */
+export function queryTagPatterns(expr: Expr | null): string[] {
+  const out: string[] = [];
+  const walk = (e: Expr | null) => {
+    if (!e) return;
+    if (e.node === 'term') {
+      if (e.kind === 'tag' && !out.includes(e.value)) out.push(e.value);
+    } else if (e.node === 'and' || e.node === 'or') {
+      e.items.forEach(walk);
+    }
+  };
+  walk(expr);
+  return out;
+}
+
+/** Python-style ordering of sort keys (numbers, strings, arrays). */
+type GKey = number | string | GKey[];
+function cmpGKey(a: GKey, b: GKey): number {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      const c = cmpGKey(a[i], b[i]);
+      if (c !== 0) return c;
+    }
+    return a.length - b.length;
+  }
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+/** Python str.casefold() is close enough to toLowerCase() for group ordering. */
+const fold = (s: string) => s.toLowerCase();
+
+/**
+ * Split query results into groups for `parsed.group`: `tag` (one group per
+ * matching tag), `tagset` (exact set of matching tags, most tags first),
+ * `type`, `parent`, or a field name (one group per value). Groups keep the
+ * results' order inside; the "none" group comes last.
+ */
+export function groupResults(
+  tables: DbTables,
+  parsed: ParsedQuery,
+  ids: number[],
+  opts?: { index?: NodeIndex },
+): ResultGroup[] {
+  const spec = parsed.group;
+  if (!spec) return [{ label: '', keys: [], ids: [...ids] }];
+  const idx = opts?.index ?? new NodeIndex(tables.node);
+  const ctx = new EvalCtx(tables, idx, new Date());
+  const key = fold(spec.key);
+  const buckets = new Map<string, { label: string; keys: string[]; ids: number[]; sk: GKey }>();
+  const none: number[] = [];
+  let noneLabel = NO_VALUE_LABEL;
+  const add = (k: string, nid: number, label: string, keys: string[], sk: GKey) => {
+    let b = buckets.get(k);
+    if (!b) {
+      b = { label, keys, ids: [], sk };
+      buckets.set(k, b);
+    }
+    b.ids.push(nid);
+  };
+
+  if (key === 'tag' || key === 'tags' || key === 'tagset') {
+    noneLabel = NO_TAG_LABEL;
+    const pats = queryTagPatterns(parsed.expr);
+    const want = new Set(ids);
+    const nodeTags = new Map<number, Set<string>>(ids.map((i) => [i, new Set<string>()]));
+    for (const r of tables.node_tag) if (want.has(r.node_id)) nodeTags.get(r.node_id)!.add(r.tag);
+    const typeTags = new Map<number, Set<string>>();
+    for (const i of ids) {
+      const tid = idx.get(i)!.type_id;
+      if (!typeTags.has(tid)) typeTags.set(tid, defaultTags(tables, tid));
+      for (const t of typeTags.get(tid)!) nodeTags.get(i)!.add(t);
+    }
+    for (const nid of ids) {
+      const tags = [...nodeTags.get(nid)!]
+        .filter((t) => pats.length === 0 || pats.some((p) => tagMatches(p, t)))
+        .sort(cmpGKey);
+      if (tags.length === 0) none.push(nid);
+      else if (key === 'tagset') add(JSON.stringify(tags), nid, tags.map((t) => '#' + t).join(' '), tags, [-tags.length, tags]);
+      else for (const t of tags) add(JSON.stringify([t]), nid, '#' + t, [t], t);
+    }
+  } else if (key === 'type') {
+    const names = ctx.typeNames();
+    for (const nid of ids) {
+      const tid = idx.get(nid)!.type_id;
+      const name = names.get(tid) ?? '';
+      add(String(tid), nid, name, [name], [fold(name), tid]);
+    }
+  } else if (key === 'parent') {
+    for (const nid of ids) {
+      const p = idx.get(nid)!.parent_id;
+      if (p === null) add('top', nid, TOP_LEVEL_LABEL, [TOP_LEVEL_LABEL], []);
+      else {
+        const path = idx.path(p);
+        add(String(p), nid, path, [path], idx.isLive(p) ? idx.orderKey(p) : [1 << 30, p]);
+      }
+    }
+  } else {
+    if (!tables.field_def.some((d) => d.name.toLowerCase() === key)) {
+      throw new QueryError(`group: no field named '${spec.key}' (use tag, tagset, type, parent or a field name)`);
+    }
+    const vals = new Map<number, { sk: GKey; text: string }>();
+    for (const { fv } of ctx.fieldRowsByName(spec.key)) {
+      if (!vals.has(fv.node_id)) {
+        const text = fv.value_text;
+        vals.set(fv.node_id, { sk: fv.value_num !== null && fv.value_num !== undefined ? [0, fv.value_num] : [1, fold(text)], text });
+      }
+    }
+    for (const nid of ctx.definedNodeIds(spec.key, new Set(ids), 'checkbox').keys()) {
+      if (!vals.has(nid)) vals.set(nid, { sk: [0, 0], text: 'false' });
+    }
+    for (const nid of ids) {
+      const v = vals.get(nid);
+      if (!v) none.push(nid);
+      else add(JSON.stringify(v.text), nid, v.text, [v.text], v.sk);
+    }
+  }
+
+  const ordered = [...buckets.values()].sort((a, b) => cmpGKey(a.sk, b.sk) * (spec.desc ? -1 : 1));
+  const out: ResultGroup[] = ordered.map((b) => ({ label: b.label, keys: b.keys, ids: b.ids }));
+  if (none.length) out.push({ label: noneLabel, keys: [], ids: none });
+  return out;
+}
+
+/** runQuery split by its group: directive; null when it has none. */
+export function runGroupedQuery(
+  tables: DbTables,
+  text: string,
+  opts?: { index?: NodeIndex; root?: number | null; now?: Date },
+): ResultGroup[] | null {
+  const parsed = parseQuery(text);
+  if (!parsed.group) return null;
+  return groupResults(tables, parsed, runQuery(tables, text, opts), { index: opts?.index });
 }

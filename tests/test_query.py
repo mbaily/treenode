@@ -348,3 +348,74 @@ def test_combine_tag_query():
     assert combine_tag_query("work", "#a OR #b sort:-modified") == "#work (#a OR #b) sort:-modified"
     assert combine_tag_query("work", "sort:name") == "#work sort:name"
     assert combine_tag_query("work", '-type:"Big Invoice" sort:due') == '#work -type:"Big Invoice" sort:due'
+
+
+# ---- group: ------------------------------------------------------------------
+
+from treenode.core.query import GroupSpec, group_results, run_grouped_query  # noqa: E402
+
+
+def _groups(store, q):
+    return [(g.label, [store.index.get(i).name for i in g.ids]) for g in run_grouped_query(store, q)]
+
+
+def test_group_tagset_by_descending_cardinality(store):
+    """The user's example: OR over place tags; the exact set of matching tags
+    is the group key, most tags first; #bank #errand == #errand #bank."""
+    todo = ops.create_type(store, "Todo")
+    c = ops.add_field_def(store, "type", todo, "completed", "checkbox")
+    for name in ("Pay bills #bank #errand", "Deposit #errand #bank", "Groceries #shopping #northland #errand",
+                 "Just bank #bank", "Coffee #ivanhoe", "Unrelated #home"):
+        ops.create_node(store, name, type_id=todo)
+    t = ops.create_node(store, "Done thing #bank", type_id=todo)
+    ops.set_field_value(store, t, c, "true")
+    q = "(#bank OR #errand OR #ivanhoe OR #northland OR #shopping) completed=false group:tagset"
+    assert _groups(store, q) == [
+        ("#errand #northland #shopping", ["Groceries #shopping #northland #errand"]),
+        ("#bank #errand", ["Pay bills #bank #errand", "Deposit #errand #bank"]),
+        ("#bank", ["Just bank #bank"]),
+        ("#ivanhoe", ["Coffee #ivanhoe"]),
+    ]
+    # reversed: fewest tags first
+    assert [g for g, _ in _groups(store, q.replace("group:tagset", "group:-tagset"))] == [
+        "#ivanhoe", "#bank", "#bank #errand", "#errand #northland #shopping"]
+
+
+def test_group_tag_lists_node_under_each_matching_tag(store):
+    ops.create_node(store, "Pay bills #bank #errand")
+    ops.create_node(store, "Walk #home")
+    assert _groups(store, "(#bank OR #errand OR #home) group:tag") == [
+        ("#bank", ["Pay bills #bank #errand"]),
+        ("#errand", ["Pay bills #bank #errand"]),
+        ("#home", ["Walk #home"]),
+    ]
+    # no tag terms: all of the node's tags; untagged nodes go last
+    ops.create_node(store, "Plain")
+    assert _groups(store, "group:tag")[-1] == ("(no tag)", ["Plain"])
+
+
+def test_group_by_type_parent_and_field(store, tree):
+    g = _groups(store, "type:Invoice group:type")
+    assert [lbl for lbl, _ in g] == ["Big Invoice", "Invoice"]
+    g = _groups(store, "is:leaf group:parent")
+    assert all(lbl for lbl, _ in g)
+    g = run_grouped_query(store, "type:Invoice group:amount")
+    assert g[-1].label == "(none)" or all(gr.keys for gr in g)
+    with pytest.raises(QueryError, match="no field named"):
+        run_grouped_query(store, "group:nosuchfield")
+
+
+@pytest.mark.parametrize("bad", ["(group:tag)", "#a OR group:tag", "-group:tag", "group:tag group:type",
+                                 "group:", "NOT group:tag"])
+def test_group_parse_errors(bad):
+    with pytest.raises(QueryError):
+        parse_query(bad)
+
+
+def test_group_parse_and_combine():
+    p = parse_query("#a group:-tagset sort:name")
+    assert p.group == GroupSpec("tagset", True) and p.sorts == (SortSpec("name"),)
+    assert parse_query("#a").group is None
+    assert combine_tag_query("w", "#a OR #b group:tag") == "#w (#a OR #b) group:tag"
+    assert run_grouped_query.__doc__
+    assert group_results

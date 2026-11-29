@@ -345,3 +345,21 @@ def test_saved_search_reorder_and_tree_filter_jump(store):
         assert not any("One #a" in v for v in ui.visible())
 
     run_ui(store, s)
+
+
+def test_search_results_grouped_by_tagset(store):
+    from treenode.core.query import run_query
+    from treenode.ui.screens.lists import SearchResultsScreen
+    a = ops.create_node(store, "Pay #bank #errand")
+    b = ops.create_node(store, "Cash #bank")
+    q = "(#bank OR #errand) group:tagset"
+
+    async def s(ui):
+        ui.app.push_screen(SearchResultsScreen(q, run_query(ui.store, q)))
+        await ui.settle()
+        assert ui.screen.items == [None, a, None, b]          # header rows carry no node
+        rows = [str(ui.screen.lst.get_row(i)) for i in range(4)]
+        assert rows[0].startswith("#bank #errand") and rows[2].startswith("#bank")
+        await ui.press("enter")                                # on a header: nothing happens
+        assert ui.screen_name == "SearchResultsScreen"
+    run_ui(store, s)

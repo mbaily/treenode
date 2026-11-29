@@ -1,6 +1,6 @@
 /**
  * Live autocomplete engine for v2 filter queries (`#tags`, `type:`, `under:`,
- * `is:`, `has:`, `defined:`, `sort:`, and field names).
+ * `is:`, `has:`, `defined:`, `sort:`, `group:`, and field names).
  */
 
 import type { NodeIndex } from '../index';
@@ -35,6 +35,13 @@ const HAS_BUILTINS: readonly [string, string][] = [
   ['tag', 'has any tag'],
 ];
 
+const GROUP_BUILTINS: readonly [string, string][] = [
+  ['tagset', 'exact set of matching tags, most tags first'],
+  ['tag', 'one group per matching tag'],
+  ['type', 'node type'],
+  ['parent', 'parent node'],
+];
+
 const SORT_BUILTINS: readonly [string, string][] = [
   ['name', 'node name'],
   ['type', 'node type'],
@@ -58,6 +65,7 @@ const QUERY_PREFIXES: readonly [string, string][] = [
   ['name:', 'match node name'],
   ['notes:', 'match node notes'],
   ['sort:', 'sort results (prefix - for desc)'],
+  ['group:', 'group results (tagset, tag, type, parent, field)'],
   ['parent:(', 'parent matches subquery'],
   ['child:(', 'child matches subquery'],
   ['ancestor:(', 'ancestor matches subquery'],
@@ -268,6 +276,29 @@ export function getQuerySuggestions(
       const items: QuerySuggestion[] = cands.slice(0, limit).map((c) => ({
         label: `${prefix}:${quoteIfNeeded(c.name)}`,
         insert: `${prefix}:${quoteIfNeeded(c.name)}`,
+        detail: c.detail,
+        kind: 'field',
+      }));
+      return items.length > 0 ? { replaceStart, replaceEnd: cursor, items } : null;
+    }
+
+    if (prefix === 'group') {
+      const desc = unquoted.startsWith('-');
+      const keyNeedle = (desc ? unquoted.slice(1) : unquoted).toLowerCase();
+      const sign = desc ? '-' : '';
+      const cands: { score: number; name: string; detail: string }[] = [];
+      for (const [b, d] of GROUP_BUILTINS) {
+        const sc = scoreMatch(b, keyNeedle);
+        if (sc !== null) cands.push({ score: sc + 1, name: b, detail: d });
+      }
+      for (const f of uniqueFieldDefs(tables)) {
+        const sc = scoreMatch(f.name, keyNeedle);
+        if (sc !== null) cands.push({ score: sc, name: f.name, detail: f.kind });
+      }
+      cands.sort((a, b) => b.score - a.score || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+      const items: QuerySuggestion[] = cands.slice(0, limit).map((c) => ({
+        label: `group:${sign}${quoteIfNeeded(c.name)}`,
+        insert: `group:${sign}${quoteIfNeeded(c.name)}`,
         detail: c.detail,
         kind: 'field',
       }));

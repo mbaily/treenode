@@ -1203,3 +1203,27 @@ def test_notes_editor_preview_toc_links_stay_in_editor(page):
     pg.wait_for_function("() => document.querySelector('[data-notes-editor-preview]').scrollTop > 200")
     assert pg.url.endswith(f"/node/{n}/edit")
     assert pg.query_selector("[data-notes-editor]")
+
+
+def test_search_page_groups_results(page):
+    """group:tagset on the full-page results: one section per exact set of
+    matching tags, most tags first; ◀ ▶ in the notes editor follow the groups."""
+    pg, store, tui, base = page
+    ops.create_node(store, "Cash #grpbank")
+    ops.create_node(store, "Pay #grperrand #grpbank")
+    ops.create_node(store, "Post #grperrand")
+    pg.reload()
+    pg.wait_for_selector("#tree a:has-text('Post')")
+    q = "(#grpbank OR #grperrand) group:tagset"
+    pg.goto(f"{base}/search?q={q.replace(' ', '%20').replace('#', '%23')}")
+    pg.wait_for_selector("[data-search-group-label]")
+    labels = [x.inner_text().split("\n")[0].strip() for x in pg.query_selector_all("[data-search-group-label] span:first-child")]
+    assert labels == ["#grpbank #grperrand", "#grpbank", "#grperrand"]
+    assert pg.inner_text("[data-search-count]") == "3 matches"
+    assert pg.inner_text("[data-search-group-count]") == "3 groups"
+    # group:tag lists a node under each of its tags
+    q2 = "(#grpbank OR #grperrand) group:tag"
+    pg.goto(f"{base}/search?q={q2.replace(' ', '%20').replace('#', '%23')}")
+    pg.wait_for_selector("[data-search-group-label]")
+    assert len(pg.query_selector_all("[data-result]")) == 4
+    assert pg.inner_text("[data-search-count]") == "3 matches"

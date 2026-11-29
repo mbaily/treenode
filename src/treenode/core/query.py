@@ -14,6 +14,12 @@ Grammar:
       is:trashed | is:tagged | is:leaf | is:root | is:bookmarked
       parent:(...)  child:(...)  ancestor:(...)  descendant:(...)
       sort:key | sort:-key   (name, type, created, modified, depth, or any field)
+      group:key | group:-key (top level, once; see `group_results`):
+        tag     one group per matching tag (a node can be in several)
+        tagset  one group per exact set of matching tags, most tags first
+        type, parent, or any field name: one group per value
+      "Matching tags" are a node's tags that match the query's positive
+      #tag terms (all its tags when the query has none).
   - Field & metadata comparisons:
       field=value  !=  <  <=  >  >=  ~text
       Unset checkbox fields defined on a node's type/node evaluate as `false`.
@@ -81,6 +87,12 @@ class SortSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class GroupSpec:
+    key: str            # tag, tagset, type, parent, or a field name
+    desc: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class _SortMarker:
     spec: SortSpec
 
@@ -92,6 +104,7 @@ Expr = Term | NotExpr | AndExpr | OrExpr | RelExpr | _SortMarker
 class ParsedQuery:
     expr: Expr | None
     sorts: tuple[SortSpec, ...]
+    group: GroupSpec | None = None
 
 
 # ---- Lexer ------------------------------------------------------------------
@@ -107,7 +120,7 @@ class _Tok:
 
 
 _CMP_RE = re.compile(r"^([^:=<>!~\"]+?)\s*(<=|>=|!=|=|<|>|~)\s*(.*)$", re.S)
-_PREFIXES = frozenset({"type", "name", "notes", "under", "has", "defined", "is", "sort"})
+_PREFIXES = frozenset({"type", "name", "notes", "under", "has", "defined", "is", "sort", "group"})
 _REL_PREFIXES = frozenset({"parent", "child", "ancestor", "descendant"})
 _IS_FLAGS = frozenset({"trashed", "tagged", "leaf", "root", "bookmarked"})
 _REL_DATE_RE = re.compile(r"^([+-])(\d+)([hdwmy])$", re.I)
@@ -125,6 +138,8 @@ QUERY_HELP_LINES: tuple[tuple[str, str], ...] = (
     ("due<=+7d  modified>=today  depth<=2", "Relative dates (today/yesterday/tomorrow/±Nd/w/m/y/h) & metadata"),
     ("parent:(...)  child:(...)  ancestor:(...)  descendant:(...)", "Tree-relational subqueries"),
     ("sort:due  sort:-modified", "Sort results ascending or descending (missing values last)"),
+    ("group:tagset  group:tag", "Group results by the exact set of matching tags (most tags first) or by each tag"),
+    ("group:type  group:status", "Group results by type, parent, or any field's value (group:-key reverses)"),
 )
 
 
@@ -221,6 +236,8 @@ def _parse_positive_atomic(tok: str) -> Expr:
                 if flag not in _IS_FLAGS:
                     raise QueryError(f"unknown is:{rest}")
                 return Term("is", flag)
+            if p == "group":
+                raise QueryError("group: can only be used once, at the top level of a query")
             if p == "sort":
                 desc = rest.startswith("-")
                 key = rest[1:].strip() if desc else rest.strip()
@@ -261,6 +278,22 @@ class _Parser:
         pref, sep, _ = t.value.partition(":")
         return bool(sep) and pref.lower() == "sort"
 
+    def is_group_tok(self, offset: int = 0) -> bool:
+        t = self.peek(offset)
+        if t is None or t.kind != "WORD" or t.leading_quoted:
+            return False
+        pref, sep, _ = t.value.partition(":")
+        return bool(sep) and pref.lower() == "group"
+
+    def _consume_group(self) -> GroupSpec:
+        t = self.consume()
+        _, _, rest = t.value.partition(":")
+        desc = rest.startswith("-")
+        key = (rest[1:] if desc else rest).strip()
+        if not key:
+            raise QueryError("group: needs a key (tag, tagset, type, parent or a field name)")
+        return GroupSpec(key, desc)
+
     def _consume_sort(self) -> SortSpec:
         t = self.consume()
         _, _, rest = t.value.partition(":")
@@ -277,16 +310,21 @@ class _Parser:
             return ParsedQuery(None, ())
         sorts: list[SortSpec] = []
         parts: list[Expr] = []
+        group: GroupSpec | None = None
         while self.peek() is not None:
             if self.is_sort_tok():
                 sorts.append(self._consume_sort())
+            elif self.is_group_tok():
+                if group is not None:
+                    raise QueryError("group: can only be used once, at the top level of a query")
+                group = self._consume_group()
             else:
                 parts.append(self.parse_or())
         if not parts:
-            return ParsedQuery(None, tuple(sorts))
+            return ParsedQuery(None, tuple(sorts), group)
         if len(parts) == 1:
-            return ParsedQuery(parts[0], tuple(sorts))
-        return ParsedQuery(AndExpr(tuple(parts)), tuple(sorts))
+            return ParsedQuery(parts[0], tuple(sorts), group)
+        return ParsedQuery(AndExpr(tuple(parts)), tuple(sorts), group)
 
     def parse_or(self) -> Expr:
         items = [self.parse_and()]
@@ -306,7 +344,7 @@ class _Parser:
             nxt = self.peek()
             if nxt is None or nxt.kind == "RPAREN" or self.is_kw("OR"):
                 break
-            if self.paren_depth == 0 and self.is_sort_tok():
+            if self.paren_depth == 0 and (self.is_sort_tok() or self.is_group_tok()):
                 break
             if self.is_kw("AND"):
                 self.consume()
@@ -407,16 +445,17 @@ def parse_query(text: str) -> ParsedQuery:
 
 def combine_tag_query(tag: str, filter_query: str = "") -> str:
     """Compose `#<tag>` with an optional node filter query cleanly (preserving
-    parentheses around top-level `OR` and keeping `sort:` directives at the end)."""
+    parentheses around top-level `OR` and keeping `sort:`/`group:` directives at the end)."""
     q = filter_query.strip()
     if not q:
         return f"#{tag}"
     parsed = parse_query(q)
-    if not parsed.sorts:
+    if not parsed.sorts and parsed.group is None:
         if isinstance(parsed.expr, OrExpr):
             return f"#{tag} ({q})"
         return f"#{tag} {q}"
-    sorts_text = " ".join(_format_sort(s) for s in parsed.sorts)
+    sorts_text = " ".join([_format_sort(s) for s in parsed.sorts]
+                          + ([_format_group(parsed.group)] if parsed.group else []))
     if parsed.expr is None:
         return f"#{tag} {sorts_text}"
     # Remove top-level sort:... spans verbatim from q so quoting/parens stay exact.
@@ -430,7 +469,7 @@ def combine_tag_query(tag: str, filter_query: str = "") -> str:
             depth = max(0, depth - 1)
         elif depth == 0 and not t.leading_quoted:
             pref, sep, _ = t.value.partition(":")
-            if sep and pref.lower() == "sort":
+            if sep and pref.lower() in ("sort", "group"):
                 cut.append((t.start, t.end))
     pieces: list[str] = []
     pos = 0
@@ -444,6 +483,13 @@ def combine_tag_query(tag: str, filter_query: str = "") -> str:
     if isinstance(parsed.expr, OrExpr):
         return f"#{tag} ({body}) {sorts_text}"
     return f"#{tag} {body} {sorts_text}"
+
+
+def _format_group(g: GroupSpec) -> str:
+    prefix = "-" if g.desc else ""
+    if any(c.isspace() or c in "()" for c in g.key):
+        return f'group:{prefix}"{g.key}"'
+    return f"group:{prefix}{g.key}"
 
 
 def _format_sort(s: SortSpec) -> str:
@@ -1003,3 +1049,135 @@ def _sort_ids(ctx: _EvalCtx, ids: list[int], sorts: tuple[SortSpec, ...]) -> lis
         result = present + missing
 
     return result
+
+
+# ---- Grouping (group:KEY) ---------------------------------------------------
+
+NO_TAG_LABEL = "(no tag)"
+NO_VALUE_LABEL = "(none)"
+TOP_LEVEL_LABEL = "(top level)"
+
+
+@dataclass(frozen=True, slots=True)
+class ResultGroup:
+    label: str               # "#bank #errand", "Task", "(no tag)"...
+    keys: tuple[str, ...]    # the tags (tag/tagset), else (label,); () for the "none" group
+    ids: tuple[int, ...]     # in result order
+
+
+def query_tag_patterns(expr: Expr | None) -> list[str]:
+    """Positive #tag patterns of a query (not under NOT; relational
+    subqueries are about other nodes, so they are skipped)."""
+    out: list[str] = []
+
+    def walk(e: Expr | None) -> None:
+        if isinstance(e, Term):
+            if e.kind == "tag" and e.value not in out:
+                out.append(e.value)
+        elif isinstance(e, (AndExpr, OrExpr)):
+            for i in e.items:
+                walk(i)
+
+    walk(expr)
+    return out
+
+
+def _node_tags(ctx: "_EvalCtx", ids: list[int]) -> dict[int, set[str]]:
+    want = set(ids)
+    tags: dict[int, set[str]] = {i: set() for i in ids}
+    for r in ctx.store.read("SELECT DISTINCT node_id, tag FROM node_tag"):
+        if r["node_id"] in want:
+            tags[r["node_id"]].add(r["tag"])
+    type_tags: dict[int, set[str]] = {}
+    for i in ids:
+        tid = ctx.idx.get(i).type_id
+        if tid not in type_tags:
+            type_tags[tid] = set(T.default_tags(ctx.store, tid))
+        tags[i] |= type_tags[tid]
+    return tags
+
+
+def group_results(store: Store, parsed: ParsedQuery, ids: list[int]) -> list[ResultGroup]:
+    """Split query results into groups for `parsed.group` (see module doc).
+    Groups keep the results' order inside; the "none" group comes last."""
+    spec = parsed.group
+    if spec is None:
+        return [ResultGroup("", (), tuple(ids))]
+    ctx = _EvalCtx(store, datetime.now(UTC))
+    idx = ctx.idx
+    key = spec.key.casefold()
+    buckets: dict[Any, list[int]] = {}
+    labels: dict[Any, tuple[str, tuple[str, ...]]] = {}
+    sort_key: dict[Any, Any] = {}
+    none: list[int] = []
+    none_label = NO_VALUE_LABEL
+
+    def add(k: Any, nid: int, label: str, keys: tuple[str, ...], sk: Any) -> None:
+        if k not in buckets:
+            buckets[k] = []
+            labels[k] = (label, keys)
+            sort_key[k] = sk
+        buckets[k].append(nid)
+
+    if key in ("tag", "tags", "tagset"):
+        none_label = NO_TAG_LABEL
+        pats = query_tag_patterns(parsed.expr)
+        node_tags = _node_tags(ctx, ids)
+        for nid in ids:
+            tags = sorted(t for t in node_tags[nid] if not pats or any(tag_matches(p, t) for p in pats))
+            if not tags:
+                none.append(nid)
+            elif key == "tagset":
+                k = tuple(tags)
+                add(k, nid, " ".join("#" + t for t in k), k, (-len(k), k))
+            else:
+                for t in tags:
+                    add(t, nid, "#" + t, (t,), t)
+    elif key == "type":
+        names = ctx.type_names()
+        for nid in ids:
+            tid = idx.get(nid).type_id
+            name = names.get(tid, "")
+            add(tid, nid, name, (name,), (name.casefold(), tid))
+    elif key == "parent":
+        for nid in ids:
+            p = idx.get(nid).parent_id
+            if p is None:
+                add(None, nid, TOP_LEVEL_LABEL, (TOP_LEVEL_LABEL,), ())
+            else:
+                path = idx.path(p)
+                add(p, nid, path, (path,), idx.order_key(p) if idx.is_live(p) else (1 << 30, p))
+    else:
+        vals: dict[int, tuple[Any, str]] = {}
+        for r in ctx.field_rows(spec.key):
+            nid = r["node_id"]
+            if nid not in vals:
+                text = r["value_text"]
+                vals[nid] = ((0, r["value_num"]) if r["value_num"] is not None else (1, text.casefold()), text)
+        id_set = set(ids)
+        for nid in ctx.defined_node_ids(spec.key, id_set, kind=Kind.CHECKBOX):
+            vals.setdefault(nid, ((0, 0.0), "false"))
+        if store.scalar("SELECT 1 FROM field_def WHERE name = ? COLLATE NOCASE LIMIT 1", (spec.key,)) is None:
+            raise QueryError(f"group: no field named {spec.key!r} (use tag, tagset, type, parent or a field name)")
+        for nid in ids:
+            v = vals.get(nid)
+            if v is None:
+                none.append(nid)
+            else:
+                add(v[1], nid, v[1], (v[1],), v[0])
+
+    order = sorted(buckets, key=lambda k: sort_key[k], reverse=spec.desc)
+    out = [ResultGroup(labels[k][0], labels[k][1], tuple(buckets[k])) for k in order]
+    if none:
+        out.append(ResultGroup(none_label, (), tuple(none)))
+    return out
+
+
+def run_grouped_query(
+    store: Store, text: str, root: int | None = None, *, now: datetime | None = None,
+) -> list[ResultGroup] | None:
+    """`run_query` split by its `group:` directive; None when it has none."""
+    parsed = parse_query(text)
+    if parsed.group is None:
+        return None
+    return group_results(store, parsed, run_query(store, text, root, now=now))

@@ -10,7 +10,15 @@ from textual.app import ComposeResult
 
 from treenode.core import ops
 from treenode.core.check import Issue
-from treenode.core.query import QUERY_HELP_LINES, QueryError, combine_tag_query, run_query, strip_query_prefix
+from treenode.core.query import (
+    QUERY_HELP_LINES,
+    QueryError,
+    combine_tag_query,
+    group_results,
+    parse_query,
+    run_query,
+    strip_query_prefix,
+)
 from treenode.core.tagops import all_tags, rename_tag
 from treenode.errors import ValidationError
 from treenode.ui.base import BaseScreen
@@ -598,13 +606,32 @@ class SearchResultsScreen(ListScreen):
         return "(no matches)"
 
     def load(self) -> list[tuple[Any, Text]]:
+        try:
+            parsed = parse_query(strip_query_prefix(self.query_text))
+        except QueryError:
+            parsed = None
+        if parsed is None or parsed.group is None:
+            return self._rows(self.ids)
+        # group:KEY — a header row (no node) above each group's results
+        try:
+            groups = group_results(self.store, parsed, self.ids)
+        except QueryError as e:
+            self.flash(str(e))
+            return self._rows(self.ids)
+        out: list[tuple[Any, Text]] = []
+        for g in groups:
+            out.append((None, Text.assemble((g.label, "bold yellow"), (f"  {len(g.ids)}", "dim"))))
+            out += self._rows(list(g.ids), indent="  ")
+        return out
+
+    def _rows(self, ids: list[int], indent: str = "") -> list[tuple[Any, Text]]:
         idx = self.store.index
         sel = self.tapp.selection
         out = []
-        for nid in self.ids:
+        for nid in ids:
             if nid not in idx:
                 continue
-            t = Text.assemble(("● " if nid in sel else "  ", "bold magenta"))
+            t = Text.assemble((indent + ("● " if nid in sel else "  "), "bold magenta"))
             t.append(idx.get(nid).name, style="bold")
             if idx.is_live(nid):
                 parent = idx.get(nid).parent_id
