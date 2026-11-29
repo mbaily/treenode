@@ -35,7 +35,9 @@
     | 'notes'
     | 'star'
     | 'subtree_notes'
-    | 'search_query';
+    | 'search_query'
+    | 'swap'
+    | 'move_into';
 
   interface Props {
     name: IconName;
@@ -61,6 +63,8 @@
     plus: 'M12 4.5v15m7.5-7.5h-15',
     arrow_up: 'M4.5 10.5 12 3m0 0 7.5 7.5M12 3v18',
     arrow_down: 'M19.5 13.5 12 21m0 0-7.5-7.5M12 21V3',
+    swap: 'M7.5 21 3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5',
+    move_into: 'm16.49 12 3.75 3.75m0 0-3.75 3.75m3.75-3.75H3.74V4.499',
     bookmark:
       'M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z',
     hoist:

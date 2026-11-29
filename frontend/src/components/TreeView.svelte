@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
   import {
     ALL_KINDS,
@@ -59,6 +59,10 @@
   let bottomAddTypeId = $state('');
   let quickAddInputEl = $state<HTMLInputElement | null>(null);
   let movePickQuery = $state('');
+  /** highlighted picker row: 0 = (top level), 1.. = movePickHits; -1 none */
+  let movePickActive = $state(-1);
+  /** two selected: swap which one moves */
+  let pairSwapped = $state(false);
   let bulkTypeId = $state('');
   let bulkTagsInput = $state('');
   let sortOpen = $state(false);
@@ -345,6 +349,39 @@
     if (liveSel.length !== 1) return null;
     const id = liveSel[0];
     return { id, name: ctrl.index.get(id)!.name, path: ctrl.index.path(id) };
+  });
+  /** Exactly two selected: the first one selected moves into the other
+   * (the swap button flips them). */
+  let pairKey = $derived(liveSel.length === 2 ? liveSel.join(',') : '');
+  $effect(() => {
+    void pairKey;
+    untrack(() => { pairSwapped = false; });
+  });
+  let movePair = $derived.by(() => {
+    if (liveSel.length !== 2) return null;
+    const [a, b] = pairSwapped ? [liveSel[1], liveSel[0]] : [liveSel[0], liveSel[1]];
+    const idx = ctrl.index;
+    // moving a node into its own subtree is impossible
+    const blocked = a === b || idx.ancestors(b).includes(a);
+    return {
+      src: { id: a, name: idx.get(a)!.name, path: idx.path(a) },
+      dst: { id: b, name: idx.get(b)!.name, path: idx.path(b) },
+      blocked,
+    };
+  });
+  // the picker belongs to this selection: clear it when the selection ends
+  $effect(() => {
+    if (liveSel.length === 0) {
+      untrack(() => {
+        movePickQuery = '';
+        movePickActive = -1;
+      });
+    }
+  });
+  // a new query: nothing highlighted yet
+  $effect(() => {
+    void movePickQuery;
+    untrack(() => { movePickActive = -1; });
   });
   let allTypes = $derived(typeOptions(ctrl.tables));
   let allTypeOpts = $derived(liveSel.length > 0 ? allTypes : []);
@@ -954,12 +991,58 @@
   async function handleMoveSelected(targetId: number | null) {
     if (liveSel.length === 0) return;
     const ids = [...liveSel];
+    const where = targetId === null ? 'to top level' : `under ${ctrl.index.get(targetId)?.name ?? ''}`;
     const moved = await ctrl.run(() => ctrl.client.moveNodes(ids, targetId), '');
     if (moved) {
       if (targetId !== null) ctrl.ensureExpanded([targetId]);
       ctrl.selection = new Set();
       movePickQuery = '';
-      ctrl.showToast(`moved ${moved.length} node(s)`);
+      ctrl.showToast(`moved ${moved.length} node(s) ${where}`);
+    }
+  }
+
+  /** The picker row's target: null = top level. */
+  function movePickTarget(i: number): number | null | undefined {
+    if (i === 0) return null;
+    return movePickHits[i - 1]?.id;
+  }
+
+  function handleMovePickKeydown(e: KeyboardEvent) {
+    const rows = movePickHits.length + 1;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      movePickQuery = '';
+    } else if (!movePickQuery.trim()) {
+      return;
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      movePickActive = (movePickActive + 1) % rows;
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      movePickActive = movePickActive <= 0 ? rows - 1 : movePickActive - 1;
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (movePickActive < 0) {
+        // first Enter highlights the best match, the second moves
+        movePickActive = movePickHits.length > 0 ? 1 : 0;
+        return;
+      }
+      const target = movePickTarget(movePickActive);
+      if (target !== undefined) void handleMoveSelected(target);
+    }
+    if (movePickActive >= 0) {
+      void tick().then(() => document.getElementById(`move-pick-${movePickActive}`)?.scrollIntoView({ block: 'nearest' }));
+    }
+  }
+
+  async function handleMovePair() {
+    const pair = movePair;
+    if (!pair || pair.blocked) return;
+    const moved = await ctrl.run(() => ctrl.client.moveNodes([pair.src.id], pair.dst.id), '');
+    if (moved) {
+      ctrl.ensureExpanded([pair.dst.id]);
+      ctrl.selection = new Set();
+      ctrl.showToast(`moved ${pair.src.name} under ${pair.dst.name}`);
     }
   }
 
@@ -1358,35 +1441,75 @@
         <div id="selection-bar" class="fixed bottom-0 inset-x-0 z-40 border-t border-neutral-700 bg-neutral-950/95 backdrop-blur">
           <div class="max-w-6xl mx-auto p-2 flex flex-col gap-2 text-sm">
             <form onsubmit={(e) => e.preventDefault()} class="flex flex-col gap-1" id="move-form">
-              <div id="pick-results" class="max-h-60 overflow-y-auto">
-                {#if movePickQuery.trim()}
-                  <ul class="menu menu-xs bg-black border border-neutral-700 rounded-box mt-1 max-h-48 overflow-y-auto">
-                    <li>
-                      <a
-                        href="#move-top"
-                        onclick={(e) => {
-                          e.preventDefault();
-                          void handleMoveSelected(null);
-                        }}
-                      >(top level)</a>
-                    </li>
-                    {#each movePickHits as h (h.id)}
-                      <li>
-                        <a
-                          href="#move-{h.id}"
-                          onclick={(e) => {
-                            e.preventDefault();
-                            void handleMoveSelected(h.id);
-                          }}
+              {#if movePair}
+                <div class="flex items-center gap-1.5 min-w-0" data-move-pair>
+                  <span class="opacity-60 shrink-0">Move</span>
+                  <span class="truncate min-w-0 font-semibold" title={movePair.src.path} data-move-src>{movePair.src.name}</span>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost btn-square shrink-0"
+                    onclick={() => { pairSwapped = !pairSwapped; }}
+                    title="Swap: move {movePair.dst.name} into {movePair.src.name} instead"
+                    aria-label="Swap source and destination"
+                    data-move-swap
+                  ><Icons name="swap" /></button>
+                  <span class="opacity-60 shrink-0">into</span>
+                  <span class="truncate min-w-0 font-semibold" title={movePair.dst.path} data-move-dst>{movePair.dst.name}</span>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary btn-square shrink-0 ml-auto"
+                    onclick={handleMovePair}
+                    disabled={movePair.blocked || ctrl.readonly}
+                    title={movePair.blocked
+                      ? `${movePair.dst.name} is inside ${movePair.src.name}: swap to move it the other way`
+                      : `Move ${movePair.src.name} into ${movePair.dst.name} (as its last child)`}
+                    aria-label="Move source into destination"
+                    data-move-pair-go
+                  ><Icons name="move_into" /></button>
+                </div>
+              {:else if movePickQuery.trim()}
+                <div id="pick-results" class="flex flex-col gap-1">
+                  <ul
+                    class="bg-black border border-neutral-700 rounded-box p-1 max-h-60 overflow-y-auto overflow-x-hidden flex flex-col"
+                    role="listbox"
+                    aria-label="Move target"
+                  >
+                    {#each [{ id: null, name: '(top level)', path: '' }, ...movePickHits] as h, i (h.id ?? 'top')}
+                      <li class="min-w-0">
+                        <button
+                          type="button"
+                          id="move-pick-{i}"
+                          role="option"
+                          aria-selected={movePickActive === i}
+                          class="w-full text-left px-3 py-2 rounded-lg min-w-0 block {movePickActive === i
+                            ? 'bg-primary/20 ring-1 ring-primary'
+                            : 'hover:bg-neutral-800'}"
+                          onclick={() => { movePickActive = i; }}
+                          ondblclick={() => void handleMoveSelected(h.id)}
                         >
-                          <span>{h.name}</span>
-                          <span class="opacity-50 text-xs">{h.path}</span>
-                        </a>
+                          <span class="block truncate">{h.name}</span>
+                          {#if h.path && h.path !== h.name}
+                            <span class="block truncate text-xs opacity-50">{h.path}</span>
+                          {/if}
+                        </button>
                       </li>
                     {/each}
                   </ul>
-                {/if}
-              </div>
+                  {#if movePickActive >= 0 && movePickTarget(movePickActive) !== undefined}
+                    {@const target = movePickTarget(movePickActive)}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-primary w-full min-w-0"
+                      onclick={() => void handleMoveSelected(target!)}
+                      data-move-confirm
+                    >
+                      <span class="truncate">
+                        Move {liveSel.length} node(s) {target === null ? 'to top level' : `under ${ctrl.index.get(target!)?.name ?? ''}`}
+                      </span>
+                    </button>
+                  {/if}
+                </div>
+              {/if}
               <div class="flex flex-wrap gap-2 items-center">
                 <span class="font-bold whitespace-nowrap">{liveSel.length} selected</span>
                 <div class="join">
@@ -1507,14 +1630,18 @@
                   title="Delete selected"
                   aria-label="Delete selected"
                 ><Icons name="trash" /></button>
-                <input
-                  type="search"
-                  bind:value={movePickQuery}
-                  name="q"
-                  class="input input-xs input-bordered bg-black flex-1 min-w-[12rem]"
-                  placeholder="Move selected under… (type a name)"
-                  autocomplete="off"
-                />
+                {#if !movePair}
+                  <input
+                    type="search"
+                    bind:value={movePickQuery}
+                    name="q"
+                    class="input input-xs input-bordered bg-black flex-1 min-w-[12rem]"
+                    placeholder="Move selected under… (type a name)"
+                    autocomplete="off"
+                    onkeydown={handleMovePickKeydown}
+                    aria-label="Move selected under"
+                  />
+                {/if}
               </div>
             </form>
 

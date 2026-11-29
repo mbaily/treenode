@@ -272,15 +272,38 @@ def test_bulk_select_move_and_delete(page):
     projects = nid(store, "Projects")
     pg.click(f"#row-{projects} button[aria-label=toggle]")
     wait_tree(pg, "Alpha")
-    for name in ("Alpha", "Beta"):
+    inbox = nid(store, "Inbox")
+
+    def select(name):
         pg.click(f"#row-{nid(store, name)} input[aria-label=select]")
         pg.wait_for_function(f"() => document.querySelector('#row-{nid(store, name)} input').checked")
-    pg.wait_for_selector("#tree:has-text('2 selected')")
-    pg.wait_for_load_state("networkidle")   # let htmx finish wiring the new pane
+
+    # one selected: the text picker; a tap highlights, the button moves
+    select("Alpha")
+    pg.wait_for_selector("#tree:has-text('1 selected')")
     pg.fill("#tree input[placeholder^='Move selected']", "inb")
-    pg.click("#pick-results a:has-text('Inbox')")
+    pg.click("#pick-results button:has-text('Inbox')")
+    pg.wait_for_selector("#pick-results button[aria-selected=true]:has-text('Inbox')")
+    assert names(store, inbox) == []
+    pg.click("[data-move-confirm]:has-text('under Inbox')")
     pg.wait_for_function("() => !document.querySelector('#tree').innerText.includes('selected')")
-    wait_names(store, nid(store, "Inbox"), ["Alpha", "Beta"])
+    wait_names(store, inbox, ["Alpha"])
+    # the picker was cleared with the selection
+    select("Beta")
+    assert pg.input_value("#tree input[placeholder^='Move selected']") == ""
+    assert pg.query_selector("#pick-results") is None
+
+    # two selected: first selected moves into the second; swap flips them
+    select("Inbox")
+    pg.wait_for_selector("[data-move-pair]")
+    assert pg.query_selector("#tree input[placeholder^='Move selected']") is None
+    assert pg.inner_text("[data-move-src]") == "Beta" and pg.inner_text("[data-move-dst]") == "Inbox"
+    pg.click("[data-move-swap]")
+    assert pg.inner_text("[data-move-src]") == "Inbox" and pg.inner_text("[data-move-dst]") == "Beta"
+    pg.click("[data-move-swap]")
+    pg.click("[data-move-pair-go]")
+    pg.wait_for_function("() => !document.querySelector('#tree').innerText.includes('selected')")
+    wait_names(store, inbox, ["Alpha", "Beta"])
     pg.wait_for_load_state("networkidle")   # let the post-move refresh land before typing
     pg.fill("input[placeholder='select by query']", "name:o")   # Projects, Inbox
     pg.press("input[placeholder='select by query']", "Enter")

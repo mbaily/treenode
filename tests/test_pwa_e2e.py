@@ -1370,3 +1370,85 @@ def test_node_page_opens_at_top_not_tree_scroll(tmp_path):
         srv.should_exit = True
         th.join(timeout=5)
         reg.close_all()
+
+
+def test_move_picker_phone_keyboard_and_pair(tmp_path):
+    """The move picker fits a phone (no sideways scroll with long paths), is
+    keyboard driven (↑↓, Enter highlights then moves, Esc clears), is cleared
+    with the selection; two selected show source → destination instead, with
+    the move refused when the destination is inside the source."""
+    from playwright.sync_api import sync_playwright
+
+    db = tmp_path / "m.db"
+    s = Store.open(db)
+    long = "a very long node name that goes on and on " * 3
+    p = None
+    for i in range(4):
+        p = ops.create_node(s, f"{long}{i}", p)
+    target = ops.create_node(s, "Target box", p)
+    mover = ops.create_node(s, "Mover")
+    outer = ops.create_node(s, "Outer")
+    inner = ops.create_node(s, "Inner", outer)
+    s.close()
+    srv, th, reg, port = _start_multi_server({"m": db})
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            pg = browser.new_page(viewport={"width": 390, "height": 844})
+            pg.goto(f"{base}/m/")
+
+            def select(i):
+                pg.click(f"#row-{i} input[aria-label=select]")
+
+            select(mover)
+            box = "#tree input[placeholder^='Move selected']"
+            pg.fill(box, "target")
+            pg.wait_for_selector("#pick-results button:has-text('Target box')")
+            assert pg.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert pg.evaluate("""() => { const u = document.querySelector('#pick-results ul');
+                                          return u.scrollWidth <= u.clientWidth; }""")
+            pg.press(box, "Escape")
+            assert pg.input_value(box) == ""
+            pg.fill(box, "target")
+            pg.press(box, "Enter")   # highlights the best match
+            pg.wait_for_selector("#pick-results button[aria-selected=true]:has-text('Target box')")
+            pg.press(box, "ArrowUp")  # (top level)
+            pg.wait_for_selector("#pick-results button[aria-selected=true]:has-text('(top level)')")
+            pg.press(box, "ArrowDown")
+            pg.press(box, "Enter")   # moves
+            pg.wait_for_selector("[data-move-confirm]", state="detached")
+
+            def parent_of(i):
+                st = Store.open(db)
+                try:
+                    return st.index.get(i).parent_id
+                finally:
+                    st.close()
+            for _ in range(100):
+                if parent_of(mover) == target:
+                    break
+                pg.wait_for_timeout(50)
+            assert parent_of(mover) == target
+
+            # clearing the selection clears the picker
+            select(outer)
+            pg.fill(box, "inn")
+            pg.click("button[aria-label='Clear selection']")
+            select(outer)
+            assert pg.input_value(box) == ""
+
+            # pair: Outer into Inner (its own child) is refused; swapped it is allowed
+            if not pg.is_visible(f"#row-{inner}"):
+                pg.click(f"#row-{outer} button[aria-label=toggle]")
+            select(inner)
+            pg.wait_for_selector("[data-move-pair]")
+            assert pg.is_disabled("[data-move-pair-go]")
+            pg.click("[data-move-swap]")
+            assert not pg.is_disabled("[data-move-pair-go]")
+            assert pg.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()
