@@ -1683,7 +1683,7 @@
             >{#if r.icon}{r.icon} {/if}{r.name}</a>
             <button
               type="button"
-              class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {r.hasNotes ? 'text-primary opacity-90' : 'opacity-25 hover:opacity-70'}"
+              class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {r.hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
               title={r.hasNotes ? 'Edit notes (full screen)' : 'Add notes (full screen)'}
               aria-label="Edit notes"
               data-has-notes={r.hasNotes ? '1' : '0'}
