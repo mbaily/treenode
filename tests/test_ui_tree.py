@@ -62,9 +62,15 @@ def test_navigation_fold_and_parent(store):
         assert ui.cursor_name == "A"
         await ui.press("j", "j", "j")
         assert ui.cursor_name == "A2a"
-        await ui.press("h")  # leaf: go to parent
+        await ui.press("h")  # go to parent
         assert ui.cursor_name == "A2"
-        await ui.press("h")  # expanded: collapse
+        await ui.press("h")  # again, collapsing nothing
+        assert ui.cursor_name == "A" and len(ui.visible()) == 6
+        await ui.press("h")  # top level: stays
+        assert ui.cursor_name == "A"
+        await ui.press("j", "j", "j", "left")  # A2a (leaf): left goes to the parent
+        assert ui.cursor_name == "A2"
+        await ui.press("left")  # expanded: left collapses
         assert ui.visible() == ["A", "  A1", "  A2", "B", "C"]
         await ui.press("l")  # expand
         await ui.press("l")  # go to first child

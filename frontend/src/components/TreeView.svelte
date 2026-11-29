@@ -546,7 +546,7 @@
     }
   }
 
-  /** ↑↓ / j k move the current row; ← → / h l collapse/expand (or parent/child); Enter / e edits notes. */
+  /** ↑↓ / j k move the current row; ← → / l collapse/expand (or parent/child), h parent; Enter / e edits notes. */
   let prevKey = '';
 
   function handleNavKey(e: KeyboardEvent): boolean {
@@ -580,7 +580,8 @@
       case 'ArrowLeft':
       case 'h': {
         if (!cur) return false;
-        if (cur.hasKids && cur.open) {
+        // ← collapses an expanded node first; h goes straight to the parent
+        if (e.key === 'ArrowLeft' && cur.hasKids && cur.open) {
           ctrl.toggleExpand(cur.id);
         } else {
           const p = ctrl.index.get(cur.id)?.parent_id;

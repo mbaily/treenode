@@ -1,7 +1,8 @@
 Keys for this screen (tree)
   j, down               cursor down
   k, up                 cursor up
-  h, left               collapse / go to parent
+  h                     go to parent (collapses nothing)
+  left                  collapse / go to parent
   l, right              expand / first child
   g g, home             top
   G, end                bottom

@@ -30,7 +30,8 @@
       title: 'Tree & Queries',
       items: [
         ['↑ / ↓  or  j / k', 'Move the current row in the tree'],
-        ['← / →  or  h / l', 'Collapse / expand (or go to parent / first child)'],
+        ['← / →  or  l', 'Collapse / expand (or go to parent / first child)'],
+        ['h', 'Go to the parent (collapses nothing)'],
         ['Enter  or  e', 'Edit the current node\'s notes full screen'],
         ['N', 'Subtree notes: the current node and everything below it on one page (edit all as one document)'],
         ['F2', 'Inline-rename the selected or current node in the tree'],

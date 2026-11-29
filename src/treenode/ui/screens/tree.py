@@ -202,6 +202,13 @@ class TreeScreen(BaseScreen):
         if cid in tree.expanded and self.store.index.has_children(cid):
             tree.set_expanded(cid, False)
             return
+        self.do_go_parent()
+
+    def do_go_parent(self) -> None:
+        """h: the parent row, collapsing nothing (stops at the hoisted node)."""
+        tree, cid = self.tree, self.cursor
+        if cid is None:
+            return
         parent = self.store.index.get(cid).parent_id
         if parent is not None and parent != tree.root:
             i = tree.index_of(parent)

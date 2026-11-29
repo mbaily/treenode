@@ -117,7 +117,8 @@ The main screen shows your node tree. It is the only screen that never closes.
 |-----|--------|
 | `j` / `↓` | cursor down |
 | `k` / `↑` | cursor up |
-| `h` / `←` | collapse the node; if it is already collapsed, go to its parent |
+| `h` | go to the parent (nothing is collapsed) |
+| `←` | collapse the node; if it is already collapsed, go to its parent |
 | `l` / `→` | expand the node; if it is already expanded, go to its first child |
 | `g g` / `Home` | top |
 | `G` / `End` | bottom |

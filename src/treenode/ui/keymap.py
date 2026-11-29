@@ -87,7 +87,8 @@ class Keymap:
 TREE_KEYS: dict[str, list[str]] = {
     "cursor_down": ["j", "down"],
     "cursor_up": ["k", "up"],
-    "collapse_or_parent": ["h", "left"],
+    "collapse_or_parent": ["left"],
+    "go_parent": ["h"],
     "expand_or_child": ["l", "right"],
     "top": ["g g", "home"],
     "bottom": ["G", "end"],
@@ -159,7 +160,8 @@ TREE_KEYS: dict[str, list[str]] = {
 
 TREE_DESCRIPTIONS: dict[str, str] = {
     "cursor_down": "cursor down", "cursor_up": "cursor up",
-    "collapse_or_parent": "collapse / go to parent", "expand_or_child": "expand / first child",
+    "collapse_or_parent": "collapse / go to parent", "go_parent": "go to parent (keeps it expanded)",
+    "expand_or_child": "expand / first child",
     "top": "top", "bottom": "bottom", "half_page_down": "half page down",
     "half_page_up": "half page up", "page_down": "page down", "page_up": "page up",
     "search_forward": "search names forward", "search_backward": "search names backward",

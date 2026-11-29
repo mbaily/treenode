@@ -21,7 +21,8 @@ from treenode.ui.widgets import RowList, TreeView
 
 TYPE_TREE_KEYS = LIST_KEYS | {
     "back": ["q", "escape", "g t"],
-    "collapse_or_parent": ["h", "left"],
+    "collapse_or_parent": ["left"],
+    "go_parent": ["h"],
     "expand_or_child": ["l", "right"],
     "fold_toggle": ["z a"],
     "add_sibling_below": ["o"],
@@ -87,9 +88,16 @@ class TypeTreeScreen(BaseScreen):
         if cid in self.tree.expanded and self.tree.source.has_children(cid):
             self.tree.set_expanded(cid, False)
         else:
-            p = T.get_type(self.store, cid).parent_id
-            if p is not None and (i := self.tree.index_of(p)) is not None:
-                self.tree.move_cursor(i)
+            self.do_go_parent()
+
+    def do_go_parent(self) -> None:
+        """h: the parent type, collapsing nothing."""
+        cid = self.tree.cursor_id
+        if cid is None:
+            return
+        p = T.get_type(self.store, cid).parent_id
+        if p is not None and (i := self.tree.index_of(p)) is not None:
+            self.tree.move_cursor(i)
 
     def do_expand_or_child(self) -> None:
         cid = self.tree.cursor_id

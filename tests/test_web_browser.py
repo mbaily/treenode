@@ -1284,3 +1284,36 @@ def test_search_page_query_text_hidden_until_asked(page):
     assert pg.get_attribute("[data-toggle-query]", "aria-pressed") == "true"
     pg.click("[data-toggle-query]")
     assert pg.query_selector("[data-search-query]") is None
+
+
+def test_tree_h_goes_to_parent_left_collapses(page):
+    """h goes straight to the parent (collapsing nothing); ← collapses an
+    expanded node first, as in the TUI."""
+    pg, store, tui, base = page
+    p = ops.create_node(store, "HP")
+    k = ops.create_node(store, "HK", p)
+    kk = ops.create_node(store, "HKK", k)
+    pg.reload()
+    pg.click(f"#row-{p} button[aria-label=toggle]")   # the web keeps its own expand state
+    pg.click(f"#row-{k} button[aria-label=toggle]")
+    pg.wait_for_selector("#tree a:has-text('HKK')")
+    pg.click("body", position={"x": 5, "y": 5})
+
+    def current():
+        return pg.eval_on_selector("#tree .tn-current", "e => e.closest('li').id")
+    rows = pg.eval_on_selector_all("#tree li[id^=row-]", "els => els.map(e => e.innerText.trim())")
+    start = next(i for i, r in enumerate(rows) if r.startswith("HKK"))
+    for _ in range(start + 1):
+        pg.keyboard.press("ArrowDown")
+    assert current() == f"row-{kk}"
+    pg.keyboard.press("h")
+    assert current() == f"row-{k}"
+    pg.keyboard.press("h")                       # HK stays expanded
+    assert current() == f"row-{p}"
+    assert pg.is_visible("#tree a:has-text('HKK')")
+    pg.keyboard.press("j")                       # HK
+    pg.keyboard.press("ArrowLeft")               # expanded: collapses
+    pg.wait_for_selector("#tree a:has-text('HKK')", state="detached")
+    assert current() == f"row-{k}"
+    pg.keyboard.press("ArrowLeft")               # collapsed: parent
+    assert current() == f"row-{p}"
