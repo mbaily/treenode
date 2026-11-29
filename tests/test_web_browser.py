@@ -1188,3 +1188,18 @@ def test_subtree_notes_summary_and_edit_all(page):
     pg.keyboard.press("Shift+N")
     pg.wait_for_selector("[data-subtree-summary]")
     assert pg.url.endswith(f"/node/{beds}/notes")
+
+
+def test_notes_editor_preview_toc_links_stay_in_editor(page):
+    """#heading links (a table of contents) in the editor's preview scroll to
+    the heading; they used to follow the href, which <base href> pointed at
+    the tree, closing the editor."""
+    pg, store, tui, base = page
+    n = ops.create_node(store, "TocNode", notes="- [Go to End](#the-end)\n\n" + "filler\n\n" * 80 + "## The End\nbottom")
+    pg.goto(f"{base}/node/{n}/edit")
+    pg.wait_for_selector("[data-notes-editor]")
+    pg.click("[data-notes-editor] [aria-label='Preview']")
+    pg.click("[data-notes-editor-preview] a:has-text('Go to End')")
+    pg.wait_for_function("() => document.querySelector('[data-notes-editor-preview]').scrollTop > 200")
+    assert pg.url.endswith(f"/node/{n}/edit")
+    assert pg.query_selector("[data-notes-editor]")

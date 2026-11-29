@@ -149,9 +149,21 @@
     ta.scrollTop = Math.max(0, i * lh - lh);
   }
 
-  /** Links in the preview: wiki links open that node's notes here (saving first). */
+  /**
+   * Links in the preview: wiki links open that node's notes here (saving
+   * first); #heading links (a table of contents) scroll the preview there,
+   * instead of following the href, which <base href> would point at the tree.
+   */
   function handlePreviewClick(e: MouseEvent) {
     const t = e.target as HTMLElement | null;
+    const jump = t?.closest('[data-md-jump]') as HTMLElement | null;
+    if (jump?.dataset.mdJump) {
+      e.preventDefault();
+      const box = e.currentTarget as HTMLElement;
+      const h = box.querySelector(`[data-md-heading="${CSS.escape(jump.dataset.mdJump)}"]`) as HTMLElement | null;
+      if (h) box.scrollTo({ top: h.offsetTop - box.offsetTop, behavior: 'smooth' });
+      return;
+    }
     const wiki = t?.closest('[data-wiki-node]') as HTMLElement | null;
     if (wiki?.dataset.wikiNode) {
       e.preventDefault();

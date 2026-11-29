@@ -158,6 +158,14 @@
   /** Wiki links in rendered notes open that node's page. */
   function handleSummaryClick(e: MouseEvent) {
     const t = e.target as HTMLElement | null;
+    // #heading links (a table of contents in the notes): that node's heading
+    const jump = t?.closest('[data-md-jump]') as HTMLElement | null;
+    if (jump?.dataset.mdJump) {
+      e.preventDefault();
+      const sec = jump.closest('[data-subtree-section]') ?? document;
+      sec.querySelector(`[data-md-heading="${CSS.escape(jump.dataset.mdJump)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
     const wiki = t?.closest('[data-wiki-node]') as HTMLElement | null;
     if (wiki?.dataset.wikiNode && plain(e)) onOpenNode(Number(wiki.dataset.wikiNode));
   }
