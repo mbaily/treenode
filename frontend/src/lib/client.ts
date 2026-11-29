@@ -153,6 +153,14 @@ export class TreenodeClient {
   ): Promise<T> {
     if (this.engine.meta.readonly) throw new Error('database is read-only');
     const before = JSON.parse(JSON.stringify(this.engine.tables)) as DbTables;
+    // a rejected edit also gives back the temp ids it took (else memory's
+    // counter runs ahead of the saved one with nothing to save)
+    const tempIdBefore = this.engine.meta.nextTempId;
+    const rollback = () => {
+      this.engine.tables = before;
+      this.engine.index.rebuild(before.node);
+      this.engine.meta.nextTempId = tempIdBefore;
+    };
     const ts = monotonicUtcNow();
     let result: T;
     let syncType: string;
@@ -163,8 +171,7 @@ export class TreenodeClient {
       ({ result, syncType, payload } = withFixedNow(ts, () => localFn(this.makeOpCtx())));
       after = JSON.parse(JSON.stringify(this.engine.tables)) as DbTables;
     } catch (err) {
-      this.engine.tables = before;
-      this.engine.index.rebuild(before.node);
+      rollback();
       throw err;
     }
     this.onLocalChange?.();
@@ -173,8 +180,7 @@ export class TreenodeClient {
     try {
       op = await this.engine.enqueueOp(syncType, payload, ts);
     } catch (err) {
-      this.engine.tables = before;
-      this.engine.index.rebuild(before.node);
+      rollback();
       throw err;
     }
     if (opts.recordUndo !== false) {

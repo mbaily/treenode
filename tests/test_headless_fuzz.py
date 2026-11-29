@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 import uvicorn
+from conftest import fuzz_seeds
 
 from treenode.core.store import Store
 from treenode.web.server import Registry, Server
@@ -37,7 +38,7 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-@pytest.mark.parametrize("seed", [1, 6, 42, 70])
+@pytest.mark.parametrize("seed", fuzz_seeds([1, 6, 42, 70]))
 def test_client_storage_and_sync_random_walk(tmp_path, seed):
     db = tmp_path / "w.db"
     Store.open(db).close()

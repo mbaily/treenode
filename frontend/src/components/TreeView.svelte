@@ -831,7 +831,15 @@
 
   async function handleIndentSelected(outdent = false) {
     if (liveSel.length === 0) return;
-    const ids = [...liveSel];
+    let ids = [...liveSel];
+    const hoistId = hoistInfo?.id ?? null;
+    if (outdent && hoistId !== null) {
+      // never move a node out of the hoisted subtree (it would vanish from view)
+      const kept = ids.filter((id) => ctrl.index.get(id)?.parent_id !== hoistId);
+      if (kept.length < ids.length) ctrl.showToast("can't outdent past the hoisted node", true);
+      ids = kept;
+      if (ids.length === 0) return;
+    }
     await ctrl.run(() => {
       const label = `${outdent ? 'Outdent' : 'Indent'} ${ids.length} node(s)`;
       return outdent ? ctrl.client.outdentNodes(ids, { label }) : ctrl.client.indentNodes(ids, { label });

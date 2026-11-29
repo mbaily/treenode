@@ -287,6 +287,12 @@ export interface DbMetaRecord {
   lastSyncedAt: string | null;
   createdAt: string;
   nextTempId: number; // starts at -1, decrements on each offline temp entity
+  /**
+   * An op was rejected or LWW-skipped after it was applied optimistically, so
+   * local rows may differ from the server's: the next pull must be a full one.
+   * Kept (and saved) until one is applied. Absent in older records = false.
+   */
+  needFullPull?: boolean;
 }
 
 export function emptyTables(): DbTables {

@@ -4,10 +4,13 @@
  */
 
 import type { NodeIndex } from '../index';
+import { pyCasefold, pyIsSpace, pyStrip } from './pystr';
 
 export function fuzzyScore(needle: string, hay: string): number | null {
-  const h = hay.toLowerCase();
-  const q = needle.toLowerCase().replace(/\s+/g, '');
+  // arrays of code points with Python's casefold/isspace, so positions, gaps
+  // and lengths (hence scores and ranking) match the Python engine exactly
+  const h = [...pyCasefold(hay)];
+  const q = [...pyCasefold(needle)].filter((ch) => !pyIsSpace(ch));
   const m = q.length;
   if (m === 0) return -h.length * 0.02;
   const n = h.length;
@@ -92,7 +95,7 @@ export function fuzzySearchNodes(
   query: string,
   opts?: { exclude?: Set<number>; root?: number | null },
 ): number[] {
-  const q = query.trim();
+  const q = pyStrip(query);
   if (!q) return [];
   const excl = opts?.exclude ?? new Set<number>();
   const root = opts?.root ?? null;

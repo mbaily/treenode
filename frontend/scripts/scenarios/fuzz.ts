@@ -16,6 +16,9 @@
 
 import type { TreenodeClient } from '../../src/lib/client';
 import type { Headless } from '../../src/lib/headless';
+import { exportCsv, exportMarkdown, exportOpml } from '../../src/lib/domain/io_formats';
+import { exportSubtreeText } from '../../src/lib/domain/ops';
+import { render as renderSubtreeDoc } from '../../src/lib/domain/subtreedoc';
 import { idbFaults } from '../../src/lib/idb';
 import { diffTables, verifyStorage } from '../../src/lib/storage_verify';
 import type { DbTables } from '../../src/lib/types';
@@ -72,7 +75,12 @@ export default async function ({ h, arg, log }: Ctx) {
   const checkSynced = async () => {
     h.net.offline = false;
     await h.settle();
-    await c().engine.syncNow(); // one more pull for other-device edits
+    // one more clean pull for other-device edits; armed network faults may fail
+    // a few attempts (a 503 or dropped request leaves the pull undone)
+    for (let i = 0; i < 10; i++) {
+      await c().engine.syncNow();
+      if (c().engine.status === 'idle' && !c().engine.outbox.length) break;
+    }
     await c().engine.flush();
     if (c().engine.outbox.length) fail('outbox not empty after settling', [JSON.stringify(c().engine.outbox)]);
     const d = diffTables(pickTables(c().tables), pickTables(await serverTables()), ['client', 'server']);
@@ -85,6 +93,20 @@ export default async function ({ h, arg, log }: Ctx) {
     return ids.length ? pick(ids) : null;
   };
   const words = ['Todos 2026-11-28', 'Week 3', 'Groceries', 'Plan', 'Q4 2026', 'Notes', 'Mon', 'Idea #fuzz'];
+  // awkward text: both engines must parse it the same (tags, bullets, whitespace)
+  const odd = ['- dash', '* star', '+ plus', '1. one', '\\- esc', '#tag', '#a/b', 'x\u00a0#nb', '\u0085#nel',
+    '\ufeff#bom', 'tab\tin', '日本 #日本', '@@@ x', '[[Plan]]', '<&>', 'a,"b"', '#-', '#9', 'q\u2028r'];
+  const oddText = (n: number) => Array.from({ length: 1 + Math.floor(rnd() * n) }, () => pick(odd.concat(words))).join(' ');
+  const oddNotes = () => Array.from({ length: 1 + Math.floor(rnd() * 4) }, () => (rnd() < 0.4 ? '  ' : '') + oddText(3)).join('\n');
+  const mangle = (text: string) => {
+    const cs = [...text];
+    for (let i = 0, n = 1 + Math.floor(rnd() * 5); i < n && cs.length; i++) {
+      const at = Math.floor(rnd() * cs.length);
+      if (rnd() < 0.5) cs.splice(at, 1 + Math.floor(rnd() * 8));
+      else cs.splice(at, 0, pick(['\n', '  ', '- ', '"', ',', '\t', '#x ', '@@@ ', '<', '\r\n']));
+    }
+    return cs.join('');
+  };
 
   // setup: a type with a checkbox and a date field
   const typeId = c().resolveId('type', await c().createType(`FuzzTodo${seed}`, 1));
@@ -124,6 +146,52 @@ export default async function ({ h, arg, log }: Ctx) {
     }],
     ['sort', 1, () => c().sortChildren(rnd() < 0.5 ? null : someNode(), pick(['name', 'created']), rnd() < 0.5)],
     ['paste', 1, () => c().pasteOutline('Pasted A\n  Pasted A1\nPasted B', rnd() < 0.5 ? null : someNode())],
+    ['odd-rename', 2, async () => { const n = someNode(); if (n) await c().renameNode(n, oddText(3)); }],
+    ['odd-notes', 2, async () => { const n = someNode(); if (n) await c().setNotes(n, oddNotes()); }],
+    ['odd-paste', 1, async () => {
+      const lines = Array.from({ length: 1 + Math.floor(rnd() * 5) }, () => pick(['', '  ', '\t', '    ']) + oddText(2));
+      await c().pasteOutline(lines.join(pick(['\n', '\r\n'])), rnd() < 0.5 ? null : someNode());
+    }],
+    ['import', 2, async () => {
+      // re-import part of the tree in another format, sometimes damaged
+      const n = someNode();
+      if (!n) return;
+      const fmt = pick(['md', 'opml', 'csv', 'txt'] as const);
+      const t = c().tables, ix = c().index;
+      let text = fmt === 'md' ? exportMarkdown(t, ix, [n]) : fmt === 'opml' ? exportOpml(t, ix, [n]) : fmt === 'csv' ? exportCsv(t, ix, [n]) : exportSubtreeText(ix, [n]);
+      if (rnd() < 0.5) text = mangle(text);
+      const parent = rnd() < 0.5 ? null : someNode();
+      await (fmt === 'txt' ? c().pasteOutline(text, parent) : c().importText(fmt, text, parent));
+    }],
+    ['subtree-doc', 2, async () => {
+      const n = someNode();
+      if (!n) return;
+      const base = renderSubtreeDoc({ tables: c().tables, index: c().index }, n);
+      const lines = base.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith('@@@ ') && rnd() < 0.3) lines[i] = lines[i].replace(/\] .*$/, `] ${oddText(2)}`);
+        else if (lines[i] === '' && rnd() < 0.2) lines.splice(i, 0, oddText(3));
+        else if (lines[i].startsWith('@@@ ') && rnd() < 0.15) {
+          const ind = /^@@@ ( *)/.exec(lines[i])![1];
+          lines.splice(i + 1, 0, `@@@ ${ind}  new ${oddText(1)}`, oddNotes(), '');
+        }
+      }
+      await c().editSubtree(n, rnd() < 0.2 ? mangle(lines.join('\n')) : lines.join('\n'), base);
+    }],
+    ['odd-tags', 1, async () => { const n = someNode(); if (n) await c().setManualTags(n, [oddText(1), pick(['x', 'a/b', '日本'])]); }],
+    ['rename-tag', 1, () => c().renameTag(pick(['fuzz', 'home', 'tag', 'a/b', 'x']), pick(['fuzz2', 'home', 'a/c', 'z']), rnd() < 0.5)],
+    ['retype', 1, async () => { const n = someNode(); if (n) await c().changeNodeType([n], rnd() < 0.5 ? tid() : 1); }],
+    ['adhoc-field', 1, async () => {
+      const n = someNode();
+      if (!n) return;
+      const kind = pick(['string', 'integer', 'text', 'date', 'checkbox', 'currency'] as const);
+      const id = c().resolveId('field_def', await c().addFieldDef('node', n, `f${Math.floor(rnd() * 3)}`, kind));
+      await c().setFieldValue(n, id, pick(['3', '2026-01-02', 'yes', oddText(2), '4.5 USD', '-1']));
+    }],
+    ['purge', 1, async () => {
+      const t = c().tables.node.filter((x) => x.deleted_at !== null && x.branch_id === null && !c().tables.node.some((p) => p.id === x.parent_id && p.deleted_at !== null));
+      if (t.length) await (rnd() < 0.2 ? c().emptyTrash() : c().purgeNodes([pick(t).id]));
+    }],
     ['bookmark', 1, async () => { const n = someNode(); if (n) await c().setBookmark(n); }],
     ['search', 1, () => c().saveSearch(`s${Math.floor(rnd() * 1000)}`, '#fuzz')],
     ['undo', 2, () => c().undo()],

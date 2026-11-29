@@ -5,6 +5,7 @@ id/parent_id when present, otherwise from `path` (components separated by
 
 import csv
 import io
+from collections.abc import Iterator
 
 from treenode.core import fields as F
 from treenode.core import ops
@@ -65,9 +66,27 @@ def export(store: Store, roots: list[int] | None = None) -> str:
     return buf.getvalue()
 
 
+def _rows(reader: csv.DictReader) -> Iterator[tuple[int, dict]]:
+    """(line number, row); malformed CSV (e.g. a stray quote or bare CR) is a
+    ValidationError, not a crash."""
+    try:
+        for r in reader:
+            yield reader.line_num, r
+    except csv.Error as e:
+        raise ValidationError(f"CSV line {reader.line_num}: {e}") from None
+
+
 def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
-    reader = csv.DictReader(io.StringIO(text))
-    cols = reader.fieldnames or []
+    # CRLF/CR -> LF first, also inside quoted notes (like the web client's
+    # parseCsvRows in frontend/src/lib/domain/io_formats.ts, which must read
+    # every input the same way: the server re-parses the client's import text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    csv.field_size_limit(max(csv.field_size_limit(), 1 << 30))  # long notes
+    reader = csv.DictReader(io.StringIO(text, newline=""))
+    try:
+        cols = reader.fieldnames or []
+    except csv.Error as e:
+        raise ValidationError(f"CSV header: {e}") from None
     if not cols:
         return []  # empty file
     if "name" not in cols and "path" not in cols:
@@ -89,7 +108,7 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
                 roots.append(by_path[parts])
         return by_path[parts]
 
-    for lineno, r in enumerate(reader, start=2):
+    for lineno, r in _rows(reader):
         parts = tuple(split_path(r["path"])) if r.get("path") else ()
         name = (r.get("name") or (parts[-1] if parts else "")).strip()
         if not name:
@@ -116,7 +135,7 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
             if d is None:
                 kind = F.Kind.TEXT if "\n" in raw else F.Kind.STRING
                 did = ops._add_field_def(tx, "node", nid, c, kind, ops.DEFAULT_CURRENCY, {})
-                d = ops._get_def(tx, did)
+                d = defs[c.casefold()] = ops._get_def(tx, did)  # a repeated column reuses it
             try:
                 value = F.parse(d.kind, raw)
                 F.validate(d, value)

@@ -31,7 +31,9 @@ This file is automatically loaded by Antigravity sessions and subagents working 
 - **Toolchain & Testing:**
   - Python 3.14 via `uv` (`uv run pytest`).
   - Node v24 + npm v12 locally (`cd frontend && npm test && npm run check && npm run build`).
-  - Cross-engine Python-vs-JS parity tests (`parity.test.ts`, `sheet.test.ts`, `versioning.test.ts`, `io_formats.test.ts`), frontend unit tests (`query_complete.test.ts`, `pwa.test.ts`, `sync.test.ts`), randomized multi-client sync fuzz tests (`tests/test_sync_fuzz.py`), and real Chrome/Playwright E2E tests (`tests/test_web_browser.py`, `tests/test_web_spreadsheet.py`, `tests/test_versioning.py`, `tests/test_pwa_e2e.py`).
+  - **Text both engines parse must parse identically** (the client applies an op locally, the server re-parses the same raw text: paste/import/subtree doc, tag parsing, query/sort/fuzzy): use `frontend/src/lib/domain/pystr.ts` (`pyStrip`, `pySplit`, `PY_WS` for `\s`, `pyCasefold`, `pyCmp`, `expandTabs`) instead of JS `trim()`/`\s`/`toLowerCase()`/`<` where the Python side uses `strip()`/`\s`/`casefold()`/str ordering.
+  - **Fuzz campaign:** `uv run python tools/fuzz_campaign.py --seeds 2600` (on the dev host) runs every randomized suite over N seeds in parallel shards: `test_random_ops`, `test_fuzz_state_machine`, `test_sync_fuzz`, `test_fuzz_formats` (import/export round trips, mangled input, subtree/node documents, queries), `test_ui_random`, `test_headless_fuzz` and `frontend/src/lib/domain/fuzz_parity.test.ts` (Python-vs-JS formats/documents/queries). Seeds via `TREENODE_FUZZ_SEEDS` (`tests/conftest.py:fuzz_seeds`).
+  - Cross-engine Python-vs-JS parity tests (`parity.test.ts`, `fuzz_parity.test.ts`, `sheet.test.ts`, `versioning.test.ts`, `io_formats.test.ts`), frontend unit tests (`query_complete.test.ts`, `pwa.test.ts`, `sync.test.ts`), randomized multi-client sync fuzz tests (`tests/test_sync_fuzz.py`), and real Chrome/Playwright E2E tests (`tests/test_web_browser.py`, `tests/test_web_spreadsheet.py`, `tests/test_versioning.py`, `tests/test_pwa_e2e.py`).
 
 ---
 

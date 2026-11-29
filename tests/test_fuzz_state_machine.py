@@ -15,6 +15,7 @@ import random
 from typing import Any
 
 import pytest
+from conftest import fuzz_seeds
 
 from treenode.core import ops
 from treenode.core import typesys as T
@@ -494,7 +495,7 @@ def _run_fuzz_seed(seed: int, steps: int = 120) -> None:
     store.close()
 
 
-@pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("seed", fuzz_seeds([1, 2, 3, 4, 5]))
 def test_fuzz_state_machine_and_undo_invariants(seed: int):
     _run_fuzz_seed(seed, steps=120)
 

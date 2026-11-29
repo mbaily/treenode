@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from conftest import dump, index_snapshot
+from conftest import dump, fuzz_seeds, index_snapshot
 from treenode.core import ops
 from treenode.core import typesys as T
 from treenode.core import versioning as V
@@ -202,7 +202,7 @@ def assert_consistent(store: Store) -> None:
             for i, e in fresh.entries.items()} == index_snapshot(store)
 
 
-@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("seed", fuzz_seeds(range(12)))
 def test_random_sequences(seed):
     rnd = random.Random(seed)
     store = Store.memory(undo_depth=10_000)

@@ -6,6 +6,7 @@ import copy
 import random
 
 import pytest
+from conftest import fuzz_seeds
 from textual.keys import _character_to_key
 
 from treenode import clipboard
@@ -88,10 +89,13 @@ async def run(seed, n):
 
 
 
-@pytest.mark.parametrize("seed", [1000, 1001, 1002])
+@pytest.mark.parametrize("seed", fuzz_seeds([1000, 1001, 1002]))
 def test_random_ui_session(seed, monkeypatch, tmp_path):
     monkeypatch.setattr(clipboard, "paste", lambda: "p1 #c\n  p2\n")
     monkeypatch.setattr(clipboard, "copy", lambda t: True)
     monkeypatch.chdir(tmp_path)
     nodes, groups = asyncio.run(run(seed, 40))
-    assert groups > 5
+    # the 6 setup creates are always in the history (undone ones too, unless a
+    # later edit discarded them); a session can legitimately end with few edits
+    # (e.g. seed 141: an emptied hoist plus a filter that hides everything)
+    assert groups >= 1

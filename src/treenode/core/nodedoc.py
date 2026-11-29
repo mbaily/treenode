@@ -15,7 +15,8 @@ Format::
 
 The header holds `Name:` and `Tags:` lines (and `#` comments / blank lines).
 Each `@@@` line starts a section whose body is taken verbatim (one trailing
-blank line before the next marker is dropped). Single-line field kinds must
+blank line before the next marker is dropped; a body line starting with `@@@`
+is written with a backslash before it, as in core/subtreedoc.py). Single-line field kinds must
 stay on one line; an empty body clears the field.
 """
 
@@ -23,6 +24,7 @@ from dataclasses import dataclass, field
 
 from treenode.core import fields as F
 from treenode.core import ops
+from treenode.core import subtreedoc as SD
 from treenode.core.fields import Kind
 from treenode.core.store import Store
 from treenode.core.tags import normalize_tag
@@ -68,17 +70,30 @@ def render(store: Store, node_id: int, error: str | None = None) -> str:
     out.append("Tags: " + " ".join("#" + t for t in tags))
     out.append("")
     out.append(MARK + "notes")
-    out.append(node["notes"])
+    out.append(_escape_body(node["notes"]))
     for d in editable_fields(store, node_id):
         out.append("")
         out.append(f"{MARK}field: {d.name}")
-        out.append(vals.get(d.id, ""))
+        out.append(_escape_body(vals.get(d.id, "")))
     text = "\n".join(out)
     return text if text.endswith("\n") else text + "\n"
 
 
+def _escape_body(body: str) -> str:
+    return "\n".join(SD._escape(ln) for ln in body.split("\n"))
+
+
+def _same_text(body: str, current: str | None) -> bool:
+    """Trailing newlines are not shown reliably by editors: ignore them."""
+    return current is not None and body.rstrip("\n") == current.rstrip("\n")
+
+
 def parse(text: str) -> NodeDoc:
-    lines = text.splitlines()
+    # split on \n only (str.splitlines would also split notes at \v, U+2028...)
+    text = text.replace("\r\n", "\n")
+    lines = text.split("\n")
+    if text.endswith("\n"):
+        lines.pop()
     name = tags = None
     i = 0
     while i < len(lines) and not lines[i].startswith(MARK):
@@ -105,7 +120,7 @@ def parse(text: str) -> NodeDoc:
         if line.startswith(MARK):
             sections.append((line[len(MARK):].strip(), []))
         else:
-            sections[-1][1].append(line)
+            sections[-1][1].append(SD._unescape(line))
     seen_notes = False
     for idx, (head, body_lines) in enumerate(sections):
         if body_lines and body_lines[-1] == "" and idx < len(sections) - 1:
@@ -146,7 +161,7 @@ def apply(store: Store, node_id: int, doc: NodeDoc) -> bool:
         if doc.name != node["name"]:
             ops.rename_node(store, node_id, doc.name)
             changed = True
-        if doc.notes != node["notes"]:
+        if not _same_text(doc.notes, node["notes"]):
             ops.set_notes(store, node_id, doc.notes)
             changed = True
         have = [r["tag"] for r in store.read(
@@ -166,7 +181,7 @@ def apply(store: Store, node_id: int, doc: NodeDoc) -> bool:
                 if current is not None:
                     ops.clear_field_value(store, node_id, d.id)
                     changed = True
-            elif body != current:
+            elif not _same_text(body, current):
                 ops.set_field_value(store, node_id, d.id, body)
                 changed = True
     return changed

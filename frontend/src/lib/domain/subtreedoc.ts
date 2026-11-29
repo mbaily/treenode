@@ -12,10 +12,11 @@
  *     @@@   New child of Garden
  */
 
-import { createNode, renameNode, setNotes, type OpContext } from './ops';
+import { createNode, pyStrip, renameNode, setNotes, type OpContext } from './ops';
 
 export const MARK = '@@@';
-const MARK_RE = /^@@@(?: (?<indent> *)(?:\[(?<id>-?\d+)\](?: |$))?(?<name>.*))?$/;
+// `s`: a name may hold U+2028 etc. (Python's `.` only stops at \n)
+const MARK_RE = /^@@@(?: (?<indent> *)(?:\[(?<id>-?[0-9]+)\](?: |$))?(?<name>.*))?$/s;
 const ESCAPED_RE = /^\\*@@@/;
 
 export const HELP = `\
@@ -100,7 +101,7 @@ export function parse(input: string): Section[] {
     const m = MARK_RE.exec(line);
     if (!m) {
       if (sections.length === 0) {
-        if (line.trim() && !line.trimStart().startsWith('#')) {
+        if (pyStrip(line) && !pyStrip(line).startsWith('#')) {
           throw new SubtreeDocError(`line ${no}: text before the first '@@@' line (comments start with '#')`);
         }
         return;
@@ -111,7 +112,7 @@ export function parse(input: string): Section[] {
     const indent = m.groups?.indent ?? '';
     if (indent.length % 2) throw new SubtreeDocError(`line ${no}: indent with two spaces per level`);
     const name = m.groups?.name ?? '';
-    if (!name.trim()) throw new SubtreeDocError(`line ${no}: a '@@@' line needs a node name`);
+    if (!pyStrip(name)) throw new SubtreeDocError(`line ${no}: a '@@@' line needs a node name`);
     const sid = m.groups?.id;
     sections.push({ id: sid ? Number(sid) : null, depth: indent.length / 2, name, notes: '', line: no });
     bodies.push([]);
@@ -173,7 +174,7 @@ export function plan(
           `${where(s)}[${s.id}] '${b.name}' moved to another parent; moving nodes is not supported`,
         );
       }
-      if (!s.name.trim()) throw new SubtreeDocError(`${where(s)}name cannot be empty`);
+      if (!pyStrip(s.name)) throw new SubtreeDocError(`${where(s)}name cannot be empty`);
       if (s.name !== b.name) out.renames.set(s.id, s.name);
       if (s.notes !== b.notes) out.notes.set(s.id, s.notes);
       order.push(s.id);

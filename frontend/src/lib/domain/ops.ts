@@ -34,6 +34,7 @@ import {
 } from './fields';
 import { resolveNodeRef, runQuery, stripQueryPrefix } from './query';
 import { nextInSeries } from './series';
+import { expandTabs, PY_WS, pyLstrip, pyRstrip, pySplit, pyStrip } from './pystr';
 import { normalizeTag, parseTags, rewriteTags } from './tags';
 import {
   childTypes,
@@ -210,7 +211,7 @@ export function trashItems(tables: DbTables): NodeRow[] {
 // =============================================================================
 
 function checkName(name: string): string {
-  if (!name.trim()) throw new Error('name cannot be empty');
+  if (!pyStrip(name)) throw new Error('name cannot be empty');
   if (name.includes('\n')) throw new Error('name must be a single line');
   return name;
 }
@@ -864,6 +865,42 @@ export function renameTag(
   return changed.size;
 }
 
+export { expandTabs, PY_WS, pyLstrip, pyRstrip, pySplit, pyStrip };
+
+// A name that reads as a bulleted line once leading backslashes are removed
+// (see escape_bullet in src/treenode/io/common.py).
+const ESCAPABLE_BULLET_RE = /^(\\*)[-*+•](?: |$)/;
+
+export function escapeBullet(name: string): string {
+  return ESCAPABLE_BULLET_RE.test(name) ? '\\' + name : name;
+}
+
+/** Indented outline text -> [depth, name] (parse_indented in src/treenode/io/common.py). */
+export function parseIndented(text: string): [number, string][] {
+  const items: [number, string][] = [];
+  const stack: number[] = [];
+  // without a byte-order mark, as import_text on the server
+  const lines = text.replace(/^\ufeff/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  for (const raw of lines) {
+    const line = pyRstrip(expandTabs(raw, 4));
+    let name = pyStrip(raw); // the name as written (tabs inside it kept)
+    const esc = ESCAPABLE_BULLET_RE.exec(name);
+    if (esc && esc[1]) {
+      name = name.slice(1);
+    } else if (['- ', '* ', '+ ', '• '].some((b) => name.startsWith(b))) {
+      name = pyStrip(name.slice(2));
+    } else if (['-', '*', '+', '•'].includes(name)) {
+      name = '';
+    }
+    if (!name) continue;
+    const indent = line.length - pyLstrip(line).length;
+    while (stack.length > 0 && stack[stack.length - 1] >= indent) stack.pop();
+    stack.push(indent);
+    items.push([stack.length - 1, name]);
+  }
+  return items;
+}
+
 export function exportSubtreeText(
   index: NodeIndex,
   roots?: number[] | null,
@@ -876,7 +913,7 @@ export function exportSubtreeText(
   const visit = (nid: number, depth: number) => {
     const e = index.get(nid);
     if (!e) return;
-    lines.push('  '.repeat(depth) + e.name);
+    lines.push('  '.repeat(depth) + escapeBullet(e.name));
     for (const c of index.children(nid)) {
       visit(c, depth + 1);
     }
@@ -891,31 +928,17 @@ export function pasteOutline(
   parentId: number | null = null,
 ): number[] {
   if (parentId !== null) requireLive(ctx.index, parentId);
-  const rawLines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
-  const parsed: { indent: number; name: string }[] = [];
-  for (const raw of rawLines) {
-    if (!raw.trim()) continue;
-    const expanded = raw.replace(/\t/g, '  ');
-    const indent = expanded.length - expanded.trimStart().length;
-    let name = expanded.trim();
-    // Strip common bullet prefixes like "- " or "* "
-    if (/^[-*•]\s+/.test(name)) {
-      name = name.replace(/^[-*•]\s+/, '').trim();
-    }
-    if (name) parsed.push({ indent, name });
-  }
+  const parsed = parseIndented(text);
   if (parsed.length === 0) throw new Error('nothing to paste');
 
   const topCreated: number[] = [];
-  const stack: { indent: number; id: number }[] = [];
-  for (const item of parsed) {
-    while (stack.length > 0 && stack[stack.length - 1].indent >= item.indent) {
-      stack.pop();
-    }
-    const targetParent = stack.length > 0 ? stack[stack.length - 1].id : parentId;
-    const nid = createNode(ctx, item.name, targetParent, null, null);
-    if (targetParent === parentId) topCreated.push(nid);
-    stack.push({ indent: item.indent, id: nid });
+  const stack: number[] = []; // node id at each depth
+  for (const [depth, name] of parsed) {
+    stack.length = Math.min(depth, stack.length);
+    const targetParent = stack.length > 0 ? stack[stack.length - 1] : parentId;
+    const nid = createNode(ctx, name, targetParent, null, null);
+    if (stack.length === 0) topCreated.push(nid);
+    stack.push(nid);
   }
   return topCreated;
 }
@@ -1208,7 +1231,7 @@ export function setFieldValue(
 
   let value: unknown = rawValue;
   if (d.kind === 'node_link' && typeof rawValue === 'string') {
-    const text = rawValue.trim();
+    const text = pyStrip(rawValue);
     if (text.startsWith('#') && /^-?\d+$/.test(text.slice(1))) {
       value = Number(text.slice(1));
     } else if (/^-?\d+$/.test(text)) {
@@ -1286,7 +1309,7 @@ export function addFieldDef(
   kind: FieldKind,
   opts: Record<string, unknown> = {},
 ): number {
-  const cleanName = name.trim();
+  const cleanName = pyStrip(name);
   if (!cleanName) throw new Error('field name cannot be empty');
   const prepared = prepareDefOptions(kind, opts, ctx.defaultCurrency);
   let taken: Set<string>;
@@ -1345,7 +1368,7 @@ export function updateFieldDef(
     merged.allow_cancelled = false;
   }
   const prepared = prepareDefOptions(newKind, merged, ctx.defaultCurrency);
-  const newName = changes.name !== undefined ? changes.name.trim() : d.name;
+  const newName = changes.name !== undefined ? pyStrip(changes.name) : d.name;
   if (!newName) throw new Error('field name cannot be empty');
   if (newName.toLowerCase() !== d.name.toLowerCase()) {
     const taken =
@@ -1523,7 +1546,7 @@ export function addAdhocFieldToMany(
   let added = 0;
   let skipped = 0;
   const tempIds: Record<string, number> = {};
-  const clean = name.trim().toLowerCase();
+  const clean = pyStrip(name).toLowerCase();
   const now = monotonicUtcNow();
   for (const nid of ids) {
     requireLive(ctx.index, nid);
@@ -1533,7 +1556,7 @@ export function addAdhocFieldToMany(
     }
     const did = addFieldDef(ctx, 'node', nid, name, kind, opts);
     tempIds[String(nid)] = did;
-    if (value !== null && value.trim() !== '') {
+    if (value !== null && pyStrip(value) !== '') {
       setFieldValue(ctx, nid, did, value);
     }
     getNode(ctx.tables, nid).modified_at = now;
@@ -1546,7 +1569,7 @@ export function addAdhocFieldToMany(
 }
 
 export function deleteAdhocFieldFromMany(ctx: OpContext, ids: number[], name: string): number {
-  const key = name.trim().toLowerCase();
+  const key = pyStrip(name).toLowerCase();
   let count = 0;
   const now = monotonicUtcNow();
   for (const nid of ids) {
@@ -1568,7 +1591,7 @@ export function deleteAdhocFieldFromMany(ctx: OpContext, ids: number[], name: st
 // ---- Types ------------------------------------------------------------------
 
 function checkTypeName(tables: DbTables, name: string, excludeId?: number): string {
-  const clean = name.trim();
+  const clean = pyStrip(name);
   if (!clean) throw new Error('type name cannot be empty');
   const clash = tables.type.find(
     (t) => t.name.toLowerCase() === clean.toLowerCase() && t.id !== excludeId,
@@ -1614,8 +1637,8 @@ export function setTypeStyle(
   tags: string[],
 ): void {
   const t = getType(ctx.tables, typeId);
-  t.icon = icon?.trim() || null;
-  t.color = color?.trim() || null;
+  t.icon = (icon ? pyStrip(icon) : '') || null;
+  t.color = (color ? pyStrip(color) : '') || null;
   const norm = new Set(tags.filter(Boolean).map((x) => normalizeTag(x)));
   ctx.tables.type_default_tag = ctx.tables.type_default_tag.filter((r) => r.type_id !== typeId);
   for (const tag of [...norm].sort()) {
@@ -1750,7 +1773,7 @@ export function setBookmark(
 }
 
 export function renameBookmark(ctx: OpContext, bookmarkId: number, name: string): void {
-  const clean = name.trim();
+  const clean = pyStrip(name);
   if (!clean) throw new Error('bookmark name cannot be empty');
   const b = ctx.tables.bookmark.find((x) => x.id === bookmarkId);
   if (!b) throw new Error('bookmark not found');
@@ -1758,7 +1781,7 @@ export function renameBookmark(ctx: OpContext, bookmarkId: number, name: string)
 }
 
 export function setBookmarkLetter(ctx: OpContext, bookmarkId: number, letter: string | null): void {
-  const clean = letter?.trim() || null;
+  const clean = (letter ? pyStrip(letter) : '') || null;
   if (clean !== null && !/^[A-Za-z]$/.test(clean)) {
     throw new Error('bookmark letter must be a single letter');
   }
@@ -1793,7 +1816,7 @@ export function deleteBookmark(ctx: OpContext, bookmarkId: number): void {
 }
 
 export function saveSearch(ctx: OpContext, name: string, query: string): { id: number; hits: number[] } {
-  const cleanName = name.trim();
+  const cleanName = pyStrip(name);
   if (!cleanName) throw new Error('search name cannot be empty');
   const cleanQ = stripQueryPrefix(query);
   if (!cleanQ) throw new Error('query cannot be empty');
@@ -1829,7 +1852,7 @@ export function updateSavedSearch(
 ): void {
   const row = ctx.tables.saved_search.find((s) => s.id === searchId);
   if (!row) throw new Error('saved search not found');
-  const cleanName = name.trim() || row.name;
+  const cleanName = pyStrip(name) || row.name;
   const cleanQ = stripQueryPrefix(query);
   if (!cleanQ) throw new Error('query cannot be empty');
   runQuery(ctx.tables, cleanQ, { index: ctx.index });

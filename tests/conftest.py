@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from treenode.core.store import Store
@@ -39,3 +41,23 @@ def assert_undo_roundtrip(store: Store, fn) -> object:
     assert dump(store) == after
     assert index_snapshot(store) == after_idx
     return result
+
+
+def fuzz_seeds(default) -> list[int]:
+    """Seeds for a randomized test: `default` normally; a fuzz campaign sets
+    TREENODE_FUZZ_SEEDS ("N" = seeds 0..N-1, or "A-B" inclusive) and optionally
+    TREENODE_FUZZ_SHARD ("i/n", every n-th seed starting at i) to split the
+    seeds across parallel pytest processes (see tools/fuzz_campaign.py)."""
+    spec = os.environ.get("TREENODE_FUZZ_SEEDS", "").strip()
+    if not spec:
+        seeds = list(default)
+    elif "-" in spec:
+        a, b = spec.split("-", 1)
+        seeds = list(range(int(a), int(b) + 1))
+    else:
+        seeds = list(range(int(spec)))
+    shard = os.environ.get("TREENODE_FUZZ_SHARD", "").strip()
+    if shard:
+        i, n = (int(x) for x in shard.split("/"))
+        seeds = seeds[i::n]
+    return seeds

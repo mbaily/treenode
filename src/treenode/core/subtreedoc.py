@@ -38,7 +38,7 @@ from treenode.core.store import Store
 from treenode.errors import NotFoundError, ValidationError
 
 MARK = "@@@"
-_MARK_RE = re.compile(r"^@@@(?: (?P<indent> *)(?:\[(?P<id>-?\d+)\](?: |$))?(?P<name>.*))?$")
+_MARK_RE = re.compile(r"^@@@(?: (?P<indent> *)(?:\[(?P<id>-?[0-9]+)\](?: |$))?(?P<name>.*))?$")
 _ESCAPED_RE = re.compile(r"^\\*@@@")
 
 HELP = """\

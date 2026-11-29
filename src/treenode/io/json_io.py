@@ -9,7 +9,7 @@ from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
 from treenode.core.store import Store, Tx
-from treenode.errors import NotFoundError, ValidationError
+from treenode.errors import NotFoundError, TreenodeError, ValidationError
 from treenode.io.common import Snapshot, add_manual, export_roots
 
 FORMAT = "treenode"
@@ -92,8 +92,18 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
         raise ValidationError(f"invalid JSON: {e}") from e
     if not isinstance(doc, dict) or doc.get("format") != FORMAT:
         raise ValidationError("not a treenode JSON export")
-    if doc.get("version", 0) > VERSION:
-        raise ValidationError("JSON export is from a newer version")
+    try:
+        if doc.get("version", 0) > VERSION:
+            raise ValidationError("JSON export is from a newer version")
+        return _import_doc(tx, doc, parent_id)
+    except TreenodeError:
+        raise
+    except (KeyError, TypeError, AttributeError, ValueError, IndexError) as e:
+        # valid JSON, wrong shape (a missing "name", a list where an object goes...)
+        raise ValidationError(f"malformed treenode JSON export ({type(e).__name__}: {e})") from None
+
+
+def _import_doc(tx: Tx, doc: dict, parent_id: int | None) -> list[int]:
     store = tx.store
 
     # ---- types --------------------------------------------------------------

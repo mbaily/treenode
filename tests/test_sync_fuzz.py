@@ -15,6 +15,9 @@ import copy
 import random
 from typing import Any
 
+import pytest
+from conftest import fuzz_seeds
+
 from treenode.core import ops
 from treenode.core import sync as S
 from treenode.core.check import check
@@ -65,8 +68,9 @@ def _canonical_tables(tables: dict[str, list[dict[str, Any]]]) -> dict[str, list
     }
 
 
-def test_randomized_multiclient_offline_online_sync_fuzz(tmp_path):
-    rng = random.Random(20261127)
+@pytest.mark.parametrize("seed", fuzz_seeds([20261127]))
+def test_randomized_multiclient_offline_online_sync_fuzz(tmp_path, seed):
+    rng = random.Random(seed)
     db_path = tmp_path / "fuzz.db"
 
     srv_store = Store.open(db_path, session="server")

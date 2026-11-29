@@ -55,6 +55,21 @@ export interface FetchLike {
   (input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
 }
 
+/** Columns holding entity ids (temp ids are negative until the server maps them). */
+const ID_COLUMNS = ['id', 'node_id', 'field_def_id', 'type_id', 'owner_id', 'parent_id', 'branch_id'];
+
+function hasTempRows(tables: DbTables): boolean {
+  for (const rows of Object.values(tables) as Record<string, unknown>[][]) {
+    for (const r of rows) {
+      for (const k of ID_COLUMNS) {
+        const v = r[k];
+        if (typeof v === 'number' && v < 0) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export class SyncEngine {
   /**
    * Synced (offline-cache) mode saves edits write-behind: up to this long after
@@ -96,11 +111,6 @@ export class SyncEngine {
   private channel: BroadcastChannel | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private syncInFlight: Promise<void> | null = null;
-  /**
-   * A full pull is needed to converge (an op was rejected or LWW-skipped, so
-   * local optimistic rows may differ from the server); kept until one is applied.
-   */
-  private needFullPull = false;
   private onlineHandler: (() => void) | null = null;
   private offlineHandler: (() => void) | null = null;
   private destroyed = false;
@@ -475,7 +485,7 @@ export class SyncEngine {
 
     try {
       // 1. Push pending outbox in order
-      let forceFullPull = this.needFullPull;
+      let forceFullPull = !!this.meta.needFullPull;
       if (this.outbox.length > 0) {
         const batch = this.outbox.slice();
         const structuralPrefixes = [
@@ -548,6 +558,12 @@ export class SyncEngine {
           this.undoHistory = data.undo_history;
         }
 
+        // Everything is pushed and remapped, yet a row still has a temp id: the
+        // server made that row itself under its own id (e.g. the ad-hoc field
+        // that keeps a value when a node changes type), so nothing maps ours.
+        // Only a full pull drops the orphan.
+        if (this.outbox.length === 0 && hasTempRows(this.tables)) forceFullPull = true;
+
         // Report any per-op errors cleanly. The rejected op's optimistic local
         // effect is still in our tables: pull full state to converge.
         const opErr = data.results.find((r) => r.status === 'error');
@@ -577,6 +593,14 @@ export class SyncEngine {
           forceFullPull = true;
           this.emit({ type: 'conflict', skipped });
         }
+      }
+
+      // Remember the need for a full pull until one is applied: if this pull
+      // fails (dropped request, 503) or the app is closed first, a later delta
+      // pull would leave the optimistic rows of a rejected/skipped op behind.
+      if (forceFullPull && !this.meta.needFullPull) {
+        this.meta.needFullPull = true;
+        await this.saveAfterChange();
       }
 
       // 2. Pull server state (full if first load or after structural/versioning push, else incremental delta)
@@ -618,10 +642,8 @@ export class SyncEngine {
           this.lww = pull.lww;
           this.index.rebuild(this.tables.node);
           this.meta.seq = pull.seq;
-          this.needFullPull = false;
+          delete this.meta.needFullPull;
           changed = true;
-        } else if (forceFullPull) {
-          this.needFullPull = true; // retry once the outbox is empty
         }
       } else if (this.outbox.length === 0) {
         if (pull.changes.length > 0) {

@@ -5,10 +5,12 @@
 
 import { NodeIndex } from '../index';
 import type { DbTables } from '../types';
+import { PY_WS, pySplit, pyStrip } from './pystr';
 import { defaultTags } from './typesys';
 
 // Not a tag right after `](` (Markdown link target) or `[[` (wiki heading link).
-const TAG_RE = /(?<![^\s(\[{"'])(?<!\]\()(?<!\[\[)#([\p{L}\p{N}_@/-]+)/gu;
+// \s as Python's (pystr.PY_WS): tags parsed here must match the server's.
+const TAG_RE = new RegExp(`(?<![^${PY_WS}(\\[{"'])(?<!\\]\\()(?<!\\[\\[)#([\\p{L}\\p{N}_@/-]+)`, 'gu');
 const FULL_TAG_RE = /^[\p{L}\p{N}_@/-]+$/u;
 const HAS_ALPHA_RE = /\p{L}/u;
 
@@ -35,7 +37,7 @@ export function parseTags(text: string): string[] {
 }
 
 export function normalizeTag(tag: string): string {
-  let body = tag.trim();
+  let body = pyStrip(tag);
   if (body.startsWith('#')) body = body.slice(1);
   if (!FULL_TAG_RE.test(body)) {
     throw new Error(`invalid tag: ${JSON.stringify(tag)}`);
@@ -50,7 +52,7 @@ export function normalizeTag(tag: string): string {
 const FULL_TAG_PATTERN_RE = /^[\p{L}\p{N}_@/*?-]+$/u;
 
 export function normalizeTagPattern(pattern: string): string {
-  let body = pattern.trim();
+  let body = pyStrip(pattern);
   if (body.startsWith('#')) body = body.slice(1);
   if (!body) {
     throw new Error(`invalid tag: ${JSON.stringify(pattern)}`);
@@ -108,12 +110,12 @@ export function rewriteTags(text: string, fn: (tag: string) => string | null): s
 }
 
 export function stripInlineTags(name: string): string {
-  if (!name || !name.includes('#')) return name.trim().replace(/\s+/g, ' ');
+  if (!name || !name.includes('#')) return pySplit(name).join(' ');
   TAG_RE.lastIndex = 0;
   const stripped = name.replace(TAG_RE, (full, body: string) =>
     clean(body) !== null ? '' : full,
   );
-  return stripped.trim().split(/\s+/).filter(Boolean).join(' ');
+  return pySplit(stripped).join(' ');
 }
 
 export function allTags(

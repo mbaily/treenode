@@ -15,6 +15,7 @@ import {
   type Money,
   type ParsedFieldDef,
 } from './fields';
+import { pyCasefold, pyCmp } from './pystr';
 import { normalizeTagPattern, tagMatches } from './tags';
 import { allTypes, defaultTags, effectiveTypeFields, findType, typeSubtree } from './typesys';
 
@@ -619,7 +620,7 @@ function applyCmpOp(op: string, a: number | string | Decimal, b: number | string
   } else {
     const sa = String(a);
     const sb = String(b);
-    cmp = sa < sb ? -1 : sa > sb ? 1 : 0;
+    cmp = pyCmp(sa, sb);
   }
   switch (op) {
     case '=': return cmp === 0;
@@ -633,15 +634,15 @@ function applyCmpOp(op: string, a: number | string | Decimal, b: number | string
 }
 
 export function resolveNodeRef(index: NodeIndex, ref: string): number[] {
-  const key = ref.toLowerCase();
+  const key = pyCasefold(ref);
   const out: number[] = [];
   if (ref.includes('/')) {
     for (const i of index.walk()) {
-      if (index.path(i).toLowerCase() === key) out.push(i);
+      if (pyCasefold(index.path(i)) === key) out.push(i);
     }
   } else {
     for (const i of index.walk()) {
-      if (index.get(i)!.name.toLowerCase() === key) out.push(i);
+      if (pyCasefold(index.get(i)!.name) === key) out.push(i);
     }
   }
   return out;
@@ -717,11 +718,11 @@ class EvalCtx {
   }
 
   fieldRowsByName(name: string): { fv: DbTables['field_value'][number]; kind: FieldKind }[] {
-    const key = name.toLowerCase();
+    const key = pyCasefold(name);
     const out: { fv: DbTables['field_value'][number]; kind: FieldKind }[] = [];
     for (const fv of this.tables.field_value) {
       const fd = this.defById.get(fv.field_def_id);
-      if (fd && fd.name.toLowerCase() === key) {
+      if (fd && pyCasefold(fd.name) === key) {
         out.push({ fv, kind: fd.kind });
       }
     }
@@ -729,11 +730,11 @@ class EvalCtx {
   }
 
   definedNodeIds(name: string, cands: Set<number>, kind?: FieldKind): Map<number, ParsedFieldDef[]> {
-    const key = name.toLowerCase();
+    const key = pyCasefold(name);
     const tf = this.typeFields();
     const typeMatches = new Map<number, ParsedFieldDef[]>();
     for (const [tid, defs] of tf) {
-      const hits = defs.filter((d) => d.name.toLowerCase() === key && (!kind || d.kind === kind));
+      const hits = defs.filter((d) => pyCasefold(d.name) === key && (!kind || d.kind === kind));
       if (hits.length > 0) typeMatches.set(tid, hits);
     }
 
@@ -750,7 +751,7 @@ class EvalCtx {
     for (const fd of this.tables.field_def) {
       if (
         fd.owner_kind === 'node' &&
-        fd.name.toLowerCase() === key &&
+        pyCasefold(fd.name) === key &&
         (!kind || fd.kind === kind) &&
         cands.has(fd.owner_id)
       ) {
@@ -918,18 +919,18 @@ function evalTerm(ctx: EvalCtx, t: TermExpr, cands: Set<number>): Set<number> {
       return matched;
     }
     case 'name': {
-      const needle = t.value.toLowerCase();
+      const needle = pyCasefold(t.value);
       for (const i of cands) {
-        if (idx.get(i)!.name.toLowerCase().includes(needle)) matched.add(i);
+        if (pyCasefold(idx.get(i)!.name).includes(needle)) matched.add(i);
       }
       return matched;
     }
     case 'notes': {
-      const needle = t.value.toLowerCase();
+      const needle = pyCasefold(t.value);
       const byId = ctx.nodeById();
       for (const i of cands) {
         const n = byId.get(i);
-        if (n && n.notes && n.notes.toLowerCase().includes(needle)) matched.add(i);
+        if (n && n.notes && pyCasefold(n.notes).includes(needle)) matched.add(i);
       }
       return matched;
     }
@@ -967,7 +968,7 @@ function evalTerm(ctx: EvalCtx, t: TermExpr, cands: Set<number>): Set<number> {
       throw new QueryError(`unknown is:${t.value}`);
     }
     case 'has': {
-      const wl = t.value.toLowerCase();
+      const wl = pyCasefold(t.value);
       if (wl === 'notes') {
         const byId = ctx.nodeById();
         for (const i of cands) if (byId.get(i)?.notes) matched.add(i);
@@ -1009,7 +1010,7 @@ function evalMetaCmp(
   const out = new Set<number>();
   if (fieldL === 'depth') {
     if (op === '~') {
-      const needle = raw.toLowerCase();
+      const needle = pyCasefold(raw);
       for (const i of cands) {
         if (String(ctx.idx.ancestors(i).length).includes(needle)) out.add(i);
       }
@@ -1029,7 +1030,7 @@ function evalMetaCmp(
     if (!n) continue;
     const tsStr = fieldL === 'created' ? n.created_at : n.modified_at;
     if (op === '~') {
-      if (tsStr.toLowerCase().includes(raw.toLowerCase())) out.add(nid);
+      if (pyCasefold(tsStr).includes(pyCasefold(raw))) out.add(nid);
       continue;
     }
     const dt = parseIsoTs(tsStr);
@@ -1050,13 +1051,13 @@ function evalFieldRowCmp(
   if (op === '~') {
     try {
       const txt = canonicalText(kind, fromStorage(kind, valueText, currencyCode));
-      return txt.toLowerCase().includes(raw.toLowerCase());
+      return pyCasefold(txt).includes(pyCasefold(raw));
     } catch {
       return false;
     }
   }
   if (kind === 'string' || kind === 'text' || kind === 'enum' || kind === 'url') {
-    return applyCmpOp(op, valueText.toLowerCase(), raw.toLowerCase());
+    return applyCmpOp(op, pyCasefold(valueText), pyCasefold(raw));
   }
   if (kind === 'date') {
     const parsed = parseDateQuery(raw, now);
@@ -1095,7 +1096,7 @@ function evalFieldRowCmp(
 function evalCmp(ctx: EvalCtx, t: TermExpr, cands: Set<number>): Set<number> {
   const field = t.field!;
   const op = t.op!;
-  const fieldL = field.toLowerCase();
+  const fieldL = pyCasefold(field);
   if (fieldL === 'created' || fieldL === 'modified' || fieldL === 'depth') {
     return evalMetaCmp(ctx, fieldL, op, t.value, cands);
   }
@@ -1129,9 +1130,8 @@ function evalCmp(ctx: EvalCtx, t: TermExpr, cands: Set<number>): Set<number> {
 
 // ---- Sorting ----------------------------------------------------------------
 
-function cmpStr(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
+/** Python string order (code points). */
+const cmpStr = pyCmp;
 
 function sortIds(ctx: EvalCtx, ids: number[], sorts: SortSpec[]): number[] {
   if (ids.length <= 1) return ids;
@@ -1142,7 +1142,7 @@ function sortIds(ctx: EvalCtx, ids: number[], sorts: SortSpec[]): number[] {
 
   for (let si = sorts.length - 1; si >= 0; si--) {
     const spec = sorts[si];
-    const kl = spec.key.toLowerCase();
+    const kl = pyCasefold(spec.key);
     const dir = spec.desc ? -1 : 1;
 
     if (kl === 'name' || kl === 'type' || kl === 'created' || kl === 'modified' || kl === 'depth') {
@@ -1151,11 +1151,11 @@ function sortIds(ctx: EvalCtx, ids: number[], sorts: SortSpec[]): number[] {
         const eb = idx.get(b)!;
         let c = 0;
         if (kl === 'name') {
-          c = cmpStr(ea.name.toLowerCase(), eb.name.toLowerCase());
+          c = cmpStr(pyCasefold(ea.name), pyCasefold(eb.name));
         } else if (kl === 'type') {
-          const ta = (typeNames.get(ea.type_id) ?? '').toLowerCase();
-          const tb = (typeNames.get(eb.type_id) ?? '').toLowerCase();
-          c = cmpStr(ta, tb) || cmpStr(ea.name.toLowerCase(), eb.name.toLowerCase());
+          const ta = pyCasefold(typeNames.get(ea.type_id) ?? '');
+          const tb = pyCasefold(typeNames.get(eb.type_id) ?? '');
+          c = cmpStr(ta, tb) || cmpStr(pyCasefold(ea.name), pyCasefold(eb.name));
         } else if (kl === 'created') {
           c = cmpStr(byId.get(a)?.created_at ?? '', byId.get(b)?.created_at ?? '');
         } else if (kl === 'modified') {
@@ -1174,7 +1174,7 @@ function sortIds(ctx: EvalCtx, ids: number[], sorts: SortSpec[]): number[] {
         if (fv.value_num !== null) {
           valMap.set(fv.node_id, { tag: 0, num: fv.value_num });
         } else {
-          valMap.set(fv.node_id, { tag: 1, text: fv.value_text.toLowerCase() });
+          valMap.set(fv.node_id, { tag: 1, text: pyCasefold(fv.value_text) });
         }
       }
     }
@@ -1279,13 +1279,10 @@ function cmpGKey(a: GKey, b: GKey): number {
     return a.length - b.length;
   }
   if (typeof a === 'number' && typeof b === 'number') return a - b;
-  const sa = String(a);
-  const sb = String(b);
-  return sa < sb ? -1 : sa > sb ? 1 : 0;
+  return pyCmp(String(a), String(b));
 }
 
-/** Python str.casefold() is close enough to toLowerCase() for group ordering. */
-const fold = (s: string) => s.toLowerCase();
+const fold = pyCasefold;
 
 /**
  * Split query results into groups for `parsed.group`: `tag` (one group per
@@ -1426,8 +1423,8 @@ export function groupResults(
 }
 
 function hasField(tables: DbTables, name: string): boolean {
-  const k = name.toLowerCase();
-  return tables.field_def.some((d) => d.name.toLowerCase() === k);
+  const k = pyCasefold(name);
+  return tables.field_def.some((d) => pyCasefold(d.name) === k);
 }
 
 /** runQuery split by its group: directive; null when it has none. */

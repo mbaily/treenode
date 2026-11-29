@@ -499,6 +499,22 @@ def test_hoist_unhoist(store):
     run_ui(store, s)
 
 
+def test_outdent_stays_inside_hoist(store):
+    # found by the UI fuzzer: outdenting a hoisted node's child moved it out of view
+    seed(store)
+
+    async def s(ui):
+        await ui.press("g", "h")
+        await ui.press("less_than_sign")
+        assert "hoisted" in ui.status
+        assert ui.children("A") == ["A1", "A2"]
+        assert ui.cursor_name == "A1"
+        await ui.goto("A2a")
+        await ui.press("less_than_sign")
+        assert ui.children("A") == ["A1", "A2", "A2a"]
+    run_ui(store, s)
+
+
 def test_search_respects_hoist(store):
     seed(store)
     ops.create_node(store, "B2", store.index.roots()[1])

@@ -1,5 +1,6 @@
 """Helpers shared by importers/exporters."""
 
+import re
 from collections.abc import Iterator
 
 from treenode.core import ops
@@ -61,7 +62,19 @@ def add_manual(tx: Tx, node_id: int, tags: list[str]) -> None:
 BULLETS = ("- ", "* ", "+ ", "• ")
 
 
+# A name that would read as a bulleted line once leading backslashes are
+# removed; the text format writes it with one more backslash.
+_ESCAPABLE_BULLET = re.compile(r"^(\\*)[-*+•](?: |$)")
+
+
+def escape_bullet(name: str) -> str:
+    return "\\" + name if _ESCAPABLE_BULLET.match(name) else name
+
+
 def strip_bullet(text: str) -> tuple[str, bool]:
+    m = _ESCAPABLE_BULLET.match(text)
+    if m and m.group(1):
+        return text[1:], False
     for b in BULLETS:
         if text.startswith(b):
             return text[len(b):].strip(), True
@@ -81,7 +94,7 @@ def parse_indented(lines: list[str]) -> list[tuple[int, str]]:
     stack: list[int] = []  # indent widths of open levels
     for raw in lines:
         line = raw.expandtabs(4).rstrip()
-        text, _ = strip_bullet(line.strip())
+        text, _ = strip_bullet(raw.strip())  # the name as written (tabs inside it kept)
         if not text:
             continue
         indent = indent_of(line)

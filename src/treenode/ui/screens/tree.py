@@ -786,6 +786,14 @@ class TreeScreen(BaseScreen):
 
     def do_outdent(self) -> None:
         targets = self.targets()
+        root = self.tree.root
+        if root is not None:
+            # never move a node out of the hoisted subtree (it would vanish from view)
+            idx = self.store.index
+            kept = [t for t in targets if idx.get(t).parent_id != root]
+            if len(kept) < len(targets):
+                self.flash("can't outdent past the hoisted node")
+            targets = kept
         if targets:
             keep = self.cursor
             ops.outdent_nodes(self.store, targets)
