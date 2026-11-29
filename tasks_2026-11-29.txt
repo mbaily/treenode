@@ -1,0 +1,4 @@
+* Storage SSD endurance enhancements
+* Static content publisher to dokuwiki as a subpath of dokuwiki from treenode (starting path in dokuwiki)
+* Note editor quality for web (TUI not an issue becuase it uses vim) and node navigation in editor and web
+* Nodes subtree note summary an editing as one using idempotent editor format - one node per para or other format
