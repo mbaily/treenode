@@ -42,8 +42,8 @@
     {
       title: 'Notes editor (full screen)',
       items: [
-        ['Ctrl+S / ⌘+S', 'Save and close'],
-        ['Esc', 'Cancel (asks if there are unsaved changes)'],
+        ['Ctrl+S / ⌘+S', 'Save (stay in the editor)'],
+        ['Esc', 'Close (asks if there are unsaved changes)'],
         ['Alt+↓ / Alt+↑', 'Save and edit the next / previous node\'s notes'],
         ['Tab', 'Indent (two spaces)'],
       ],

@@ -1008,6 +1008,7 @@
     nodeId={notesEditorId}
     order={navRows}
     onClose={closeNotesEditor}
+    onShowInTree={closeNotesEditor}
     onOpenNode={(id) => {
       notesEditorId = null;
       onOpenNode(id);

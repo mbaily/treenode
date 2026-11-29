@@ -808,7 +808,7 @@ def _editor_path(pg):
 
 def test_notes_editor_keyboard_loop(page):
     """Like the TUI: move with ↓/j, Enter opens the full-screen editor,
-    Alt+↓ saves and edits the next node, Ctrl+S saves and closes, Esc cancels."""
+    Alt+↓ saves and edits the next node, Ctrl+S saves, Esc closes."""
     pg, store, tui, base = page
     for n in ("NA", "NB", "NC"):
         ops.create_node(store, n)
@@ -830,7 +830,10 @@ def test_notes_editor_keyboard_loop(page):
     pg.wait_for_function("() => document.querySelector('[data-notes-path]').innerText.endsWith('NB')")
     assert pg.query_selector("[data-notes-dirty]") is None
     pg.keyboard.type("notes for B")
-    pg.keyboard.press("Control+s")                           # save + close
+    pg.keyboard.press("Control+s")                           # save, stay in the editor
+    pg.wait_for_function("() => !document.querySelector('[data-notes-dirty]')")
+    assert pg.query_selector("[data-notes-editor]")
+    pg.keyboard.press("Escape")                              # close (nothing unsaved: no question)
     pg.wait_for_selector("[data-notes-editor]", state="detached")
     wait_until(lambda: _notes(store, "NA") == "notes for A" and _notes(store, "NB") == "notes for B")
     assert "NB" in pg.inner_text("#tree .tn-current")         # back on the last node edited
@@ -859,7 +862,7 @@ def test_notes_editor_on_a_phone(page):
     pg.click(f"#row-{nid(store, 'PA')} [aria-label='Edit notes']")
     pg.wait_for_selector("[data-notes-editor]")
     assert pg.input_value("[data-notes-editor] textarea") == "# Title\nexisting"
-    for label in ("Previous node", "Next node", "Open node", "Preview", "Outline", "Cancel", "Save and close"):
+    for label in ("Previous node", "Next node", "Show in tree", "Open node", "Preview", "Outline", "Close", "Save"):
         box = pg.query_selector(f"[data-notes-editor] [aria-label='{label}']").bounding_box()
         assert box and box["x"] >= 0 and box["x"] + box["width"] <= 390, label
 
@@ -868,9 +871,12 @@ def test_notes_editor_on_a_phone(page):
     pg.wait_for_function("() => document.querySelector('[data-notes-path]').innerText.endsWith('PB')")
     wait_until(lambda: _notes(store, "PA") == "# Title\nedited on the phone")
     pg.fill("[data-notes-editor] textarea", "b notes")
-    pg.click("[data-notes-editor] [aria-label='Save and close']")
-    pg.wait_for_selector("[data-notes-editor]", state="detached")
+    pg.click("[data-notes-editor] [aria-label='Save']")       # saves, stays open
     wait_until(lambda: _notes(store, "PB") == "b notes")
+    assert pg.query_selector("[data-notes-editor]")
+    pg.click("[data-notes-editor] [aria-label='Show in tree']")
+    pg.wait_for_selector("[data-notes-editor]", state="detached")
+    assert "PB" in pg.inner_text("#tree .tn-current")
 
     pg.click(f"#row-{nid(store, 'PB')} [aria-label='Edit notes']")
     pg.click("[data-notes-editor] [aria-label='Open node']")
@@ -893,6 +899,12 @@ def test_notes_editor_from_details_page_with_outline(page):
     assert pg.eval_on_selector("[data-notes-editor] textarea", "t => t.scrollTop") > 0
     pg.click("[data-notes-editor] [aria-label='Preview']")
     pg.wait_for_selector("[data-notes-editor-preview] h2:has-text('Two')")
-    pg.click("[data-notes-editor] [aria-label='Cancel']")
+    pg.click("[data-notes-editor] [aria-label='Close']")
     pg.wait_for_selector("[data-notes-editor]", state="detached")
     assert pg.query_selector("#panel input[aria-label=name][value='Doc']")
+
+    # from the node's page, "show in tree" opens the tree on that node
+    pg.click("[data-notes-fullscreen]")
+    pg.click("[data-notes-editor] [aria-label='Show in tree']")
+    pg.wait_for_selector("#tree .tn-current")
+    assert "Doc" in pg.inner_text("#tree .tn-current")

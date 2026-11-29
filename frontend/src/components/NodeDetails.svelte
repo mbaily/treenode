@@ -1394,6 +1394,10 @@
       nodeId={node.id}
       order={() => ctrl.visibleOrder()}
       onClose={() => { notesEditorOpen = false; }}
+      onShowInTree={(id) => {
+        notesEditorOpen = false;
+        onRevealInTree(id);
+      }}
       onOpenNode={(id) => {
         notesEditorOpen = false;
         onOpenNode(id);

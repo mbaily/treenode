@@ -3,9 +3,9 @@
    * Full-screen notes editor (the web counterpart of the TUI's $EDITOR flow).
    *
    * Header: ◀ ▶ (save and step to the previous/next node, staying in the
-   * editor) · node path · ↗ (open the node's page) · 👁 preview · ☰ outline ·
-   * ✕ cancel · ✓ save and close.
-   * Keys: Ctrl/⌘+S save and close, Esc cancel, Alt+↑/↓ previous/next, Tab indents.
+   * editor) · node path · tree (show the node in the tree) · ↗ (open the
+   * node's page) · 👁 preview · ☰ outline · ✕ close · ✓ save.
+   * Keys: Ctrl/⌘+S save, Esc close, Alt+↑/↓ previous/next, Tab indents.
    * Saves only when the text changed (no writes while stepping through notes).
    */
   import { onDestroy, onMount, tick } from 'svelte';
@@ -22,9 +22,11 @@
     onClose: (lastId: number) => void;
     /** ↗: open this node's page. */
     onOpenNode: (id: number) => void;
+    /** Show this node in the tree view (default: just close). */
+    onShowInTree?: (id: number) => void;
   }
 
-  let { ctrl, nodeId, order, onClose, onOpenNode }: Props = $props();
+  let { ctrl, nodeId, order, onClose, onOpenNode, onShowInTree }: Props = $props();
 
   let id = $state(0);
   let original = $state('');
@@ -86,21 +88,26 @@
     if (await save()) await load(target);
   }
 
-  async function saveAndClose() {
-    if (await save()) onClose(id);
-  }
-
-  function cancel() {
+  function close() {
     if (dirty && !confirm('Discard your changes to these notes?')) return;
     onClose(id);
   }
 
+  /** Before leaving for another view: offer to save; false means stay. */
+  async function saveBeforeLeaving(what: string): Promise<boolean> {
+    if (!dirty) return true;
+    if (!confirm(`Save your changes and ${what}?`)) return false;
+    return save();
+  }
+
   async function openNode() {
-    if (dirty) {
-      if (!confirm('Save your changes and open the node?')) return;
-      if (!(await save())) return;
-    }
-    onOpenNode(id);
+    if (await saveBeforeLeaving('open the node')) onOpenNode(id);
+  }
+
+  async function showInTree() {
+    if (!(await saveBeforeLeaving('show the node in the tree'))) return;
+    if (onShowInTree) onShowInTree(id);
+    else onClose(id);
   }
 
   /** Put the cursor on a heading's line and scroll it to the top. */
@@ -148,11 +155,11 @@
   function handleKeydown(e: KeyboardEvent) {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's') {
       e.preventDefault();
-      void saveAndClose();
+      void save();
     } else if (e.key === 'Escape') {
       e.preventDefault();
       if (outlineOpen) outlineOpen = false;
-      else cancel();
+      else close();
     } else if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
       e.preventDefault();
       void step(e.key === 'ArrowDown' ? position.next : position.prev);
@@ -228,6 +235,13 @@
     <button
       type="button"
       class="btn btn-sm btn-ghost btn-square shrink-0"
+      onclick={() => void showInTree()}
+      title="Show this node in the tree"
+      aria-label="Show in tree"
+    ><Icons name="tree" /></button>
+    <button
+      type="button"
+      class="btn btn-sm btn-ghost btn-square shrink-0"
       onclick={() => void openNode()}
       title="Open this node's page"
       aria-label="Open node"
@@ -251,17 +265,17 @@
     <button
       type="button"
       class="btn btn-sm btn-ghost btn-square shrink-0"
-      onclick={cancel}
-      title="Cancel (Esc)"
-      aria-label="Cancel"
+      onclick={close}
+      title="Close (Esc)"
+      aria-label="Close"
     ><Icons name="x_mark" /></button>
     <button
       type="button"
-      class="btn btn-sm btn-primary btn-square shrink-0"
-      onclick={() => void saveAndClose()}
-      disabled={saving || readonly}
-      title="Save and close (Ctrl+S)"
-      aria-label="Save and close"
+      class="btn btn-sm btn-square shrink-0 {dirty ? 'btn-primary' : 'btn-ghost'}"
+      onclick={() => void save()}
+      disabled={saving || readonly || !dirty}
+      title="Save (Ctrl+S)"
+      aria-label="Save"
     ><Icons name="check" /></button>
   </div>
 
