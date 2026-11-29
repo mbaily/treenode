@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -122,7 +122,8 @@ CREATE TABLE saved_search (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     name     TEXT NOT NULL UNIQUE,
     query    TEXT NOT NULL,
-    position INTEGER NOT NULL
+    position INTEGER NOT NULL,
+    pinned   INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE undo_group (
@@ -409,12 +410,30 @@ def _migrate_5_to_6(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _migrate_6_to_7(conn: sqlite3.Connection) -> None:
+    """Pinned saved searches (quick shortcuts in the web app, synced to all devices)."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) >= 7:
+            conn.execute("COMMIT")
+            return
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(saved_search)")}
+        if "pinned" not in cols:
+            conn.execute("ALTER TABLE saved_search ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE meta SET value = '7' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 MIGRATIONS: dict[int, object] = {
     1: _migrate_1_to_2,
     2: _migrate_2_to_3,
     3: _migrate_3_to_4,
     4: _migrate_4_to_5,
     5: _migrate_5_to_6,
+    6: _migrate_6_to_7,
 }
 
 

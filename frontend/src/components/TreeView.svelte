@@ -34,6 +34,7 @@
     onSearchQuery?: (q: string) => void;
     onTreeFilterChange?: (q: string) => void;
     onOpenTags?: (q: string) => void;
+    onOpenSearch?: (id: number) => void;
   }
 
   let {
@@ -45,6 +46,7 @@
     onSearchQuery,
     onTreeFilterChange,
     onOpenTags,
+    onOpenSearch,
   }: Props = $props();
 
   let selectQueryText = $state('');
@@ -460,6 +462,24 @@
     if (!trimmed || trimmed === orig) return;
     await ctrl.run(() => ctrl.client.renameNode(nid, trimmed), 'renamed');
   }
+
+  // ---- Pinned saved searches: shortcut chips above the tree ------------------
+
+  let pinnedSearches = $derived.by(() => {
+    const tables = ctrl.tables;
+    return tables.saved_search
+      .filter((s) => s.pinned)
+      .sort((a, b) => a.position - b.position || a.id - b.id)
+      .map((s) => {
+        let count: number | string = '';
+        try {
+          count = runQuery(tables, s.query, { index: ctrl.index }).filter((i) => ctrl.index.isLive(i)).length;
+        } catch {
+          count = '!';
+        }
+        return { id: s.id, name: s.name, query: s.query, count };
+      });
+  });
 
   // ---- Keyboard navigation & the full-screen notes editor --------------------
 
@@ -1032,6 +1052,23 @@
 {/if}
 
 <div class="flex flex-col gap-2">
+  {#if pinnedSearches.length > 0}
+    <div class="flex flex-wrap items-center gap-1" data-pinned-searches>
+      {#each pinnedSearches as p (p.id)}
+        <a
+          href="search?id={p.id}"
+          class="badge badge-outline gap-1 hover:badge-primary no-underline"
+          title="Saved search: ?{p.query}"
+          data-pinned-search={p.id}
+          onclick={(e) => {
+            if (!onOpenSearch || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+            e.preventDefault();
+            onOpenSearch(p.id);
+          }}
+        ><Icons name="star" />{p.name}<span class="opacity-60">{p.count}</span></a>
+      {/each}
+    </div>
+  {/if}
   {#if hoistInfo}
     <div class="flex flex-wrap items-center gap-2 bg-neutral-950 border border-neutral-800 rounded px-2.5 py-1.5 text-sm">
       <span class="opacity-60"><Icons name="hoist" /></span>

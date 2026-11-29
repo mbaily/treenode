@@ -1304,6 +1304,8 @@ export function restoreDbSnapshot(
       JSON.stringify(data.tables[t] ?? []),
     );
   }
+  // snapshots taken before schema v7 have no saved_search.pinned (the server's column default)
+  for (const s of ctx.tables.saved_search) s.pinned ??= 0;
   ctx.index.rebuild(ctx.tables.node);
   return safetyId;
 }

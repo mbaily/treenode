@@ -78,7 +78,8 @@ def export(store: Store, roots: list[int] | None = None) -> str:
         "bookmarks": [{"letter": b["letter"], "name": b["name"], "node": b["node_id"]}
                       for b in store.read("SELECT * FROM bookmark ORDER BY position")
                       if b["node_id"] in exported],
-        "saved_searches": [{"name": s["name"], "query": s["query"]}
+        "saved_searches": [{"name": s["name"], "query": s["query"],
+                            **({"pinned": True} if s.get("pinned") else {})}
                            for s in store.read("SELECT * FROM saved_search ORDER BY position")],
     }
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
@@ -199,5 +200,7 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
         ops.set_bookmark(store, target, letter=letter, name=b.get("name"))
     for s in doc.get("saved_searches", []):
         if not tx.read_one("SELECT 1 FROM saved_search WHERE name = ?", (s["name"],)):
-            ops.save_search(store, s["name"], s["query"])
+            sid = ops.save_search(store, s["name"], s["query"])
+            if s.get("pinned"):
+                ops.set_search_pinned(store, sid, True)
     return new_ids

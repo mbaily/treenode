@@ -1809,8 +1809,16 @@ export function saveSearch(ctx: OpContext, name: string, query: string): { id: n
     name: cleanName,
     query: cleanQ,
     position: ctx.tables.saved_search.length,
+    pinned: 0,
   });
   return { id: sid, hits };
+}
+
+/** Pin a saved search as a quick shortcut (synced to all devices). Mirrors ops.set_search_pinned. */
+export function setSearchPinned(ctx: OpContext, searchId: number, pinned: boolean): void {
+  const row = ctx.tables.saved_search.find((s) => s.id === searchId);
+  if (!row) throw new Error(`saved search ${searchId} not found`);
+  row.pinned = pinned ? 1 : 0;
 }
 
 export function updateSavedSearch(

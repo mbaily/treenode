@@ -63,6 +63,7 @@ export default async function ({ client: c, settle }: { client: TreenodeClient; 
   await step(c.setBookmarkLetter(bm, 'r'));
   const s1 = real('saved_search', (await step(c.saveSearch('Urgent', '#urgent'))).id);
   await step(c.saveSearch('Chores', 'type:Chore'));
+  await step(c.setSearchPinned(s1, true));
   await step(c.updateSavedSearch(s1, 'Urgent items', '#urgent'));
   await step(c.shiftSavedSearch(s1, 1));
 

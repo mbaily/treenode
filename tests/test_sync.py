@@ -606,3 +606,36 @@ def test_push_reports_stale_base_when_another_writer_changed_the_db(tmp_path):
         assert r["stale_base"] is False                # no base_seq: not reported
     finally:
         s.close()
+
+
+def test_schema_v7_pinned_saved_searches_migrate_and_sync(tmp_path):
+    """Schema 7 adds saved_search.pinned (default 0); pins sync via saved_search.pin."""
+    p = tmp_path / "v6.db"
+    s = Store.open(p)
+    sid = ops.save_search(s, "Todo", "#todo")
+    s.close()
+    # make it a v6 file without the column
+    c = sqlite3.connect(p)
+    c.execute("ALTER TABLE saved_search DROP COLUMN pinned")
+    c.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
+    c.commit()
+    c.close()
+    s = Store.open(p)
+    try:
+        assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == str(SCHEMA_VERSION)
+        assert s.get("saved_search", sid)["pinned"] == 0
+        r = S.apply_sync_ops(s, "c1", [_op("p1", "saved_search.pin", {"search_id": sid, "pinned": True},
+                                           "2030-01-01T00:00:01Z")])
+        assert r["results"][0]["status"] == "applied"
+        assert s.get("saved_search", sid)["pinned"] == 1
+        # an older pin/unpin loses to the newer one (last write wins)
+        r = S.apply_sync_ops(s, "c2", [_op("p2", "saved_search.pin", {"search_id": sid, "pinned": False},
+                                           "2029-01-01T00:00:01Z")])
+        assert r["results"][0]["status"] == "lww_skipped"
+        assert s.get("saved_search", sid)["pinned"] == 1
+        ops.set_search_pinned(s, sid, False)
+        assert s.get("saved_search", sid)["pinned"] == 0
+        s.undo()
+        assert s.get("saved_search", sid)["pinned"] == 1
+    finally:
+        s.close()

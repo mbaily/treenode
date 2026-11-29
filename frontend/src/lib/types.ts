@@ -95,6 +95,8 @@ export interface SavedSearchRow {
   name: string;
   query: string;
   position: number;
+  /** 1: pinned as a quick shortcut (schema v7; absent in rows cached from older servers) */
+  pinned?: number;
 }
 
 export interface NodeBranchRow {

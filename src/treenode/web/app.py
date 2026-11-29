@@ -415,6 +415,7 @@ def build_routes(state: WebState) -> list[Route]:
         get("/history", spa_page),
         get("/tools", spa_page),
         get("/settings", spa_page),
+        get("/search", spa_page),
         get("/welcome", spa_page),
         get("/nodb", spa_page),
     ]

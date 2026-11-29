@@ -22,6 +22,7 @@
   import TagsView from './TagsView.svelte';
   import ToolsView from './ToolsView.svelte';
   import SettingsView from './SettingsView.svelte';
+  import SearchResultsView from './SearchResultsView.svelte';
   import { getSettings } from '../lib/settings';
   import TrashView from './TrashView.svelte';
   import TreeView from './TreeView.svelte';
@@ -60,7 +61,8 @@
     | { kind: 'snapshots' }
     | { kind: 'history' }
     | { kind: 'tools' }
-    | { kind: 'settings' };
+    | { kind: 'settings' }
+    | { kind: 'search'; id: number | null; q: string };
 
   let ctrl = $state<DbController | null>(null);
   let view = $state<ViewState>({ kind: 'home' });
@@ -164,6 +166,11 @@
     if (rel === 'history') { view = { kind: 'history' }; return; }
     if (rel === 'tools') { view = { kind: 'tools' }; return; }
     if (rel === 'settings') { view = { kind: 'settings' }; return; }
+    if (rel === 'search') {
+      const sid = qp.get('id');
+      view = { kind: 'search', id: sid && /^-?\d+$/.test(sid) ? Number(sid) : null, q: qp.get('q') ?? '' };
+      return;
+    }
     view = { kind: 'home' };
   }
 
@@ -290,6 +297,13 @@
     view = { kind: 'tags', q: trimmed };
     const base = `${cleanBase()}/tags`;
     pushUrl(trimmed ? `${base}?q=${encodeURIComponent(trimmed)}` : base);
+  }
+
+  /** Full-page results: a saved search (by id) or a query. */
+  function goSearch(id: number | null, q = '') {
+    searchOpen = false;
+    view = { kind: 'search', id, q: stripQueryPrefix(q) };
+    pushUrl(`${cleanBase()}/search?${id !== null ? `id=${id}` : `q=${encodeURIComponent(stripQueryPrefix(q))}`}`);
   }
 
   function goFilterTree(q: string) {
@@ -825,6 +839,30 @@
                     onclick={() => goTagsWithQuery(s.query)}
                     title="Browse tags for '{s.name}'"
                   >Tags</button>
+                  <a
+                    href="search?id={s.id}"
+                    class="btn btn-xs btn-ghost btn-square min-h-0 h-5 w-5"
+                    title="Open '{s.name}' results as a full page"
+                    aria-label="Open {s.name} results page"
+                    onclick={(e) => {
+                      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                      e.preventDefault();
+                      goSearch(s.id);
+                    }}
+                  ><Icons name="open_node" /></a>
+                  {#if ctrl && !ctrl.readonly}
+                    <button
+                      type="button"
+                      class="btn btn-xs btn-ghost btn-square min-h-0 h-5 w-5 {s.pinned ? 'text-warning' : 'opacity-50'}"
+                      title={s.pinned ? `Unpin '${s.name}'` : `Pin '${s.name}' as a shortcut above the tree (all devices)`}
+                      aria-label={s.pinned ? `Unpin ${s.name}` : `Pin ${s.name}`}
+                      aria-pressed={s.pinned ? 'true' : 'false'}
+                      onclick={() => {
+                        const c = ctrl!;
+                        void c.run(() => c.client.setSearchPinned(s.id, !s.pinned), s.pinned ? `unpinned '${s.name}'` : `pinned '${s.name}'`);
+                      }}
+                    ><Icons name="star" /></button>
+                  {/if}
                 </div>
               {/each}
             </div>
@@ -881,6 +919,17 @@
                 onclick={() => goTagsWithQuery(searchResults.queryBody)}
                 title="Open Tags browser scoped to this query"
               >Tags</button>
+              <a
+                href="search?q={encodeURIComponent(searchResults.queryBody)}"
+                class="btn btn-xs btn-ghost"
+                title="Show all results as a full page"
+                data-open-search-page
+                onclick={(e) => {
+                  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                  e.preventDefault();
+                  goSearch(null, searchResults.queryBody);
+                }}
+              >Full page</a>
             </div>
           {/if}
           <ul class="menu menu-sm">
@@ -962,6 +1011,7 @@
         onSearchQuery={triggerSearchQuery}
         onTreeFilterChange={handleTreeFilterChange}
         onOpenTags={goTagsWithQuery}
+        onOpenSearch={(id) => goSearch(id)}
       />
     {:else if view.kind === 'node'}
       <NodeDetails
@@ -993,6 +1043,7 @@
         onSearchQuery={triggerSearchQuery}
         onFilterTree={goFilterTree}
         onOpenTags={goTagsWithQuery}
+        onOpenSearch={(id) => goSearch(id)}
       />
     {:else if view.kind === 'tags'}
       <TagsView
@@ -1010,6 +1061,19 @@
       <SnapshotsView {ctrl} onHome={() => goHome(true)} />
     {:else if view.kind === 'tools'}
       <ToolsView {ctrl} onHome={() => goHome(true)} onOpenNode={(id) => goNode(id, true)} onOpenSettings={() => goView('settings')} />
+    {:else if view.kind === 'search'}
+      {#key `${view.id}:${view.q}`}
+        <SearchResultsView
+          {ctrl}
+          searchId={view.id}
+          query={view.q}
+          onOpenNode={(id) => goNode(id, true)}
+          onFilterTree={goFilterTree}
+          onRevealInTree={goRevealInTree}
+          onHome={() => goHome(true)}
+          onSaved={(id) => goSearch(id)}
+        />
+      {/key}
     {:else if view.kind === 'settings'}
       <SettingsView {ctrl} onHome={() => goHome(true)} />
     {:else}

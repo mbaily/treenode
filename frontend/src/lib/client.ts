@@ -792,6 +792,14 @@ export class TreenodeClient {
     });
   }
 
+  /** Pin / unpin a saved search as a quick shortcut (stored on the server, synced to all devices). */
+  setSearchPinned(searchId: number, pinned: boolean, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`${pinned ? 'Pin' : 'Unpin'} saved search`, opts, (ctx) => {
+      ops.setSearchPinned(ctx, searchId, pinned);
+      return [undefined, 'saved_search.pin', { search_id: searchId, pinned }];
+    });
+  }
+
   deleteSavedSearch(searchId: number, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Delete saved search', opts, (ctx) => {
       ops.deleteSavedSearch(ctx, searchId);

@@ -147,7 +147,7 @@ export function exportTablesToJson(tables: DbTables): string {
     saved_searches: tables.saved_search
       .slice()
       .sort((a, b) => a.position - b.position || a.id - b.id)
-      .map((s) => ({ name: s.name, query: s.query })),
+      .map((s) => ({ name: s.name, query: s.query, ...(s.pinned ? { pinned: true } : {}) })),
   };
   return JSON.stringify(doc, null, 2) + '\n';
 }
@@ -395,6 +395,7 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
           name: s.name,
           query: s.query,
           position: pos++,
+          pinned: s.pinned ? 1 : 0,
         });
       }
     }

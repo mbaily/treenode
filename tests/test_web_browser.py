@@ -1014,3 +1014,64 @@ def test_word_wrap_flows_notes_icon_and_tags_with_the_name(page):
     name = pg.locator(f"#row-{n} a.tn-node-name").bounding_box()
     icon = pg.locator(f"#row-{n} [aria-label='Edit notes']").bounding_box()
     assert name["height"] < 30 and abs(icon["y"] - name["y"]) < 12
+
+
+def test_pinned_search_shortcuts_sync_and_full_page(page):
+    """Pin a saved search: a chip with its match count appears above the tree
+    on every device (stored in SQLite, synced); it opens a full results page
+    whose notes editor steps through the results; counts stay live."""
+    pg, store, tui, base = page
+    a = ops.create_node(store, "Task one #todo")
+    ops.create_node(store, "Task two #todo")
+    ops.create_node(store, "Not a match")
+    sid = ops.save_search(store, "Todo", "#todo")
+    pg.reload()
+    pg.wait_for_selector("#tree a:has-text('Task two')")
+    assert pg.query_selector("[data-pinned-searches]") is None
+
+    pg.click("button[aria-label='Bookmarks']")
+    pg.click("button[aria-label='Pin Todo']")
+    wait_until(lambda: (store.sync(), store.get("saved_search", sid)["pinned"] == 1)[1])
+
+    pg.click("button[aria-label='Tree']")
+    chip = f"[data-pinned-search='{sid}']"
+    pg.wait_for_selector(chip)
+    assert "Todo" in pg.inner_text(chip) and "2" in pg.inner_text(chip)
+    assert pg.get_attribute(chip, "href") == f"search?id={sid}"
+
+    # another device sees the same pin
+    other = pg.context.browser.new_context()
+    pg2 = other.new_page()
+    pg2.goto(f"{base}/")
+    pg2.wait_for_selector(chip)
+
+    # the chip opens the full results page
+    pg.click(chip)
+    pg.wait_for_selector("[data-search-page]")
+    assert pg.url.endswith(f"/search?id={sid}")
+    assert pg.inner_text("[data-search-title]") == "Todo"
+    assert pg.inner_text("[data-search-count]") == "2 matches"
+    pg.click(f"[data-result='{a}'] a[aria-label='Edit notes']")
+    pg.wait_for_selector("[data-notes-editor]")
+    pg.click("[data-notes-editor] [aria-label='Next node']")      # steps through the results
+    pg.wait_for_function("() => document.querySelector('[data-notes-path]').innerText.endsWith('Task two #todo')")
+    pg.keyboard.press("Escape")
+    pg.wait_for_selector("[data-notes-editor]", state="detached")
+
+    # live: a new match from the TUI shows up
+    ops.create_node(tui, "Task three #todo")
+    pg.wait_for_function("() => document.querySelector('[data-search-count]').innerText === '3 matches'")
+
+    # unpin from the page: the chip goes, on the other device too
+    pg.click("[data-pin-search]")
+    wait_until(lambda: (store.sync(), store.get("saved_search", sid)["pinned"] == 0)[1])
+    pg2.wait_for_selector(chip, state="detached", timeout=10000)
+    other.close()
+
+    # any query can open as a full page from the search box
+    pg.fill("#search", "?#todo")
+    pg.click("[data-open-search-page]")
+    pg.wait_for_selector("[data-search-page]")
+    assert "/search?q=" in pg.url
+    assert pg.inner_text("[data-search-count]") == "3 matches"
+    assert pg.query_selector("[data-save-search]")              # unsaved query: can be saved

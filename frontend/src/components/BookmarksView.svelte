@@ -12,9 +12,10 @@
     onSearchQuery: (q: string) => void;
     onFilterTree?: (q: string) => void;
     onOpenTags?: (q: string) => void;
+    onOpenSearch?: (id: number) => void;
   }
 
-  let { ctrl, onOpenNode, onRevealInTree, onHoist, onSearchQuery, onFilterTree, onOpenTags }: Props = $props();
+  let { ctrl, onOpenNode, onRevealInTree, onHoist, onSearchQuery, onFilterTree, onOpenTags, onOpenSearch }: Props = $props();
 
   let newSearchName = $state('');
   let newSearchQuery = $state('');
@@ -229,6 +230,26 @@
                   aria-label="Move saved search down"
                 >↓</button>
               {/if}
+              {#if !ctrl.readonly}
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost btn-square {s.pinned ? 'text-warning' : 'opacity-50'}"
+                  onclick={() => void ctrl.run(() => ctrl.client.setSearchPinned(s.id, !s.pinned), s.pinned ? `unpinned '${s.name}'` : `pinned '${s.name}'`)}
+                  title={s.pinned ? 'Unpin (remove the shortcut above the tree)' : 'Pin as a shortcut above the tree (all devices)'}
+                  aria-label={s.pinned ? `Unpin ${s.name}` : `Pin ${s.name}`}
+                  aria-pressed={s.pinned ? 'true' : 'false'}
+                ><Icons name="star" /></button>
+              {/if}
+              <a
+                href="search?id={s.id}"
+                class="btn btn-xs btn-ghost"
+                title="Show all results as a full page"
+                onclick={(e) => {
+                  if (!onOpenSearch || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                  e.preventDefault();
+                  onOpenSearch(s.id);
+                }}
+              >Page</a>
               <button type="button" class="btn btn-xs btn-ghost" onclick={() => onSearchQuery(`?${s.query}`)}>Run</button>
               {#if onFilterTree}
                 <button

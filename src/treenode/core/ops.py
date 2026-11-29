@@ -1195,6 +1195,14 @@ def rename_search(store: Store, search_id: int, name: str) -> None:
         tx.update("saved_search", search_id, {"name": name})
 
 
+def set_search_pinned(store: Store, search_id: int, pinned: bool) -> None:
+    """Pin a saved search as a quick shortcut (web app chips), synced to all devices."""
+    with store.action(f"{'Pin' if pinned else 'Unpin'} saved search") as tx:
+        if tx.get("saved_search", search_id) is None:
+            raise NotFoundError(f"saved search {search_id} not found")
+        tx.update("saved_search", search_id, {"pinned": 1 if pinned else 0})
+
+
 def shift_search(store: Store, search_id: int, delta: int) -> bool:
     with store.action("Reorder saved search") as tx:
         ids = [r["id"] for r in tx.read("SELECT id FROM saved_search ORDER BY position, id")]

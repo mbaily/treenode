@@ -1134,6 +1134,18 @@ def _apply_one(
             ops.shift_search(store, sid, delta)
         return _res()
 
+    if op_type == "saved_search.pin":
+        sid = mapper.resolve("saved_search", p.get("search_id"))
+        assert sid is not None
+        if store.get("saved_search", sid) is None:
+            return _res("lww_skipped", reason="saved search deleted")
+        if not lww_wins(store, f"ss:{sid}", ts, writer):
+            return _res("lww_skipped", reason="stale saved search pin")
+        pinned = bool(p.get("pinned"))
+        with _action(f"{'Pin' if pinned else 'Unpin'} saved search"):
+            ops.set_search_pinned(store, sid, pinned)
+        return _res()
+
     if op_type == "saved_search.delete":
         sid = mapper.resolve("saved_search", p.get("search_id"))
         assert sid is not None
