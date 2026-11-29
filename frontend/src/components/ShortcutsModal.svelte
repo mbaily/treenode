@@ -32,6 +32,7 @@
         ['↑ / ↓  or  j / k', 'Move the current row in the tree'],
         ['← / →  or  h / l', 'Collapse / expand (or go to parent / first child)'],
         ['Enter  or  e', 'Edit the current node\'s notes full screen'],
+        ['N', 'Subtree notes: the current node and everything below it on one page (edit all as one document)'],
         ['F2', 'Inline-rename the selected or current node in the tree'],
         ['+', 'Fill series: add a sibling below continuing the name (next date, number…)'],
         ['Drag & drop row', 'Drop on top/bottom edge to reorder, middle to reparent'],

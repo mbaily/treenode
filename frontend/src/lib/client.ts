@@ -17,6 +17,7 @@ import type { FieldKind } from './types';
 import { importCsv, importMarkdown, importOpml } from './domain/io_formats';
 import * as ops from './domain/ops';
 import * as V from './domain/versioning';
+import * as subtreedoc from './domain/subtreedoc';
 import { monotonicUtcNow, remapOutbox, remapTables, withFixedNow } from './lww';
 import { SyncEngine, type FetchLike } from './sync';
 import type { DbTables, IdMap, SyncOp, UndoHistoryItem } from './types';
@@ -398,6 +399,43 @@ export class TreenodeClient {
     return this.cmd('Edit notes', opts, (ctx) => {
       ops.setNotes(ctx, nodeId, notes);
       return [undefined, 'node.set_notes', { node_id: nodeId, notes }];
+    });
+  }
+
+  /** The subtree notes document of a node (domain/subtreedoc.ts), for editSubtree. */
+  subtreeDoc(rootId: number): string {
+    return subtreedoc.render(this.engine, this.resolveId('node', rootId));
+  }
+
+  /**
+   * Check a subtree notes document against the one it was opened from and
+   * work out its changes (throws SubtreeDocError). Ids rendered while they
+   * were temporary (offline-created nodes) are mapped to their server ids.
+   */
+  planSubtreeEdit(rootId: number, text: string, baseText: string): subtreedoc.Plan {
+    const fix = (secs: subtreedoc.Section[]) =>
+      secs.map((s) => (s.id === null ? s : { ...s, id: this.resolveId('node', s.id) }));
+    const root = this.resolveId('node', rootId);
+    return subtreedoc.plan(this.engine, root, fix(subtreedoc.parse(text)), fix(subtreedoc.parse(baseText)));
+  }
+
+  /**
+   * Save a subtree notes document (domain/subtreedoc.ts): changed names and
+   * notes plus new nodes, as one undo step. `baseText` is the document as it
+   * was opened, so only what the user changed is written. Resolves to the new
+   * node ids, or null when nothing changed. Throws SubtreeDocError on a bad document.
+   */
+  editSubtree(rootId: number, text: string, baseText: string, opts?: CmdOpts<number[] | null>): Promise<number[] | null> {
+    let p: subtreedoc.Plan;
+    try {
+      p = this.planSubtreeEdit(rootId, text, baseText);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    if (subtreedoc.planIsEmpty(p)) return Promise.resolve(null);
+    return this.cmd('Edit subtree notes', opts, (ctx) => {
+      const { created, payload } = subtreedoc.applyPlan(ctx, p);
+      return [created, 'node.edit_subtree', payload as unknown as Record<string, unknown>];
     });
   }
 

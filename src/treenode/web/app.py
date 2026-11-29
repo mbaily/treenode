@@ -407,6 +407,7 @@ def build_routes(state: WebState) -> list[Route]:
         get("/home", spa_page),
         get("/node/{id}", spa_page),
         get("/node/{id}/sheet/{did}", spa_page),
+        get("/node/{id}/notes", spa_page),
         get("/trash", spa_page),
         get("/bookmarks", spa_page),
         get("/tags", spa_page),

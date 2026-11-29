@@ -522,6 +522,12 @@ class TreeScreen(BaseScreen):
         if await edit_node_in_editor(self, cid):
             self.after_change(cid)
 
+    async def do_edit_subtree_notes(self) -> None:
+        from treenode.ui.screens.details import edit_subtree_in_editor
+        cid = self.require_cursor()
+        if await edit_subtree_in_editor(self, cid):
+            self.after_change(cid)
+
     async def pick_type(self, title: str = "Choose type") -> int | None:
         items = []
         for t in T.all_types(self.store):

@@ -251,6 +251,21 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
     if ('snapshot_id' in p) {
       p.snapshot_id = mapVal(op.type.startsWith('db_snapshot.') ? dsmap : nsmap, p.snapshot_id);
     }
+    if (op.type === 'node.edit_subtree' && nmap) {
+      const keys = (o: unknown) =>
+        Object.fromEntries(Object.entries((o ?? {}) as Record<string, string>).map(([k, v]) => [String(mapVal(nmap, k)), v]));
+      p.renames = keys(p.renames);
+      p.notes = Object.fromEntries(
+        Object.entries(keys(p.notes)).map(([k, v]) => [k, remapWikilinksText(v, nmap)]),
+      );
+      p.creates = ((p.creates ?? []) as Record<string, unknown>[]).map((c) => ({
+        ...c,
+        parent_id: mapVal(nmap, c.parent_id),
+        after_id: mapVal(nmap, c.after_id),
+        type_id: mapVal(tmap, c.type_id),
+        notes: typeof c.notes === 'string' ? remapWikilinksText(c.notes, nmap) : c.notes,
+      }));
+    }
     if (typeof p.notes === 'string' && nmap) {
       p.notes = remapWikilinksText(p.notes, nmap);
     }

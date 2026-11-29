@@ -35,6 +35,8 @@
     onTreeFilterChange?: (q: string) => void;
     onOpenTags?: (q: string) => void;
     onOpenSearch?: (id: number) => void;
+    /** Subtree notes page of a node (N on the current row). */
+    onOpenSubtreeNotes?: (id: number) => void;
   }
 
   let {
@@ -47,6 +49,7 @@
     onTreeFilterChange,
     onOpenTags,
     onOpenSearch,
+    onOpenSubtreeNotes,
   }: Props = $props();
 
   let selectQueryText = $state('');
@@ -566,6 +569,10 @@
         }
         return true;
       }
+      case 'N':
+        if (!cur || !onOpenSubtreeNotes) return false;
+        onOpenSubtreeNotes(cur.id);
+        return true;
       case 'Enter':
       case 'e':
         if (!cur) return false;

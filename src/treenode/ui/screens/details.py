@@ -8,7 +8,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 
 from treenode.core import fields as F
-from treenode.core import nodedoc, ops
+from treenode.core import nodedoc, ops, subtreedoc
 from treenode.core import typesys as T
 from treenode.core.fields import FieldDef, Kind
 from treenode.core.rollup import rollups
@@ -472,6 +472,30 @@ async def edit_node_in_editor(screen: BaseScreen, node_id: int) -> bool:
             return False
         try:
             changed = nodedoc.apply(store, node_id, nodedoc.parse(new))
+        except ValidationError as e:
+            kept = [ln for ln in new.splitlines() if not ln.startswith("# ERROR:")]
+            text = "\n".join([f"# ERROR: {ln}" for ln in str(e).splitlines()] + kept) + "\n"
+            continue
+        screen.flash("saved (u to undo)" if changed else "no changes")
+        return changed
+
+
+async def edit_subtree_in_editor(screen: BaseScreen, node_id: int) -> bool:
+    """Open the names and notes of node_id's whole subtree as one document in
+    $EDITOR (core/subtreedoc.py); apply changes and new nodes as one undo
+    step. On a mistake, reopen with the error on top (edits kept). Only what
+    changed since opening is written. Returns True if anything changed."""
+    store = screen.store
+    base = subtreedoc.subtree_sections(store, node_id)
+    text = subtreedoc.render_sections(base)
+    while True:
+        new = await screen.tapp.edit_text(text, suffix=".md")
+        if new is None or new == text:
+            screen.flash("no changes")
+            return False
+        try:
+            store.sync()
+            changed = subtreedoc.apply(store, node_id, subtreedoc.parse(new), base)
         except ValidationError as e:
             kept = [ln for ln in new.splitlines() if not ln.startswith("# ERROR:")]
             text = "\n".join([f"# ERROR: {ln}" for ln in str(e).splitlines()] + kept) + "\n"

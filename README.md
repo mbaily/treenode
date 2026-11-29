@@ -28,7 +28,7 @@ with a message, if someone else has changed the same thing since).
 - Bulk move (`x` then `p`/`P`, or `M` with a picker), bulk delete to trash, clone
 - Persistent undo/redo (survives restarts; `:undolist`, `:undo clear`)
 - Hashtags parsed from name, notes and text fields, plus manual and per-type tags
-- Notes edited in `$EDITOR`; `ctrl+g` edits name, tags, notes and text fields together in `$EDITOR`
+- Notes edited in `$EDITOR`; `ctrl+g` edits name, tags, notes and text fields together in `$EDITOR`; `g n` edits a whole subtree's names and notes as one document (web: `node/ID/notes`, summary + Edit all)
 - Custom fields: string, text, integer, float, currency (per-value code), boolean,
   date, datetime, enum, url, node link — with required/default/min/max/regex/rollups
 - Node types in their own tree with field inheritance and per-subtype overrides

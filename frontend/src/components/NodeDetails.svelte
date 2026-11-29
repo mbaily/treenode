@@ -34,6 +34,8 @@
     onRevealInTree: (id: number) => void;
     onHoist: (id: number) => void;
     onSearchQuery?: (q: string) => void;
+    /** Subtree notes page (node/ID/notes). */
+    onOpenSubtreeNotes?: (id: number) => void;
     renderVersioning?: boolean;
   }
 
@@ -46,6 +48,7 @@
     onRevealInTree,
     onHoist,
     onSearchQuery,
+    onOpenSubtreeNotes,
   }: Props = $props();
 
   // Keep HTML `value` attribute in sync with authoritative saved value (for CSS/Playwright selectors)
@@ -845,6 +848,18 @@
             title="Edit notes full screen (◀ ▶ step through nodes)"
             aria-label="Edit notes full screen"
           ><Icons name="notes" /></a>
+          <a
+            href="node/{node.id}/notes"
+            class="btn btn-xs btn-ghost btn-square"
+            data-subtree-notes-link
+            onclick={(e) => {
+              if (!onOpenSubtreeNotes || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+              e.preventDefault();
+              onOpenSubtreeNotes(node!.id);
+            }}
+            title="Notes of this node and everything below it: summary, edit all as one document"
+            aria-label="Subtree notes"
+          ><Icons name="subtree_notes" /></a>
         {#if hasNotes}
             <button
               type="button"

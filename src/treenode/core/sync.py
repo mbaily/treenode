@@ -459,6 +459,54 @@ def _apply_one(
             ops.set_notes(store, nid, notes)
         return _res()
 
+    if op_type == "node.edit_subtree":
+        # Subtree notes document saved (core/subtreedoc.py): changed names and
+        # notes (per-field LWW) plus new nodes, as one undo step. Creates are
+        # placed after `after_id` among parent_id's children (else first);
+        # both may be temp ids of nodes created earlier in this op.
+        renames = {mapper.resolve("node", k): str(v) for k, v in (p.get("renames") or {}).items()}
+        notes_in = {mapper.resolve("node", k): str(v) for k, v in (p.get("notes") or {}).items()}
+        creates = list(p.get("creates") or [])
+        applied = False
+        with _action("Edit subtree notes"):
+            for nid, name in renames.items():
+                if nid is not None and store.index.is_live(nid) and lww_wins(store, f"node:{nid}:name", ts, writer):
+                    ops.rename_node(store, nid, name)
+                    applied = True
+            for nid, text in notes_in.items():
+                if nid is not None and store.index.is_live(nid) and lww_wins(store, f"node:{nid}:notes", ts, writer):
+                    text = remap_wikilinks_text(text.replace("\r\n", "\n"), mapper.node_map())
+                    ops.set_notes(store, nid, text)
+                    applied = True
+            for c in creates:
+                try:
+                    parent = mapper.resolve("node", c.get("parent_id"))
+                except NotFoundError:
+                    parent = None   # its new parent was skipped
+                if parent is None or not store.index.is_live(parent):
+                    notes_warn.append(f"parent of {c.get('name')!r} no longer live; not created")
+                    continue
+                try:
+                    after = mapper.resolve("node", c.get("after_id"))
+                except NotFoundError:
+                    after = None
+                kids = store.index.children(parent)
+                if after is None and c.get("after_id") is None:
+                    pos = 0
+                else:
+                    pos = kids.index(after) + 1 if after in kids else len(kids)
+                type_id = mapper.resolve("type", c.get("type_id"))
+                if type_id is not None and store.get("type", type_id) is None:
+                    type_id = None
+                text = remap_wikilinks_text(str(c.get("notes") or ""), mapper.node_map())
+                nid = ops.create_node(store, str(c.get("name") or ""), parent, pos,
+                                      type_id=type_id, notes=text)
+                _rec("node", c.get("temp_id"), nid)
+                applied = True
+        if not applied:
+            return _res("lww_skipped", reason="nothing to apply")
+        return _res()
+
     if op_type == "node.set_tags":
         nid = mapper.resolve("node", p.get("node_id"))
         assert nid is not None

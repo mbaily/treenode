@@ -23,6 +23,7 @@
   import ToolsView from './ToolsView.svelte';
   import SettingsView from './SettingsView.svelte';
   import SearchResultsView from './SearchResultsView.svelte';
+  import SubtreeNotesView from './SubtreeNotesView.svelte';
   import { getSettings } from '../lib/settings';
   import TrashView from './TrashView.svelte';
   import TreeView from './TreeView.svelte';
@@ -62,7 +63,8 @@
     | { kind: 'history' }
     | { kind: 'tools' }
     | { kind: 'settings' }
-    | { kind: 'search'; id: number | null; q: string };
+    | { kind: 'search'; id: number | null; q: string }
+    | { kind: 'subtree'; id: number };
 
   let ctrl = $state<DbController | null>(null);
   let view = $state<ViewState>({ kind: 'home' });
@@ -153,6 +155,11 @@
       view = { kind: 'sheet', nid: Number(sheetMatch[1]), did: Number(sheetMatch[2]) };
       return;
     }
+    const subtreeMatch = /^node\/(-?\d+)\/notes$/.exec(rel);
+    if (subtreeMatch) {
+      view = { kind: 'subtree', id: Number(subtreeMatch[1]) };
+      return;
+    }
     const nodeMatch = /^node\/(-?\d+)$/.exec(rel);
     if (nodeMatch) {
       view = { kind: 'node', id: Number(nodeMatch[1]) };
@@ -231,6 +238,12 @@
     }
     view = { kind: 'node', id };
     pushUrl(`${cleanBase()}/node/${id}`);
+  }
+
+  /** Subtree notes: summary + one-document editor of a node and its descendants. */
+  function goSubtreeNotes(id: number) {
+    view = { kind: 'subtree', id };
+    pushUrl(`${cleanBase()}/node/${id}/notes`);
   }
 
   function goSheet(nid: number, did: number) {
@@ -1012,6 +1025,7 @@
         onTreeFilterChange={handleTreeFilterChange}
         onOpenTags={goTagsWithQuery}
         onOpenSearch={(id) => goSearch(id)}
+        onOpenSubtreeNotes={goSubtreeNotes}
       />
     {:else if view.kind === 'node'}
       <NodeDetails
@@ -1023,6 +1037,7 @@
         onRevealInTree={goRevealInTree}
         onHoist={goHoist}
         onSearchQuery={triggerSearchQuery}
+        onOpenSubtreeNotes={goSubtreeNotes}
       />
     {:else if view.kind === 'sheet'}
       <SheetView
@@ -1072,6 +1087,16 @@
           onRevealInTree={goRevealInTree}
           onHome={() => goHome(true)}
           onSaved={(id) => goSearch(id)}
+        />
+      {/key}
+    {:else if view.kind === 'subtree'}
+      {#key view.id}
+        <SubtreeNotesView
+          {ctrl}
+          nodeId={view.id}
+          onOpenNode={(id) => goNode(id, true)}
+          onRevealInTree={goRevealInTree}
+          onHome={() => goHome(true)}
         />
       {/key}
     {:else if view.kind === 'settings'}

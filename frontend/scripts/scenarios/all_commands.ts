@@ -44,6 +44,13 @@ export default async function ({ client: c, settle }: { client: TreenodeClient; 
   await step(c.cloneNodes([b], p, 0, true));
   await step(c.sortChildren(p, 'name', false));
   await step(c.pasteOutline('Outline A\n  Child A1\nOutline B', p));
+  {
+    // subtree notes document: notes on the root, a rename, two new (nested) nodes
+    const base = c.subtreeDoc(p);
+    const text = base.replace(/^(@@@ \[-?\d+\] Work)$/m, '$1\nWork notes #doc') +
+      '@@@   New via doc\nnotes with [[Work]]\n\n@@@     Nested new\n';
+    await step(c.editSubtree(p, text.replace('Child A1', 'Child A1 (doc)'), base));
+  }
   await step(c.importText('md', '# Heading\n- item one\n- item two', null));
   const other = real('node', await step(c.createNode('Other')));
   await step(c.moveNodes([byName('Outline B')], other));

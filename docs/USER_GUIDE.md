@@ -173,6 +173,7 @@ and `f` with the [query language](#6-query-language).
 | `v` | View the node's notes as rendered [Markdown](#11-markdown-viewer-and-wiki-links). |
 | `E` | Edit the node's notes in `$EDITOR`. |
 | `ctrl+g` | Edit the name, manual tags, notes and text fields together in `$EDITOR`. See [section 10](#10-editing-a-whole-node-in-editor-ctrlg). |
+| `g n` | Edit the names and notes of the whole subtree as one document in `$EDITOR`. See [section 10](#subtree-notes-as-one-document-g-n-web-node-page--subtree-notes). |
 | `T` | **Change the type** of the selection, or of the cursor node if nothing is selected. |
 | `#` | **Edit manual tags.** For a single node, the prompt starts with its current manual tags; edit the list (e.g. `#home #errand`). With several nodes selected, type `+tag` or `tag` to add and `-tag` to remove, e.g. `+urgent -someday`. Tag names autocomplete. |
 | `d f` | **Delete an ad-hoc field** from every selected node. Pick the field from a list that shows how many of the selected nodes have it. |
@@ -654,6 +655,42 @@ at the shop
   the editor reopens with `# ERROR:` lines at the top and your edits kept.
 - **Which editor:** the config's `editor` setting, then `$VISUAL`, then
   `$EDITOR`, then `vi`.
+
+### Subtree notes as one document (`g n`, web: node page → subtree notes)
+
+`g n` in the tree opens the names and notes of the current node **and
+everything below it** as one document in `$EDITOR`. On the web, the
+subtree-notes button next to a node's Notes heading (or `N` on a tree row)
+opens `node/ID/notes`: a read-only summary of every node's notes rendered as
+Markdown (tick *with notes only* to skip the empty ones), and **Edit all**,
+which edits the same document in the browser.
+
+```
+@@@ [12] Garden
+notes for Garden
+
+@@@   [13] Beds #todo
+Bed notes, can use
+# markdown headings
+
+@@@     [14] Tomatoes
+
+@@@   Compost
+a new node: no [id]
+```
+
+- One `@@@` line per node, in tree order: two spaces of indent per level
+  below the root, the node id in brackets, then the name. The notes follow
+  verbatim up to the next `@@@` line (the blank line before it is dropped).
+- **Edit** any name or notes. **Add** a node with an `@@@` line without an
+  `[id]`: it goes under the nearest line above it at one level less, after
+  the sibling above it; new nodes can nest under each other.
+- Removing, reordering or re-indenting existing sections is refused (use the
+  tree for that), so nothing is deleted by accident.
+- Saving is idempotent and writes only what you changed since opening
+  (concurrent edits to other nodes survive), as **one undo step**. On a
+  mistake the editor reopens with `# ERROR:` lines on top and your edits kept.
+- A notes line that itself starts with `@@@` is shown with a leading `\`.
 
 ## 11. Markdown viewer and wiki links
 

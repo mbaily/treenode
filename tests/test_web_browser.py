@@ -1075,3 +1075,65 @@ def test_pinned_search_shortcuts_sync_and_full_page(page):
     assert "/search?q=" in pg.url
     assert pg.inner_text("[data-search-count]") == "3 matches"
     assert pg.query_selector("[data-save-search]")              # unsaved query: can be saved
+
+
+def test_subtree_notes_summary_and_edit_all(page):
+    """node/ID/notes: a summary of a node's and its descendants' notes, and an
+    'Edit all' document (same format as the TUI's g n) that saves changed
+    names/notes plus new nodes as one undo step; bad edits show an error."""
+    pg, store, tui, base = page
+    root = ops.create_node(store, "Garden", notes="# Plan\nall the **beds**")
+    beds = ops.create_node(store, "Beds", root, notes="bed notes")
+    ops.create_node(store, "Tomatoes", beds)
+    shed = ops.create_node(store, "Shed", root, notes="fix the door")
+    pg.reload()
+    open_node(pg, store, "Garden")
+    pg.wait_for_selector("[data-subtree-notes-link]")
+    assert pg.get_attribute("[data-subtree-notes-link]", "href") == f"node/{root}/notes"
+    pg.click("[data-subtree-notes-link]")
+    pg.wait_for_selector("[data-subtree-summary]")
+    assert pg.url.endswith(f"/node/{root}/notes")
+    assert pg.inner_text("[data-subtree-count]") == "4 nodes · 3 with notes"
+    assert pg.inner_text(f"[data-subtree-section='{root}'] h1") == "Plan"   # notes rendered as markdown
+    pg.check("[data-subtree-notes-only]")
+    assert pg.query_selector_all("[data-subtree-section]").__len__() == 3
+    pg.uncheck("[data-subtree-notes-only]")
+
+    # live: a TUI edit shows up in the summary
+    ops.set_notes(tui, shed, "door fixed")
+    pg.wait_for_function(f"() => document.querySelector(\"[data-subtree-section='{shed}']\").innerText.includes('door fixed')")
+
+    pg.click("[data-subtree-edit]")
+    pg.wait_for_selector("[data-subtree-editor]")
+    text = pg.input_value("[data-subtree-editor]")
+    assert f"@@@   [{beds}] Beds\nbed notes\n" in text
+
+    # a bad edit (removing a section) is refused with an explanation
+    pg.fill("[data-subtree-editor]", text.replace(f"@@@   [{shed}] Shed\ndoor fixed\n", ""))
+    pg.click("[data-subtree-save]")
+    pg.wait_for_selector("[data-subtree-error]")
+    assert "sections removed" in pg.inner_text("[data-subtree-error]")
+
+    new = (text.replace("bed notes", "bed notes, watered")
+               .replace(f"[{shed}] Shed", f"[{shed}] Garden shed")
+               + "@@@   Compost\nturn weekly\n")
+    pg.fill("[data-subtree-editor]", new)
+    pg.keyboard.press("Control+s")
+    pg.wait_for_selector("[data-subtree-error]", state="detached")
+    wait_until(lambda: (store.sync(), store.get("node", beds)["notes"] == "bed notes, watered")[1])
+    assert store.get("node", shed)["name"] == "Garden shed"
+    kids = [store.index.entries[i].name for i in store.index.children(root)]
+    assert kids == ["Beds", "Garden shed", "Compost"]
+    # re-opened on the saved state: the new node now has its [id]
+    pg.wait_for_function("() => /@@@   \\[\\d+\\] Compost/.test(document.querySelector('[data-subtree-editor]').value)")
+
+    pg.click("[data-subtree-done]")
+    pg.wait_for_selector("[data-subtree-summary]")
+    assert "Compost" in pg.inner_text("[data-subtree-summary]")
+
+    # from the tree: N on the current row opens it
+    pg.goto(f"{base}/home?reveal={beds}")
+    pg.wait_for_selector("#tree a.tn-node-name:has-text('Beds')")
+    pg.keyboard.press("Shift+N")
+    pg.wait_for_selector("[data-subtree-summary]")
+    assert pg.url.endswith(f"/node/{beds}/notes")
