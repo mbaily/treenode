@@ -22,6 +22,7 @@
   import GoneView from './GoneView.svelte';
   import Icons from './Icons.svelte';
   import MarkdownReaderModal from './MarkdownReaderModal.svelte';
+  import NotesEditor from './NotesEditor.svelte';
   import NodeVersioningSection from './NodeVersioningSection.svelte';
 
   interface Props {
@@ -83,6 +84,7 @@
   let notesDraft = $state('');
   let notesDirty = $state(false);
   let notesEditing = $state(false);
+  let notesEditorOpen = $state(false);
   let tagsDraft = $state('');
   let tagsDirty = $state(false);
 
@@ -830,8 +832,16 @@
     <div class="flex flex-col gap-2" data-notes-box>
       <div class="flex items-center justify-between">
         <h3 class="font-bold">Notes</h3>
+        <div class="flex items-center gap-1">
+          <button
+            type="button"
+            class="btn btn-xs btn-ghost btn-square"
+            data-notes-fullscreen
+            onclick={() => { notesEditorOpen = true; }}
+            title="Edit notes full screen (◀ ▶ step through nodes)"
+            aria-label="Edit notes full screen"
+          ><Icons name="notes" /></button>
         {#if hasNotes}
-          <div class="flex items-center gap-1">
             <button
               type="button"
               class="btn btn-xs btn-ghost"
@@ -845,8 +855,8 @@
               data-notes-toggle
               onclick={() => { notesEditing = !notesEditing; }}
             >{notesEditing ? 'Preview' : 'Edit'}</button>
-          </div>
         {/if}
+        </div>
       </div>
       {#if hasNotes && !notesEditing}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -1378,6 +1388,18 @@
     </div>
   {/if}
 
+  {#if notesEditorOpen && node}
+    <NotesEditor
+      {ctrl}
+      nodeId={node.id}
+      order={() => ctrl.visibleOrder()}
+      onClose={() => { notesEditorOpen = false; }}
+      onOpenNode={(id) => {
+        notesEditorOpen = false;
+        onOpenNode(id);
+      }}
+    />
+  {/if}
   {#if readerModal}
     <MarkdownReaderModal
       title={readerModal.title}

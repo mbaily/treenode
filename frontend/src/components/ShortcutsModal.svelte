@@ -29,11 +29,23 @@
     {
       title: 'Tree & Queries',
       items: [
+        ['↑ / ↓  or  j / k', 'Move the current row in the tree'],
+        ['← / →  or  h / l', 'Collapse / expand (or go to parent / first child)'],
+        ['Enter  or  e', 'Edit the current node\'s notes full screen'],
         ['F2', 'Inline-rename the selected or current node in the tree'],
         ['+', 'Fill series: add a sibling below continuing the name (next date, number…)'],
         ['Drag & drop row', 'Drop on top/bottom edge to reorder, middle to reparent'],
         ['Enter (inline rename)', 'Save new node name; Esc cancels'],
         ['Ctrl+Enter / ⌘+Enter', 'Submit multi-line saved search query form'],
+      ],
+    },
+    {
+      title: 'Notes editor (full screen)',
+      items: [
+        ['Ctrl+S / ⌘+S', 'Save and close'],
+        ['Esc', 'Cancel (asks if there are unsaved changes)'],
+        ['Alt+↓ / Alt+↑', 'Save and edit the next / previous node\'s notes'],
+        ['Tab', 'Indent (two spaces)'],
       ],
     },
     {
@@ -82,6 +94,7 @@
     if (e.target === e.currentTarget) onClose();
   }}
   role="dialog"
+  data-tn-modal
   aria-modal="true"
   aria-label="Keyboard shortcuts"
   tabindex="-1"

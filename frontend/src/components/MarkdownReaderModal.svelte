@@ -102,6 +102,7 @@
 <div
   class="fixed inset-0 z-50 bg-black/95 flex flex-col"
   role="dialog"
+  data-tn-modal
   aria-modal="true"
   aria-label="Markdown reader: {title}"
   data-md-reader

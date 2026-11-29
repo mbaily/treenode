@@ -1,0 +1,302 @@
+<script lang="ts">
+  /**
+   * Full-screen notes editor (the web counterpart of the TUI's $EDITOR flow).
+   *
+   * Header: ◀ ▶ (save and step to the previous/next node, staying in the
+   * editor) · node path · ↗ (open the node's page) · 👁 preview · ☰ outline ·
+   * ✕ cancel · ✓ save and close.
+   * Keys: Ctrl/⌘+S save and close, Esc cancel, Alt+↑/↓ previous/next, Tab indents.
+   * Saves only when the text changed (no writes while stepping through notes).
+   */
+  import { onDestroy, onMount, tick } from 'svelte';
+  import type { DbController } from '../lib/controller.svelte';
+  import { extractMarkdownOutline, renderMarkdown } from '../lib/domain/markdown';
+  import Icons from './Icons.svelte';
+
+  interface Props {
+    ctrl: DbController;
+    nodeId: number;
+    /** Node ids in the order ◀ ▶ step through (the rows as shown in the tree). */
+    order: () => number[];
+    /** Closed (saved or cancelled); lastId is the node whose notes were last open. */
+    onClose: (lastId: number) => void;
+    /** ↗: open this node's page. */
+    onOpenNode: (id: number) => void;
+  }
+
+  let { ctrl, nodeId, order, onClose, onOpenNode }: Props = $props();
+
+  let id = $state(0);
+  let original = $state('');
+  let draft = $state('');
+  let preview = $state(false);
+  let outlineOpen = $state(false);
+  let saving = $state(false);
+  let textareaEl = $state<HTMLTextAreaElement | null>(null);
+  let rootEl = $state<HTMLDivElement | null>(null);
+
+  let dirty = $derived(draft !== original);
+  let path = $derived.by(() => {
+    void ctrl.rev;
+    return ctrl.index.isLive(id) ? ctrl.index.path(id, ' / ') : `#${id}`;
+  });
+  let readonly = $derived(ctrl.readonly);
+  let html = $derived(preview ? renderMarkdown(draft, ctrl.index, id) : '');
+  let headings = $derived(outlineOpen ? extractMarkdownOutline(draft, ctrl.index, id).headings : []);
+  let position = $derived.by(() => {
+    void ctrl.rev;
+    const seq = order();
+    const i = seq.indexOf(id);
+    return { i, n: seq.length, prev: i > 0 ? seq[i - 1] : null, next: i >= 0 && i < seq.length - 1 ? seq[i + 1] : null };
+  });
+
+  function notesOf(nid: number): string {
+    return ctrl.tables.node.find((n) => n.id === nid)?.notes ?? '';
+  }
+
+  async function load(nid: number) {
+    id = nid;
+    original = notesOf(nid);
+    draft = original;
+    outlineOpen = false;
+    ctrl.current = nid;
+    await tick();
+    if (textareaEl) {
+      textareaEl.scrollTop = 0;
+      textareaEl.setSelectionRange(0, 0);
+      if (!preview) textareaEl.focus({ preventScroll: true });
+    }
+  }
+
+  /** Save if changed; resolves false if saving failed (the editor stays open). */
+  async function save(): Promise<boolean> {
+    if (!dirty || readonly) return true;
+    saving = true;
+    const clean = draft.replace(/\r\n/g, '\n');
+    const r = await ctrl.run(() => ctrl.client.setNotes(id, clean), 'notes saved');
+    saving = false;
+    if (r === null) return false;
+    original = clean;
+    draft = clean;
+    return true;
+  }
+
+  async function step(target: number | null) {
+    if (target === null || saving) return;
+    if (await save()) await load(target);
+  }
+
+  async function saveAndClose() {
+    if (await save()) onClose(id);
+  }
+
+  function cancel() {
+    if (dirty && !confirm('Discard your changes to these notes?')) return;
+    onClose(id);
+  }
+
+  async function openNode() {
+    if (dirty) {
+      if (!confirm('Save your changes and open the node?')) return;
+      if (!(await save())) return;
+    }
+    onOpenNode(id);
+  }
+
+  /** Put the cursor on a heading's line and scroll it to the top. */
+  async function jumpToHeading(h: { level: number; text: string }) {
+    outlineOpen = false;
+    preview = false;
+    await tick();
+    const ta = textareaEl;
+    if (!ta) return;
+    const lines = draft.split('\n');
+    const want = h.text.trim();
+    const i = lines.findIndex((l) => {
+      const m = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(l);
+      return m && m[1].length === h.level && m[2].trim() === want;
+    });
+    if (i < 0) return;
+    const offset = lines.slice(0, i).reduce((s, l) => s + l.length + 1, 0);
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(offset, offset);
+    const lh = parseFloat(getComputedStyle(ta).lineHeight) || 20;
+    ta.scrollTop = Math.max(0, i * lh - lh);
+  }
+
+  /** Links in the preview: wiki links open that node's notes here (saving first). */
+  function handlePreviewClick(e: MouseEvent) {
+    const t = e.target as HTMLElement | null;
+    const wiki = t?.closest('[data-wiki-node]') as HTMLElement | null;
+    if (wiki?.dataset.wikiNode) {
+      e.preventDefault();
+      void step(Number(wiki.dataset.wikiNode));
+    }
+  }
+
+  function handleTextareaKeydown(e: KeyboardEvent) {
+    if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // Tab indents (two spaces) instead of leaving the editor
+      e.preventDefault();
+      const ta = e.currentTarget as HTMLTextAreaElement;
+      const { selectionStart: a, selectionEnd: b } = ta;
+      draft = draft.slice(0, a) + '  ' + draft.slice(b);
+      void tick().then(() => ta.setSelectionRange(a + 2, a + 2));
+    }
+  }
+
+  function handleKeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      void saveAndClose();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      if (outlineOpen) outlineOpen = false;
+      else cancel();
+    } else if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      void step(e.key === 'ArrowDown' ? position.next : position.prev);
+    }
+  }
+
+  function handleBeforeUnload(e: BeforeUnloadEvent) {
+    if (dirty) e.preventDefault();
+  }
+
+  // Phones: keep the editor inside the visible area above the on-screen keyboard.
+  function fitViewport() {
+    const vv = window.visualViewport;
+    if (!rootEl || !vv) return;
+    rootEl.style.height = `${vv.height}px`;
+    rootEl.style.top = `${vv.offsetTop}px`;
+  }
+
+  let prevOverflow = '';
+  onMount(() => {
+    void load(nodeId);
+    document.addEventListener('keydown', handleKeydown);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.visualViewport?.addEventListener('resize', fitViewport);
+    window.visualViewport?.addEventListener('scroll', fitViewport);
+    fitViewport();
+    // The editor covers the page: stop the page behind it scrolling.
+    prevOverflow = document.documentElement.style.overflow;
+    document.documentElement.style.overflow = 'hidden';
+  });
+  onDestroy(() => {
+    document.removeEventListener('keydown', handleKeydown);
+    window.removeEventListener('beforeunload', handleBeforeUnload);
+    window.visualViewport?.removeEventListener('resize', fitViewport);
+    window.visualViewport?.removeEventListener('scroll', fitViewport);
+    document.documentElement.style.overflow = prevOverflow;
+  });
+</script>
+
+<div
+  bind:this={rootEl}
+  class="fixed inset-x-0 top-0 h-[100dvh] z-50 bg-black flex flex-col"
+  role="dialog"
+  aria-modal="true"
+  aria-label="Notes editor"
+  data-tn-modal
+  data-notes-editor
+>
+  <div class="flex items-center gap-1 px-1 py-1 border-b border-neutral-800 min-w-0">
+    <div class="join shrink-0">
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost btn-square join-item"
+        onclick={() => void step(position.prev)}
+        disabled={position.prev === null || saving}
+        title="Save and edit the previous node's notes (Alt+↑)"
+        aria-label="Previous node"
+      ><Icons name="chevron_left" /></button>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost btn-square join-item"
+        onclick={() => void step(position.next)}
+        disabled={position.next === null || saving}
+        title="Save and edit the next node's notes (Alt+↓)"
+        aria-label="Next node"
+      ><Icons name="chevron_right" /></button>
+    </div>
+    <div class="flex-1 min-w-0 flex items-center gap-1.5 px-1" title={path}>
+      {#if dirty}<span class="w-2 h-2 rounded-full bg-warning shrink-0" title="Unsaved changes" data-notes-dirty></span>{/if}
+      <span class="truncate text-sm" data-notes-path>{path}</span>
+      {#if readonly}<span class="badge badge-ghost badge-xs shrink-0">read-only</span>{/if}
+    </div>
+    <button
+      type="button"
+      class="btn btn-sm btn-ghost btn-square shrink-0"
+      onclick={() => void openNode()}
+      title="Open this node's page"
+      aria-label="Open node"
+    ><Icons name="open_node" /></button>
+    <button
+      type="button"
+      class="btn btn-sm btn-square shrink-0 {preview ? 'btn-active' : 'btn-ghost'}"
+      onclick={() => { preview = !preview; }}
+      title="Preview"
+      aria-label="Preview"
+      aria-pressed={preview}
+    ><Icons name="eye" /></button>
+    <button
+      type="button"
+      class="btn btn-sm btn-square shrink-0 {outlineOpen ? 'btn-active' : 'btn-ghost'}"
+      onclick={() => { outlineOpen = !outlineOpen; }}
+      title="Outline: jump to a heading"
+      aria-label="Outline"
+      aria-pressed={outlineOpen}
+    ><Icons name="outline" /></button>
+    <button
+      type="button"
+      class="btn btn-sm btn-ghost btn-square shrink-0"
+      onclick={cancel}
+      title="Cancel (Esc)"
+      aria-label="Cancel"
+    ><Icons name="x_mark" /></button>
+    <button
+      type="button"
+      class="btn btn-sm btn-primary btn-square shrink-0"
+      onclick={() => void saveAndClose()}
+      disabled={saving || readonly}
+      title="Save and close (Ctrl+S)"
+      aria-label="Save and close"
+    ><Icons name="check" /></button>
+  </div>
+
+  <div class="relative flex-1 min-h-0 flex">
+    <textarea
+      bind:this={textareaEl}
+      bind:value={draft}
+      onkeydown={handleTextareaKeydown}
+      readonly={readonly}
+      class="flex-1 min-w-0 h-full resize-none bg-black p-3 font-mono text-sm leading-relaxed outline-none {preview ? 'hidden md:block md:border-r md:border-neutral-800' : ''}"
+      placeholder="Notes (Markdown; #hashtags and [[wiki links]] are picked up)"
+      aria-label="notes editor"
+      spellcheck="true"
+    ></textarea>
+    {#if preview}
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div class="flex-1 min-w-0 h-full overflow-y-auto p-3 tn-md text-sm" data-notes-editor-preview onclick={handlePreviewClick}>
+        {#if draft.trim()}{@html html}{:else}<p class="opacity-50">Nothing to preview.</p>{/if}
+      </div>
+    {/if}
+    {#if outlineOpen}
+      <div class="absolute right-1 top-1 z-10 w-72 max-w-[90vw] max-h-[70%] overflow-y-auto bg-neutral-900 border border-neutral-700 rounded shadow-lg p-1" data-notes-outline>
+        {#if headings.length === 0}
+          <p class="text-sm opacity-60 p-2">No headings.</p>
+        {:else}
+          {#each headings as h, i (i)}
+            <button
+              type="button"
+              class="block w-full text-left text-sm truncate rounded px-2 py-1 hover:bg-neutral-800"
+              style="padding-left: {0.5 + (h.level - 1) * 0.75}rem"
+              onclick={() => void jumpToHeading(h)}
+            >{h.text}</button>
+          {/each}
+        {/if}
+      </div>
+    {/if}
+  </div>
+</div>

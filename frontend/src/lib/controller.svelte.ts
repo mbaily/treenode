@@ -268,6 +268,24 @@ export class DbController {
     this.showToast(ok ? `Copied path: ${text}` : 'Could not copy to clipboard', !ok);
   }
 
+  /**
+   * Node ids as rows appear in the tree (tree order, children only under
+   * expanded nodes, from the hoisted node if any): the order the notes
+   * editor's previous/next steps through.
+   */
+  visibleOrder(): number[] {
+    const idx = this.engine.index;
+    const out: number[] = [];
+    const root = this.hoist !== null && idx.isLive(this.hoist) ? this.hoist : null;
+    const stack = [...idx.children(root)].reverse();
+    while (stack.length) {
+      const id = stack.pop()!;
+      out.push(id);
+      if (this.expanded.has(id)) stack.push(...[...idx.children(id)].reverse());
+    }
+    return out;
+  }
+
   // ---- View State Helpers ---------------------------------------------------
 
   private persistExpanded(): void {

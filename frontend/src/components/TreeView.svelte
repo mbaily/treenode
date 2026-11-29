@@ -20,6 +20,7 @@
   } from '../lib/domain/typesys';
   import type { FieldKind } from '../lib/types';
   import Icons from './Icons.svelte';
+  import NotesEditor from './NotesEditor.svelte';
   import QueryInput from './QueryInput.svelte';
 
   const MAX_TREE_ROWS = 3000;
@@ -93,6 +94,7 @@
     missingReq: string[];
     inlineFields: [string, string][];
     current: boolean;
+    hasNotes: boolean;
   }
 
   let hoistInfo = $derived.by(() => {
@@ -164,6 +166,7 @@
     const exp = ctrl.expanded;
     const sel = ctrl.selection;
     const cur = ctrl.current;
+    const withNotes = new Set(tables.node.filter((n) => n.notes && n.notes.trim() !== '').map((n) => n.id));
     const hoistId = hoistInfo?.id ?? null;
 
     const activeBranches = new Map<number, string>();
@@ -265,6 +268,7 @@
         missingReq,
         inlineFields,
         current: nid === cur,
+        hasNotes: withNotes.has(nid),
       };
     };
 
@@ -457,7 +461,90 @@
     await ctrl.run(() => ctrl.client.renameNode(nid, trimmed), 'renamed');
   }
 
+  // ---- Keyboard navigation & the full-screen notes editor --------------------
+
+  let notesEditorId = $state<number | null>(null);
+
+  /** Rows the cursor and the notes editor's ◀ ▶ step through (context rows of a filter excluded). */
+  function navRows(): number[] {
+    return treeData.rows.filter((r) => !r.isContext).map((r) => r.id);
+  }
+
+  function setCurrentRow(id: number) {
+    ctrl.current = id;
+    void tick().then(() => document.getElementById(`row-${id}`)?.scrollIntoView({ block: 'nearest' }));
+  }
+
+  function openNotesEditor(id: number) {
+    if (!ctrl.index.isLive(id)) return;
+    notesEditorId = id;
+  }
+
+  function closeNotesEditor(lastId: number) {
+    notesEditorId = null;
+    if (ctrl.index.isLive(lastId)) {
+      const p = ctrl.index.ancestors(lastId);
+      ctrl.ensureExpanded(p.filter((a) => a !== hoistInfo?.id));
+      setCurrentRow(lastId);
+    }
+  }
+
+  /** ↑↓ / j k move the current row; ← → / h l collapse/expand (or parent/child); Enter / e edits notes. */
+  let prevKey = '';
+
+  function handleNavKey(e: KeyboardEvent): boolean {
+    const afterMark = prevKey === "'" || prevKey === '`'; // 'x jumps to bookmark x (DbShell)
+    prevKey = e.key;
+    if (afterMark) return false;
+    if (e.ctrlKey || e.metaKey || e.altKey || notesEditorId !== null) return false;
+    // Enter / Space keep their meaning on a focused button or link
+    const t = e.target as HTMLElement | null;
+    if (e.key === 'Enter' && t?.closest('a, button, summary, [role="button"]')) return false;
+    if (document.querySelector('[data-tn-modal]')) return false;
+    const rows = treeData.rows.filter((r) => !r.isContext);
+    if (rows.length === 0) return false;
+    const i = rows.findIndex((r) => r.id === ctrl.current);
+    const cur = i >= 0 ? rows[i] : null;
+    switch (e.key) {
+      case 'ArrowDown':
+      case 'j':
+        setCurrentRow(rows[i < 0 ? 0 : Math.min(rows.length - 1, i + 1)].id);
+        return true;
+      case 'ArrowUp':
+      case 'k':
+        setCurrentRow(rows[i < 0 ? 0 : Math.max(0, i - 1)].id);
+        return true;
+      case 'ArrowRight':
+      case 'l':
+        if (!cur) return false;
+        if (cur.hasKids && !cur.open) ctrl.toggleExpand(cur.id);
+        else if (cur.hasKids && rows[i + 1]) setCurrentRow(rows[i + 1].id);
+        return true;
+      case 'ArrowLeft':
+      case 'h': {
+        if (!cur) return false;
+        if (cur.hasKids && cur.open) {
+          ctrl.toggleExpand(cur.id);
+        } else {
+          const p = ctrl.index.get(cur.id)?.parent_id;
+          if (p !== null && p !== undefined && rows.some((r) => r.id === p)) setCurrentRow(p);
+        }
+        return true;
+      }
+      case 'Enter':
+      case 'e':
+        if (!cur) return false;
+        openNotesEditor(cur.id);
+        return true;
+    }
+    return false;
+  }
+
   function handleTreeKeydown(e: KeyboardEvent) {
+    if (!isEditableTarget(e.target) && handleNavKey(e)) {
+      e.preventDefault();
+      return;
+    }
     if (e.key === '+' && !e.ctrlKey && !e.metaKey && !e.altKey && !ctrl.readonly) {
       if (isEditableTarget(e.target)) return;
       e.preventDefault();
@@ -914,6 +1001,19 @@
     if (n !== null) ctrl.showToast(`deleted field '${name}' from ${n} node(s)`);
   }
 </script>
+
+{#if notesEditorId !== null}
+  <NotesEditor
+    {ctrl}
+    nodeId={notesEditorId}
+    order={navRows}
+    onClose={closeNotesEditor}
+    onOpenNode={(id) => {
+      notesEditorId = null;
+      onOpenNode(id);
+    }}
+  />
+{/if}
 
 <div class="flex flex-col gap-2">
   {#if hoistInfo}
@@ -1580,6 +1680,17 @@
                 }
               }}
             >{#if r.icon}{r.icon} {/if}{r.name}</a>
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {r.hasNotes ? 'text-primary opacity-90' : 'opacity-25 hover:opacity-70'}"
+              title={r.hasNotes ? 'Edit notes (full screen)' : 'Add notes (full screen)'}
+              aria-label="Edit notes"
+              data-has-notes={r.hasNotes ? '1' : '0'}
+              onclick={() => {
+                ctrl.current = r.id;
+                openNotesEditor(r.id);
+              }}
+            ><Icons name="notes" /></button>
           {/if}
           {#if r.missingReq.length > 0}
             <span
