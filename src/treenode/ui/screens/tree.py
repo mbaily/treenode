@@ -15,6 +15,7 @@ from treenode.db.connection import backup
 from treenode.errors import NotFoundError, TreenodeError, ValidationError
 from treenode.io import FORMATS, export_file, export_text, import_file, import_text
 from treenode.ui.base import BaseScreen
+from treenode.ui.selection import OrderedIdSet
 from treenode.ui.keymap import TREE_KEYS, Match
 from treenode.ui.screens.picker import CommandPalette, PickerScreen, PickItem, node_items
 from treenode.ui.sources import NodeSource
@@ -32,7 +33,7 @@ class TreeScreen(BaseScreen):
     def __init__(self) -> None:
         super().__init__()
         self.visual_anchor: int | None = None
-        self.visual_base: set[int] = set()
+        self.visual_base = OrderedIdSet()
 
     def lookup_key(self, pending: list[str]) -> Match | str | None:
         if self.visual_anchor is not None and pending == ["d"]:
@@ -618,7 +619,7 @@ class TreeScreen(BaseScreen):
             self.flash("")
         else:
             self.visual_anchor = self.tree.cursor
-            self.visual_base = set(self.tapp.selection)
+            self.visual_base = OrderedIdSet(self.tapp.selection)
             self._cursor_moved()
         self.update_info()
 
@@ -763,6 +764,10 @@ class TreeScreen(BaseScreen):
         targets = self.targets()
         if not targets:
             return
+        idx = self.store.index
+        pair = [i for i in self.tapp.selection if idx.is_live(i)]
+        if len(pair) == 2 and not await self._move_pair(*pair):
+            return
         roots = self.store.index.topmost(targets)
         exclude = set(roots)
         for r in roots:
@@ -778,6 +783,34 @@ class TreeScreen(BaseScreen):
             ops.set_expanded(self.store, parent, True)
         self.tapp.selection.clear()
         self.after_change(roots[0], f"moved {_plural(len(roots), 'node')}")
+
+    async def _move_pair(self, src: int, dst: int) -> bool:
+        """`M` with two selected: move the first selected (src) into the
+        other as its last child; `s`/tab swaps them, `p` falls back to the
+        picker for both. Returns True to fall back to the picker."""
+        idx = self.store.index
+        while True:
+            blocked = src == dst or src in idx.ancestors(dst)
+            what = f"Move {idx.get(src).name} ⇄ into {idx.get(dst).name}"
+            if blocked:
+                what += f"  (can't: {idx.get(dst).name} is inside it; swap)"
+            key = await self.choose_key(
+                f"{what}   s swap · enter move · p pick a destination for both · esc cancel")
+            if key in ("s", "tab"):
+                src, dst = dst, src
+            elif key == "enter":
+                if blocked:
+                    continue
+                ops.move_nodes(self.store, [src], dst)
+                ops.set_expanded(self.store, dst, True)
+                self.tapp.selection.clear()
+                self.after_change(src, f"moved {idx.get(src).name!r} into {idx.get(dst).name!r}")
+                return False
+            elif key == "p":
+                return True
+            else:
+                self.flash("move cancelled")
+                return False
 
     def do_move_down(self) -> None:
         self._shift(1)

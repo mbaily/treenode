@@ -15,6 +15,7 @@ from treenode import clipboard
 from treenode.config import Config
 from treenode.core.store import Store
 from treenode.errors import ValidationError
+from treenode.ui.selection import OrderedIdSet
 
 
 # The only theme: dark, on a pure black background.
@@ -48,7 +49,7 @@ class TreenodeApp(App[None]):
         super().__init__()
         self.store = store
         self.config = config
-        self.selection: set[int] = set()
+        self.selection = OrderedIdSet()  # remembers the order nodes were selected in
         self.register: tuple[str, list[int]] | None = None
         self.last_search: tuple[str, bool] | None = None
         self.jumps: list[int] = []

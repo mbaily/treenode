@@ -49,6 +49,8 @@ def intents(rnd):
         ["y"], ["y", "j", "p"], ["d", "d", "y"], ["x", "j", "j", "p"], ["x", "k", "P"],
         ["V", "j", "j", "V", "x", "G", "p"], ["space", "space", "d", "d", "y"],
         ["M", "enter"], ["M", *k("top"), "enter"],
+        ["space", "j", "space", "M", "s", "enter"], ["space", "j", "space", "M", "p", "enter", "q"],
+        ["space", "k", "space", "M", "enter"],
         ["g", "plus", "up", "pageup", "enter"], ["g", "plus", "ctrl+o", "enter"],
         ["g", "plus", "ctrl+t", "down", "enter"], ["g", "plus", "ctrl+u", *k(name), "enter"], ["slash", *k("a"), "enter"], ["n"], ["N"],
         ["u"], ["u"], ["u"], ["ctrl+r"], ["ctrl+r"], ["J"], ["K"], ["greater_than_sign"],

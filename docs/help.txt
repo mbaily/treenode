@@ -43,7 +43,7 @@ Keys for this screen (tree)
   p                     paste as children
   P                     paste as siblings below
   g p                   paste clipboard text as nodes
-  M                     move to (picker)
+  M                     move to (picker); 2 selected: first selected into the other (s swap, enter, p picker)
   J                     move down among siblings
   K                     move up among siblings
   >                     indent

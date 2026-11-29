@@ -327,3 +327,65 @@ def test_hoist_ends_visual_mode(store):
         await ui.press("j", "j")
         assert ui.app.selection == before
     run_ui(store, s)
+
+
+def test_selection_remembers_order():
+    from treenode.ui.selection import OrderedIdSet
+    s = OrderedIdSet()
+    s.add(5)
+    s.update([2, 9, 5])
+    assert list(s) == [5, 2, 9]
+    s.symmetric_difference_update({2, 7})
+    assert list(s) == [5, 9, 7]
+    s.intersection_update({7, 5})
+    assert list(s) == [5, 7]
+    assert list(s | {1}) == [5, 7, 1] and 5 in s and len(s) == 2
+    s.discard(5)
+    s.discard(42)
+    assert list(s) == [7]
+
+
+def test_move_two_selected_first_into_second(store):
+    """M with two selected: the first one selected moves into the other;
+    s swaps, enter moves, p picks a destination for both, esc cancels."""
+    a = ops.create_node(store, "A")
+    ops.create_node(store, "A kid", a)
+    ops.create_node(store, "B")
+    ops.create_node(store, "C")
+
+    async def s(ui):
+        await ui.goto("C")
+        await ui.press("space")              # C first …
+        await ui.goto("B")
+        await ui.press("space")              # … then B
+        await ui.press("M")
+        assert "Move C ⇄ into B" in ui.status
+        await ui.press("escape")
+        assert ui.children(None) == ["A", "B", "C"] and "cancelled" in ui.status
+        await ui.press("M", "s")             # swap: B into C
+        assert "Move B ⇄ into C" in ui.status
+        await ui.press("enter")
+        assert ui.children(None) == ["A", "C"] and ui.children("C") == ["B"]
+        assert ui.cursor_name == "B" and "1 selected" not in ui.status
+        await ui.press("u")
+        assert ui.children(None) == ["A", "B", "C"]
+
+        # into its own child is refused until swapped
+        await ui.goto("A")
+        await ui.press("l")                  # expand A
+        await ui.press("space")              # A first
+        await ui.goto("A kid")
+        await ui.press("space")
+        await ui.press("M")
+        assert "can't" in ui.status
+        await ui.press("enter")              # nothing happens, still asking
+        assert "Move A ⇄ into A kid" in ui.status and ui.children("A") == ["A kid"]
+        await ui.press("escape")
+
+        # p: the picker moves both
+        await ui.press("M", "p")
+        assert ui.screen_name == "PickerScreen"
+        await ui.type("C")
+        await ui.press("enter")
+        assert ui.children(None) == ["B", "C"] and ui.children("C") == ["A"]
+    run_ui(store, s)

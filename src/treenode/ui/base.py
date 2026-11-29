@@ -76,7 +76,7 @@ class BaseScreen(Screen[Any]):
         self._pending: list[str] = []
         self._prompt_future: asyncio.Future[str | None] | None = None
         self._prompt_on_change: Callable[[str], None] | None = None
-        self._confirm_future: asyncio.Future[bool] | None = None
+        self._confirm_future: asyncio.Future[str] | None = None
         self.keymap = Keymap(self.KEYMAP)
 
     @property
@@ -175,7 +175,7 @@ class BaseScreen(Screen[Any]):
             event.stop()
             event.prevent_default()
             fut, self._confirm_future = self._confirm_future, None
-            fut.set_result(key_token(event) in ("y", "Y"))
+            fut.set_result(key_token(event))
             return
         if self.prompting:
             if event.key == "escape":
@@ -312,10 +312,15 @@ class BaseScreen(Screen[Any]):
                 self.flash(str(e), error=True)
 
     async def confirm(self, message: str) -> bool:
+        return await self.choose_key(f"{message} [y/N]") in ("y", "Y")
+
+    async def choose_key(self, message: str) -> str:
+        """Show message on the status line and return the next key pressed
+        (a key token: "y", "s", "enter", "escape", ...)."""
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future[bool] = loop.create_future()
+        fut: asyncio.Future[str] = loop.create_future()
         self._confirm_future = fut
-        self.flash(f"{message} [y/N]")
+        self.flash(message)
         try:
             return await fut
         finally:

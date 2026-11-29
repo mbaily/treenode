@@ -215,7 +215,7 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "delete_field": "delete custom field on selection",
     "cut": "cut (for move)", "yank": "yank (copy; also to clipboard)",
     "paste_child": "paste as children", "paste_sibling": "paste as siblings below",
-    "paste_clipboard": "paste clipboard text as nodes", "move_to": "move to (picker)",
+    "paste_clipboard": "paste clipboard text as nodes", "move_to": "move to (picker); 2 selected: first selected into the other (s swap, enter move, p picker)",
     "move_down": "move down among siblings", "move_up": "move up among siblings",
     "indent": "indent", "outdent": "outdent", "fold_toggle": "toggle fold",
     "fold_open": "open fold", "fold_close": "close fold", "fold_open_all": "open all folds",

@@ -259,7 +259,7 @@ on them.
 | `p` | **Paste as children** of the cursor node. What paste does depends on the last register action: after cut it **moves** the nodes, after yank it **clones** them, and after delete it **restores** them from the trash. |
 | `P` | Paste as siblings below the cursor node. |
 | `g p` | **Paste clipboard text as nodes** under the cursor. Indented text becomes a hierarchy, one node per line, with 2 spaces or a tab per level. |
-| `M` | **Move to…** Pick the new parent from a list, or choose `(top level)`. |
+| `M` | **Move to…** Pick the new parent from a list, or choose `(top level)`. With exactly **two** nodes selected, `M` asks instead: *Move A ⇄ into B*, where A is the one you selected first; `s` (or Tab) swaps them, `Enter` moves A in as B's last child, `p` opens the picker to move both, `Esc` cancels. |
 | `J` / `K` | Move the nodes down / up among their siblings. |
 | `>` | **Indent:** make the nodes children of the sibling above them. |
 | `<` | **Outdent:** move the nodes up one level, to just after their old parent. |
