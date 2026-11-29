@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { nextInSeries } from './series';
+import { canJumpToToday, nextInSeries, seriesNames, seriesUpToToday, type Ymd } from './series';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 
@@ -90,5 +90,52 @@ describe('fill series parity with Python', () => {
       .map((n, i) => ({ n, py: py[i], js: nextInSeries(n) }))
       .filter((x) => x.py !== x.js);
     expect(mismatches.slice(0, 10)).toEqual([]);
+  });
+
+  it('fill preview: offsets, today and up to today match Python', () => {
+    const r = rng(7);
+    type Q = { names: string[]; offset: number; count: number; today: Ymd | null };
+    const qs: Q[] = [];
+    const days: Ymd[] = [[2026, 11, 30], [2026, 1, 1], [2024, 2, 29], [2027, 12, 31], [2026, 6, 15]];
+    const fixed = [['Journal 2026-11-25'], ['2026-11-01', '2026-11-08'], ['Mon'], ['sep'], ['Nov 2025'], ['Q1'],
+      ['2026 Q2'], ['2026-W46'], ['Week 9'], ['09:00'], ['2026-01-31', '2026-02-28'], ['Plain']];
+    for (const n of fixed) for (const d of days) qs.push({ names: n, offset: 0, count: 1, today: d });
+    for (let i = 0; i < 1500; i++) {
+      const a = randomName(r);
+      qs.push({
+        names: r() < 0.5 ? [a] : [neighbour(r, a), a],
+        offset: Math.floor(r() * 7) - 2,
+        count: 1 + Math.floor(r() * 4),
+        today: r() < 0.5 ? null : days[Math.floor(r() * days.length)],
+      });
+    }
+    const script = `
+import json, sys
+from treenode.core.series import can_jump_to_today, series_names, series_up_to_today
+out = []
+for q in json.load(sys.stdin):
+    t = tuple(q["today"]) if q["today"] else None
+    out.append([series_names(q["names"], q["offset"], q["count"], t),
+                series_up_to_today(q["names"], t) if t else [],
+                can_jump_to_today(q["names"])])
+print(json.dumps(out))
+`;
+    const py = JSON.parse(
+      execFileSync('uv', ['run', 'python', '-c', script], { cwd: REPO_ROOT, encoding: 'utf-8', input: JSON.stringify(qs) }).trim(),
+    );
+    const mismatches = qs
+      .map((q, i) => ({
+        q,
+        py: py[i],
+        js: [seriesNames(q.names, q.offset, q.count, q.today), q.today ? seriesUpToToday(q.names, q.today) : [], canJumpToToday(q.names)],
+      }))
+      .filter((x) => JSON.stringify(x.py) !== JSON.stringify(x.js));
+    expect(mismatches.slice(0, 5)).toEqual([]);
+    // a few known answers
+    expect(seriesNames(['Journal 2026-11-25'], 0, 1, [2026, 11, 30])).toEqual(['Journal 2026-11-30']);
+    expect(seriesUpToToday(['Journal 2026-11-27'], [2026, 11, 30])).toEqual([
+      'Journal 2026-11-28', 'Journal 2026-11-29', 'Journal 2026-11-30']);
+    expect(seriesUpToToday(['Mon'], [2026, 11, 30])).toEqual([]);
+    expect(seriesNames(['Week 9'], 3, 2)).toEqual(['Week 12', 'Week 13']);
   });
 });

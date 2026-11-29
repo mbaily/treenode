@@ -94,7 +94,7 @@
   "selection.not_in_tree": {"example": "node is not in the tree", "kind": "cant"},
   "selection.subtree": {"example": "selected subtree (… total, +…)"},
   "selection.visible": {"example": "selected … visible node(s)"},
-  "series.added": {"example": "added '…'"},
+  "series.added": {"example": "added '…' | added … nodes: '…' … '…'"},
   "series.needs_node": {"example": "select a node to fill a series from", "kind": "cant"},
   "settings.wrap": {"example": "word wrap is on by default | word wrap is off by default"},
   "sheet.copied": {"example": "copied …"},

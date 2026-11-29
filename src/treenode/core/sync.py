@@ -435,6 +435,27 @@ def _apply_one(
             _rec("node", p.get("temp_id"), nid)
         return _res(id=nid)
 
+    if op_type == "node.fill_series":
+        # The fill preview: several siblings at once (names chosen on the
+        # client: stepped, today, up to today), one undo step.
+        names = [str(n) for n in (p.get("names") or [])]
+        parent_id = mapper.resolve("node", p.get("parent_id"))
+        if parent_id is not None and not store.index.is_live(parent_id):
+            parent_id = None
+            notes_warn.append("parent no longer live; created at top level")
+        pos = p.get("position")
+        pos = int(pos) if pos is not None else None
+        type_id = mapper.resolve("type", p.get("type_id"))
+        if type_id is not None and store.get("type", type_id) is None:
+            type_id = ROOT_TYPE_ID
+            notes_warn.append("type no longer exists; used Node")
+        tags = [str(t) for t in (p.get("tags") or [])]
+        with _action("Fill series"):
+            new_ids = ops.create_series(store, names, parent_id, pos, type_id, tags)
+            for tid_temp, nid in zip(p.get("temp_ids") or [], new_ids):
+                _rec("node", tid_temp, nid)
+        return _res(ids=new_ids)
+
     if op_type == "node.rename":
         nid = mapper.resolve("node", p.get("node_id"))
         assert nid is not None

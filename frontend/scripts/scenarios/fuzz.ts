@@ -18,6 +18,7 @@ import type { TreenodeClient } from '../../src/lib/client';
 import type { Headless } from '../../src/lib/headless';
 import { exportCsv, exportMarkdown, exportOpml } from '../../src/lib/domain/io_formats';
 import { exportSubtreeText } from '../../src/lib/domain/ops';
+import { seriesNames, seriesUpToToday } from '../../src/lib/domain/series';
 import { render as renderSubtreeDoc } from '../../src/lib/domain/subtreedoc';
 import { idbFaults } from '../../src/lib/idb';
 import { diffTables, verifyStorage } from '../../src/lib/storage_verify';
@@ -138,6 +139,20 @@ export default async function ({ h, arg, log }: Ctx) {
     ['indent', 2, async () => { const n = someNode(); if (n) await (rnd() < 0.5 ? c().indentNodes([n]) : c().outdentNodes([n])); }],
     ['clone', 1, async () => { const n = someNode(); if (n) { const e = c().index.get(n)!; await c().cloneNodes([n], e.parent_id, e.position + 1, rnd() < 0.5); } }],
     ['fill', 2, async () => { const n = someNode(); if (n) await c().fillSeries([n]); }],
+    // the Fill… preview: stepped, ×N, from today, up to today (node.fill_series)
+    ['fill-preview', 2, async () => {
+      const n = someNode();
+      if (!n) return;
+      const last = c().index.get(n)!.name;
+      const base = rnd() < 0.5 ? last : `Day 2026-11-${String(1 + Math.floor(rnd() * 28)).padStart(2, '0')}`;
+      if (base !== last) await c().renameNode(n, base);
+      const today: [number, number, number] = [2026, 12, 1 + Math.floor(rnd() * 5)];
+      const r = rnd();
+      const names = r < 0.4 ? seriesNames([base], 1 + Math.floor(rnd() * 3), 1 + Math.floor(rnd() * 3))
+        : r < 0.7 ? seriesNames([base], Math.floor(rnd() * 3) - 1, 1 + Math.floor(rnd() * 2), today)
+          : seriesUpToToday([base], today).slice(0, 12);
+      if (names && names.length) await c().fillSeriesNames([n], names);
+    }],
     ['trash', 2, async () => { const n = someNode(); if (n) await c().trashNodes([n]); }],
     ['restore', 1, async () => {
       const t = c().tables.node.filter((n) => n.deleted_at !== null && n.branch_id === null && n.position === -1 && n.orig_parent_id !== undefined);

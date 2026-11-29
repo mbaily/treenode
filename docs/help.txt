@@ -20,6 +20,7 @@ Keys for this screen (tree)
   a                     add child
   A                     add child (choose type)
   +                     fill series: add sibling below continuing the name (date, number...)
+  g +                   fill with a preview: step (up/down), today (ctrl+t), up to today (ctrl+o), xN (pgup/pgdn)
   i, enter              rename
   e                     details screen
   c                     toggle checkbox on current node

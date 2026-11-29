@@ -565,6 +565,21 @@ export class TreenodeClient {
     });
   }
 
+  /** The fill preview: add `names` below the last of ids (one undo step). */
+  fillSeriesNames(ids: number[], names: string[], opts?: CmdOpts<number[]>): Promise<number[]> {
+    return this.cmd('Fill series', opts, (ctx) => {
+      const r = ops.fillSeriesNames(ctx, ids, names);
+      return [r.ids, 'node.fill_series', {
+        temp_ids: r.ids,
+        names,
+        parent_id: r.parentId,
+        position: r.position,
+        type_id: r.typeId,
+        ...(r.tags.length > 0 ? { tags: r.tags } : {}),
+      }];
+    });
+  }
+
   // -- trash --
 
   trashNodes(ids: number[], opts?: CmdOpts<void>): Promise<void> {

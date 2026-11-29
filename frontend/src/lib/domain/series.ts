@@ -266,8 +266,22 @@ function advance(slot: Slot, step: Step): string | null {
 
 const DEFAULT_STEP: Partial<Record<Kind, number>> = { time: 60 };
 
-/** The name continuing the pattern in names (tree order), or null. */
-export function nextInSeries(names: string[]): string | null {
+/** Kinds that name a calendar period, so "today" means something for them. */
+const CALENDAR = new Set<Kind>(['date', 'week', 'quarter_yq', 'quarter_qy', 'month', 'weekday']);
+/** Names one fill may create. */
+export const MAX_FILL = 400;
+
+/** A local calendar day: [year, month 1-12, day]. */
+export type Ymd = [number, number, number];
+
+interface Plan {
+  last: string;
+  slot: Slot;
+  step: Step;
+}
+
+/** The slot and step continuing names (tree order), or null. */
+function planSeries(names: string[]): Plan | null {
   if (names.length === 0) return null;
   const last = names[names.length - 1];
   const cands = slots(last);
@@ -292,7 +306,108 @@ export function nextInSeries(names: string[]): string | null {
     chosen = cands[0];
     step = DEFAULT_STEP[chosen.kind] ?? 1;
   }
-  const next = advance(chosen, step!);
-  if (next === null) return null;
-  return last.slice(0, chosen.start) + next + last.slice(chosen.end);
+  return { last, slot: chosen, step: step! };
+}
+
+const times = (step: Step, k: number): Step => (typeof step === 'number' ? step * k : [step[0], step[1] * k]);
+
+function withSlot(plan: Plan, text: string): string {
+  return plan.last.slice(0, plan.slot.start) + text + plan.last.slice(plan.slot.end);
+}
+
+/** The name k steps from `slot` (k = 0: slot itself). */
+function at(plan: Plan, slot: Slot, k: number): string | null {
+  if (k === 0) return withSlot(plan, slot.text);
+  const next = advance(slot, times(plan.step, k));
+  return next === null ? null : withSlot(plan, next);
+}
+
+/** slot's text for the period containing today, in slot's own style. */
+function todayText(slot: Slot, today: Ymd): string | null {
+  const [y, mo, d] = today;
+  const g = slot.text.match(FULL.get(slot.kind)!)!.slice(1);
+  const days = daysFromCivil(y, mo, d);
+  const k = slot.kind;
+  if (k === 'date') return `${pad(y, 4)}-${pad(mo, 2)}-${pad(d, 2)}`;
+  if (k === 'week') {
+    const [wy, w] = isoWeekOf(days);
+    return `${pad(wy, 4)}-W${pad(w, 2)}`;
+  }
+  const q = fdiv(mo - 1, 3) + 1;
+  if (k === 'quarter_yq') return `${pad(y, 4)}${g[1]}${g[2]}${q}`;
+  if (k === 'quarter_qy') return g[2] ? `${g[0]}${q} ${pad(y, 4)}` : `${g[0]}${q}`;
+  if (k === 'month') {
+    const nm = MONTHS[mo - 1];
+    const word = matchCase(isFull(g[0], MONTHS) ? nm : nm.slice(0, 3), g[0]);
+    return g[1] ? `${word} ${pad(y, 4)}` : word;
+  }
+  if (k === 'weekday') {
+    const nm = WEEKDAYS[weekday(days)];
+    return matchCase(isFull(g[0], WEEKDAYS) ? nm : nm.slice(0, 3), g[0]);
+  }
+  return null;
+}
+
+export function canJumpToToday(names: string[]): boolean {
+  const plan = planSeries(names);
+  return plan !== null && CALENDAR.has(plan.slot.kind);
+}
+
+/**
+ * `count` names continuing names (tree order), the first `offset` steps after
+ * the last name; with `today`, counted from the period containing today
+ * instead (offset 0 = today itself). null: no pattern, no calendar slot for
+ * today, or a value out of range.
+ */
+export function seriesNames(names: string[], offset = 1, count = 1, today: Ymd | null = null): string[] | null {
+  const plan = planSeries(names);
+  if (plan === null || count < 1 || count > MAX_FILL) return null;
+  let base = plan.slot;
+  if (today !== null) {
+    const text = todayText(base, today);
+    if (text === null) return null;
+    base = { kind: base.kind, start: base.start, end: base.start + text.length, text };
+  }
+  const out: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const name = at(plan, base, offset + i);
+    if (name === null) return null;
+    out.push(name);
+  }
+  return out;
+}
+
+/**
+ * Every name after the last one, by the series' step, up to and including
+ * the period containing today ([] if the last is already there or later, or
+ * there is no calendar slot). At most MAX_FILL names.
+ */
+export function seriesUpToToday(names: string[], today: Ymd): string[] {
+  const plan = planSeries(names);
+  if (plan === null || !CALENDAR.has(plan.slot.kind)) return [];
+  const target = todayText(plan.slot, today)!;
+  const tv = parse(plan.slot.kind, target)!;
+  const lv = parse(plan.slot.kind, plan.slot.text)!;
+  if (!lv[1] && lv[0] === tv[0]) return []; // cyclic and already today's name
+  const out: string[] = [];
+  for (let k = 1; k <= MAX_FILL; k++) {
+    const next = advance(plan.slot, times(plan.step, k));
+    if (next === null) break;
+    const v = parse(plan.slot.kind, next)!;
+    if (v[1]) {
+      if (v[0] > tv[0]) break;
+      out.push(withSlot(plan, next));
+      if (v[0] === tv[0]) break;
+    } else {
+      out.push(withSlot(plan, next));
+      if (v[0] === tv[0] || k >= MODULUS[plan.slot.kind]!) break;
+    }
+  }
+  return out;
+}
+
+/** The name continuing the pattern in names (tree order), or null. */
+export function nextInSeries(names: string[]): string | null {
+  const r = seriesNames(names);
+  return r ? r[0] : null;
 }

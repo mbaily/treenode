@@ -10,7 +10,7 @@ from typing import Any
 from treenode.core import fields as F
 from treenode.core import typesys as T
 from treenode.core.fields import FieldDef, Kind
-from treenode.core.series import next_in_series
+from treenode.core.series import MAX_FILL, next_in_series
 from treenode.core.store import Store, Tx
 from treenode.core.tags import normalize_tag, parse_tags
 from treenode.db.schema import ROOT_TYPE_ID
@@ -426,24 +426,58 @@ def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
         return out
 
 
-def fill_series(store: Store, ids: Iterable[int]) -> int:
-    """Add one sibling just below the last of ids (tree order) whose name
-    continues the pattern in their names (core/series.py). The new node gets
-    the last node's type and manual tags. Returns the new node id."""
+def fill_series(store: Store, ids: Iterable[int], names: list[str] | None = None) -> list[int]:
+    """Add siblings just below the last of ids (tree order): by default one
+    whose name continues the pattern in their names (core/series.py), or the
+    given names in order (the fill preview: stepped, today, up to today). Each
+    new node gets the last node's type and manual tags; one undo step.
+    Returns the new node ids."""
     ids = list(ids)
     if not ids:
         raise ValidationError("nothing selected")
     with store.action("Fill series") as tx:
         _require_all_live(tx, ids)
-        names = [_node(tx, i)["name"] for i in ids]
-        name = next_in_series(names)
-        if name is None:
-            raise ValidationError(f"no series pattern in {names[-1]!r}")
+        if names is None:
+            src = [_node(tx, i)["name"] for i in ids]
+            name = next_in_series(src)
+            if name is None:
+                raise ValidationError(f"no series pattern in {src[-1]!r}")
+            names = [name]
+        if not names:
+            raise ValidationError("nothing to add")
+        if len(names) > MAX_FILL:
+            raise ValidationError(f"at most {MAX_FILL} nodes per fill")
         last = _node(tx, ids[-1])
-        nid = _create_node(tx, name, last["parent_id"], last["position"] + 1, last["type_id"])
-        for t in tx.read("SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual'", (ids[-1],)):
-            tx.insert("node_tag", {"node_id": nid, "tag": t["tag"], "source": "manual"})
-        return nid
+        tags = [t["tag"] for t in tx.read(
+            "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual'", (ids[-1],))]
+        return _create_series(tx, names, last["parent_id"], last["position"] + 1, last["type_id"], tags)
+
+
+def _create_series(tx: Tx, names: list[str], parent_id: int | None, position: int,
+                   type_id: int | None, tags: list[str]) -> list[int]:
+    out = []
+    for i, name in enumerate(names):
+        nid = _create_node(tx, name, parent_id, position + i, type_id)
+        for tag in tags:
+            tx.insert("node_tag", {"node_id": nid, "tag": tag, "source": "manual"})
+        out.append(nid)
+    return out
+
+
+def create_series(store: Store, names: list[str], parent_id: int | None, position: int | None,
+                  type_id: int | None, tags: list[str]) -> list[int]:
+    """Siblings named `names` at position (end if None), with a type and
+    manual tags, as one undo step (sync op node.fill_series)."""
+    if not names:
+        raise ValidationError("nothing to add")
+    if len(names) > MAX_FILL:
+        raise ValidationError(f"at most {MAX_FILL} nodes per fill")
+    with store.action("Fill series") as tx:
+        if parent_id is not None:
+            _require_live(tx, parent_id)
+        if position is None:
+            position = len(_sibling_ids(tx, "node", parent_id))
+        return _create_series(tx, names, parent_id, position, type_id, tags)
 
 
 def _clone_tree(tx: Tx, src_root: int, kids: dict[int, list[int]],

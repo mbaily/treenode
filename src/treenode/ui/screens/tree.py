@@ -427,8 +427,25 @@ class TreeScreen(BaseScreen):
         self.goto(nid, record=False)
 
     def do_fill_series(self) -> None:
-        nid = ops.fill_series(self.store, self.targets() or [self.require_cursor()])
+        (nid,) = ops.fill_series(self.store, self.targets() or [self.require_cursor()])
         self.after_change(nid, f"added {self.store.index.get(nid).name!r}")
+
+    async def do_fill_series_preview(self) -> None:
+        from treenode.core.series import plan_series
+        from treenode.ui.screens.fill import FillScreen
+
+        ids = self.targets() or [self.require_cursor()]
+        names = [self.store.index.get(i).name for i in ids]
+        if plan_series(names) is None:
+            raise ValidationError(f"no series pattern in {names[-1]!r}")
+        chosen = await self.app.push_screen_wait(FillScreen(names))
+        if not chosen:
+            return
+        new = ops.fill_series(self.store, ids, chosen)
+        first = self.store.index.get(new[0]).name
+        msg = f"added {first!r}" if len(new) == 1 else \
+            f"added {len(new)} nodes: {first!r} … {self.store.index.get(new[-1]).name!r}"
+        self.after_change(new[-1], msg)
 
     async def do_rename(self) -> None:
         cid = self.require_cursor()
@@ -1018,8 +1035,11 @@ class TreeScreen(BaseScreen):
         new = ops.clone_nodes(self.store, targets, last.parent_id, last.position + 1, deep=deep)
         self.after_change(new[0], f"cloned {_plural(len(new), 'node')}")
 
-    def cmd_fill(self, args: list[str], rest: str) -> None:
-        self.do_fill_series()
+    async def cmd_fill(self, args: list[str], rest: str) -> None:
+        if args[:1] == ["preview"] or rest.strip() == "preview":
+            await self.do_fill_series_preview()
+        else:
+            self.do_fill_series()
 
     def cmd_yank(self, args: list[str], rest: str) -> None:
         cid = self.require_cursor()

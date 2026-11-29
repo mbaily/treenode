@@ -1484,3 +1484,81 @@ def test_toasts_off_hides_only_those_toasts(tmp_path):
         srv.should_exit = True
         th.join(timeout=5)
         reg.close_all()
+
+
+def test_fill_dialog_step_today_up_to_today(tmp_path):
+    """Fill… (web): step the proposal, ×N, Up to today, typed name; one undo
+    step per fill; fits a phone."""
+    from datetime import date, timedelta
+
+    from playwright.sync_api import sync_playwright
+
+    today = date.today()
+    d = lambda n: (today + timedelta(days=n)).isoformat()   # noqa: E731
+    db = tmp_path / "m.db"
+    s = Store.open(db)
+    day = ops.create_node(s, f"Day {d(-4)}")
+    ops.create_node(s, "Other")
+    s.close()
+    srv, th, reg, port = _start_multi_server({"m": db})
+
+    def names_now():
+        st = Store.open(db)
+        try:
+            return [st.index.get(i).name for i in st.index.roots()]
+        finally:
+            st.close()
+
+    def wait_names(want):
+        for _ in range(100):
+            if names_now() == want:
+                return
+            time.sleep(0.05)
+        assert names_now() == want
+
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            pg = browser.new_page(viewport={"width": 390, "height": 844})
+            pg.goto(f"http://127.0.0.1:{port}/m/")
+            pg.click(f"#row-{day} input[aria-label=select]")
+            pg.click("#selection-fill-series-preview")
+            pg.wait_for_selector("[data-fill-dialog]")
+            assert pg.input_value("[data-fill-name]") == f"Day {d(-3)}"
+            assert pg.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            pg.click("[data-fill-up]")
+            pg.click("[data-fill-up]")
+            assert pg.input_value("[data-fill-name]") == f"Day {d(-1)}"
+            pg.fill("[data-fill-count]", "2")
+            assert pg.inner_text("[data-fill-add]") == "Add 2"
+            pg.click("[data-fill-add]")
+            pg.wait_for_selector("[data-fill-dialog]", state="detached")
+            wait_names([f"Day {d(-4)}", f"Day {d(-1)}", f"Day {d(0)}", "Other"])
+
+            # up to today from the first one (after a reload: nothing selected)
+            st = Store.open(db)
+            for nid in st.index.roots():
+                if st.index.get(nid).name in (f"Day {d(-1)}", f"Day {d(0)}"):
+                    ops.trash_nodes(st, [nid])
+            st.close()
+            pg.reload()
+            pg.click(f"#row-{day} input[aria-label=select]")
+            pg.click("#selection-fill-series-preview")
+            pg.click("[data-fill-upto]")
+            assert pg.inner_text("[data-fill-upto]") == "Up to today (4)"
+            assert pg.inner_text("[data-fill-add]") == "Add 4"
+            pg.keyboard.press("Enter")
+            wait_names([f"Day {d(-4)}", f"Day {d(-3)}", f"Day {d(-2)}", f"Day {d(-1)}", f"Day {d(0)}", "Other"])
+
+            # a typed name adds just that (the fill keeps the selection)
+            pg.click("#selection-fill-series-preview")
+            pg.fill("[data-fill-name]", "Custom")
+            assert pg.is_disabled("[data-fill-count]")
+            pg.click("[data-fill-add]")
+            wait_names([f"Day {d(-4)}", "Custom", f"Day {d(-3)}", f"Day {d(-2)}", f"Day {d(-1)}",
+                        f"Day {d(0)}", "Other"])
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()

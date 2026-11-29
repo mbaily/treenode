@@ -273,9 +273,21 @@ def _is_full(word: str, names: list[str]) -> bool:
 
 _DEFAULT_STEP = {"time": 60}
 
+# kinds that name a calendar period, so "today" means something for them
+_CALENDAR = {"date", "week", "quarter_yq", "quarter_qy", "month", "weekday"}
+MAX_FILL = 400   # names one fill may create
 
-def next_in_series(names: list[str]) -> str | None:
-    """The name continuing the pattern in names (tree order), or None."""
+
+@dataclass(frozen=True, slots=True)
+class Plan:
+    """How names continue: the slot of the last name that changes, by step."""
+    last: str
+    slot: Slot
+    step: int | tuple[str, int]
+
+
+def plan_series(names: list[str]) -> Plan | None:
+    """The slot and step continuing names (tree order), or None."""
     if not names:
         return None
     last = names[-1]
@@ -298,7 +310,119 @@ def next_in_series(names: list[str]) -> str | None:
         chosen = slots[0]
         step = _DEFAULT_STEP.get(chosen.kind, 1)
     assert step is not None
-    new = _advance(chosen, step)
-    if new is None:
+    return Plan(last, chosen, step)
+
+
+def _times(step: int | tuple[str, int], k: int) -> int | tuple[str, int]:
+    return (step[0], step[1] * k) if isinstance(step, tuple) else step * k
+
+
+def _with(plan: Plan, slot_text: str) -> str:
+    s = plan.slot
+    return plan.last[:s.start] + slot_text + plan.last[s.end:]
+
+
+def _at(plan: Plan, slot: Slot, k: int) -> str | None:
+    """The name k steps from `slot` (k = 0: slot itself)."""
+    if k == 0:
+        return _with(plan, slot.text)
+    new = _advance(slot, _times(plan.step, k))
+    return None if new is None else _with(plan, new)
+
+
+def _today_text(slot: Slot, today: tuple[int, int, int]) -> str | None:
+    """slot's text for the period containing today, in slot's own style."""
+    y, mo, d = today
+    m = dict(_PATTERNS)[slot.kind].fullmatch(slot.text)
+    assert m
+    g = m.groups()
+    days = _days_from_civil(y, mo, d)
+    k = slot.kind
+    if k == "date":
+        return f"{y:04d}-{mo:02d}-{d:02d}"
+    if k == "week":
+        wy, w = _iso_week_of(days)
+        return f"{wy:04d}-W{w:02d}"
+    q = (mo - 1) // 3 + 1
+    if k == "quarter_yq":
+        return f"{y:04d}{g[1]}{g[2]}{q}"
+    if k == "quarter_qy":
+        return f"{g[0]}{q} {y:04d}" if g[2] else f"{g[0]}{q}"
+    if k == "month":
+        nm = MONTHS[mo - 1]
+        word = _match_case(nm if _is_full(g[0], MONTHS) else nm[:3], g[0])
+        return f"{word} {y:04d}" if g[1] else word
+    if k == "weekday":
+        nm = WEEKDAYS[_weekday(days)]
+        return _match_case(nm if _is_full(g[0], WEEKDAYS) else nm[:3], g[0])
+    return None
+
+
+def can_jump_to_today(names: list[str]) -> bool:
+    plan = plan_series(names)
+    return plan is not None and plan.slot.kind in _CALENDAR
+
+
+def series_names(names: list[str], offset: int = 1, count: int = 1,
+                 today: tuple[int, int, int] | None = None) -> list[str] | None:
+    """`count` names continuing names (tree order), the first `offset` steps
+    after the last name; with `today`, counted from the period containing
+    today instead (offset 0 = today itself). None: no pattern, no calendar
+    slot for today, or a value out of range."""
+    plan = plan_series(names)
+    if plan is None or count < 1 or count > MAX_FILL:
         return None
-    return last[:chosen.start] + new + last[chosen.end:]
+    base = plan.slot
+    if today is not None:
+        text = _today_text(base, today)
+        if text is None:
+            return None
+        base = Slot(base.kind, base.start, base.start + len(text), text)
+    out = []
+    for i in range(count):
+        name = _at(plan, base, offset + i)
+        if name is None:
+            return None
+        out.append(name)
+    return out
+
+
+def series_up_to_today(names: list[str], today: tuple[int, int, int]) -> list[str]:
+    """Every name after the last one, by the series' step, up to and
+    including the period containing today ([] if the last is already there or
+    later, or there is no calendar slot). At most MAX_FILL names."""
+    plan = plan_series(names)
+    if plan is None or plan.slot.kind not in _CALENDAR:
+        return []
+    target = _today_text(plan.slot, today)
+    assert target is not None
+    tv = _parse(plan.slot.kind, target)
+    assert tv is not None
+    lv = _parse(plan.slot.kind, plan.slot.text)
+    assert lv is not None
+    if not lv[1] and lv[0] == tv[0]:
+        return []   # cyclic and already today's name
+    out = []
+    for k in range(1, MAX_FILL + 1):
+        new = _advance(plan.slot, _times(plan.step, k))
+        if new is None:
+            break
+        v = _parse(plan.slot.kind, new)
+        assert v is not None
+        if v[1]:
+            if v[0] > tv[0]:
+                break
+            out.append(_with(plan, new))
+            if v[0] == tv[0]:
+                break
+        else:  # cyclic (no year): go round until today's name
+            out.append(_with(plan, new))
+            if v[0] == tv[0] or k >= _MODULUS[plan.slot.kind]:
+                break
+    return out
+
+
+def next_in_series(names: list[str]) -> str | None:
+    """The name continuing the pattern in names (tree order), or None."""
+    r = series_names(names)
+    return r[0] if r else None

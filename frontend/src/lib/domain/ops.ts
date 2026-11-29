@@ -33,7 +33,7 @@ import {
   type ParsedFieldDef,
 } from './fields';
 import { resolveNodeRef, runQuery, stripQueryPrefix } from './query';
-import { nextInSeries } from './series';
+import { MAX_FILL, nextInSeries } from './series';
 import { expandTabs, PY_WS, pyLstrip, pyRstrip, pySplit, pyStrip } from './pystr';
 import { normalizeTag, parseTags, rewriteTags } from './tags';
 import {
@@ -642,6 +642,36 @@ export function fillSeries(
   const id = createNode(ctx, name, parentId, position, typeId);
   for (const t of tags) ctx.tables.node_tag.push({ node_id: id, tag: t, source: 'manual' });
   return { id, name, parentId, position, typeId, tags };
+}
+
+/**
+ * The fill preview: siblings named `names`, in order, just below the last of
+ * ids, each with its type and manual tags (one undo step). Mirrors Python
+ * ops.fill_series(names=...).
+ */
+export function fillSeriesNames(
+  ctx: OpContext,
+  ids: number[],
+  names: string[],
+): { ids: number[]; parentId: number | null; position: number; typeId: number; tags: string[] } {
+  if (ids.length === 0) throw new Error('nothing selected');
+  if (names.length === 0) throw new Error('nothing to add');
+  if (names.length > MAX_FILL) throw new Error(`at most ${MAX_FILL} nodes per fill`);
+  for (const i of ids) requireLive(ctx.index, i);
+  const last = getNode(ctx.tables, ids[ids.length - 1]);
+  const parentId = last.parent_id;
+  const position = last.position + 1;
+  const typeId = last.type_id;
+  const tags = ctx.tables.node_tag
+    .filter((r) => r.node_id === last.id && r.source === 'manual')
+    .map((r) => r.tag);
+  const created: number[] = [];
+  names.forEach((name, i) => {
+    const id = createNode(ctx, name, parentId, position + i, typeId);
+    for (const t of tags) ctx.tables.node_tag.push({ node_id: id, tag: t, source: 'manual' });
+    created.push(id);
+  });
+  return { ids: created, parentId, position, typeId, tags };
 }
 
 export function renameNode(ctx: OpContext, nodeId: number, name: string): void {

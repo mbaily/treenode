@@ -19,6 +19,7 @@
     typeOptions,
   } from '../lib/domain/typesys';
   import type { FieldKind } from '../lib/types';
+  import FillSeriesDialog from './FillSeriesDialog.svelte';
   import Icons from './Icons.svelte';
   import QueryInput from './QueryInput.svelte';
 
@@ -601,14 +602,16 @@
   }
 
   function handleTreeKeydown(e: KeyboardEvent) {
+    const before = prevKey; // handleNavKey records this key
     if (!isEditableTarget(e.target) && handleNavKey(e)) {
       e.preventDefault();
       return;
     }
     if (e.key === '+' && !e.ctrlKey && !e.metaKey && !e.altKey && !ctrl.readonly) {
-      if (isEditableTarget(e.target)) return;
+      if (isEditableTarget(e.target) || document.querySelector('[data-tn-modal]')) return;
       e.preventDefault();
-      void handleFillSeries();
+      if (before === 'g') openFillDialog(); // g + : fill with a preview
+      else void handleFillSeries();
       return;
     }
     if (e.key === 'F2' && !e.ctrlKey && !e.metaKey && !e.altKey && !ctrl.readonly) {
@@ -900,13 +903,29 @@
     }
   }
 
+  /** The nodes a fill continues from: the selection in tree order, else the current node. */
+  function fillTargets(): number[] {
+    return liveSel.length > 0
+      ? [...liveSel].sort((a, b) => ctrl.index.compareOrderKey(a, b))
+      : ctrl.current !== null && ctrl.index.isLive(ctrl.current)
+        ? [ctrl.current]
+        : [];
+  }
+
+  /** Fill… / `g +`: the fill preview (step, today, up to today, several). */
+  let fillDialogIds = $state<number[] | null>(null);
+
+  function openFillDialog() {
+    const ids = fillTargets();
+    if (ids.length === 0) {
+      ctrl.showToast('series.needs_node', 'select a node to fill a series from', true);
+      return;
+    }
+    fillDialogIds = ids;
+  }
+
   async function handleFillSeries() {
-    const ids =
-      liveSel.length > 0
-        ? [...liveSel].sort((a, b) => ctrl.index.compareOrderKey(a, b))
-        : ctrl.current !== null && ctrl.index.isLive(ctrl.current)
-          ? [ctrl.current]
-          : [];
+    const ids = fillTargets();
     if (ids.length === 0) {
       ctrl.showToast('series.needs_node', 'select a node to fill a series from', true);
       return;
@@ -1579,6 +1598,15 @@
                   title="Fill series (+): add a sibling below continuing the name (next date, number…)"
                   aria-label="Fill series"
                 ><Icons name="fill_series" /></button>
+                {#if !ctrl.readonly}
+                  <button
+                    type="button"
+                    id="selection-fill-series-preview"
+                    class="btn btn-xs btn-ghost"
+                    onclick={openFillDialog}
+                    title="Fill… (g +): choose what to add: step the value, today, up to today, several"
+                  >Fill…</button>
+                {/if}
                 <div class="join">
                   <button
                     type="button"
@@ -1938,3 +1966,7 @@
     ><Icons name="plus" /></button>
   </form>
 </div>
+
+{#if fillDialogIds}
+  <FillSeriesDialog {ctrl} ids={fillDialogIds} onClose={() => { fillDialogIds = null; }} />
+{/if}

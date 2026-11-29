@@ -166,6 +166,7 @@ and `f` with the [query language](#6-query-language).
 | `a` | Add a **child** of the cursor node, as its last child. The parent is expanded. |
 | `A` | Add a child after picking its **type**. |
 | `+` | **Fill series.** Add a sibling just below that continues the name's pattern, like a spreadsheet fill. See [Fill series](#fill-series) below. |
+| `g +` | **Fill with a preview:** step the value, jump to today, catch up to today, add several, or type the name. |
 | `i` / `Enter` | **Rename** the node. The prompt starts with the current name. |
 | `e` | Open the [details screen](#9-details-screen). |
 | `c` | **Toggle the checkbox** on the node. If the node has several checkbox fields, pick one. Checkboxes cycle ☐ → ☑, then → ☒ cancelled when that field allows it, then back to ☐. |
@@ -209,6 +210,23 @@ Notes, fields and children are not copied.
   `2026-12-05` gives `2026-12-12`. Two dates on the same day of the month
   step by months, e.g. `2026-01-31`, `2026-03-31` gives `2026-05-31`.
 - If no pattern is found, nothing changes and a message says so.
+
+**Fill with a preview (`g +`, or `:fill preview`; web: the Fill… button in
+the selection bar, or `g +`).** Shows the name fill would add and lets you
+change it before adding, e.g. after missing a few days of a daily note:
+
+| Key (TUI) | Web | Effect |
+|-----------|-----|--------|
+| `↑` / `↓` | `+` / `−`, `↑` / `↓` | step the value later / earlier (by the series' step) |
+| `ctrl+t` | Today | the date, week, month, quarter or weekday of today (then `↑`/`↓` from there) |
+| `ctrl+o` | Up to today | every missing one up to and including today (`2026-11-26` … `2026-11-30`) |
+| `pgup` / `pgdn` | × count | add several in a row |
+| `ctrl+n` | Next | back to the plain next value |
+| type | type | add exactly the name you typed |
+
+`Enter` (or Add) adds them all as one undo step, each with the last node's type
+and manual tags; `Esc` cancels. Today and Up to today need a date, week, month,
+quarter or weekday in the name. At most 400 nodes per fill.
 
 ### 4.5 Selection
 
@@ -384,7 +402,7 @@ Press `:` to open the palette. Type a command and its arguments, then press
 | `:dbsnapshots` | Open Database snapshots. |
 | `:sort name\|type\|created\|modified\|FIELD [desc]` | Sort the children of the cursor node. |
 | `:clone [shallow]` | Clone the cursor node or selection as siblings; `shallow` leaves out children. |
-| `:fill` | [Fill series](#fill-series): add a sibling below that continues the name's pattern (same as `+`). |
+| `:fill` | [Fill series](#fill-series): add a sibling below that continues the name's pattern (same as `+`). `:fill preview` is `g +`. |
 | `:yank path\|name` | Copy the cursor node's path (the default) or its name to the clipboard. |
 | `:hoist` / `:unhoist` | Hoist the cursor node / remove all hoisting. |
 | `:undo clear` | Clear the undo history. |
