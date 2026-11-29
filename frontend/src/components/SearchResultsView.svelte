@@ -165,22 +165,22 @@
           {#each sec.rows as r (r.id)}
             <li
               id={r.first ? `result-${r.id}` : undefined}
-              class="flex items-center gap-2 rounded px-1 py-0.5 {cursor === r.id ? 'bg-primary/30' : 'hover:bg-neutral-900'}"
+              class="block rounded px-1 py-0.5 break-words {cursor === r.id ? 'bg-primary/30' : 'hover:bg-neutral-900'}"
               data-result={r.id}
             >
               <a
                 href="node/{r.id}"
-                class="link link-hover font-medium min-w-0 break-words"
+                class="link link-hover font-medium"
                 onclick={(e) => { if (plain(e)) onOpenNode(r.id); }}
               >{r.name}</a>
               <a
                 href="node/{r.id}/edit"
-                class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {r.hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
+                class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 align-top mx-1 {r.hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
                 title={r.hasNotes ? 'Edit notes (full screen; ◀ ▶ step through these results)' : 'Add notes (full screen)'}
                 aria-label="Edit notes"
                 onclick={(e) => { if (plain(e)) openNotes(r.id); }}
               ><Icons name="notes" /></a>
-              {#if r.parent}<span class="text-xs opacity-50 truncate min-w-0" title={r.parent}>{r.parent}</span>{/if}
+              {#if r.parent}<span class="text-xs opacity-50" data-result-parent>{r.parent}</span>{/if}
             </li>
           {/each}
         </ul>

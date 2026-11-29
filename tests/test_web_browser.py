@@ -1227,3 +1227,24 @@ def test_search_page_groups_results(page):
     pg.wait_for_selector("[data-search-group-label]")
     assert len(pg.query_selector_all("[data-result]")) == 4
     assert pg.inner_text("[data-search-count]") == "3 matches"
+
+
+def test_search_page_rows_are_one_wrapping_line(page):
+    """Each result is one word-wrapped line (name, notes icon, parent path
+    flowing together), not columns."""
+    pg, store, tui, base = page
+    parent = ops.create_node(store, "Errands and other things to do around town")
+    long_name = "Pick up the parcel from the post office before it closes #wrapq"
+    ops.create_node(store, long_name, parent)
+    pg.set_viewport_size({"width": 390, "height": 760})
+    pg.goto(f"{base}/search?q=%23wrapq")
+    pg.wait_for_selector("[data-result]")
+    row = pg.locator("[data-result]").first
+    name = row.locator("a.link").bounding_box()
+    par = row.locator("[data-result-parent]").bounding_box()
+    box = row.bounding_box()
+    assert name["height"] > 30                      # the name wraps
+    assert name["x"] - box["x"] < 12                # and starts at the row's left
+    assert par["y"] >= name["y"]                    # the path follows on the same flow, not a column
+    assert par["x"] - box["x"] < box["width"] / 2 or par["y"] > name["y"]
+    pg.screenshot(path="/tmp/tn_search_wrap.png")
