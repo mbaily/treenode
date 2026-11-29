@@ -70,6 +70,31 @@
 
   let ctrl = $state<DbController | null>(null);
   let view = $state<ViewState>({ kind: 'home' });
+
+  /** Which page is shown: changes when another node's page (or another
+   * page) opens, not when a search/tag filter is edited. */
+  function pageKey(v: ViewState): string {
+    switch (v.kind) {
+      case 'node':
+      case 'subtree':
+        return `${v.kind}:${v.id}`;
+      case 'sheet':
+        return `sheet:${v.nid}:${v.did}`;
+      default:
+        return v.kind;
+    }
+  }
+  // svelte-ignore state_referenced_locally
+  let shownPage = pageKey(view);
+  // A newly opened page starts at the top, not at the tree's scroll position
+  // (the tree itself scrolls back to the current node on return; a node page
+  // opened at a #heading scrolls there afterwards).
+  $effect(() => {
+    const key = pageKey(view);
+    if (key === shownPage) return;
+    shownPage = key;
+    if (view.kind !== 'home') window.scrollTo(0, 0);
+  });
   let pendingMarkJump = $state(false);
   let markJumpTimer: ReturnType<typeof setTimeout> | null = null;
   let showLoadingText = $state(false);
@@ -688,13 +713,16 @@
         const nextUrl = remapUrlPath(curUrl, idMap);
         if (nextUrl !== curUrl) {
           window.history.replaceState(null, '', nextUrl);
+          // same page under its server id: keep the scroll position
           if (view.kind === 'node' && idMap.node?.[String(view.id)] !== undefined) {
             view = { kind: 'node', id: idMap.node[String(view.id)] };
+            shownPage = pageKey(view);
           } else if (view.kind === 'sheet') {
             const nextNid = idMap.node?.[String(view.nid)] ?? view.nid;
             const nextDid = idMap.field_def?.[String(view.did)] ?? view.did;
             if (nextNid !== view.nid || nextDid !== view.did) {
               view = { kind: 'sheet', nid: nextNid, did: nextDid };
+              shownPage = pageKey(view);
             }
           }
         }

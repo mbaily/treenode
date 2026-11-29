@@ -1327,3 +1327,46 @@ def test_notes_links_heading_urls_file_links_and_missing_mount(tmp_path):
         srv.should_exit = True
         th.join(timeout=5)
         reg.close_all()
+
+
+def test_node_page_opens_at_top_not_tree_scroll(tmp_path):
+    """Opening a node from a scrolled tree starts its page at the top (it used
+    to keep the tree's scroll position, landing partway down on a phone)."""
+    from playwright.sync_api import sync_playwright
+
+    db = tmp_path / "m.db"
+    s = Store.open(db)
+    for i in range(60):
+        ops.create_node(s, f"node {i}", notes="some notes\n" * 3)
+    filler = "\n\n".join(f"para {i}" for i in range(80))
+    target = ops.create_node(s, "target", notes=f"{filler}\n\n## End\n\nthe end\n")
+    ops.create_node(s, "linker", notes=f"[[target#End]]")
+    s.close()
+    srv, th, reg, port = _start_multi_server({"m": db})
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            pg = browser.new_page(viewport={"width": 390, "height": 844})
+            pg.goto(f"{base}/m/")
+            row = pg.locator("#tree a:text-is('node 40')")
+            row.scroll_into_view_if_needed()
+            assert pg.evaluate("scrollY") > 200
+            row.click()
+            pg.wait_for_function("() => location.pathname.includes('/node/')")
+            pg.wait_for_selector("[data-notes-preview]")
+            pg.wait_for_timeout(300)
+            assert pg.evaluate("scrollY") == 0
+
+            # a link to a heading still lands on the heading
+            pg.goto(f"{base}/m/")
+            pg.locator("#tree a:text-is('linker')").click()
+            pg.click("[data-notes-preview] a.tn-wikilink")
+            pg.wait_for_function(f"() => location.pathname === '/m/node/{target}'")
+            pg.wait_for_function("""() => { const r = document.querySelector("[data-md-heading='end']")
+                                            ?.getBoundingClientRect(); return r && r.top >= 0 && r.top < innerHeight; }""")
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()
