@@ -40,6 +40,9 @@ const GROUP_BUILTINS: readonly [string, string][] = [
   ['tag', 'one group per matching tag'],
   ['type', 'node type'],
   ['parent', 'parent node'],
+  ['ancestor', 'top-level ancestor (ancestor/2: at depth 2)'],
+  ['created/month', 'created date bucket (day, week, month, year)'],
+  ['modified/week', 'modified date bucket (day, week, month, year)'],
 ];
 
 const SORT_BUILTINS: readonly [string, string][] = [
@@ -294,6 +297,12 @@ export function getQuerySuggestions(
       for (const f of uniqueFieldDefs(tables)) {
         const sc = scoreMatch(f.name, keyNeedle);
         if (sc !== null) cands.push({ score: sc, name: f.name, detail: f.kind });
+        if (f.kind === 'date' || f.kind === 'datetime') {
+          for (const unit of ['week', 'month']) {
+            const sc2 = scoreMatch(`${f.name}/${unit}`, keyNeedle);
+            if (sc2 !== null) cands.push({ score: sc2, name: `${f.name}/${unit}`, detail: `${f.kind} by ${unit}` });
+          }
+        }
       }
       cands.sort((a, b) => b.score - a.score || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
       const items: QuerySuggestion[] = cands.slice(0, limit).map((c) => ({

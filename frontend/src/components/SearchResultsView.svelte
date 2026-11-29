@@ -66,6 +66,8 @@
   });
 
   let cursor = $state<number | null>(null);
+  /** The query text is hidden until the user asks for it. */
+  let showQuery = $state(false);
   /** Full-screen notes editor (DbShell, URL node/ID/edit): ◀ ▶ step through these results. */
   function openNotes(id: number) {
     cursor = id;
@@ -135,6 +137,17 @@
         data-pin-search
       ><Icons name="star" /></button>
     {/if}
+    {#if q}
+      <button
+        type="button"
+        class="btn btn-xs btn-ghost btn-square {showQuery ? 'btn-active' : 'opacity-60'}"
+        onclick={() => { showQuery = !showQuery; }}
+        title={showQuery ? 'Hide the search query' : 'Show the search query'}
+        aria-label={showQuery ? 'Hide query' : 'Show query'}
+        aria-pressed={showQuery}
+        data-toggle-query
+      ><Icons name="search_query" /></button>
+    {/if}
     <span class="badge badge-ghost" data-search-count>{result.ids.length} match{result.ids.length === 1 ? '' : 'es'}</span>
     {#if result.groups}<span class="badge badge-ghost" data-search-group-count>{result.groups.length} group{result.groups.length === 1 ? '' : 's'}</span>{/if}
     <div class="ml-auto flex items-center gap-1">
@@ -146,7 +159,7 @@
       <button type="button" class="btn btn-sm btn-ghost" onclick={onHome}>← Tree</button>
     </div>
   </div>
-  {#if q}<code class="text-xs opacity-60 bg-neutral-900 px-1.5 py-0.5 rounded whitespace-pre-wrap self-start" data-search-query>?{q}</code>{/if}
+  {#if q && showQuery}<code class="text-xs opacity-60 bg-neutral-900 px-1.5 py-0.5 rounded whitespace-pre-wrap self-start" data-search-query>?{q}</code>{/if}
 
   {#if result.error}
     <p class="text-error text-sm">{result.error}</p>

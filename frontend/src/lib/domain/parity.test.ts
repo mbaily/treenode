@@ -194,6 +194,14 @@ group_cases = [
     "type:Task group:done",
     "group:score",
     "group:due sort:-name",
+    "group:due/week",
+    "group:due/month",
+    "group:-due/year",
+    "group:created/month",
+    "group:modified",
+    "group:ancestor",
+    "group:ancestor/2",
+    "is:leaf group:-ancestor/2",
 ]
 combine_cases = [
     ("work", "done=false group:tagset"),

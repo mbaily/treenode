@@ -112,6 +112,7 @@ export const QUERY_HELP_LINES: readonly [string, string][] = [
   ['sort:due  sort:-modified', 'Sort results ascending or descending (missing values last)'],
   ['group:tagset  group:tag', 'Group results by the exact set of matching tags (most tags first) or by each tag'],
   ['group:type  group:status', "Group results by type, parent, or any field's value (group:-key reverses)"],
+  ['group:due/week  group:ancestor', 'Group by date bucket (day/week/month/year; also created, modified) or top-level ancestor (ancestor/N)'],
 ];
 
 function lexQuery(text: string): LexTok[] {
@@ -1211,6 +1212,37 @@ function sortIds(ctx: EvalCtx, ids: number[], sorts: SortSpec[]): number[] {
 export const NO_TAG_LABEL = '(no tag)';
 export const NO_VALUE_LABEL = '(none)';
 export const TOP_LEVEL_LABEL = '(top level)';
+export const DATE_BUCKETS = ['day', 'week', 'month', 'year'] as const;
+
+/** ISO 8601 week-numbering year and week of a calendar date. */
+function isoWeek(y: number, m: number, d: number): [number, number] {
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dow = (dt.getUTCDay() + 6) % 7; // Monday = 0
+  dt.setUTCDate(dt.getUTCDate() - dow + 3); // the Thursday of this week
+  const isoYear = dt.getUTCFullYear();
+  const jan4 = new Date(Date.UTC(isoYear, 0, 4));
+  const jan4Thu = new Date(jan4);
+  jan4Thu.setUTCDate(jan4.getUTCDate() - ((jan4.getUTCDay() + 6) % 7) + 3);
+  return [isoYear, 1 + Math.round((dt.getTime() - jan4Thu.getTime()) / (7 * 86400000))];
+}
+
+/** '2026-11-29...' -> its day / ISO week / month / year label (mirrors _date_bucket). */
+export function dateBucket(text: string | null | undefined, unit: string): string | null {
+  if (!text) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(text);
+  if (!m) return null;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const probe = new Date(Date.UTC(y, mo - 1, d));
+  if (probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) return null;
+  const pad = (n: number, w = 2) => String(n).padStart(w, '0');
+  if (unit === 'day') return `${pad(y, 4)}-${pad(mo)}-${pad(d)}`;
+  if (unit === 'week') {
+    const [wy, w] = isoWeek(y, mo, d);
+    return `${pad(wy, 4)}-W${pad(w)}`;
+  }
+  if (unit === 'month') return `${pad(y, 4)}-${pad(mo)}`;
+  return pad(y, 4);
+}
 
 export interface ResultGroup {
   /** "#bank #errand", "Task", "(no tag)"... */
@@ -1304,6 +1336,52 @@ export function groupResults(
       else if (key === 'tagset') add(JSON.stringify(tags), nid, tags.map((t) => '#' + t).join(' '), tags, [-tags.length, tags]);
       else for (const t of tags) add(JSON.stringify([t]), nid, '#' + t, [t], t);
     }
+  } else if (key.split('/')[0] === 'ancestor') {
+    const arg = key.includes('/') ? key.slice(key.indexOf('/') + 1) : '';
+    const level = /^\d+$/.test(arg) ? Number(arg) : arg ? 0 : 1;
+    if (level < 1) throw new QueryError('group:ancestor/N needs a depth N of 1 or more (1 = top level)');
+    noneLabel = `(above level ${level})`;
+    for (const nid of ids) {
+      const chain = [...idx.ancestors(nid).reverse(), nid]; // top level first
+      if (chain.length < level) {
+        none.push(nid);
+        continue;
+      }
+      const a = chain[level - 1];
+      const path = idx.path(a);
+      add(String(a), nid, path, [path], idx.isLive(a) ? idx.orderKey(a) : [1 << 30, a]);
+    }
+  } else if (key === 'created' || key === 'modified' || (key.includes('/') && !hasField(tables, spec.key))) {
+    // date buckets: FIELD/unit, created[/unit], modified[/unit] (default: day)
+    const cut = spec.key.lastIndexOf('/');
+    const base = cut >= 0 ? spec.key.slice(0, cut) : spec.key;
+    const unit = cut >= 0 ? fold(spec.key.slice(cut + 1)) : 'day';
+    if (!(DATE_BUCKETS as readonly string[]).includes(unit)) {
+      throw new QueryError(`group: unknown date bucket '${unit}' (use day, week, month or year)`);
+    }
+    const texts = new Map<number, string>();
+    const bl = fold(base);
+    if (bl === 'created' || bl === 'modified') {
+      const byId = ctx.nodeById();
+      for (const i of ids) {
+        const n = byId.get(i);
+        if (n) texts.set(i, bl === 'created' ? n.created_at : n.modified_at);
+      }
+    } else {
+      const rows = ctx.fieldRowsByName(base);
+      if (rows.length === 0 && !hasField(tables, base)) throw new QueryError(`group: no field named '${base}'`);
+      for (const { fv, kind } of rows) {
+        if (kind !== 'date' && kind !== 'datetime') {
+          throw new QueryError(`group: '${base}' is not a date field (buckets need date or datetime)`);
+        }
+        if (!texts.has(fv.node_id)) texts.set(fv.node_id, fv.value_text);
+      }
+    }
+    for (const nid of ids) {
+      const b = dateBucket(texts.get(nid), unit);
+      if (b === null) none.push(nid);
+      else add(b, nid, b, [b], b);
+    }
   } else if (key === 'type') {
     const names = ctx.typeNames();
     for (const nid of ids) {
@@ -1321,7 +1399,7 @@ export function groupResults(
       }
     }
   } else {
-    if (!tables.field_def.some((d) => d.name.toLowerCase() === key)) {
+    if (!hasField(tables, spec.key)) {
       throw new QueryError(`group: no field named '${spec.key}' (use tag, tagset, type, parent or a field name)`);
     }
     const vals = new Map<number, { sk: GKey; text: string }>();
@@ -1345,6 +1423,11 @@ export function groupResults(
   const out: ResultGroup[] = ordered.map((b) => ({ label: b.label, keys: b.keys, ids: b.ids }));
   if (none.length) out.push({ label: noneLabel, keys: [], ids: none });
   return out;
+}
+
+function hasField(tables: DbTables, name: string): boolean {
+  const k = name.toLowerCase();
+  return tables.field_def.some((d) => d.name.toLowerCase() === k);
 }
 
 /** runQuery split by its group: directive; null when it has none. */

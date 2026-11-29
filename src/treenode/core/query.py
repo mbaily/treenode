@@ -18,6 +18,9 @@ Grammar:
         tag     one group per matching tag (a node can be in several)
         tagset  one group per exact set of matching tags, most tags first
         type, parent, or any field name: one group per value
+        FIELD/day|week|month|year, created/..., modified/...: date buckets
+          (UTC dates; weeks are ISO, e.g. 2026-W48)
+        ancestor, ancestor/N: the ancestor at depth N (1 = top level)
       "Matching tags" are a node's tags that match the query's positive
       #tag terms (all its tags when the query has none).
   - Field & metadata comparisons:
@@ -140,6 +143,7 @@ QUERY_HELP_LINES: tuple[tuple[str, str], ...] = (
     ("sort:due  sort:-modified", "Sort results ascending or descending (missing values last)"),
     ("group:tagset  group:tag", "Group results by the exact set of matching tags (most tags first) or by each tag"),
     ("group:type  group:status", "Group results by type, parent, or any field's value (group:-key reverses)"),
+    ("group:due/week  group:ancestor", "Group by date bucket (day/week/month/year; also created, modified) or top-level ancestor (ancestor/N)"),
 )
 
 
@@ -1056,6 +1060,25 @@ def _sort_ids(ctx: _EvalCtx, ids: list[int], sorts: tuple[SortSpec, ...]) -> lis
 NO_TAG_LABEL = "(no tag)"
 NO_VALUE_LABEL = "(none)"
 TOP_LEVEL_LABEL = "(top level)"
+DATE_BUCKETS = ("day", "week", "month", "year")
+
+
+def _date_bucket(text: str | None, unit: str) -> str | None:
+    """'2026-11-29...' -> its day / ISO week / month / year label (sorts chronologically)."""
+    if not text:
+        return None
+    try:
+        d = date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+    if unit == "day":
+        return d.isoformat()
+    if unit == "week":
+        y, w, _ = d.isocalendar()
+        return f"{y:04d}-W{w:02d}"
+    if unit == "month":
+        return f"{d.year:04d}-{d.month:02d}"
+    return f"{d.year:04d}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1133,6 +1156,45 @@ def group_results(store: Store, parsed: ParsedQuery, ids: list[int]) -> list[Res
             else:
                 for t in tags:
                     add(t, nid, "#" + t, (t,), t)
+    elif key.partition("/")[0] == "ancestor":
+        arg = key.partition("/")[2]
+        level = int(arg) if arg.isdigit() else (1 if not arg else 0)
+        if level < 1:
+            raise QueryError("group:ancestor/N needs a depth N of 1 or more (1 = top level)")
+        none_label = f"(above level {level})"
+        for nid in ids:
+            chain = [*reversed(idx.ancestors(nid)), nid]       # top level first
+            if len(chain) < level:
+                none.append(nid)
+                continue
+            a = chain[level - 1]
+            path = idx.path(a)
+            add(a, nid, path, (path,), idx.order_key(a) if idx.is_live(a) else (1 << 30, a))
+    elif key in ("created", "modified") or ("/" in key and not _has_field(store, spec.key)):
+        # date buckets: FIELD/unit, created[/unit], modified[/unit] (default: day)
+        base, _, unit = spec.key.rpartition("/") if "/" in key else (spec.key, "/", "day")
+        unit = unit.casefold()
+        if unit not in DATE_BUCKETS:
+            raise QueryError(f"group: unknown date bucket {unit!r} (use day, week, month or year)")
+        texts: dict[int, str] = {}
+        if base.casefold() in ("created", "modified"):
+            meta = ctx.node_meta()
+            col = base.casefold() + "_at"
+            texts = {i: meta[i][col] for i in ids if i in meta}
+        else:
+            rows = ctx.field_rows(base)
+            if not rows and not _has_field(store, base):
+                raise QueryError(f"group: no field named {base!r}")
+            for r in rows:
+                if r["kind"] not in (Kind.DATE.value, Kind.DATETIME.value):
+                    raise QueryError(f"group: {base!r} is not a date field (buckets need date or datetime)")
+                texts.setdefault(r["node_id"], r["value_text"])
+        for nid in ids:
+            b = _date_bucket(texts.get(nid), unit)
+            if b is None:
+                none.append(nid)
+            else:
+                add(b, nid, b, (b,), b)
     elif key == "type":
         names = ctx.type_names()
         for nid in ids:
@@ -1157,7 +1219,7 @@ def group_results(store: Store, parsed: ParsedQuery, ids: list[int]) -> list[Res
         id_set = set(ids)
         for nid in ctx.defined_node_ids(spec.key, id_set, kind=Kind.CHECKBOX):
             vals.setdefault(nid, ((0, 0.0), "false"))
-        if store.scalar("SELECT 1 FROM field_def WHERE name = ? COLLATE NOCASE LIMIT 1", (spec.key,)) is None:
+        if not _has_field(store, spec.key):
             raise QueryError(f"group: no field named {spec.key!r} (use tag, tagset, type, parent or a field name)")
         for nid in ids:
             v = vals.get(nid)
@@ -1171,6 +1233,10 @@ def group_results(store: Store, parsed: ParsedQuery, ids: list[int]) -> list[Res
     if none:
         out.append(ResultGroup(none_label, (), tuple(none)))
     return out
+
+
+def _has_field(store: Store, name: str) -> bool:
+    return store.scalar("SELECT 1 FROM field_def WHERE name = ? COLLATE NOCASE LIMIT 1", (name,)) is not None
 
 
 def run_grouped_query(

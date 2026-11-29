@@ -1248,3 +1248,16 @@ def test_search_page_rows_are_one_wrapping_line(page):
     assert par["y"] >= name["y"]                    # the path follows on the same flow, not a column
     assert par["x"] - box["x"] < box["width"] / 2 or par["y"] > name["y"]
     pg.screenshot(path="/tmp/tn_search_wrap.png")
+
+
+def test_search_page_query_text_hidden_until_asked(page):
+    pg, store, tui, base = page
+    ops.create_node(store, "Q item #qhide")
+    pg.goto(f"{base}/search?q=%23qhide")
+    pg.wait_for_selector("[data-result]")
+    assert pg.query_selector("[data-search-query]") is None      # hidden to start with
+    pg.click("[data-toggle-query]")
+    assert pg.inner_text("[data-search-query]") == "?#qhide"
+    assert pg.get_attribute("[data-toggle-query]", "aria-pressed") == "true"
+    pg.click("[data-toggle-query]")
+    assert pg.query_selector("[data-search-query]") is None

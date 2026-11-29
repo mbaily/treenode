@@ -442,7 +442,7 @@ words to search for in names.
 | `created`, `modified`, `depth` | Built-in metadata you can compare, e.g. `depth<=2` or `modified>=today`. |
 | `parent:(…)`, `child:(…)`, `ancestor:(…)`, `descendant:(…)` | Nodes whose parent, any child, any ancestor or any descendant matches the subquery. |
 | `sort:key`, `sort:-key` | Sort the results ascending or descending. The key is `name`, `type`, `created`, `modified`, `depth`, or a field name. Nodes with no value come last. |
-| `group:key`, `group:-key` | Group the results (once per query, at the top level). `group:tagset`: one group per exact set of matching tags, most tags first (`#bank #errand` and `#errand #bank` are the same group). `group:tag`: one group per matching tag (a node with two matching tags is in both). `group:type`, `group:parent`, or `group:FIELD`: one group per value. `-` reverses the group order; groups with no tag or value come last. Shown on the full-page results (web) and the TUI results list. |
+| `group:key`, `group:-key` | Group the results (once per query, at the top level). `group:tagset`: one group per exact set of matching tags, most tags first (`#bank #errand` and `#errand #bank` are the same group). `group:tag`: one group per matching tag (a node with two matching tags is in both). `group:type`, `group:parent`, or `group:FIELD`: one group per value. `group:due/week` (or `/day`, `/month`, `/year`; also `created` and `modified`): date buckets, e.g. `2026-W48` (ISO weeks, UTC dates). `group:ancestor`: the top-level node each result is under (`group:ancestor/2` for depth 2). `-` reverses the group order; groups with no tag or value come last. Shown on the full-page results (web) and the TUI results list. |
 
 - **Dates:** date and datetime comparisons accept `YYYY-MM-DD` or relative
   dates: `today`, `yesterday`, `tomorrow`, and `±N` followed by `d` (days),
@@ -459,6 +459,8 @@ words to search for in names.
 ```text
 (#work OR #home) completed=false due<=+7d sort:due
 (#bank OR #errand OR #shopping) completed=false group:tagset
+completed=false due<=+4w group:due/week sort:due
+type:Todo completed=false group:ancestor
 type:Todo -completed=true under:"Shopping"
 #project/* has:notes modified>=-2w
 parent:(type:Project) is:leaf

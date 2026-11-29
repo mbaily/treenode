@@ -419,3 +419,47 @@ def test_group_parse_and_combine():
     assert combine_tag_query("w", "#a OR #b group:tag") == "#w (#a OR #b) group:tag"
     assert run_grouped_query.__doc__
     assert group_results
+
+
+def test_group_date_buckets(store):
+    from treenode.core.query import _date_bucket
+    assert _date_bucket("2026-11-29", "week") == "2026-W48"
+    assert _date_bucket("2027-01-01", "week") == "2026-W53"   # ISO week-year
+    assert _date_bucket("2026-12-28T10:00:00Z", "month") == "2026-12"
+    assert _date_bucket("2026-12-28", "year") == "2026"
+    assert _date_bucket("", "day") is None and _date_bucket("junk", "day") is None
+    t = ops.create_type(store, "Job")
+    due = ops.add_field_def(store, "type", t, "due", "date")
+    for name, d in (("a", "2026-11-23"), ("b", "2026-11-29"), ("c", "2026-11-30"), ("d", "2026-12-15"), ("e", None)):
+        n = ops.create_node(store, name, type_id=t)
+        if d:
+            ops.set_field_value(store, n, due, d)
+    assert _groups(store, "type:Job group:due/week") == [
+        ("2026-W48", ["a", "b"]), ("2026-W49", ["c"]), ("2026-W51", ["d"]), ("(none)", ["e"])]
+    assert _groups(store, "type:Job group:-due/month") == [
+        ("2026-12", ["d"]), ("2026-11", ["a", "b", "c"]), ("(none)", ["e"])]
+    created = _groups(store, "type:Job group:created")           # created/modified: day by default
+    assert len(created) == 1 and len(created[0][1]) == 5
+    with pytest.raises(QueryError, match="unknown date bucket"):
+        run_grouped_query(store, "group:due/fortnight")
+    lab = ops.add_field_def(store, "type", t, "label", "string")
+    ops.set_field_value(store, store.index.roots()[0], lab, "x")
+    with pytest.raises(QueryError, match="not a date field"):
+        run_grouped_query(store, "group:label/week")
+
+
+def test_group_by_ancestor_level(store):
+    home = ops.create_node(store, "Home")
+    garden = ops.create_node(store, "Garden", home)
+    ops.create_node(store, "Weed #job", garden)
+    ops.create_node(store, "Dishes #job", home)
+    work = ops.create_node(store, "Work")
+    ops.create_node(store, "Report #job", work)
+    ops.create_node(store, "Top #job")
+    assert _groups(store, "#job group:ancestor") == [
+        ("Home", ["Weed #job", "Dishes #job"]), ("Work", ["Report #job"]), ("Top #job", ["Top #job"])]
+    assert _groups(store, "#job group:ancestor/2") == [
+        ("Home/Garden", ["Weed #job"]), ("Home/Dishes #job", ["Dishes #job"]),
+        ("Work/Report #job", ["Report #job"]), ("(above level 2)", ["Top #job"])]
+    with pytest.raises(QueryError, match="depth N of 1 or more"):
+        run_grouped_query(store, "group:ancestor/0")
