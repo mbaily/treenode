@@ -1,0 +1,200 @@
+/**
+ * Randomized storage + sync test (seeded random walk) against a real server.
+ *
+ *   npm run headless -- --url http://127.0.0.1:3109 --mount w --json scripts/scenarios/fuzz.ts --seed 7 --steps 300
+ *
+ * Mixes random client commands with edits from another device (raw pushes
+ * with a different client id), app reloads (sometimes dropping a pending
+ * write-behind save, like a tab closed early), offline periods, network
+ * faults (dropped requests, 503s, a push whose reply is lost) and aborted
+ * IndexedDB saves. Invariants checked as it goes:
+ *  - after a save, IndexedDB equals memory (verifyStorage);
+ *  - after a reload, the reopened tables equal the tables before it;
+ *  - when synced (online, nothing queued), the client's tables equal the server's.
+ * Throws with the seed and step on the first violation (rerun with --seed).
+ */
+
+import type { TreenodeClient } from '../../src/lib/client';
+import type { Headless } from '../../src/lib/headless';
+import { idbFaults } from '../../src/lib/idb';
+import { diffTables, verifyStorage } from '../../src/lib/storage_verify';
+import type { DbTables } from '../../src/lib/types';
+
+type Ctx = { h: Headless; arg: (name: string, dflt?: string) => string | undefined; log: (...a: unknown[]) => void };
+
+function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Tables the client and the server must agree on once synced. */
+const SYNCED: (keyof DbTables)[] = [
+  'type', 'type_default_tag', 'node', 'node_tag', 'field_def', 'field_value', 'bookmark', 'saved_search',
+];
+
+function pickTables(t: DbTables): DbTables {
+  const out = { ...t };
+  for (const k of Object.keys(out) as (keyof DbTables)[]) if (!SYNCED.includes(k)) (out[k] as unknown[]) = [];
+  return out;
+}
+
+export default async function ({ h, arg, log }: Ctx) {
+  const seed = Number(arg('seed', '1'));
+  const steps = Number(arg('steps', '200'));
+  const rnd = mulberry32(seed);
+  const pick = <T>(xs: T[]): T => xs[Math.floor(rnd() * xs.length)];
+  const c = (): TreenodeClient => h.client;
+  const counts: Record<string, number> = {};
+  let step = 0;
+  let action = 'setup';
+
+  const trace: string[] = [];
+  const fail = (what: string, details: string[]): never => {
+    throw new Error(
+      `fuzz seed ${seed} step ${step} (${action}): ${what}\n  ${details.join('\n  ')}` +
+        `\n  last steps:\n    ${trace.slice(-25).join('\n    ')}`,
+    );
+  };
+  const serverTables = async (): Promise<DbTables> => {
+    const r = await fetch(`${c().engine.apiBase}/api/sync/full`, { headers: { Accept: 'application/json' } });
+    return ((await r.json()) as { tables: DbTables }).tables;
+  };
+  const checkStorage = async () => {
+    const d = await verifyStorage(c().engine);
+    if (d.length) fail('IndexedDB differs from memory', d);
+  };
+  const checkSynced = async () => {
+    h.net.offline = false;
+    await h.settle();
+    await c().engine.syncNow(); // one more pull for other-device edits
+    await c().engine.flush();
+    if (c().engine.outbox.length) fail('outbox not empty after settling', [JSON.stringify(c().engine.outbox)]);
+    const d = diffTables(pickTables(c().tables), pickTables(await serverTables()), ['client', 'server']);
+    if (d.length) fail('client differs from server', d);
+    await checkStorage();
+  };
+  const liveIds = () => c().tables.node.filter((n) => c().index.isLive(n.id)).map((n) => n.id);
+  const someNode = () => {
+    const ids = liveIds();
+    return ids.length ? pick(ids) : null;
+  };
+  const words = ['Todos 2026-11-28', 'Week 3', 'Groceries', 'Plan', 'Q4 2026', 'Notes', 'Mon', 'Idea #fuzz'];
+
+  // setup: a type with a checkbox and a date field
+  const typeId = c().resolveId('type', await c().createType(`FuzzTodo${seed}`, 1));
+  await h.settle();
+  await c().addFieldDef('type', c().resolveId('type', typeId), 'Done', 'checkbox', { default_value: 'false' });
+  await c().addFieldDef('type', c().resolveId('type', typeId), 'Due', 'date');
+  await checkSynced();
+  const tid = () => c().resolveId('type', typeId);
+  const defOf = (name: string) => c().tables.field_def.find((d) => d.owner_kind === 'type' && d.owner_id === tid() && d.name === name)?.id;
+
+  type Act = [string, number, () => Promise<unknown>];
+  const actions: Act[] = [
+    ['create', 8, () => c().createNode(`${pick(words)} ${Math.floor(rnd() * 100)}`, { parentId: rnd() < 0.5 ? someNode() : null, typeId: rnd() < 0.5 ? tid() : null })],
+    ['rename', 5, async () => { const n = someNode(); if (n) await c().renameNode(n, `${pick(words)} r${Math.floor(rnd() * 100)}`); }],
+    ['notes', 3, async () => { const n = someNode(); if (n) await c().setNotes(n, rnd() < 0.3 ? 'Long notes line #tag\n'.repeat(200) : `short ${rnd()}`); }],
+    ['tags', 2, async () => { const n = someNode(); if (n) await c().setManualTags(n, rnd() < 0.5 ? ['home', `t${Math.floor(rnd() * 5)}`] : []); }],
+    ['toggle', 6, async () => {
+      const d = defOf('Done');
+      const n = pick(c().tables.node.filter((x) => c().index.isLive(x.id) && x.type_id === tid()).map((x) => x.id).concat([-999]));
+      if (d && n !== -999) await c().toggleFieldValue(n, d);
+    }],
+    ['date', 2, async () => {
+      const d = defOf('Due');
+      const n = pick(c().tables.node.filter((x) => c().index.isLive(x.id) && x.type_id === tid()).map((x) => x.id).concat([-999]));
+      if (d && n !== -999) await (rnd() < 0.8 ? c().setFieldValue(n, d, `2026-12-${String(1 + Math.floor(rnd() * 28)).padStart(2, '0')}`) : c().clearFieldValue(n, d));
+    }],
+    ['move', 3, async () => { const a = someNode(); const b = rnd() < 0.3 ? null : someNode(); if (a) await c().moveNodes([a], b); }],
+    ['shift', 2, async () => { const n = someNode(); if (n) await c().shiftNodes([n], rnd() < 0.5 ? -1 : 1); }],
+    ['indent', 2, async () => { const n = someNode(); if (n) await (rnd() < 0.5 ? c().indentNodes([n]) : c().outdentNodes([n])); }],
+    ['clone', 1, async () => { const n = someNode(); if (n) { const e = c().index.get(n)!; await c().cloneNodes([n], e.parent_id, e.position + 1, rnd() < 0.5); } }],
+    ['fill', 2, async () => { const n = someNode(); if (n) await c().fillSeries([n]); }],
+    ['trash', 2, async () => { const n = someNode(); if (n) await c().trashNodes([n]); }],
+    ['restore', 1, async () => {
+      const t = c().tables.node.filter((n) => n.deleted_at !== null && n.branch_id === null && n.position === -1 && n.orig_parent_id !== undefined);
+      const roots = t.filter((n) => !t.some((p) => p.id === n.parent_id));
+      if (roots.length) await c().restoreNodes([pick(roots).id]);
+    }],
+    ['sort', 1, () => c().sortChildren(rnd() < 0.5 ? null : someNode(), pick(['name', 'created']), rnd() < 0.5)],
+    ['paste', 1, () => c().pasteOutline('Pasted A\n  Pasted A1\nPasted B', rnd() < 0.5 ? null : someNode())],
+    ['bookmark', 1, async () => { const n = someNode(); if (n) await c().setBookmark(n); }],
+    ['search', 1, () => c().saveSearch(`s${Math.floor(rnd() * 1000)}`, '#fuzz')],
+    ['undo', 2, () => c().undo()],
+    ['redo', 1, () => c().redo()],
+    ['other-device', 4, async () => {
+      // another device edits through the server directly
+      const ids = c().tables.node.filter((n) => n.id > 0 && c().index.isLive(n.id)).map((n) => n.id);
+      const op = rnd() < 0.5 && ids.length
+        ? { type: 'node.rename', payload: { node_id: pick(ids), name: `other ${Math.floor(rnd() * 100)}` } }
+        : { type: 'node.create', payload: { temp_id: -1, name: `from other ${Math.floor(rnd() * 100)}` } };
+      await fetch(`${c().engine.apiBase}/api/sync/push`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Requested-With': 'treenode' },
+        body: JSON.stringify({ client_id: 'fuzz-other-device', ops: [{ op_id: `o${seed}-${step}`, ts: new Date().toISOString(), ...op }] }),
+      });
+    }],
+    ['sync', 3, () => c().engine.syncNow()],
+    ['reopen', 2, async () => {
+      const before = JSON.parse(JSON.stringify(c().tables)) as DbTables;
+      await h.reopen();
+      const d = diffTables(before, c().tables, ['before', 'after']); // row order may differ; rows may not
+      if (d.length) fail('reopened tables differ', d);
+    }],
+    ['reopen-drop-save', 1, async () => {
+      // tab closed before a deferred save: only allowed when nothing is queued
+      // (the server has every edit), so after a sync nothing may be lost
+      await h.reopen({ save: false });
+      await checkSynced();
+    }],
+    ['offline', 2, async () => { h.net.offline = !h.net.offline; }],
+    ['net-fault', 2, async () => {
+      const f = pick(['failNext', 'serverErrorNext', 'pushLostReply'] as const);
+      h.net[f] += 1;
+    }],
+    ['idb-abort', 1, async () => {
+      idbFaults.abortNextWrites = 1;
+      const n = someNode();
+      if (n) await c().renameNode(n, `abort ${step}`).catch(() => {});
+      idbFaults.abortNextWrites = 0;
+      // the failed save is retried by the next save
+      await c().engine.schedulePersist();
+      await c().engine.flush();
+    }],
+    ['check', 3, checkSynced],
+  ];
+  const total = actions.reduce((s, a) => s + a[1], 0);
+
+  for (step = 1; step <= steps; step++) {
+    let r = rnd() * total;
+    const act = actions.find((a) => (r -= a[1]) < 0) ?? actions[0];
+    action = act[0];
+    counts[action] = (counts[action] ?? 0) + 1;
+    let note = '';
+    try {
+      await act[2]();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg.startsWith('fuzz seed')) throw e;
+      note = ` rejected: ${msg.slice(0, 60)}`;
+      counts['rejected'] = (counts['rejected'] ?? 0) + 1; // validation errors are fine; state is rolled back
+    }
+    const e = c().engine;
+    trace.push(
+      `${step} ${action}${note} | outbox ${e.outbox.map((o) => o.type).join(',') || '-'} status ${e.status}` +
+        `${h.net.offline ? ' OFFLINE' : ''}${h.net.failNext || h.net.serverErrorNext || h.net.pushLostReply ? ' net-fault-armed' : ''}` +
+        ` seq ${e.meta.seq} conflicts ${e.conflicts.length}`,
+    );
+    if (idbFaults.abortNextWrites === 0) await checkStorage();
+  }
+  action = 'final';
+  await checkSynced();
+  log(`fuzz seed ${seed}: ${steps} steps ok`, JSON.stringify(counts));
+  return { seed, steps, counts, nodes: liveIds().length };
+}

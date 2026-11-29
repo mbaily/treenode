@@ -253,6 +253,8 @@ export interface SyncConflictEntry {
 export interface SyncPushResponse {
   ok: boolean;
   seq: number;
+  /** Another writer changed the database after the client's base_seq. */
+  stale_base?: boolean;
   id_map: IdMap;
   results: SyncPushResultItem[];
   undo_history: UndoHistoryItem[];

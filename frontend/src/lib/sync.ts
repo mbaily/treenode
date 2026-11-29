@@ -96,6 +96,11 @@ export class SyncEngine {
   private channel: BroadcastChannel | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private syncInFlight: Promise<void> | null = null;
+  /**
+   * A full pull is needed to converge (an op was rejected or LWW-skipped, so
+   * local optimistic rows may differ from the server); kept until one is applied.
+   */
+  private needFullPull = false;
   private onlineHandler: (() => void) | null = null;
   private offlineHandler: (() => void) | null = null;
   private destroyed = false;
@@ -361,6 +366,18 @@ export class SyncEngine {
     return this.persistChain;
   }
 
+  /**
+   * Forget pending (write-behind) changes without saving them: what happens
+   * when the page is closed before a deferred save (tests and debugging only).
+   */
+  dropPendingSave(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    this.persistDirty = false;
+  }
+
   /** True while edits are waiting to be saved. */
   get hasPendingSave(): boolean {
     return this.persistDirty;
@@ -427,6 +444,11 @@ export class SyncEngine {
     return op;
   }
 
+  /** Resolves when no sync is running (does not start one). */
+  async whenIdle(): Promise<void> {
+    while (this.syncInFlight) await this.syncInFlight;
+  }
+
   /** Push any queued ops and pull latest server deltas. Coalesces concurrent calls. */
   async syncNow(): Promise<void> {
     if (this.mode === 'local' || this.destroyed) return;
@@ -453,7 +475,7 @@ export class SyncEngine {
 
     try {
       // 1. Push pending outbox in order
-      let forceFullPull = false;
+      let forceFullPull = this.needFullPull;
       if (this.outbox.length > 0) {
         const batch = this.outbox.slice();
         const structuralPrefixes = [
@@ -482,6 +504,7 @@ export class SyncEngine {
           body: JSON.stringify({
             client_id: this.clientId,
             ops: batch,
+            base_seq: this.meta.seq, // what these ops were made against
           }),
         });
         if (resp.status === 404 || resp.status === 503) {
@@ -499,6 +522,12 @@ export class SyncEngine {
           }
           return;
         }
+
+        // Our ops were applied optimistically on top of state the server had
+        // already moved past (another device / the TUI changed it since our
+        // last pull): the server's results may differ, and a delta pull cannot
+        // undo optimistic changes to rows the server did not touch. Pull full.
+        if (data.stale_base) forceFullPull = true;
 
         // Remove pushed ops (keep any ops appended while push was in flight!)
         const pushedIds = new Set(batch.map((o) => o.op_id));
@@ -519,9 +548,11 @@ export class SyncEngine {
           this.undoHistory = data.undo_history;
         }
 
-        // Report any per-op errors cleanly
+        // Report any per-op errors cleanly. The rejected op's optimistic local
+        // effect is still in our tables: pull full state to converge.
         const opErr = data.results.find((r) => r.status === 'error');
         if (opErr) {
+          forceFullPull = true;
           this.emit({ type: 'conflict', error: opErr.error || 'Operation error' });
         }
 
@@ -577,18 +608,23 @@ export class SyncEngine {
       this.meta.fileUuid = pull.file_uuid;
       if (pull.generation !== undefined) this.generation = pull.generation;
 
+      // Server state is applied only when nothing is queued (queued local ops
+      // would be overwritten). Otherwise the sync position must NOT advance,
+      // or those server changes would never be fetched again.
       if (pull.full) {
         this.meta.defaultCurrency = pull.default_currency;
-        this.meta.seq = pull.seq;
-        // Only overwrite local tables if no unpushed local ops exist
         if (this.outbox.length === 0) {
           this.tables = pull.tables;
           this.lww = pull.lww;
           this.index.rebuild(this.tables.node);
+          this.meta.seq = pull.seq;
+          this.needFullPull = false;
           changed = true;
+        } else if (forceFullPull) {
+          this.needFullPull = true; // retry once the outbox is empty
         }
-      } else {
-        if (pull.changes.length > 0 && this.outbox.length === 0) {
+      } else if (this.outbox.length === 0) {
+        if (pull.changes.length > 0) {
           this.tables = applyServerChanges(this.tables, pull.changes);
           this.lww = mergeLwwMaps(this.lww, pull.lww);
           this.index.rebuild(this.tables.node);

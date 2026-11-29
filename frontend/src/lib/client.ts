@@ -17,7 +17,7 @@ import type { FieldKind } from './types';
 import { importCsv, importMarkdown, importOpml } from './domain/io_formats';
 import * as ops from './domain/ops';
 import * as V from './domain/versioning';
-import { monotonicUtcNow, remapTables, withFixedNow } from './lww';
+import { monotonicUtcNow, remapOutbox, remapTables, withFixedNow } from './lww';
 import { SyncEngine, type FetchLike } from './sync';
 import type { DbTables, IdMap, SyncOp, UndoHistoryItem } from './types';
 
@@ -29,6 +29,10 @@ export interface LocalUndoEntry {
   before: DbTables;
   after: DbTables;
   opId?: string;
+  /** The queued sync op (to re-queue it on a local redo). */
+  op?: SyncOp;
+  /** Undone locally while still unsynced: its op was taken out of the outbox. */
+  requeue?: boolean;
 }
 
 /** What a domain op returns to `mutate`: its result and the sync message to queue. */
@@ -54,6 +58,8 @@ export interface ClientOptions {
   readonly?: boolean;
   defaultCurrency?: string;
   fetchFn?: FetchLike;
+  /** SyncEngine write-behind delay (ms) */
+  persistDelayMs?: number;
 }
 
 /**
@@ -128,6 +134,7 @@ export class TreenodeClient {
       ...g,
       before: remapTables(g.before, idMap),
       after: remapTables(g.after, idMap),
+      op: g.op ? remapOutbox([g.op], idMap)[0] : undefined,
     }));
   }
 
@@ -173,7 +180,7 @@ export class TreenodeClient {
       // Record in local undo stack (discarding redo branch)
       this.localUndo = [
         ...this.localUndo.filter((g) => g.undone === 0),
-        { id: this.nextUndoId++, label, created_at: ts, undone: 0, before, after, opId: op.op_id },
+        { id: this.nextUndoId++, label, created_at: ts, undone: 0, before, after, opId: op.op_id, op },
       ];
     }
     return result;
@@ -223,11 +230,48 @@ export class TreenodeClient {
     }
     const active = [...this.localUndo].reverse().find((g) => g.undone === 0);
     if (!active) return { ok: true, message: 'nothing to undo' };
-    active.undone = 1;
-    // If this op was never pushed yet, pop it cleanly from the outbox
-    if (active.opId) this.engine.outbox = this.engine.outbox.filter((o) => o.op_id !== active.opId);
+    const blocked = this.localUndoBlocked([active], 'undo');
+    if (blocked) return blocked;
+    this.applyLocalHistory([active], 'undo');
     await this.restore(active.before);
     return { ok: true, message: `undid: ${active.label}` };
+  }
+
+  /**
+   * Local undo/redo restores whole-table snapshots, which is only right while
+   * nothing from the server has been applied since: for a server-backed DB,
+   * only for edits still queued (pulls wait until the outbox is empty), and
+   * redo only for edits undone that way. Returns why not, or null if allowed.
+   */
+  private localUndoBlocked(entries: LocalUndoEntry[], dir: 'undo' | 'redo'): HistoryResult | null {
+    if (this.engine.mode === 'local') return null;
+    const queued = new Set(this.engine.outbox.map((o) => o.op_id));
+    const bad = entries.find((g) => (dir === 'undo' ? !g.opId || !queued.has(g.opId) : !g.requeue || !g.op));
+    if (!bad) return null;
+    return {
+      ok: false,
+      message: `can't ${dir} '${bad.label}' without the server (it is already synced) — try again when online`,
+    };
+  }
+
+  /** Mark entries undone/redone and take their ops out of / back into the outbox. */
+  private applyLocalHistory(entries: LocalUndoEntry[], dir: 'undo' | 'redo'): void {
+    const e = this.engine;
+    if (dir === 'undo') {
+      const ids = new Set(entries.map((g) => g.opId));
+      for (const g of entries) {
+        g.undone = 1;
+        if (e.mode !== 'local') g.requeue = true;
+      }
+      e.outbox = e.outbox.filter((o) => !ids.has(o.op_id));
+    } else {
+      for (const g of [...entries].sort((a, b) => a.id - b.id)) {
+        g.undone = 0;
+        if (g.requeue && g.op && !e.outbox.some((o) => o.op_id === g.op!.op_id)) e.outbox = [...e.outbox, g.op];
+        g.requeue = false;
+      }
+      if (e.mode !== 'local') void e.syncNow(); // push the re-queued ops
+    }
   }
 
   async redo(status = this.engine.status): Promise<HistoryResult> {
@@ -244,7 +288,9 @@ export class TreenodeClient {
     }
     const undone = this.localUndo.find((g) => g.undone === 1);
     if (!undone) return { ok: true, message: 'nothing to redo' };
-    undone.undone = 0;
+    const blocked = this.localUndoBlocked([undone], 'redo');
+    if (blocked) return blocked;
+    this.applyLocalHistory([undone], 'redo');
     await this.restore(undone.after);
     return { ok: true, message: `redid: ${undone.label}` };
   }
@@ -265,24 +311,18 @@ export class TreenodeClient {
     const idx = this.localUndo.findIndex((g) => g.id === groupId);
     if (idx < 0) return { ok: false, message: 'history entry not found' };
     const target = this.localUndo[idx];
-    let steps = 0;
-    if (target.undone === 0) {
-      for (let i = this.localUndo.length - 1; i > idx; i--) {
-        if (this.localUndo[i].undone === 0) {
-          this.localUndo[i].undone = 1;
-          steps++;
-        }
-      }
-    } else {
-      for (let i = 0; i <= idx; i++) {
-        if (this.localUndo[i].undone === 1) {
-          this.localUndo[i].undone = 0;
-          steps++;
-        }
-      }
-    }
-    if (steps > 0) await this.restore(target.after);
-    return { ok: true, steps, message: steps ? `jumped ${steps} step(s)` : 'already at that point' };
+    const dir: 'undo' | 'redo' = target.undone === 0 ? 'undo' : 'redo';
+    const entries =
+      dir === 'undo'
+        ? this.localUndo.slice(idx + 1).filter((g) => g.undone === 0)
+        : this.localUndo.slice(0, idx + 1).filter((g) => g.undone === 1);
+    if (entries.length === 0) return { ok: true, steps: 0, message: 'already at that point' };
+    const blocked = this.localUndoBlocked(entries, dir);
+    if (blocked) return blocked;
+    this.applyLocalHistory(entries, dir);
+    await this.restore(target.after);
+    const steps = entries.length;
+    return { ok: true, steps, message: `jumped ${steps} step(s)` };
   }
 
   async clearUndo(status = this.engine.status): Promise<HistoryResult> {

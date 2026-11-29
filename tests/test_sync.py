@@ -584,3 +584,25 @@ def test_synced_edits_stamp_rows_with_the_edit_timestamp(tmp_path):
         assert before <= s.get("node", nid)["modified_at"] <= utc_now()
     finally:
         s.close()
+
+
+def test_push_reports_stale_base_when_another_writer_changed_the_db(tmp_path):
+    """A client's ops made against an older sync position than the server's
+    (another device or the TUI changed it since) get stale_base, so the client
+    pulls full state instead of a delta."""
+    s = Store.open(tmp_path / "stale.db")
+    try:
+        a = ops.create_node(s, "A")
+        base = s.sync_seq()
+        r = S.apply_sync_ops(s, "c1", [_op("x", "node.rename", {"node_id": a, "name": "B"},
+                                           "2026-01-01T00:00:01Z")], base_seq=base)
+        assert r["stale_base"] is False               # only our own change since base
+        ops.create_node(s, "From the TUI")             # another writer
+        r = S.apply_sync_ops(s, "c1", [_op("y", "node.rename", {"node_id": a, "name": "C"},
+                                           "2026-01-01T00:00:02Z")], base_seq=r["seq"])
+        assert r["stale_base"] is True
+        r = S.apply_sync_ops(s, "c1", [_op("z", "node.rename", {"node_id": a, "name": "D"},
+                                           "2026-01-01T00:00:03Z")])
+        assert r["stale_base"] is False                # no base_seq: not reported
+    finally:
+        s.close()

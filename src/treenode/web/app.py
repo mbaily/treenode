@@ -279,11 +279,13 @@ def build_routes(state: WebState) -> list[Route]:
             raise ValidationError("client_id is required")
         if not isinstance(ops_list, list):
             raise ValidationError("ops must be a list")
+        base_seq = body.get("base_seq")
         res = S.apply_sync_ops(
             ctx.store,
             client_id.strip(),
             ops_list,
             default_currency=ctx.state.default_currency,
+            base_seq=base_seq if isinstance(base_seq, int) else None,
         )
         return JSONResponse(res)
 

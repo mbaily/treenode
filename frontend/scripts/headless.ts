@@ -6,9 +6,10 @@
  *       --eval "const id = await client.createNode('x'); await client.renameNode(id, 'y');"
  *   npm run headless -- --url ... --mount work scenario.ts      # default export async ({ client, ... }) => {}
  *
- * In --eval / scenarios: client (TreenodeClient), ops (domain ops), find(name) -> node id,
- * settle() (sync until nothing is queued), probe (StorageProbe, recording),
- * log(...) and the value returned is printed. The probe records only the
+ * In --eval / scenarios: client (TreenodeClient), h (Headless: net simulation,
+ * reopen()), arg(name), ops (domain ops), find(name) -> node id, settle() (sync
+ * until nothing is queued, then save), probe (StorageProbe, recording),
+ * log(...); the value returned is printed. The probe records only the
  * scenario, not opening the database. Add --json for machine-readable output.
  */
 
@@ -25,26 +26,38 @@ function arg(name: string, dflt?: string): string | undefined {
   return i >= 0 ? process.argv[i + 1] : dflt;
 }
 
-const FLAGS_WITH_VALUES = new Set(['--url', '--mount', '--mode', '--eval', '--title']);
+const FLAGS_WITH_VALUES = new Set(['--url', '--mount', '--mode', '--eval', '--title', '--seed', '--steps']);
 
 async function main() {
   const mode = arg('mode', arg('url') ? 'synced' : 'local') as 'synced' | 'online' | 'local';
   const h = await openHeadless({ serverUrl: arg('url'), mount: arg('mount'), mode, title: arg('title') });
-  const { client } = h;
   const find = (name: string): number => {
+    const client = h.client;
     const n = client.tables.node.find((r) => r.name === name && client.index.isLive(r.id));
     if (!n) throw new Error(`no live node named ${name}`);
     return n.id;
   };
   const logs: unknown[] = [];
   const probe = new StorageProbe().start();
-  const ctx = { client, ops, find, settle: () => h.settle(), probe, log: (...a: unknown[]) => logs.push(a) };
+  const ctx = {
+    get client() {
+      return h.client;
+    },
+    h,
+    arg,
+    ops,
+    find,
+    settle: () => h.settle(),
+    probe,
+    log: (...a: unknown[]) => logs.push(a),
+  };
 
   let result: unknown;
   const code = arg('eval');
   if (code) {
     const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
-    result = await new AsyncFunction(...Object.keys(ctx), code)(...Object.values(ctx));
+    const names = ['client', 'h', 'arg', 'ops', 'find', 'settle', 'probe', 'log'] as const;
+    result = await new AsyncFunction(...names, code)(...names.map((n) => ctx[n]));
   } else {
     const file = process.argv.slice(2).find(
       (a, i, all) => !a.startsWith('--') && !FLAGS_WITH_VALUES.has(all[i - 1]),
@@ -56,7 +69,7 @@ async function main() {
   await h.settle();
   probe.stop();
 
-  const usage = await storageUsage(client.engine.dbKey);
+  const usage = await storageUsage(h.client.engine.dbKey);
   if (process.argv.includes('--json')) {
     console.log(JSON.stringify({ mode, result, logs, ...probe.summary(), stored: usage }));
   } else {

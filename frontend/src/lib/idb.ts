@@ -383,6 +383,13 @@ export async function resetWriteStats(): Promise<void> {
 }
 
 /** Run synchronous IDB operations inside a single transaction (WebKit-safe). */
+/**
+ * Fault injection for tests (randomized headless tests, debugging API):
+ * `abortNextWrites = n` aborts the next n readwrite transactions after their
+ * requests are queued, as if the browser had cancelled them.
+ */
+export const idbFaults = { abortNextWrites: 0 };
+
 async function runTx<T>(
   stores: string | string[],
   mode: IDBTransactionMode,
@@ -408,6 +415,10 @@ async function runTx<T>(
     try {
       fn(tx, setResult);
       if (count) flushStatsInTx(tx);
+      if (mode === 'readwrite' && idbFaults.abortNextWrites > 0) {
+        idbFaults.abortNextWrites -= 1;
+        tx.abort();
+      }
     } catch (err) {
       try {
         tx.abort();

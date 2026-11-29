@@ -35,6 +35,7 @@ import {
   remapUrlPath,
   remapWikilinksText,
 } from './lww';
+import { TreenodeClient } from './client';
 import { StorageProbe } from './storage_probe';
 import { SyncEngine } from './sync';
 import { emptyTables, type DbTables, type NodeRow, type SyncOp } from './types';
@@ -827,6 +828,107 @@ describe('Local write counter (--write-stats)', () => {
     } finally {
       enableWriteStats(false);
     }
+  });
+});
+
+describe('Sync convergence (bugs found by the headless fuzz test)', () => {
+  /** Scriptable mock server: full snapshot, delta pulls, pushes. */
+  function mockServer() {
+    const tables = emptyTables();
+    tables.node.push(makeNode({ id: 1, name: 'Root' }));
+    const srv = {
+      seq: 5,
+      urls: [] as string[],
+      changes: [] as unknown[],
+      onPush: (ops: SyncOp[]) => ({ results: ops.map((o) => ({ op_id: o.op_id, status: 'applied' })) as unknown[], stale_base: false }),
+      fetch: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        srv.urls.push(url.replace(/^.*\/api\/sync\//, '').replace(/\?.*$/, ''));
+        const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        if (url.includes('/api/sync/full')) {
+          return json({ full: true, title: 't', file_uuid: 'u', schema_version: 6, readonly: false, default_currency: 'AUD',
+            seq: srv.seq, min_seq: 1, tables, lww: {}, undo_history: [] });
+        }
+        if (url.includes('/api/sync/pull')) {
+          return json({ full: false, title: 't', file_uuid: 'u', readonly: false, seq: srv.seq, changes: srv.changes, lww: {}, undo_history: [] });
+        }
+        const body = JSON.parse(String(init?.body)) as { ops: SyncOp[] };
+        const r = srv.onPush(body.ops);
+        return json({ ok: true, seq: srv.seq, id_map: {}, undo_history: [], ...r });
+      }),
+    };
+    return srv;
+  }
+  const otherDeviceInsert = (id: number, seq: number) => ({
+    seq, table: 'node', op: 'i', pk: { id }, row: makeNode({ id, name: `other ${id}` }), client_id: 'other', ts: '2026-01-01T00:00:00.000000Z',
+  });
+
+  it('server changes pulled while edits are still queued are not lost', async () => {
+    const srv = mockServer();
+    const engine = new SyncEngine({ dbKey: 'mount:c1', mode: 'synced', apiBase: '/c', fetchFn: srv.fetch });
+    await engine.init();
+    // another device changed something; we push op1 and, while it is in flight, queue op2
+    srv.changes = [otherDeviceInsert(99, 6)];
+    srv.seq = 6;
+    srv.onPush = (ops) => {
+      if (ops.some((o) => o.op_id === 'op1')) engine.outbox = [...engine.outbox, { op_id: 'op2', type: 'node.rename', ts: 't', payload: {} }];
+      return { results: ops.map((o) => ({ op_id: o.op_id, status: 'applied' })), stale_base: false };
+    };
+    engine.outbox = [{ op_id: 'op1', type: 'node.rename', ts: 't', payload: {} }];
+    await engine.syncNow();
+    expect(engine.outbox.map((o) => o.op_id)).toEqual(['op2']);
+    expect(engine.tables.node.some((n) => n.id === 99)).toBe(false); // not applied over queued edits...
+    expect(engine.meta.seq).toBe(5); // ...and the position did not skip past it
+    await engine.syncNow(); // op2 pushed, outbox empty: now applied
+    expect(engine.tables.node.some((n) => n.id === 99)).toBe(true);
+    expect(engine.meta.seq).toBe(6);
+    engine.destroy();
+  });
+
+  it('a rejected op or a stale base makes the next pull a full one', async () => {
+    for (const reply of [
+      { results: [{ op_id: 'x', status: 'error', error: 'node not found' }], stale_base: false },
+      { results: [{ op_id: 'x', status: 'applied' }], stale_base: true },
+    ]) {
+      const srv = mockServer();
+      const engine = new SyncEngine({ dbKey: 'mount:c2', mode: 'synced', apiBase: '/c', fetchFn: srv.fetch });
+      await engine.init();
+      srv.urls = [];
+      srv.onPush = () => reply;
+      engine.tables.node[0].name = 'optimistic';
+      await engine.enqueueOp('node.rename', { node_id: 1, name: 'optimistic' });
+      expect(srv.urls).toEqual(['push', 'full']);
+      expect(engine.tables.node[0].name).toBe('Root'); // converged to the server
+      engine.destroy();
+    }
+  });
+
+  it('local undo only for still-queued edits; local redo re-queues them', async () => {
+    const srv = mockServer();
+    let online = true;
+    const f = vi.fn(async (i: RequestInfo | URL, init?: RequestInit) => {
+      if (!online) throw new TypeError('offline');
+      return srv.fetch(i, init);
+    });
+    const client = new TreenodeClient({ dbKey: 'mount:c3', mode: 'synced', apiBase: '/c', fetchFn: f });
+    await client.engine.init();
+    await client.renameNode(1, 'synced edit'); // pushed
+    online = false;
+    // offline: the server's undo is unreachable; the synced edit must not be reverted locally
+    const r = await client.undo('offline');
+    expect(r.ok).toBe(false);
+    expect(r.message).toContain('already synced');
+    expect(client.tables.node[0].name).toBe('synced edit');
+
+    await client.renameNode(1, 'offline edit'); // queued
+    expect(client.engine.outbox).toHaveLength(1);
+    expect((await client.undo('offline')).ok).toBe(true);
+    expect(client.tables.node[0].name).toBe('synced edit');
+    expect(client.engine.outbox).toHaveLength(0);
+    expect((await client.redo('offline')).ok).toBe(true);
+    expect(client.tables.node[0].name).toBe('offline edit');
+    expect(client.engine.outbox.map((o) => o.type)).toEqual(['node.rename']); // re-queued for the server
+    client.engine.destroy();
   });
 });
 

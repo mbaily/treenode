@@ -299,8 +299,14 @@ def apply_sync_ops(
     ops_list: list[dict[str, Any]],
     *,
     default_currency: str = ops.DEFAULT_CURRENCY,
+    base_seq: int | None = None,
 ) -> dict[str, Any]:
-    """Apply a batch of client operations idempotently with field-level LWW and ID remapping."""
+    """Apply a batch of client operations idempotently with field-level LWW and ID remapping.
+
+    base_seq: the client's sync position (what it had pulled) when it made these
+    ops. The response's `stale_base` is true if any other writer changed the
+    database after it, so the client's optimistic results may differ from the
+    server's and it should pull full state rather than a delta."""
     if store.readonly:
         raise ReadOnlyError()
     if not client_id or not isinstance(client_id, str):
@@ -361,9 +367,14 @@ def apply_sync_ops(
 
         results.append(res)
 
+    stale_base = base_seq is not None and store.scalar(
+        "SELECT 1 FROM sync_change WHERE seq > ? AND client_id IS NOT ? LIMIT 1",
+        (base_seq, client_id),
+    ) is not None
     return {
         "ok": True,
         "seq": store.sync_seq(),
+        "stale_base": stale_base,
         "id_map": mapper.new_mappings,
         "results": results,
         "undo_history": store.undo_history(),
