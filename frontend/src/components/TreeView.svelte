@@ -1511,6 +1511,13 @@
                 </div>
               {/if}
               <div class="flex flex-wrap gap-2 items-center">
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost btn-square"
+                  onclick={() => ctrl.clearSelection()}
+                  title="Clear selection"
+                  aria-label="Clear selection"
+                ><Icons name="x_mark" /></button>
                 <span class="font-bold whitespace-nowrap">{liveSel.length} selected</span>
                 <div class="join">
                   <button
@@ -1592,13 +1599,6 @@
                   onclick={() => ctrl.copyText(ops.exportSubtreeText(ctrl.index, liveSel))}
                   title="Copy selected subtree(s) as indented text"
                 >Copy txt</button>
-                <button
-                  type="button"
-                  class="btn btn-xs btn-ghost btn-square"
-                  onclick={() => ctrl.clearSelection()}
-                  title="Clear selection"
-                  aria-label="Clear selection"
-                ><Icons name="x_mark" /></button>
                 {#if onlySel}
                   <button
                     type="button"
