@@ -13,6 +13,7 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
   import { renderMarkdown } from '../lib/domain/markdown';
+  import { missingFileLinkMessage } from '../lib/mdlinks';
   import * as subtreedoc from '../lib/domain/subtreedoc';
   import Icons from './Icons.svelte';
 
@@ -167,7 +168,12 @@
       return;
     }
     const wiki = t?.closest('[data-wiki-node]') as HTMLElement | null;
-    if (wiki?.dataset.wikiNode && plain(e)) onOpenNode(Number(wiki.dataset.wikiNode));
+    if (wiki?.dataset.wikiNode && plain(e)) {
+      onOpenNode(Number(wiki.dataset.wikiNode));
+      return;
+    }
+    const missingFile = missingFileLinkMessage(t);
+    if (missingFile) ctrl.showToast(missingFile, true);
   }
 
   onMount(() => {

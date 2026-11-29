@@ -7,9 +7,11 @@ import MarkdownIt from 'markdown-it';
 import type { NodeIndex } from '../index';
 import {
   headingSlug,
+  isFileLink,
   iterWikilinks,
   parseWikilinkInner,
   resolvedLinkLabel,
+  resolveFileLink,
   resolveWikilink,
   type LinkStatus,
   type WikiLink,
@@ -68,7 +70,7 @@ md.renderer.rules.wikilink = (tokens, idx, _options, env: MdEnv) => {
   }
   if (res.status === 'self_anchor' && res.heading) {
     const sl = escapeHtml(headingSlug(res.heading));
-    return `<a class="tn-wikilink" href="#${sl}" data-md-jump="${sl}">${label}</a>`;
+    return `<a class="tn-wikilink" href="node/${env.nodeId}#${sl}" data-md-jump="${sl}">${label}</a>`;
   }
   if (res.status === 'ambiguous') {
     const liveCands = res.candidates.filter((c) => env.index!.isLive(c));
@@ -114,7 +116,36 @@ md.renderer.rules.link_open = (tokens, idx, options, env: MdEnv, self) => {
     tokens[idx].attrSet('target', '_blank');
     tokens[idx].attrSet('rel', 'noopener noreferrer');
   } else if (href.startsWith('#') && href.length > 1) {
-    tokens[idx].attrSet('data-md-jump', headingSlug(href.slice(1)));
+    const slug = headingSlug(href.slice(1));
+    tokens[idx].attrSet('data-md-jump', slug);
+    // a real URL for copy / new tab: this node at that heading
+    if (env.nodeId !== undefined) tokens[idx].attrSet('href', `node/${env.nodeId}#${slug}`);
+  } else if (isFileLink(href) && env.index) {
+    // `../README.md` from an imported file: open the node of that name instead
+    // of letting the browser resolve it against the database URL
+    const tok = tokens[idx];
+    const res = resolveFileLink(env.index, href);
+    const scroll = res.heading ? headingSlug(res.heading) : '';
+    if (scroll) tok.attrSet('data-md-scroll', scroll);
+    if (res.status === 'ok' && res.nodeId !== null) {
+      tok.attrSet('href', `node/${res.nodeId}${scroll ? `#${scroll}` : ''}`);
+      tok.attrSet('data-wiki-node', String(res.nodeId));
+      tok.attrSet('class', 'tn-wikilink');
+    } else {
+      tok.attrs = (tok.attrs ?? []).filter(([k]) => k !== 'href'); // nothing to navigate to
+      tok.attrSet('role', 'button');
+      tok.attrSet('tabindex', '0');
+      if (res.status === 'ambiguous') {
+        const live = res.candidates.filter((c) => env.index!.isLive(c));
+        tok.attrSet('data-wiki-candidates', live.join(','));
+        tok.attrSet('class', 'tn-wikilink-ambiguous');
+        tok.attrSet('title', `Several nodes are named ${res.fileName}, click to choose`);
+      } else {
+        tok.attrSet('data-md-file-missing', res.fileName);
+        tok.attrSet('class', 'tn-wikilink-broken');
+        tok.attrSet('title', `${href}: no node named ${res.fileName}`);
+      }
+    }
   }
   if (origLinkOpen) return origLinkOpen(tokens, idx, options, env, self);
   return self.renderToken(tokens, idx, options);
@@ -141,7 +172,7 @@ export interface MdHeading {
 }
 
 export interface MdLinkEntry {
-  kind: 'wiki' | 'url' | 'anchor';
+  kind: 'wiki' | 'url' | 'anchor' | 'file';
   label: string;
   status?: LinkStatus;
   nodeId?: number | null;
@@ -193,6 +224,18 @@ export function extractMarkdownOutline(
               links.push({ kind: 'anchor', label, heading: headingSlug(href.slice(1)), href });
             } else if (href.startsWith('http://') || href.startsWith('https://')) {
               links.push({ kind: 'url', label, href });
+            } else if (index && isFileLink(href)) {
+              const res = resolveFileLink(index, href);
+              links.push({
+                kind: 'file',
+                label,
+                href,
+                status: res.status,
+                nodeId: res.nodeId,
+                heading: res.heading ? headingSlug(res.heading) : null,
+                target: res.fileName,
+                candidates: res.candidates.filter((c) => index.isLive(c)),
+              });
             }
           }
         }

@@ -11,6 +11,7 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
   import { extractMarkdownOutline, renderMarkdown } from '../lib/domain/markdown';
+  import { missingFileLinkMessage } from '../lib/mdlinks';
   import Icons from './Icons.svelte';
 
   interface Props {
@@ -168,7 +169,10 @@
     if (wiki?.dataset.wikiNode) {
       e.preventDefault();
       void step(Number(wiki.dataset.wikiNode));
+      return;
     }
+    const missingFile = missingFileLinkMessage(t);
+    if (missingFile) ctrl.showToast(missingFile, true);
   }
 
   function handleTextareaKeydown(e: KeyboardEvent) {

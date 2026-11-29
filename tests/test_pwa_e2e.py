@@ -1264,3 +1264,66 @@ def test_pwa_offline_io_formats_and_lww_conflict_log(tmp_path):
         srv.should_exit = True
         th.join(timeout=5)
         reg.close_all()
+
+
+def test_notes_links_heading_urls_file_links_and_missing_mount(tmp_path):
+    """Heading links carry node/ID#slug; a relative file link (../README.md)
+    opens the node of that name or says there is none, never leaving the
+    database; after a "nothing mounted" page the databases still open."""
+    from playwright.sync_api import sync_playwright
+
+    db = tmp_path / "mydb.db"
+    s = Store.open(db)
+    filler = "\n\n".join(f"para {i}" for i in range(80))
+    help_id = ops.create_node(s, "help", notes=(
+        f"# Top\n\n[go down](#far-away) [readme](../README.md) [guide](docs/Guide.md#Part%20Two)\n\n"
+        f"{filler}\n\n## Far Away\n\nthe end\n"))
+    guide_id = ops.create_node(s, "guide", notes=f"# Guide\n\n{filler}\n\n## Part Two\n\nhere\n")
+    s.close()
+    srv, th, reg, port = _start_multi_server({"mydb": db})
+    base = f"http://127.0.0.1:{port}"
+    page_errors: list[str] = []
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            pg = browser.new_page(viewport={"width": 1000, "height": 700})
+            pg.on("pageerror", lambda e: page_errors.append(str(e)))
+            pg.goto(f"{base}/mydb/node/{help_id}")
+            prev = "[data-notes-preview]"
+            pg.wait_for_selector(f"{prev} a:has-text('go down')")
+            assert pg.get_attribute(f"{prev} a:has-text('go down')", "href") == f"node/{help_id}#far-away"
+            pg.click(f"{prev} a:has-text('go down')")
+            pg.wait_for_function("() => location.hash === '#far-away'")
+            assert pg.evaluate("location.pathname") == f"/mydb/node/{help_id}"
+
+            # no node named README: a toast, and we stay on the page
+            pg.click(f"{prev} [data-md-file-missing]:has-text('readme')")
+            pg.wait_for_selector("[role=alert]:has-text('No node named README.md')")
+            assert pg.evaluate("location.pathname") == f"/mydb/node/{help_id}"
+
+            # docs/Guide.md#Part Two opens node 'guide' at that heading
+            pg.click(f"{prev} a:has-text('guide')")
+            pg.wait_for_function(f"() => location.pathname === '/mydb/node/{guide_id}'")
+            pg.wait_for_selector(f"{prev} [data-md-heading='part-two']")
+            pg.wait_for_function("""() => { const r = document.querySelector("[data-md-heading='part-two']")
+                                            .getBoundingClientRect(); return r.top >= 0 && r.top < innerHeight; }""")
+
+            # a copied heading URL opens the node scrolled to that heading
+            pg.goto(f"{base}/mydb/node/{help_id}#far-away")
+            pg.wait_for_selector(f"{prev} [data-md-heading='far-away']")
+            pg.wait_for_function("""() => { const r = document.querySelector("[data-md-heading='far-away']")
+                                            .getBoundingClientRect(); return r.top >= 0 && r.top < innerHeight; }""")
+
+            # a page for an unknown mount, then the real database still opens
+            pg.goto(f"{base}/README.md")
+            pg.wait_for_selector("text=Nothing is mounted at")
+            pg.click("a[href='mydb/']")
+            pg.wait_for_function("() => location.pathname.startsWith('/mydb/')")
+            pg.wait_for_selector("#tree a:has-text('help')")
+            assert not pg.is_visible("text=Nothing is mounted at")
+            assert page_errors == []
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { headingFromUrl } from '../lib/mdlinks';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { DbController, type OpenNotesOpts } from '../lib/controller.svelte';
   import { setDebugController } from '../lib/debug';
@@ -194,6 +195,9 @@
     const nodeMatch = /^node\/(-?\d+)$/.exec(rel);
     if (nodeMatch) {
       view = { kind: 'node', id: Number(nodeMatch[1]) };
+      // node/ID#heading (a copied heading link): open at that heading
+      const heading = headingFromUrl();
+      if (heading && ctrl) ctrl.pendingScrollHeading = heading;
       return;
     }
     if (rel === 'trash') { view = { kind: 'trash' }; return; }

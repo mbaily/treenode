@@ -328,6 +328,53 @@ export function resolveWikilink(
   return { link, status: st, nodeId: nid, heading: link.heading, candidates: cands };
 }
 
+export interface ResolvedFileLink {
+  status: LinkStatus;
+  /** the file name the link points at, e.g. `README.md` */
+  fileName: string;
+  nodeId: number | null;
+  candidates: number[];
+  /** the `#fragment`, if any */
+  heading: string | null;
+}
+
+/** A link scheme (`https:`, `mailto:`, …) or protocol-relative `//host`. */
+const SCHEME_RE = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/\/)/;
+
+/** A relative file link such as `../README.md` or `docs/setup.md#install`. */
+export function isFileLink(href: string): boolean {
+  return href !== '' && !href.startsWith('#') && !SCHEME_RE.test(href);
+}
+
+/**
+ * Notes imported from files keep links like `../README.md`, which the web app
+ * can't follow. Match the file name to a node instead: a node named
+ * `README.md`, else one named `README` (case-insensitive, like a wikilink).
+ */
+export function resolveFileLink(idx: NodeIndex, href: string): ResolvedFileLink {
+  const hashAt = href.indexOf('#');
+  const path = (hashAt === -1 ? href : href.slice(0, hashAt)).split('?')[0].replace(/\/+$/, '');
+  const frag = hashAt === -1 ? '' : href.slice(hashAt + 1);
+  const decode = (s: string) => {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return s;
+    }
+  };
+  const fileName = decode(path.slice(path.lastIndexOf('/') + 1)).trim();
+  const heading = frag ? decode(frag) : null;
+  if (!fileName || fileName === '.' || fileName === '..') {
+    return { status: 'broken', fileName, nodeId: null, candidates: [], heading };
+  }
+  let matches = matchGlobal(idx, fileName, false);
+  const dot = fileName.lastIndexOf('.');
+  if (matches.length === 0 && dot > 0) matches = matchGlobal(idx, fileName.slice(0, dot), false);
+  if (matches.length === 1) return { status: 'ok', fileName, nodeId: matches[0], candidates: [], heading };
+  if (matches.length > 1) return { status: 'ambiguous', fileName, nodeId: null, candidates: matches, heading };
+  return { status: 'broken', fileName, nodeId: null, candidates: [], heading };
+}
+
 export function backlinks(
   tables: DbTables,
   targetNodeId: number,

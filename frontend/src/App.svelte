@@ -60,7 +60,7 @@
         title: localId,
       };
     }
-    if (missing) return { kind: 'mounts' };
+    if (missingMount) return { kind: 'mounts' };
     const useInitialTitle = isInitial && initialTitle && initialTitle !== 'treenode';
     return {
       kind: 'db',
@@ -70,6 +70,13 @@
       title: useInitialTitle ? initialTitle : seg,
     };
   }
+
+  // The server's "nothing mounted at this URL" applies only to the URL the
+  // page was loaded at; any later navigation must route normally.
+  // svelte-ignore state_referenced_locally
+  let missingMount = $state<string | null>(missing);
+  // svelte-ignore state_referenced_locally
+  let missingMountError = $state<string | null>(missingError);
 
   let route = $state<RouteTarget>(resolveRoute(true));
   let pwaUpdateAvailable = $state(false);
@@ -84,12 +91,19 @@
     }
   });
 
+  function clearMissing() {
+    missingMount = null;
+    missingMountError = null;
+  }
+
   function onPopState() {
+    clearMissing();
     route = resolveRoute();
   }
 
   function navigateTo(url: string) {
     window.history.pushState(null, '', url);
+    clearMissing();
     route = resolveRoute();
   }
 
@@ -139,8 +153,8 @@
 {#if route.kind === 'mounts'}
   <MountsPage
     {rootPrefix}
-    {missing}
-    {missingError}
+    missing={missingMount}
+    missingError={missingMountError}
     onOpenDb={(url) => navigateTo(url)}
   />
 {:else}

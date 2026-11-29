@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import type { NodeIndex } from '../lib/index';
   import { extractMarkdownOutline, renderMarkdown } from '../lib/domain/markdown';
+  import { missingFileLinkMessage, showHeadingInUrl } from '../lib/mdlinks';
 
   interface Props {
     title: string;
@@ -12,6 +13,7 @@
     onOpenNode: (id: number, scrollHeading?: string) => void;
     onBrokenWikilink: (target: string, raw: string) => void;
     onAmbiguousWikilink: (candidateIds: number[], scrollHeading?: string) => void;
+    onToast?: (message: string) => void;
   }
 
   let {
@@ -23,6 +25,7 @@
     onOpenNode,
     onBrokenWikilink,
     onAmbiguousWikilink,
+    onToast,
   }: Props = $props();
 
   let showToc = $state(true);
@@ -44,6 +47,13 @@
     if (jump?.dataset.mdJump) {
       e.preventDefault();
       scrollToSlug(jump.dataset.mdJump);
+      showHeadingInUrl(jump.dataset.mdJump);
+      return;
+    }
+    const missingFile = missingFileLinkMessage(target);
+    if (missingFile) {
+      e.preventDefault();
+      onToast?.(missingFile);
       return;
     }
     const wiki = target.closest('[data-wiki-node]') as HTMLElement | null;
@@ -180,6 +190,8 @@
                 onClose();
               }}
             >? {lk.label} ({lk.candidates.length} matches)</button>
+          {:else if lk.kind === 'file'}
+            <span class="text-error opacity-70 truncate shrink-0" title="{lk.href}: no node named {lk.target}">✗ {lk.label}</span>
           {:else if lk.status === 'broken' && lk.target}
             <button
               type="button"

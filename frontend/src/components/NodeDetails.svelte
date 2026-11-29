@@ -22,6 +22,7 @@
   import GoneView from './GoneView.svelte';
   import Icons from './Icons.svelte';
   import MarkdownReaderModal from './MarkdownReaderModal.svelte';
+  import { missingFileLinkMessage, showHeadingInUrl } from '../lib/mdlinks';
   import NodeVersioningSection from './NodeVersioningSection.svelte';
 
   interface Props {
@@ -375,6 +376,13 @@
     if (jump && jump.dataset.mdJump) {
       e.preventDefault();
       scrollToHeading(jump.dataset.mdJump);
+      showHeadingInUrl(jump.dataset.mdJump);
+      return;
+    }
+    const missingFile = missingFileLinkMessage(target);
+    if (missingFile) {
+      e.preventDefault();
+      ctrl.showToast(missingFile, true);
       return;
     }
     const wiki = target.closest('[data-wiki-node]') as HTMLElement | null;
@@ -1415,6 +1423,7 @@
       onOpenNode={(id, heading) => openNodeWithHeading(id, heading)}
       onBrokenWikilink={(target, raw) => void handleBrokenWikilink(target, raw)}
       onAmbiguousWikilink={(cands, heading) => handleAmbiguousWikilink(cands, heading)}
+      onToast={(msg) => ctrl.showToast(msg, true)}
     />
   {/if}
 {/if}
