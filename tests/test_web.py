@@ -355,3 +355,12 @@ def test_export_import_check_repair_and_backup_apis(web, tmp_path):
     # Backup API
     bak = c.post("/api/backup", json={}, headers=SYNC_HDR).json()
     assert bak["ok"] is True and ".bak-" in bak["filename"]
+
+
+def test_spa_exposes_app_version(web):
+    from treenode import __version__
+
+    app, _ = web
+    c = client(app)
+    html = c.get("/").text
+    assert f'data-version="{__version__}"' in html

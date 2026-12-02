@@ -11,6 +11,7 @@
     initialReadonly?: boolean;
     missing?: string | null;
     missingError?: string | null;
+    version?: string;
   }
 
   let {
@@ -20,6 +21,7 @@
     initialReadonly = false,
     missing = null,
     missingError = null,
+    version = '',
   }: Props = $props();
 
   type RouteTarget =
@@ -153,6 +155,7 @@
 {#if route.kind === 'mounts'}
   <MountsPage
     {rootPrefix}
+    {version}
     missing={missingMount}
     missingError={missingMountError}
     onOpenDb={(url) => navigateTo(url)}
@@ -161,6 +164,7 @@
   {#key route.dbKey}
     <DbShell
       {rootPrefix}
+      {version}
       dbBase={route.dbBase}
       dbKey={route.dbKey}
       kind={route.dbKind}

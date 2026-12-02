@@ -27,6 +27,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from treenode import __version__
 from treenode.core import check as checkmod
 from treenode.core import sync as S
 from treenode.core.store import Store
@@ -62,6 +63,7 @@ env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=select_autoesca
 env.globals["write_stats"] = False
 env.globals["debug_api"] = False
 env.globals["toasts_off"] = "[]"
+env.globals["version"] = __version__
 
 
 def set_client_options(*, write_stats: bool = False, debug_api: bool = False,

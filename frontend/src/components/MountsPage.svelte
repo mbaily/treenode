@@ -21,12 +21,13 @@
 
   interface Props {
     rootPrefix: string;
+    version?: string;
     missing?: string | null;
     missingError?: string | null;
     onOpenDb?: (url: string) => void;
   }
 
-  let { rootPrefix, missing = null, missingError = null, onOpenDb }: Props = $props();
+  let { rootPrefix, version = '', missing = null, missingError = null, onOpenDb }: Props = $props();
 
   function consumeInlineMounts(): MountInfo[] | null {
     if (typeof document === 'undefined') return null;
@@ -291,7 +292,12 @@
 
 <div class="max-w-4xl mx-auto flex flex-col gap-6 p-6">
   <div class="flex items-center justify-between gap-2">
-    <h1 class="text-2xl font-bold">treenode</h1>
+    <div class="flex items-baseline gap-2">
+      <h1 class="text-2xl font-bold">treenode</h1>
+      {#if version}
+        <span class="text-xs opacity-40 font-mono select-none" data-app-version>v{version}</span>
+      {/if}
+    </div>
     {#if serverOffline}
       <span class="badge badge-warning badge-sm">Offline — showing cached databases</span>
     {/if}

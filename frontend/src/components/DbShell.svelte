@@ -35,6 +35,7 @@
 
   interface Props {
     rootPrefix: string; // e.g. "" or "/treenode_web"
+    version?: string;
     dbBase: string; // e.g. "" (single), "/work", "/treenode_web/work", "/local/abc"
     dbKey: string; // e.g. "single", "mount:work", "local:abc"
     kind: 'server' | 'local';
@@ -45,6 +46,7 @@
 
   let {
     rootPrefix,
+    version = '',
     dbBase,
     dbKey,
     kind,
@@ -927,6 +929,9 @@
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('history')} title="Your history" aria-label="History"><Icons name="history" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('tools')} title="Import, export &amp; maintenance" aria-label="Tools"><Icons name="tools" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => { shortcutsOpen = !shortcutsOpen; }} title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts"><Icons name="help" /></button>
+    {#if version}
+      <span class="text-xs opacity-40 font-mono shrink-0 px-1 select-none" data-app-version>v{version}</span>
+    {/if}
   </div>
 
   <div bind:this={searchResultsEl} id="search-results" class="absolute top-full left-1 right-1 z-50">

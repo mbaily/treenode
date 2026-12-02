@@ -15,6 +15,7 @@ from textual.screen import Screen
 from textual.suggester import Suggester
 from textual.widgets import Input, Label, Static
 
+from treenode import __version__
 from treenode.errors import TreenodeError
 from treenode.ui.keymap import LIST_KEYS, Keymap, Match, key_token
 from treenode.ui.widgets import RowList, StatusBar
@@ -62,6 +63,37 @@ class Title(Static):
     Title { dock: top; height: 1; background: $primary 40%; color: $text; text-style: bold; padding: 0 1; }
     """
 
+    def __init__(self, text: str = "", **kwargs: Any) -> None:
+        super().__init__("", **kwargs)
+        self._text = text
+
+    def on_mount(self) -> None:
+        self._draw()
+
+    def on_resize(self) -> None:
+        self._draw()
+
+    def set_text(self, text: str) -> None:
+        self._text = text
+        self._draw()
+
+    def _draw(self) -> None:
+        ver = f"v{__version__}"
+        clean = self._text.replace("\n", " ")
+        width = self.size.width - 2
+        if width <= 0:
+            self.update(Text(clean) + Text("  ") + Text(ver, style="dim not bold"))
+            return
+        if width <= len(ver) + 2:
+            self.update(Text(clean))
+            return
+        left_w = width - len(ver) - 2
+        left = Text(clean)
+        if left.cell_len > left_w:
+            left.truncate(left_w, overflow="ellipsis")
+        pad = max(0, left_w - left.cell_len)
+        self.update(left + Text(" " * (pad + 2)) + Text(ver, style="dim not bold"))
+
 
 class BaseScreen(Screen[Any]):
     DEFAULT_CSS = """
@@ -90,7 +122,7 @@ class BaseScreen(Screen[Any]):
     # ---- layout ---------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
-        yield Title(Text(self.TITLE_TEXT), id="title")
+        yield Title(self.TITLE_TEXT, id="title")
         yield from self.compose_body()
         with Vertical(id="bottom"):
             yield PromptBar(id="prompt")
@@ -129,7 +161,7 @@ class BaseScreen(Screen[Any]):
         self.update_info()
 
     def set_title(self, text: str) -> None:
-        self.query_one("#title", Title).update(Text(text))  # never markup
+        self.query_one("#title", Title).set_text(text)  # never markup
 
     @property
     def status(self) -> StatusBar:

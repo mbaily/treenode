@@ -406,3 +406,16 @@ def test_paste_clears_visual_mode_and_narrow_status_bar_safe(store):
 
     run_ui(store, s)
 
+
+def test_title_bar_shows_version_with_v_prefix(store):
+    from treenode import __version__
+
+    ops.create_node(store, "One")
+
+    async def s(ui):
+        rendered = str(ui.screen.query_one("#title").render())
+        assert f"v{__version__}" in rendered
+        assert "version" not in rendered.lower()
+
+    run_ui(store, s)
+

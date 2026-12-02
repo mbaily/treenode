@@ -23,6 +23,7 @@ This file is automatically loaded by Antigravity sessions and subagents working 
 - **Deployment (`deploy/`, `deploy.sh`):**
   - Production runs via systemd (`/opt/treenode_tui`, `treenode-web.service`) with Python only (`deploy.sh` uses `uv sync --no-dev --frozen`).
   - **Production must not require Node/npm at runtime** — prebuild frontend assets into `src/treenode/web/static/app/` and CSS into `src/treenode/web/static/app.css` (`uv run python tools/build_css.py`) and keep `frontend/`, `node_modules/`, `tools/`, and `src/treenode/web/static/tailwind.js` excluded in `deploy.sh`.
+  - **Version bumps:** Whenever making changes and deploying, bump the version in `src/treenode/__init__.py` (`__version__`), `pyproject.toml` (`version`, then run `uv lock` on the dev host so `uv sync --frozen` succeeds), and `frontend/package.json` (`version`). Both the TUI and Web UI display `v<version>`.
 - **Styling:**
   - Pure black DaisyUI (`#000`, `data-theme="black"`) + vendored `daisyui.min.css` + prebuilt Tailwind utilities in `src/treenode/web/static/app.css`.
   - Whenever Tailwind classes change in `frontend/src/` or templates, run `uv run python tools/build_css.py` so `app.css` stays complete with no runtime Tailwind compiler.
