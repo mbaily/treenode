@@ -105,8 +105,8 @@ Commands (press : )
   :undo clear                                 clear undo history
   :undolist                                   undo history
   :log [here]                                 event log (all sessions; 'here' for cursor node)
-  :import FMT PATH [--top]                    import file under cursor node (json|opml|md|csv|txt)
-  :export FMT PATH [--subtree]                export whole tree or cursor/selection subtrees
+  :import [FMT] PATH [--child|--below|--above|--top] [--merge] [--merge-key FIELD]import file (json|jsonl|opml|md|csv|txt)
+  :export [FMT] PATH [--subtree]              export whole tree or cursor/selection subtrees
   :check [--repair]                           integrity check
   :backup                                     back up the database file now
   :expand                                     open all folds under cursor

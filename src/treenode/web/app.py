@@ -334,6 +334,7 @@ def build_routes(state: WebState) -> list[Route]:
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", _db_title(ctx.store).removesuffix(".db")).strip("_") or "treenode"
         mime = {
             "json": "application/json; charset=utf-8",
+            "jsonl": "application/x-ndjson; charset=utf-8",
             "opml": "text/xml; charset=utf-8",
             "md": "text/markdown; charset=utf-8",
             "csv": "text/csv; charset=utf-8",

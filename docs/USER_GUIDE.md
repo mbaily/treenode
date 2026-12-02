@@ -411,7 +411,7 @@ Press `:` to open the palette. Type a command and its arguments, then press
 | `:undo clear` | Clear the undo history. |
 | `:undolist` | Open the Undo history. |
 | `:log [here]` | Open the append-only cross-session event log (`here` filters to the cursor node). |
-| `:import [FMT] PATH [--top]` | Import a file under the cursor node, or at top level with `--top`. |
+| `:import [FMT] PATH [--child\|--below\|--above\|--top] [--merge] [--merge-key FIELD]` | Import a file as children (`--child`, default), siblings (`--below`/`--above`), or at top level (`--top`). `--merge` / `--merge-key` does a non-destructive upsert for JSON/JSONL. |
 | `:export [FMT] PATH [--subtree]` | Export the whole tree (or the hoisted subtree), or only the selection / cursor subtrees with `--subtree`. |
 | `:check [--repair]` | Run the integrity check. `--repair` fixes what it can first. |
 | `:backup` | Back up the database file now. |
@@ -1063,13 +1063,15 @@ A picker shows at most 500 rows; keep typing to narrow the list.
 
 | FMT | Extensions | Contents |
 |-----|------------|----------|
-| `json` | `.json` | **Full fidelity**: types, fields, values, tags, notes. |
+| `json` | `.json` | **Full fidelity**: types, fields, values, tags, notes. Subtree exports include only the types & bookmarks used by that subtree. Import also accepts bare node objects/arrays and shorthand `"fields": {"k": v}` maps. |
+| `jsonl` | `.jsonl`, `.ndjson` | **JSON Lines**: one node object per line (with optional recursive `children`, shorthand `fields`, `tags`, `notes`). Supports `--merge` / `--merge-key`. |
 | `opml` | `.opml`, `.xml` | an outline, readable by other outliners |
 | `md` | `.md`, `.markdown` | Nested bullets, with notes as indented paragraphs. Import also understands `#` headings and numbered lists. |
 | `csv` | `.csv` | One row per node: `id, parent_id, path, name, type, tags, notes`, then one column per field. Import rebuilds the hierarchy from `id` / `parent_id`, or from `path` when those are missing. |
 | `txt` | `.txt` | Indented plain text: one name per line, 2 spaces per level. |
 
 - An import is a single undo step.
+- **CLI import / export:** run `treenode export DB.db [OUT|-] [--fmt FMT] [--subtree TARGET ...]` and `treenode import DB.db [IN|-] [--fmt FMT] [--target TARGET] [--child|--below|--above|--top] [--merge] [--merge-key FIELD]` from the shell (`TARGET` is `#ID` or a slash path like `"Belongings/Kitchen"`).
 - **Clipboard:** `Y` copies the subtrees as indented text. `:yank path|name`
   copies the path or name. `g p` pastes indented text as new nodes.
 - **How copying works:** treenode writes to the clipboard with the terminal's

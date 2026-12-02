@@ -1174,24 +1174,75 @@ class TreeScreen(BaseScreen):
             raise ValidationError("usage: log [here]")
 
     def cmd_import(self, args: list[str], rest: str) -> None:
-        top = "--top" in args
-        args = [a for a in args if a != "--top"]
-        if len(args) == 1:
-            fmt, path = None, args[0]
-        elif len(args) == 2 and args[0] in FORMATS:
-            fmt, path = args
+        from pathlib import Path
+
+        where: str | None = None
+        merge = False
+        merge_key: str | None = None
+        pos_args: list[str] = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("--child", "--below", "--above", "--top"):
+                w = a[2:]
+                if where is not None and where != w:
+                    raise ValidationError("choose only one of --child, --below, --above, --top")
+                where = w
+            elif a == "--merge":
+                merge = True
+            elif a == "--merge-key":
+                if i + 1 >= len(args):
+                    raise ValidationError("--merge-key requires a field name")
+                i += 1
+                merge_key = args[i]
+                merge = True
+            elif a.startswith("--merge-key="):
+                merge_key = a.split("=", 1)[1]
+                if not merge_key:
+                    raise ValidationError("--merge-key requires a field name")
+                merge = True
+            elif a.startswith("--"):
+                raise ValidationError(f"unknown option: {a}")
+            else:
+                pos_args.append(a)
+            i += 1
+
+        if len(pos_args) == 1:
+            fmt, path = None, pos_args[0]
+        elif len(pos_args) == 2 and pos_args[0] in FORMATS:
+            fmt, path = pos_args
         else:
-            raise ValidationError("usage: import [FMT] PATH [--top]")
-        parent = None if top else (self.cursor if self.cursor is not None else self.tree.root)
+            raise ValidationError(
+                "usage: import [FMT] PATH [--child|--below|--above|--top] [--merge] [--merge-key FIELD]"
+            )
+
+        placement = where or "child"
+        anchor = None if placement == "top" else (self.cursor if self.cursor is not None else self.tree.root)
+        stats: dict[str, int] = {}
         try:
-            new = import_file(self.store, fmt, path, parent)
+            new = import_file(
+                self.store,
+                fmt,
+                Path(path).expanduser(),
+                where=placement,
+                target_id=anchor,
+                merge=merge,
+                merge_key=merge_key,
+                stats=stats,
+            )
         except OSError as e:
             raise ValidationError(str(e)) from e
-        if parent is not None:
-            ops.set_expanded(self.store, parent, True)
-        self.after_change(new[0] if new else None, f"imported {_plural(len(new), 'top-level node')}")
+        if placement == "child" and anchor is not None:
+            ops.set_expanded(self.store, anchor, True)
+        if merge:
+            msg = f"merged: {stats.get('created', 0)} created, {stats.get('updated', 0)} updated"
+        else:
+            msg = f"imported {_plural(len(new), 'top-level node')}"
+        self.after_change(new[0] if new else None, msg)
 
     def cmd_export(self, args: list[str], rest: str) -> None:
+        from pathlib import Path
+
         sub = "--subtree" in args
         args = [a for a in args if a != "--subtree"]
         if len(args) == 1:
@@ -1200,9 +1251,14 @@ class TreeScreen(BaseScreen):
             fmt, path = args
         else:
             raise ValidationError("usage: export [FMT] PATH [--subtree]")
-        roots = self.targets() if sub else (None if self.tree.root is None else [self.tree.root])
+        if sub:
+            roots = self.targets()
+            if not roots:
+                raise ValidationError("no node selected to export")
+        else:
+            roots = None if self.tree.root is None else [self.tree.root]
         try:
-            export_file(self.store, fmt, path, roots)
+            export_file(self.store, fmt, Path(path).expanduser(), roots)
         except OSError as e:
             raise ValidationError(str(e)) from e
         self.flash(f"exported to {path}")

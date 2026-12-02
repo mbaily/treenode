@@ -404,7 +404,7 @@ Every action has a stable id; `keybindings` maps action id → list of keys, ove
 
 ### 14.1 Commands (`:`)
 
-`:q`, `:new TYPE`, `:type NAME`, `:types`, `:tags`, `:trash`, `:bookmarks`, `:bookmark NAME`, `:searches`, `:search save NAME QUERY`, `:search QUERY`, `:select[!] QUERY`, `:sort ...`, `:clone shallow`, `:yank path|name`, `:hoist`, `:undo clear`, `:undolist`, `:import FMT PATH`, `:export FMT PATH [--subtree]`, `:check [--repair]`, `:backup`, `:help`.
+`:q`, `:new TYPE`, `:type NAME`, `:types`, `:tags`, `:trash`, `:bookmarks`, `:bookmark NAME`, `:searches`, `:search save NAME QUERY`, `:search QUERY`, `:select[!] QUERY`, `:sort ...`, `:clone shallow`, `:yank path|name`, `:hoist`, `:undo clear`, `:undolist`, `:log [here]`, `:import [FMT] PATH [--child|--below|--above|--top] [--merge] [--merge-key FIELD]`, `:export [FMT] PATH [--subtree]`, `:check [--repair]`, `:backup`, `:help`.
 (Changes are written immediately; there is no `:w`.)
 
 ---
