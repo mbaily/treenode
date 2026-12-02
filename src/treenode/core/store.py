@@ -276,6 +276,18 @@ class Store(_Reader):
         self.version += 1
         return True
 
+    @contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        """Keep related SQL reads on one SQLite snapshot."""
+        if self.conn.in_transaction:
+            yield
+            return
+        self.conn.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self.conn.execute("ROLLBACK")
+
     # ---- replica metadata & outbox -----------------------------------------
 
     def _load_is_replica(self) -> bool:
@@ -318,6 +330,10 @@ class Store(_Reader):
             (json.dumps(list(missing)),),
         )
         return {int(row["client_uid"]): row["server_id"] for row in rows if row["server_id"] in self.index}
+
+    def resolve_node_ids(self, ids: list[int]) -> list[int]:
+        remapped = self.remapped_node_ids(ids)
+        return [remapped.get(i, i) for i in ids] if remapped else ids
 
     def remote_info(self) -> dict[str, Any] | None:
         url = self.remote_url()
@@ -865,13 +881,13 @@ class Store(_Reader):
         """Keep `sync_outbox` in sync when a replica performs local undo/redo."""
         if reverse:
             grp_rows = self.read(
-                "SELECT seq, op_type, payload_json FROM sync_outbox "
+                "SELECT seq, op_type, payload_json, attempted FROM sync_outbox "
                 "WHERE undo_group_id = ? ORDER BY seq",
                 (group_id,),
             )
             max_seq = self.scalar("SELECT MAX(seq) FROM sync_outbox")
-            if grp_rows and max_seq == grp_rows[-1]["seq"]:
-                # Exact unsynced tail: pop cleanly and stash on undo_group for redo
+            if grp_rows and max_seq == grp_rows[-1]["seq"] and not any(r["attempted"] for r in grp_rows):
+                # This group is an unsent tail and can be put back for redo.
                 saved = [
                     {"type": r["op_type"], "payload": json.loads(r["payload_json"])}
                     for r in grp_rows

@@ -1137,10 +1137,19 @@ def sync_once(
 
     result = SyncResult(seq=info["seq"], readonly=info["readonly"])
 
-    # ---- 1. Read pending outbox snapshot ------------------------------------
-    outbox_rows = store.read(
-        "SELECT seq, op_id, op_type, ts, payload_json FROM sync_outbox ORDER BY seq"
-    )
+    # Mark the exact batch before I/O so another connection cannot undo it as unsent.
+    outbox_rows = []
+    if info["pending"]:
+        store.conn.execute("BEGIN IMMEDIATE")
+        try:
+            store.conn.execute("UPDATE sync_outbox SET attempted = 1 WHERE attempted = 0")
+            outbox_rows = store.read(
+                "SELECT op_id, op_type, ts, payload_json FROM sync_outbox ORDER BY seq"
+            )
+            store.conn.execute("COMMIT")
+        except BaseException:
+            store.conn.execute("ROLLBACK")
+            raise
     need_full_pull = bool(force_full or info["need_full_pull"])
 
     # ---- 2. Push pending outbox if non-empty --------------------------------

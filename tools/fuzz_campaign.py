@@ -25,6 +25,7 @@ SUITES = [
     "tests/test_random_ops.py",
     "tests/test_fuzz_state_machine.py",
     "tests/test_sync_fuzz.py",
+    "tests/test_remote_sync.py::test_tui_sync_command_fuzz",
     "tests/test_fuzz_formats.py",
     "tests/test_ui_random.py",
     "tests/test_headless_fuzz.py",

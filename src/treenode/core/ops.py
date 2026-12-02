@@ -116,6 +116,8 @@ def create_node(store: Store, name: str, parent_id: int | None = None,
     """type_id None: the parent's type decides (its "new children are"
     setting), else plain Node."""
     with store.action(f"Create {name!r}") as tx:
+        if parent_id is not None:
+            parent_id, = store.resolve_node_ids([parent_id])
         nid = _create_node(tx, name, parent_id, position, type_id, notes)
         tx.emit_sync("node.create", {
             "name": name, "parent_id": parent_id, "position": position,
@@ -154,6 +156,7 @@ def default_child_type(db: Store | Tx, parent_id: int | None) -> int:
 
 def rename_node(store: Store, node_id: int, name: str) -> None:
     with store.action(f"Rename to {name!r}") as tx:
+        node_id, = store.resolve_node_ids([node_id])
         _check_name(name)
         _require_live(tx, node_id)
         if tx.update("node", node_id, {"name": name}):
@@ -164,6 +167,7 @@ def rename_node(store: Store, node_id: int, name: str) -> None:
 
 def set_notes(store: Store, node_id: int, notes: str) -> None:
     with store.action("Edit notes") as tx:
+        node_id, = store.resolve_node_ids([node_id])
         _require_live(tx, node_id)
         if tx.update("node", node_id, {"notes": notes}):
             _touch(tx, node_id)
@@ -230,6 +234,7 @@ def indent_nodes(store: Store, ids: Iterable[int]) -> None:
     """Each topmost node becomes the last child of its previous sibling."""
     ids = list(ids)
     with store.action(f"Indent {_plural(len(ids), 'node')}") as tx:
+        ids = store.resolve_node_ids(ids)
         _require_all_live(tx, ids)
         moved: list[int] = []
         for r in tx.index.topmost(ids):
@@ -251,6 +256,7 @@ def outdent_nodes(store: Store, ids: Iterable[int]) -> None:
     """Each topmost node becomes the sibling directly after its parent."""
     ids = list(ids)
     with store.action(f"Outdent {_plural(len(ids), 'node')}") as tx:
+        ids = store.resolve_node_ids(ids)
         _require_all_live(tx, ids)
         moved: list[int] = []
         for r in reversed(tx.index.topmost(ids)):
@@ -310,8 +316,7 @@ def trash_nodes(store: Store, ids: Iterable[int]) -> int | None:
     """Soft-delete. Returns the trash batch id (None if nothing to do)."""
     ids = list(ids)
     with store.action(f"Delete {_plural(len(ids), 'node')}") as tx:
-        remapped = store.remapped_node_ids(ids)
-        ids = [remapped.get(i, i) for i in ids]
+        ids = store.resolve_node_ids(ids)
         for i in ids:
             _require_live(tx, i)
         roots = tx.index.topmost(ids)
@@ -1598,6 +1603,7 @@ def shift_nodes(store: Store, ids: Iterable[int], delta: int) -> bool:
     step = -1 if delta < 0 else 1
     moved = False
     with store.action("Move up" if step < 0 else "Move down") as tx:
+        ids = store.resolve_node_ids(ids)
         _require_all_live(tx, ids)
         roots = tx.index.topmost(ids)
         blocked: set[int] = set()

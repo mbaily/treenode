@@ -163,9 +163,17 @@ class NodeSource:
             ops.set_expanded_many(self.store, item_ids, expanded)
 
     def label(self, item_id: int) -> Text:
+        with self.store.read_snapshot():
+            row = self.store.read_one("SELECT name, type_id, parent_id FROM node WHERE id = ?", (item_id,))
+            if row is None:
+                # The visible rows still belong to the older index until the next refresh.
+                entry = self.store.index.entries.get(item_id)
+                return Text(entry.name if entry else "", style="dim")
+            return self._label(item_id, row["name"], row["type_id"], row["parent_id"])
+
+    def _label(self, item_id: int, name: str, type_id: int, parent_id: int | None) -> Text:
         store = self.store
-        e = store.index.get(item_id)
-        icon, style, type_tags = self.types.get(e.type_id)
+        icon, style, type_tags = self.types.get(type_id)
         is_context = self.filter_active and not self.filter_sorted and item_id not in self.filter_matches
         row_style = Style(dim=True) if is_context else style
         t = Text()
@@ -180,9 +188,9 @@ class NodeSource:
                 t.append("☐ ", style="dim" if is_context else "")
         if icon:
             t.append(icon + " ", style=row_style)
-        t.append(e.name, style=row_style)
-        if self.filter_active and self.filter_sorted and e.parent_id is not None and store.index.is_live(e.parent_id):
-            t.append(f"  ({store.index.path(e.parent_id)})", style="dim")
+        t.append(name, style=row_style)
+        if self.filter_active and self.filter_sorted and parent_id is not None and store.index.is_live(parent_id):
+            t.append(f"  ({store.index.path(parent_id)})", style="dim")
         if item_id in self.active_branches:
             t.append(f"  [⎇ {self.active_branches[item_id]}]", style="bold cyan")
         tree_cfg = self.config["tree"]

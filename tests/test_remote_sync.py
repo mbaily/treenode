@@ -110,10 +110,10 @@ def canonical_tables(store: Store) -> dict[str, list[dict[str, Any]]]:
 
 
 # ---------------------------------------------------------------------------
-# 1. Schema v8 -> v9 migration & readonly safety
+# 1. Schema migrations and read-only compatibility
 # ---------------------------------------------------------------------------
 
-def test_schema_v8_to_v9_migration(tmp_path: Path) -> None:
+def test_schema_v8_migrates_to_current(tmp_path: Path) -> None:
     db = tmp_path / "v8.db"
     s = Store.open(db)
     nid = ops.create_node(s, "Existing")
@@ -131,7 +131,7 @@ def test_schema_v8_to_v9_migration(tmp_path: Path) -> None:
     with pytest.raises(SchemaError):
         Store.open(db, readonly=True)
 
-    # Read-write migrates cleanly to v9
+    # Read-write migrates through both outbox versions.
     s2 = Store.open(db)
     try:
         assert int(s2.meta_get("schema_version", "0") or "0") == SCHEMA_VERSION
@@ -141,6 +141,34 @@ def test_schema_v8_to_v9_migration(tmp_path: Path) -> None:
         assert not s2.is_replica
     finally:
         s2.close()
+
+
+def test_schema_v9_migration_preserves_pending_edits(tmp_path: Path) -> None:
+    path = tmp_path / "v9.db"
+    store = Store.open(path)
+    store.set_remote("https://legacy.invalid")
+    node_id = ops.create_node(store, "Pending")
+    outbox = store.read("SELECT op_id, payload_json FROM sync_outbox")
+    store.conn.execute("ALTER TABLE sync_outbox DROP COLUMN attempted")
+    store.conn.execute("UPDATE meta SET value = '9' WHERE key = 'schema_version'")
+    store.close()
+
+    store = Store.open(path, readonly=True)
+    try:
+        assert store.get("node", node_id)["name"] == "Pending"
+        assert store.meta_get("schema_version") == "9"
+    finally:
+        store.close()
+
+    store = Store.open(path)
+    try:
+        assert store.meta_get("schema_version") == str(SCHEMA_VERSION)
+        assert store.read("SELECT op_id, payload_json FROM sync_outbox") == outbox
+        assert store.scalar("SELECT attempted FROM sync_outbox") == 1
+        ops.create_node(store, "Never sent")
+        assert [r["attempted"] for r in store.read("SELECT attempted FROM sync_outbox ORDER BY seq")] == [1, 0]
+    finally:
+        store.close()
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +430,37 @@ def test_dropped_push_idempotency_and_file_uuid_reset(tmp_path: Path) -> None:
     finally:
         sa.close()
         srv.close()
+
+
+def test_undo_after_lost_push_reply_and_restart(tmp_path: Path) -> None:
+    from contextlib import closing
+
+    with closing(Store.open(tmp_path / "server.db")) as server:
+        drop_reply = [False]
+        transport = make_web_transport(server, drop_after_post=drop_reply)
+        path = tmp_path / "replica.db"
+        clone_remote("https://retry.invalid", path, save_credentials=False, transport=transport)
+
+        with closing(Store.open(path)) as replica:
+            ops.create_node(replica, "Created during sync")
+            original_op = replica.scalar("SELECT op_id FROM sync_outbox")
+            drop_reply[0] = True
+            with pytest.raises(SyncOfflineError):
+                sync_once(replica, transport=transport)
+            original_node, = server.index.children(None)
+
+        with closing(Store.open(path)) as replica:
+            assert replica.undo() == "Create 'Created during sync'"
+            queued = replica.read("SELECT op_id, op_type, attempted FROM sync_outbox ORDER BY seq")
+            assert queued[0] == {"op_id": original_op, "op_type": "node.create", "attempted": 1}
+            assert queued[1]["op_type"] == "tx.replay"
+            sync_once(replica, transport=transport)
+            assert not server.index.children(None)
+            assert replica.redo() == "Create 'Created during sync'"
+            sync_once(replica, transport=transport)
+            assert server.index.children(None) == [original_node]
+            assert replica.outbox_count() == replica.conflict_count() == 0
+            assert canonical_tables(replica) == canonical_tables(server)
 
 
 # ---------------------------------------------------------------------------
@@ -736,6 +795,143 @@ def test_tui_delete_new_node_across_sync_id_remap(tmp_path: Path, pull_pending: 
         asyncio.run(run())
     finally:
         release_pull.set()
+        replica.close()
+        server.close()
+
+
+@pytest.mark.parametrize("seed", fuzz_seeds([3, 7, 14, 16, 22, 25, 40, 94, 109]))
+def test_tui_sync_command_fuzz(tmp_path: Path, seed: int) -> None:
+    """Run a seeded command at a controlled point in replica sync."""
+    import asyncio
+    from threading import Event
+
+    from treenode.ui.app import TreenodeApp
+
+    rng = random.Random(seed)
+    commands = ("delete", "move_up", "move_down", "indent", "outdent", "rename", "undo", "undo_redo", "redraw")
+    command = rng.choice(commands)
+    phase = rng.choice(("push_reply", "pull_request", "local_refresh", "sync_finished"))
+    prompt_before_sync = command == "rename" and rng.choice((False, True))
+    select_target = rng.choice((False, True))
+    scenario = (
+        f"seed={seed} phase={phase} command={command} "
+        f"selected={select_target} early_prompt={prompt_before_sync}"
+    )
+    target = f"Target {seed}"
+    renamed = f"Renamed {seed}"
+    roots = [("Before", None), (target, None), ("After", None)]
+    expected = {
+        "delete": [roots[0], roots[2]],
+        "move_up": [roots[1], roots[0], roots[2]],
+        "move_down": [roots[0], roots[2], roots[1]],
+        "indent": [roots[0], (target, "Before"), roots[2]],
+        "outdent": roots,
+        "rename": [roots[0], (renamed, None), roots[2]],
+        "undo": [roots[0], roots[2]],
+        "undo_redo": roots,
+        "redraw": roots,
+    }[command]
+
+    server = Store.open(tmp_path / "server.db")
+    first = ops.create_node(server, "Before")
+    ops.create_node(server, "After")
+    url = "https://fuzz.invalid"
+    web_transport = make_web_transport(server)
+    path = tmp_path / "replica.db"
+    clone_remote(url, path, transport=web_transport, save_credentials=False)
+    replica = Store.open(path)
+    release = Event()
+    observed = Event()
+    cfg = Config(json.loads(json.dumps(DEFAULTS)))
+    cfg.data["sync"].update(auto=False, interval=60)
+
+    def transport(method, url, headers, body, timeout):
+        if not observed.is_set() and phase == "push_reply" and method == "POST":
+            response = web_transport(method, url, headers, body, timeout)
+            observed.set()
+            assert release.wait(15), "timed out holding the push reply"
+            return response
+        if not observed.is_set() and phase != "push_reply" and "/api/sync/pull?" in url:
+            observed.set()
+            assert release.wait(15), "timed out holding the pull request"
+        return web_transport(method, url, headers, body, timeout)
+
+    app = TreenodeApp(replica, cfg, raise_errors=True, sync_transport=transport)
+    app.SYNC_INTERVAL = 60
+
+    async def wait_for_sync() -> None:
+        async with asyncio.timeout(10):
+            while app._sync_running:
+                await asyncio.sleep(0.005)
+        assert app.sync_error is None, app.sync_error
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            tree = app.tree_screen
+            assert tree.goto(first)
+            temp_id = tree._create_at("child" if command == "outdent" else "below", target)
+            assert temp_id < 0 and tree.cursor == temp_id
+            if select_target:
+                app.selection.add(temp_id)
+            await pilot.pause()
+
+            async def begin_rename() -> None:
+                tree.run_key_action("rename")
+                await pilot.pause()
+                assert tree.prompting
+
+            if prompt_before_sync:
+                await begin_rename()
+
+            app.auto_sync = True
+            app._auto_sync_tick()
+            try:
+                assert await asyncio.to_thread(observed.wait, 10), "sync did not reach the requested phase"
+                if phase == "sync_finished":
+                    release.set()
+                    await wait_for_sync()
+                elif phase == "local_refresh":
+                    assert app.check_external_changes()
+
+                if command == "rename":
+                    if not prompt_before_sync:
+                        await begin_rename()
+                    tree._finish_prompt(renamed)
+                    await pilot.pause()
+                elif command == "redraw":
+                    tree.tree.refresh_labels()
+                    tree.tree.get_row(tree.tree.cursor)
+                else:
+                    tree.run_key_action("undo" if command == "undo_redo" else command)
+                    if command == "undo_redo" and not tree.status.error:
+                        tree.run_key_action("redo")
+                if tree.status.error:
+                    pytest.fail(f"{scenario}: {tree.status.message}", pytrace=False)
+            finally:
+                release.set()
+                await wait_for_sync()
+
+            app._auto_sync_tick()
+            await wait_for_sync()
+            replica.sync()
+            actual = [
+                (server.index.get(i).name, server.index.get(parent).name if parent is not None else None)
+                for i in server.index.walk()
+                for parent in (server.index.get(i).parent_id,)
+            ]
+            if actual != expected:
+                pytest.fail(f"{scenario}: expected {expected!r}, got {actual!r}", pytrace=False)
+            assert replica.outbox_count() == 0, scenario
+            assert replica.conflict_count() == 0, scenario
+            assert canonical_tables(replica) == canonical_tables(server), scenario
+            assert checkmod.check(replica) == checkmod.check(server) == [], scenario
+
+    try:
+        asyncio.run(run())
+    except Exception as error:
+        pytest.fail(f"{scenario}: {type(error).__name__}: {error}", pytrace=False)
+    finally:
+        release.set()
         replica.close()
         server.close()
 

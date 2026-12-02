@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -232,7 +232,8 @@ CREATE TABLE sync_outbox (
     op_type       TEXT NOT NULL,
     ts            TEXT NOT NULL,
     payload_json  TEXT NOT NULL,
-    undo_group_id INTEGER NULL
+    undo_group_id INTEGER NULL,
+    attempted     INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE sync_conflict (
@@ -549,6 +550,23 @@ def _migrate_8_to_9(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _migrate_9_to_10(conn: sqlite3.Connection) -> None:
+    """Record which outbox operations may already have reached the server."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) < 10:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_outbox)")}
+            if "attempted" not in cols:
+                conn.execute("ALTER TABLE sync_outbox ADD COLUMN attempted INTEGER NOT NULL DEFAULT 0")
+            # Version 9 did not record which of these operations were sent.
+            conn.execute("UPDATE sync_outbox SET attempted = 1")
+            conn.execute("UPDATE meta SET value = '10' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 MIGRATIONS: dict[int, object] = {
     1: _migrate_1_to_2,
     2: _migrate_2_to_3,
@@ -558,6 +576,7 @@ MIGRATIONS: dict[int, object] = {
     6: _migrate_6_to_7,
     7: _migrate_7_to_8,
     8: _migrate_8_to_9,
+    9: _migrate_9_to_10,
 }
 
 
@@ -579,6 +598,9 @@ def ensure_schema(conn: sqlite3.Connection, readonly: bool) -> None:
         )
     if version < SCHEMA_VERSION:
         if readonly:
+            # Version 10 only adds bookkeeping for writes to the replica outbox.
+            if version == 9:
+                return
             raise SchemaError(
                 f"file schema version {version} needs migrating; open without --readonly"
             )
