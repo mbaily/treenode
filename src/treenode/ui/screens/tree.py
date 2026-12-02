@@ -34,14 +34,22 @@ class TreeScreen(BaseScreen):
         super().__init__()
         self.visual_anchor: int | None = None
         self.visual_base = OrderedIdSet()
+        self._last_edit: tuple[str, dict[str, object]] | None = None
+        self._replaying = False
+
+    def _record_edit(self, kind: str, **data: object) -> None:
+        if not self._replaying:
+            self._last_edit = (kind, data)
 
     def lookup_key(self, pending: list[str]) -> Match | str | None:
-        if self.visual_anchor is not None and pending == ["d"]:
+        if self.visual_anchor is not None and pending in (["d"], ["y"]):
             m = self.keymap.lookup(pending)
             if isinstance(m, Match):
                 return m
-            if self.keymap.lookup(["d", "d"]) == Match("delete"):
+            if pending == ["d"] and self.keymap.lookup(["d", "d"]) == Match("delete"):
                 return Match("delete")
+            if pending == ["y"] and self.keymap.lookup(["y", "y"]) == Match("yank"):
+                return Match("yank")
         return super().lookup_key(pending)
 
     def compose_body(self) -> ComposeResult:
@@ -208,14 +216,51 @@ class TreeScreen(BaseScreen):
 
     def do_go_parent(self) -> None:
         """h: the parent row, collapsing nothing (stops at the hoisted node)."""
-        tree, cid = self.tree, self.cursor
-        if cid is None:
-            return
-        parent = self.store.index.get(cid).parent_id
-        if parent is not None and parent != tree.root:
+        tree = self.tree
+        for _ in range(self.take_count()):
+            cid = self.cursor
+            if cid is None:
+                return
+            parent = self.store.index.get(cid).parent_id
+            if parent is None or parent == tree.root:
+                return
             i = tree.index_of(parent)
-            if i is not None:
-                tree.move_cursor(i)
+            if i is None:
+                return
+            tree.move_cursor(i)
+
+    def _visible_siblings(self) -> tuple[list[int], int]:
+        cid = self.cursor
+        if cid is None:
+            return [], -1
+        idx = self.store.index
+        par = idx.get(cid).parent_id
+        sibs = [i for i, (nid, _) in enumerate(self.tree.items) if idx.get(nid).parent_id == par]
+        try:
+            pos = sibs.index(self.tree.cursor)
+        except ValueError:
+            return [], -1
+        return sibs, pos
+
+    def do_prev_sibling(self) -> None:
+        sibs, pos = self._visible_siblings()
+        if sibs:
+            self.tree.move_cursor(sibs[max(0, pos - self.take_count())])
+
+    def do_next_sibling(self) -> None:
+        sibs, pos = self._visible_siblings()
+        if sibs:
+            self.tree.move_cursor(sibs[min(len(sibs) - 1, pos + self.take_count())])
+
+    def do_first_sibling(self) -> None:
+        sibs, _ = self._visible_siblings()
+        if sibs:
+            self.tree.move_cursor(sibs[0])
+
+    def do_last_sibling(self) -> None:
+        sibs, _ = self._visible_siblings()
+        if sibs:
+            self.tree.move_cursor(sibs[-1])
 
     def do_expand_or_child(self) -> None:
         tree, cid = self.tree, self.cursor
@@ -273,10 +318,12 @@ class TreeScreen(BaseScreen):
             self.goto(m)
 
     def do_search_next(self) -> None:
-        self._repeat_search(False)
+        for _ in range(self.take_count()):
+            self._repeat_search(False)
 
     def do_search_prev(self) -> None:
-        self._repeat_search(True)
+        for _ in range(self.take_count()):
+            self._repeat_search(True)
 
     async def do_fuzzy_find(self) -> None:
         items = node_items(self.store, root=self.tree.root)
@@ -316,13 +363,17 @@ class TreeScreen(BaseScreen):
         self.apply_tree_filter(v)
 
     def do_jump_back(self) -> None:
-        nid = self.tapp.jump_back(self.cursor)
-        if nid is not None:
+        for _ in range(self.take_count()):
+            nid = self.tapp.jump_back(self.cursor)
+            if nid is None:
+                break
             self.goto(nid, record=False)
 
     def do_jump_forward(self) -> None:
-        nid = self.tapp.jump_forward()
-        if nid is not None:
+        for _ in range(self.take_count()):
+            nid = self.tapp.jump_forward()
+            if nid is None:
+                break
             self.goto(nid, record=False)
 
     def do_hoist(self) -> None:
@@ -374,6 +425,18 @@ class TreeScreen(BaseScreen):
         self.node_source.set_expanded_many(ids, expanded)
         self.refresh_tree()
 
+    def do_fold_open_subtree(self) -> None:
+        if self.cursor is not None:
+            self._fold_all(True, self.cursor)
+
+    def do_fold_close_subtree(self) -> None:
+        if self.cursor is not None:
+            keep = self.cursor
+            self._fold_all(False, keep)
+            i = self.tree.index_of(keep)
+            if i is not None:
+                self.tree.move_cursor(i)
+
     def do_fold_open_all(self) -> None:
         self._fold_all(True, self.tree.root)
 
@@ -390,28 +453,35 @@ class TreeScreen(BaseScreen):
 
     # ---- creating & editing ---------------------------------------------------------
 
-    async def _add(self, where: str) -> None:
+    def _create_at(self, where: str, name: str, type_id: int | None = None) -> int:
         tree, cid = self.tree, self.cursor
-        label = {"below": "New sibling:", "above": "New sibling above:", "child": "New child:"}[where]
         if cid is None:
             parent, pos = tree.root, None
-            label = "New node:"
         elif where == "child":
             parent, pos = cid, None
         else:
             e = self.store.index.get(cid)
             parent = e.parent_id
             pos = e.position + (1 if where == "below" else 0)
-        name = await self.ask(label)
-        if not name or not name.strip():
-            self.flash("cancelled")
-            return
-        nid = ops.create_node(self.store, name, parent, pos)
+        nid = ops.create_node(self.store, name, parent, pos, type_id=type_id)
         if where == "child" and cid is not None:
             ops.set_expanded(self.store, cid, True)
         self.visual_anchor = None
         self.refresh_tree()
         self.goto(nid, record=False)
+        return nid
+
+    async def _add(self, where: str) -> None:
+        cid = self.cursor
+        label = {"below": "New sibling:", "above": "New sibling above:", "child": "New child:"}[where]
+        if cid is None:
+            label = "New node:"
+        name = await self.ask(label)
+        if not name or not name.strip():
+            self.flash("cancelled")
+            return
+        self._create_at(where, name)
+        self._record_edit("add", where=where, name=name)
 
     async def do_add_sibling_below(self) -> None:
         await self._add("below")
@@ -430,16 +500,27 @@ class TreeScreen(BaseScreen):
         if not name or not name.strip():
             self.flash("cancelled")
             return
-        parent = self.cursor if self.cursor is not None else self.tree.root
-        nid = ops.create_node(self.store, name, parent, type_id=tid)
-        if parent is not None:
-            ops.set_expanded(self.store, parent, True)
-        self.visual_anchor = None
-        self.refresh_tree()
-        self.goto(nid, record=False)
+        self._create_at("child", name, type_id=tid)
+        self._record_edit("add", where="child", name=name, type_id=tid)
 
     def do_fill_series(self) -> None:
-        (nid,) = ops.fill_series(self.store, self.targets() or [self.require_cursor()])
+        from treenode.core.series import MAX_FILL, series_names
+
+        ids = self.targets() or [self.require_cursor()]
+        count = self.take_count()
+        if count > 1:
+            src = [self.store.index.get(i).name for i in ids]
+            names = series_names(src, 1, min(count, MAX_FILL))
+            if not names:
+                raise ValidationError(f"no series pattern in {src[-1]!r}")
+            new = ops.fill_series(self.store, ids, names)
+            self._record_edit("fill_series")
+            first = self.store.index.get(new[0]).name
+            last = self.store.index.get(new[-1]).name
+            self.after_change(new[-1], f"added {len(new)} nodes: {first!r} … {last!r}")
+            return
+        (nid,) = ops.fill_series(self.store, ids)
+        self._record_edit("fill_series")
         self.after_change(nid, f"added {self.store.index.get(nid).name!r}")
 
     async def do_fill_series_preview(self) -> None:
@@ -494,6 +575,7 @@ class TreeScreen(BaseScreen):
                 return
 
         new_state = ops.toggle_checkbox(self.store, [cid], field.name, def_id=field.id)
+        self._record_edit("toggle_checkbox", name=field.name)
         self.after_change(cid, f"{field.name}: {F.checkbox_label(new_state)}")
 
     def do_view_notes(self) -> None:
@@ -576,6 +658,7 @@ class TreeScreen(BaseScreen):
         tid = await self.pick_type(f"Type for {_plural(len(targets), 'node')}")
         if tid is not None:
             ops.change_node_type(self.store, targets, tid)
+            self._record_edit("change_type", type_id=tid)
             self.after_change(message=f"type set to {T.get_type(self.store, tid).name}")
 
     def all_tag_names(self) -> list[str]:
@@ -595,9 +678,13 @@ class TreeScreen(BaseScreen):
             if text is None:
                 return
             want = [normalize_tag(t) for t in text.split()]
+            add = [t for t in want if t not in have]
+            rem = [t for t in have if t not in want]
             with self.store.action("Edit tags"):
-                ops.remove_manual_tags(self.store, [nid], [t for t in have if t not in want])
-                ops.add_manual_tags(self.store, [nid], [t for t in want if t not in have])
+                ops.remove_manual_tags(self.store, [nid], rem)
+                ops.add_manual_tags(self.store, [nid], add)
+            if add or rem:
+                self._record_edit("tags", add=add, rem=rem)
         else:
             text = await self.ask(f"Tags for {len(targets)} nodes (+tag adds, -tag removes):",
                                   suggestions=self.all_tag_names())
@@ -614,6 +701,8 @@ class TreeScreen(BaseScreen):
                     ops.add_manual_tags(self.store, targets, add)
                 if rem:
                     ops.remove_manual_tags(self.store, targets, rem)
+            if add or rem:
+                self._record_edit("tags", add=add, rem=rem)
         self.after_change(message="tags updated")
 
     # ---- selection --------------------------------------------------------------------
@@ -689,6 +778,7 @@ class TreeScreen(BaseScreen):
         self.tapp.register = ("deleted", roots)
         self.visual_anchor = None
         self.tapp.selection.clear()
+        self._record_edit("delete")
         self.after_change(keep, f"deleted {_plural(n, 'node')} to trash (p/P to paste, u to undo)")
 
     def do_cut(self) -> None:
@@ -753,6 +843,7 @@ class TreeScreen(BaseScreen):
         if where == "child" and cid is not None:
             ops.set_expanded(self.store, cid, True)
         self.tapp.selection.clear()
+        self._record_edit("paste", where=where)
         self.after_change(first, msg)
         self.goto(first, record=False)
 
@@ -845,8 +936,15 @@ class TreeScreen(BaseScreen):
             return
         keep = self.cursor
         self.visual_anchor = None
-        if not ops.shift_nodes(self.store, targets, delta):
+        moved = False
+        for _ in range(self.take_count()):
+            if not ops.shift_nodes(self.store, targets, delta):
+                break
+            moved = True
+        if not moved:
             self.flash("can't move further")
+        else:
+            self._record_edit("move_down" if delta > 0 else "move_up")
         self.after_change(keep)
 
     def do_indent(self) -> None:
@@ -854,7 +952,9 @@ class TreeScreen(BaseScreen):
         if targets:
             keep = self.cursor
             self.visual_anchor = None
-            ops.indent_nodes(self.store, targets)
+            for _ in range(self.take_count()):
+                ops.indent_nodes(self.store, targets)
+            self._record_edit("indent")
             self.after_change(keep)
 
     def do_outdent(self) -> None:
@@ -870,20 +970,127 @@ class TreeScreen(BaseScreen):
         if targets:
             keep = self.cursor
             self.visual_anchor = None
-            ops.outdent_nodes(self.store, targets)
+            for _ in range(self.take_count()):
+                cur_targets = targets
+                if root is not None:
+                    cur_targets = [t for t in targets if self.store.index.get(t).parent_id != root]
+                if not cur_targets:
+                    break
+                ops.outdent_nodes(self.store, cur_targets)
+            self._record_edit("outdent")
             self.after_change(keep)
+
+    def _replay_one(self, kind: str, data: dict[str, object]) -> None:
+        if kind == "toggle_checkbox":
+            cid = self.require_cursor()
+            boxes = ops.checkbox_states(self.store, cid)
+            if not boxes:
+                self.flash("no checkbox fields on this node")
+                return
+            want = str(data.get("name", ""))
+            match = next((f for f, _ in boxes if f.name.casefold() == want.casefold()), None)
+            if match is None:
+                if len(boxes) == 1:
+                    match = boxes[0][0]
+                else:
+                    raise ValidationError(f"no checkbox field named {want!r} on this node")
+            new_state = ops.toggle_checkbox(self.store, [cid], match.name, def_id=match.id)
+            self.after_change(cid, f"{match.name}: {F.checkbox_label(new_state)}")
+        elif kind == "indent":
+            self.do_indent()
+        elif kind == "outdent":
+            self.do_outdent()
+        elif kind == "move_down":
+            self.do_move_down()
+        elif kind == "move_up":
+            self.do_move_up()
+        elif kind == "delete":
+            self.do_delete()
+        elif kind == "paste":
+            self._paste(str(data["where"]))
+        elif kind == "fill_series":
+            self.do_fill_series()
+        elif kind == "change_type":
+            targets = self.targets()
+            if not targets:
+                return
+            tid = int(data["type_id"])  # type: ignore[arg-type]
+            ops.change_node_type(self.store, targets, tid)
+            self.after_change(message=f"type set to {T.get_type(self.store, tid).name}")
+        elif kind == "add":
+            where = str(data["where"])
+            name = str(data["name"])
+            tid_raw = data.get("type_id")
+            tid = int(tid_raw) if tid_raw is not None else None  # type: ignore[arg-type]
+            self._create_at(where, name, type_id=tid)
+        elif kind == "tags":
+            targets = self.targets()
+            if not targets:
+                return
+            add = list(data.get("add") or [])  # type: ignore[arg-type]
+            rem = list(data.get("rem") or [])  # type: ignore[arg-type]
+            with self.store.action("Edit tags"):
+                if add:
+                    ops.add_manual_tags(self.store, targets, add)
+                if rem:
+                    ops.remove_manual_tags(self.store, targets, rem)
+            self.after_change(message="tags updated")
+
+    def do_repeat(self) -> None:
+        if self._last_edit is None:
+            self.flash("nothing to repeat")
+            return
+        kind, data = self._last_edit
+        count = self.take_count()
+        self._replaying = True
+        saved_count = self._action_count
+        self._action_count = None
+        try:
+            for _ in range(count):
+                self._replay_one(kind, data)
+        finally:
+            self._action_count = saved_count
+            self._replaying = False
 
     # ---- undo ------------------------------------------------------------------------------
 
     def do_undo(self) -> None:
         self.visual_anchor = None
-        label = self.store.undo()
-        self.after_change(message=f"undid: {label}" if label else "nothing to undo")
+        count = self.take_count()
+        done = 0
+        last_label = None
+        for _ in range(count):
+            label = self.store.undo()
+            if label is None:
+                break
+            done += 1
+            last_label = label
+        if done == 0:
+            msg = "nothing to undo"
+        elif done == 1:
+            msg = f"undid: {last_label}"
+        else:
+            msg = f"undid {done} actions (last: {last_label})"
+        self.after_change(message=msg)
 
     def do_redo(self) -> None:
         self.visual_anchor = None
-        label = self.store.redo()
-        self.after_change(message=f"redid: {label}" if label else "nothing to redo")
+        count = self.take_count()
+        done = 0
+        last_label = None
+        for _ in range(count):
+            label = self.store.redo()
+            if label is None:
+                break
+            done += 1
+            last_label = label
+        if done == 0:
+            msg = "nothing to redo"
+        elif done == 1:
+            msg = f"redid: {last_label}"
+        else:
+            msg = f"redid {done} actions (last: {last_label})"
+        self.after_change(message=msg)
 
     # ---- other screens -------------------------------------------------------------------
 
@@ -940,6 +1147,15 @@ class TreeScreen(BaseScreen):
 
     def cmd_q(self, args: list[str], rest: str) -> None:
         self.app.exit()
+
+    def cmd_wq(self, args: list[str], rest: str) -> None:
+        self.app.exit()
+
+    def cmd_x(self, args: list[str], rest: str) -> None:
+        self.app.exit()
+
+    def cmd_w(self, args: list[str], rest: str) -> None:
+        self.flash("already saved")
 
     async def cmd_new(self, args: list[str], rest: str) -> None:
         tid = T.find_type(self.store, rest).id if rest else await self.pick_type()

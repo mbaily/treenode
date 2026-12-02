@@ -419,3 +419,176 @@ def test_title_bar_shows_version_with_v_prefix(store):
 
     run_ui(store, s)
 
+
+def test_vim_motions_counts_viewport_siblings_folds_and_yank(store):
+    # Build a multi-level tree with 25+ visible rows for viewport & count tests
+    a = ops.create_node(store, "Alpha")
+    a1 = ops.create_node(store, "A1", a)
+    ops.create_node(store, "A1-sub", a1)
+    ops.create_node(store, "A2", a)
+    b = ops.create_node(store, "Beta")
+    ops.create_node(store, "B1", b)
+    for i in range(60):
+        ops.create_node(store, f"Row {i:02d}")
+
+    async def s(ui):
+        # z O / z C recursive subtree fold open & close
+        await ui.goto("Alpha")
+        await ui.press("z", "O")
+        assert "    A1-sub" in ui.visible()
+        # { / } sibling jumps skip over expanded children!
+        await ui.press("}")
+        assert ui.cursor_name == "Beta"
+        await ui.press("2", "}")
+        assert ui.cursor_name == "Row 01"
+        await ui.press("{")
+        assert ui.cursor_name == "Row 00"
+        await ui.press("$")
+        assert ui.cursor_name == "Row 59"
+        await ui.press("0")  # 0 with no count buffer -> first sibling
+        assert ui.cursor_name == "Alpha"
+        await ui.press("}")
+        assert ui.cursor_name == "Beta"
+        await ui.press("^")
+        assert ui.cursor_name == "Alpha"
+
+        # 2h climbs two parent levels (A1-sub -> A1 -> Alpha)
+        await ui.goto("A1-sub")
+        await ui.press("2", "h")
+        assert ui.cursor_name == "Alpha"
+        await ui.press("z", "C")
+        assert "  A1" not in ui.visible() and "    A1-sub" not in ui.visible()
+        assert ui.cursor_name == "Alpha"
+
+        # Numeric counts: 10j (zero inside count!), 3k, 5G, 2gg, escape cancels count
+        tree = ui.screen.tree
+        await ui.press("1", "0", "j")
+        assert tree.cursor == 10
+        await ui.press("3", "k")
+        assert tree.cursor == 7
+        await ui.press("5", "G")
+        assert tree.cursor == 4
+        await ui.press("2", "g", "g")
+        assert tree.cursor == 1
+        await ui.press("5", "escape", "j")
+        assert tree.cursor == 2
+
+        # Viewport positioning (zz, zt, zb, ctrl+e, ctrl+y, H, L)
+        await ui.press("1", "5", "G")
+        await ui.press("z", "t")
+        top_after_zt = round(tree.scroll_offset.y)
+        assert top_after_zt == tree.cursor
+        await ui.press("z", "z")
+        assert round(tree.scroll_offset.y) <= tree.cursor
+        await ui.press("z", "b")
+        assert tree.cursor >= round(tree.scroll_offset.y)
+        await ui.press("H")
+        assert tree.cursor == round(tree.scroll_offset.y)
+        await ui.press("L")
+        assert tree.cursor == min(tree.row_count() - 1,
+                                  round(tree.scroll_offset.y) + tree.page_height - 1)
+        await ui.press("g", "g")
+        await ui.press("3", "ctrl+e")
+        assert round(tree.scroll_offset.y) == 3
+        await ui.press("2", "ctrl+y")
+        assert round(tree.scroll_offset.y) == 1
+
+        # r rename alias
+        await ui.goto("Beta")
+        await ui.press("r")
+        await ui.press("ctrl+u")
+        await ui.enter_text("Beta Renamed")
+        assert ui.cursor_name == "Beta Renamed"
+
+        # y y yank and visual single y yank
+        await ui.goto("Beta Renamed")
+        await ui.press("y", "y")
+        assert ui.app.register is not None and ui.app.register[0] == "yank"
+        await ui.press("V", "j", "y")
+        assert ui.screen.visual_anchor is None
+        assert len(ui.app.register[1]) == 2
+
+        # :w flashes already saved; Details L still opens EventLogScreen
+        await ui.cmd("w")
+        assert "already saved" in ui.status
+        await ui.press("e")
+        assert ui.screen_name == "DetailsScreen"
+        await ui.press("L")
+        assert ui.screen_name == "EventLogScreen"
+        await ui.press("q", "q")
+        assert ui.screen_name == "TreeScreen"
+
+    run_ui(store, s)
+
+
+def test_vim_dot_repeat_count_edits_and_quit_aliases(store):
+    task_t = ops.create_type(store, "Task")
+    t_done = ops.add_field_def(store, "type", task_t, "completed", "checkbox")
+    n1 = ops.create_node(store, "Day 2026-12-01", type_id=task_t)
+    n2 = ops.create_node(store, "Two", type_id=task_t)
+    n3 = ops.create_node(store, "Three", type_id=task_t)
+
+    async def s(ui):
+        # Dot repeat on checkbox toggle
+        await ui.goto("Day 2026-12-01")
+        await ui.press("c")
+        assert ops.node_values(store, n1)[t_done] is True
+        await ui.goto("Two")
+        await ui.press(".")
+        assert ops.node_values(store, n2)[t_done] is True
+
+        # Counted fill series (3+) + counted undo (2u) + counted redo (2ctrl+r)
+        await ui.goto("Day 2026-12-01")
+        await ui.press("3", "plus")
+        names = [store.index.get(i).name for i in store.index.roots()]
+        assert names[:4] == ["Day 2026-12-01", "Day 2026-12-02", "Day 2026-12-03", "Day 2026-12-04"]
+
+        # Dot repeat on fill_series (adds Day 2026-12-05)
+        await ui.press(".")
+        names = [store.index.get(i).name for i in store.index.roots()]
+        assert "Day 2026-12-05" in names
+
+        # 2u undoes last 2 actions (Day 12-05 and the 3+ batch)
+        await ui.press("2", "u")
+        assert [store.index.get(i).name for i in store.index.roots()] == ["Day 2026-12-01", "Two", "Three"]
+        await ui.press("2", "ctrl+r")
+        assert "Day 2026-12-05" in [store.index.get(i).name for i in store.index.roots()]
+
+        # Counted shift (2J / 2K) and dot repeat on add_sibling_below
+        await ui.goto("Day 2026-12-01")
+        await ui.press("2", "J")
+        assert [store.index.get(i).name for i in store.index.roots()][2] == "Day 2026-12-01"
+        await ui.press("2", "K")
+        assert [store.index.get(i).name for i in store.index.roots()][0] == "Day 2026-12-01"
+
+        await ui.goto("Three")
+        await ui.press("o")
+        await ui.enter_text("RepeatMe")
+        await ui.press("2", ".")
+        roots = [store.index.get(i).name for i in store.index.roots()]
+        assert roots.count("RepeatMe") == 3
+
+        # :wq exits cleanly
+        await ui.cmd("wq")
+
+    run_ui(store, s)
+    assert n3 in store.index
+
+
+def test_vim_zq_exits_and_spreadsheet_digits_unaffected(store):
+    n = ops.create_node(store, "SheetNode")
+    ops.add_field_def(store, "node", n, "Sheet", "spreadsheet")
+
+    async def s(ui):
+        await ui.press("S")
+        assert ui.screen_name == "SpreadsheetScreen"
+        # Direct digit entry in spreadsheet must still edit cell, not start a count!
+        await ui.type("42")
+        await ui.press("enter")
+        assert ui.screen.grid.sheet.cells.get("A1") == "42"
+        await ui.press("q")
+        assert ui.screen_name == "TreeScreen"
+        await ui.press("Z", "Q")
+
+    run_ui(store, s)
+

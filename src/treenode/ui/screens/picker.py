@@ -192,6 +192,9 @@ class CommandSpec:
 
 COMMANDS: list[CommandSpec] = [
     CommandSpec("q", "", "quit"),
+    CommandSpec("wq", "", "quit (changes save immediately)"),
+    CommandSpec("x", "", "quit (changes save immediately)"),
+    CommandSpec("w", "", "confirm saved (changes save immediately)"),
     CommandSpec("new", "TYPE", "add a child node of the given type"),
     CommandSpec("type", "NAME", "change type of selection/cursor"),
     CommandSpec("types", "", "type tree"),

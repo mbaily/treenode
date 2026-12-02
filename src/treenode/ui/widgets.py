@@ -93,6 +93,57 @@ class RowList(ScrollView, can_focus=True):
         elif self.cursor >= top + h:
             self.scroll_to(y=self.cursor - h + 1, animate=False, immediate=True)
 
+    def _set_scroll_y(self, y: int) -> int:
+        max_y = max(0, self.row_count() - self.page_height)
+        target = max(0, min(y, max_y))
+        self.scroll_to(y=target, animate=False, immediate=True)
+        return target
+
+    def center_cursor(self) -> None:
+        if self.row_count():
+            self._set_scroll_y(self.cursor - self.page_height // 2)
+
+    def cursor_to_top(self) -> None:
+        if self.row_count():
+            self._set_scroll_y(self.cursor)
+
+    def cursor_to_bottom(self) -> None:
+        if self.row_count():
+            self._set_scroll_y(self.cursor - self.page_height + 1)
+
+    def scroll_viewport(self, delta: int) -> None:
+        n = self.row_count()
+        if not n:
+            return
+        h = self.page_height
+        top = self._set_scroll_y(round(self.scroll_offset.y) + delta)
+        if self.cursor < top:
+            self.cursor = top
+            self.refresh()
+            if self.on_cursor_moved:
+                self.on_cursor_moved()
+        elif self.cursor >= top + h:
+            self.cursor = min(n - 1, top + h - 1)
+            self.refresh()
+            if self.on_cursor_moved:
+                self.on_cursor_moved()
+
+    def move_to_viewport_top(self, offset: int = 0) -> None:
+        n = self.row_count()
+        if not n:
+            return
+        top = round(self.scroll_offset.y)
+        bottom = min(n - 1, top + self.page_height - 1)
+        self.move_cursor(min(bottom, top + max(0, offset)))
+
+    def move_to_viewport_bottom(self, offset: int = 0) -> None:
+        n = self.row_count()
+        if not n:
+            return
+        top = round(self.scroll_offset.y)
+        bottom = min(n - 1, top + self.page_height - 1)
+        self.move_cursor(max(top, bottom - max(0, offset)))
+
     def on_resize(self, event: events.Resize) -> None:
         self.virtual_size = Size(self.size.width, self.row_count())
         self.scroll_to_cursor()

@@ -102,14 +102,25 @@ class BaseScreen(Screen[Any]):
     KEYMAP: dict[str, list[str]] = LIST_KEYS
     SCREEN_NAME = "list"
     TITLE_TEXT = ""
+    SUPPORTS_COUNT = True
+    MAX_COUNT = 10_000
 
     def __init__(self) -> None:
         super().__init__()
         self._pending: list[str] = []
+        self._count_buf: str = ""
+        self._action_count: int | None = None
         self._prompt_future: asyncio.Future[str | None] | None = None
         self._prompt_on_change: Callable[[str], None] | None = None
         self._confirm_future: asyncio.Future[str] | None = None
         self.keymap = Keymap(self.KEYMAP)
+
+    @property
+    def has_count(self) -> bool:
+        return self._action_count is not None
+
+    def take_count(self, default: int = 1) -> int:
+        return self._action_count if self._action_count is not None else default
 
     @property
     def tapp(self) -> "TreenodeApp":
@@ -231,23 +242,49 @@ class BaseScreen(Screen[Any]):
         if self.text_input_active:
             return
         tok = key_token(event)
+        if tok == "escape" and (self._pending or self._count_buf):
+            self._pending = []
+            self._count_buf = ""
+            self.status.set("")
+            event.stop()
+            event.prevent_default()
+            return
+        if self.SUPPORTS_COUNT and not self._pending:
+            if tok in "123456789" or (tok == "0" and self._count_buf):
+                val = min(self.MAX_COUNT, int(self._count_buf + tok))
+                self._count_buf = str(val)
+                self.flash(f"{self._count_buf} …")
+                event.stop()
+                event.prevent_default()
+                return
         self._pending.append(tok)
         m = self.lookup_key(self._pending)
         if m is None and len(self._pending) > 1:
             self._pending = [tok]
             m = self.lookup_key(self._pending)
         if m is None:
+            had = bool(self._count_buf)
             self._pending = []
+            self._count_buf = ""
+            if had:
+                self.status.set("")
             return
         event.stop()
         event.prevent_default()
         if m == "prefix":
-            self.flash(" ".join(self._pending) + " …")
+            prefix = f"{self._count_buf} " if self._count_buf else ""
+            self.flash(prefix + " ".join(self._pending) + " …")
             return
+        count = min(self.MAX_COUNT, int(self._count_buf)) if self._count_buf else None
         self._pending = []
+        self._count_buf = ""
         assert isinstance(m, Match)
         self.status.set("")
-        self.run_key_action(m.action, m.arg)
+        self._action_count = count
+        try:
+            self.run_key_action(m.action, m.arg)
+        finally:
+            self._action_count = None
 
     def run_key_action(self, action: str, arg: str | None = None) -> None:
         fn = getattr(self, f"do_{action}", None)
@@ -373,35 +410,63 @@ class BaseScreen(Screen[Any]):
 
     def do_cursor_down(self) -> None:
         if (lst := self.main_list()) is not None:
-            lst.move_by(1)
+            lst.move_by(self.take_count())
 
     def do_cursor_up(self) -> None:
         if (lst := self.main_list()) is not None:
-            lst.move_by(-1)
+            lst.move_by(-self.take_count())
 
     def do_top(self) -> None:
         if (lst := self.main_list()) is not None:
-            lst.move_cursor(0)
+            lst.move_cursor(self.take_count() - 1 if self.has_count else 0)
 
     def do_bottom(self) -> None:
         if (lst := self.main_list()) is not None:
-            lst.move_cursor(lst.row_count() - 1)
+            lst.move_cursor(self.take_count() - 1 if self.has_count else lst.row_count() - 1)
 
     def do_half_page_down(self) -> None:
         if (lst := self.main_list()) is not None:
-            lst.move_by(max(1, lst.page_height // 2))
+            lst.move_by(max(1, lst.page_height // 2) * self.take_count())
 
     def do_half_page_up(self) -> None:
         if (lst := self.main_list()) is not None:
-            lst.move_by(-max(1, lst.page_height // 2))
+            lst.move_by(-max(1, lst.page_height // 2) * self.take_count())
 
     def do_page_down(self) -> None:
         if (lst := self.main_list()) is not None:
-            lst.move_by(lst.page_height)
+            lst.move_by(lst.page_height * self.take_count())
 
     def do_page_up(self) -> None:
         if (lst := self.main_list()) is not None:
-            lst.move_by(-lst.page_height)
+            lst.move_by(-lst.page_height * self.take_count())
+
+    def do_center_cursor(self) -> None:
+        if (lst := self.main_list()) is not None:
+            lst.center_cursor()
+
+    def do_cursor_to_top(self) -> None:
+        if (lst := self.main_list()) is not None:
+            lst.cursor_to_top()
+
+    def do_cursor_to_bottom(self) -> None:
+        if (lst := self.main_list()) is not None:
+            lst.cursor_to_bottom()
+
+    def do_scroll_down(self) -> None:
+        if (lst := self.main_list()) is not None:
+            lst.scroll_viewport(self.take_count())
+
+    def do_scroll_up(self) -> None:
+        if (lst := self.main_list()) is not None:
+            lst.scroll_viewport(-self.take_count())
+
+    def do_viewport_top(self) -> None:
+        if (lst := self.main_list()) is not None:
+            lst.move_to_viewport_top(self.take_count(1) - 1)
+
+    def do_viewport_bottom(self) -> None:
+        if (lst := self.main_list()) is not None:
+            lst.move_to_viewport_bottom(self.take_count(1) - 1)
 
     def do_back(self) -> None:
         self.dismiss(None)

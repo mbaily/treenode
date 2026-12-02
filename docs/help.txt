@@ -1,11 +1,22 @@
-Keys for this screen (tree)
+Keys for this screen (tree)  —  numeric count prefixes supported (e.g. 5j, 10G, 3u, 2J, 5+)
   j, down               cursor down
   k, up                 cursor up
   left                  collapse / go to parent
   h                     go to parent (keeps it expanded)
   l, right              expand / first child
-  g g, home             top
-  G, end                bottom
+  {                     previous sibling
+  }                     next sibling
+  ^, 0                  first sibling
+  $                     last sibling
+  g g, home             top (or [count]gg row)
+  G, end                bottom (or [count]G row)
+  H                     cursor to top of viewport
+  L                     cursor to bottom of viewport
+  z z                   center cursor in viewport
+  z t                   scroll cursor to top of viewport
+  z b                   scroll cursor to bottom of viewport
+  ctrl+e                scroll viewport down
+  ctrl+y                scroll viewport up
   ctrl+d                half page down
   ctrl+u                half page up
   pagedown, ctrl+f      page down
@@ -23,7 +34,7 @@ Keys for this screen (tree)
   A                     add child (choose type)
   +                     fill series: add sibling below continuing the name (date, number...)
   g +                   fill with a preview: step, today, up to today, several, edit, or carry uncompleted (ctrl+r)
-  i, enter              rename
+  i, r, enter           rename
   e                     details screen
   c                     toggle checkbox on current node
   S                     open spreadsheet on current node
@@ -42,7 +53,7 @@ Keys for this screen (tree)
   d d                   delete to trash (d in visual; p/P to paste)
   d f                   delete custom field on selection
   x                     cut (for move)
-  Y                     yank (copy; also to clipboard)
+  Y, y y                yank (y in visual; copy & clipboard)
   p                     paste as siblings below
   P                     paste as siblings above
   g P                   paste as children
@@ -52,9 +63,12 @@ Keys for this screen (tree)
   K                     move up among siblings
   >                     indent
   <                     outdent
+  .                     repeat last tree edit (supports count)
   z a                   toggle fold
   z o                   open fold
   z c                   close fold
+  z O                   open all folds under cursor
+  z C                   close all folds under cursor
   z R                   open all folds
   z M                   close all folds
   g h                   hoist (zoom into) node
@@ -71,10 +85,11 @@ Keys for this screen (tree)
   u                     undo
   ctrl+r                redo
   f1                    help
-  Z Z                   quit
+  Z Z, Z Q              quit
 
 Commands (press : )
-  :q                                          quit
+  :q, :wq, :x           quit (changes save immediately)
+  :w                    confirm saved (changes save immediately)
   :new TYPE                                   add a child node of the given type
   :type NAME                                  change type of selection/cursor
   :types                                      type tree

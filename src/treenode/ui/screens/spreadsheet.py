@@ -430,6 +430,7 @@ class SheetGrid(Widget, can_focus=True):
 class SpreadsheetScreen(BaseScreen):
     KEYMAP = SPREADSHEET_KEYS
     SCREEN_NAME = "spreadsheet"
+    SUPPORTS_COUNT = False
 
     def __init__(self, node_id: int, field_def_id: int):
         super().__init__()
