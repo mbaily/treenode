@@ -283,5 +283,5 @@ class StatusBar(Static):
         msg_w = max(0, width - len(info) - 1)
         msg = self.message.replace("\n", " ")
         if len(msg) > msg_w:
-            msg = msg[: max(0, msg_w - 1)] + "…"
+            msg = (msg[: msg_w - 1] + "…") if msg_w > 0 else ""
         self.update(Text(msg.ljust(msg_w)) + Text(" ") + Text(info, style="bold"))

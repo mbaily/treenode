@@ -20,6 +20,7 @@ from treenode.core.query import (
     strip_query_prefix,
 )
 from treenode.core.tagops import all_tags, rename_tag
+from treenode.core.tags import normalize_tag
 from treenode.errors import ValidationError
 from treenode.ui.base import BaseScreen
 from treenode.ui.keymap import LIST_KEYS, TREE_DESCRIPTIONS, Keymap
@@ -413,13 +414,15 @@ class TagBrowserScreen(ListScreen):
         if not tag:
             return
         new = await self.ask(f"Rename #{tag} to:", "#" + tag)
-        if not new or new.lstrip("#").lower() == tag:
+        if not new or not new.strip():
             return
-        target = new.lstrip("#").lower()
+        target = normalize_tag(new)
+        if target == tag:
+            return
         merge = target in all_tags(self.store)
         if merge and not await self.confirm(f"#{target} exists — merge #{tag} into it?"):
             return
-        n = rename_tag(self.store, tag, new)
+        n = rename_tag(self.store, tag, target)
         self.flash(f"{'merged' if merge else 'renamed'} #{tag} → #{target} on {n} node(s)")
         self.reload()
 
@@ -858,6 +861,8 @@ class EventLogScreen(ListScreen):
                 self.node_id = ev["nodes"][0]["id"]
                 self.reload(0)
                 self.flash(f"filtered to {ev['nodes'][0]['name']!r}")
+            else:
+                self.flash("this event has no node to filter on")
 
     def do_refresh(self) -> None:
         self.reload(self.lst.cursor)

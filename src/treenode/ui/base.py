@@ -107,6 +107,12 @@ class BaseScreen(Screen[Any]):
             lst.on_row_activated = self._on_list_double_click
         self.update_info()
 
+    def on_unmount(self) -> None:
+        self._finish_prompt(None)
+        if self._confirm_future is not None and not self._confirm_future.done():
+            self._confirm_future.set_result("escape")
+            self._confirm_future = None
+
     def _on_list_double_click(self, _index: int) -> None:
         if self.prompting or self._confirm_future is not None:
             return
@@ -175,7 +181,8 @@ class BaseScreen(Screen[Any]):
             event.stop()
             event.prevent_default()
             fut, self._confirm_future = self._confirm_future, None
-            fut.set_result(key_token(event))
+            if not fut.done():
+                fut.set_result(key_token(event))
             return
         if self.prompting:
             if event.key == "escape":
@@ -317,6 +324,8 @@ class BaseScreen(Screen[Any]):
     async def choose_key(self, message: str) -> str:
         """Show message on the status line and return the next key pressed
         (a key token: "y", "s", "enter", "escape", ...)."""
+        if self._confirm_future is not None and not self._confirm_future.done():
+            self._confirm_future.set_result("escape")
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[str] = loop.create_future()
         self._confirm_future = fut
@@ -324,6 +333,8 @@ class BaseScreen(Screen[Any]):
         try:
             return await fut
         finally:
+            if self._confirm_future is fut:
+                self._confirm_future = None
             self.status.set("")
 
     # ---- common list actions -------------------------------------------------------

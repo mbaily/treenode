@@ -203,8 +203,13 @@ class TypeTreeScreen(BaseScreen):
         t = T.get_type(self.store, self.require_cursor())
         from treenode.ui.screens.lists import SearchResultsScreen
         from treenode.core.query import run_query
-        q = f'type:"{t.name}"'
-        self.app.push_screen(SearchResultsScreen(q, run_query(self.store, q)))
+        if '"' in t.name:
+            sub = set(T.type_subtree(self.store, t.id))
+            ids = [nid for nid in self.store.index.walk() if self.store.index.get(nid).type_id in sub]
+            self.app.push_screen(SearchResultsScreen(t.name, ids, title="Type"))
+        else:
+            q = f'type:"{t.name}"'
+            self.app.push_screen(SearchResultsScreen(q, run_query(self.store, q)))
 
     def do_undo(self) -> None:
         label = self.store.undo()
@@ -358,7 +363,7 @@ class TypeEditorScreen(BaseScreen):
                 self.app.push_screen(FieldDefScreen(row.field.id))
                 return
             case "inherited":
-                await self.do_override()
+                self.do_override()
                 return
         self.reload()
 

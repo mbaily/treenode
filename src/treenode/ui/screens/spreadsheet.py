@@ -826,6 +826,14 @@ class SpreadsheetScreen(BaseScreen):
                 self._point_abs_mode = (self._point_abs_mode + 1) % 4
                 self._update_point_ref()
                 return
+            if tok == "g":
+                if self._point_pending_g:
+                    self._point_pending_g = False
+                    self._point_jump(0, self._point_col)
+                else:
+                    self._point_pending_g = True
+                return
+            self._point_pending_g = False
             if tok == "v":
                 if self._point_v_mode:
                     self._point_v_mode = False
@@ -881,17 +889,8 @@ class SpreadsheetScreen(BaseScreen):
                 self._point_move(self.grid.data_height, 0)
                 return
             if k == "pageup":
-                self._point_pending_g = False
                 self._point_move(-self.grid.data_height, 0)
                 return
-            if tok == "g":
-                if self._point_pending_g:
-                    self._point_pending_g = False
-                    self._point_jump(0, self._point_col)
-                else:
-                    self._point_pending_g = True
-                return
-            self._point_pending_g = False
             if tok == "G":
                 ur, _ = self.grid.sheet.used_bounds()
                 self._point_jump(max(0, ur - 1), self._point_col)

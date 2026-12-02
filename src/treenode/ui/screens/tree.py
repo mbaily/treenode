@@ -70,6 +70,7 @@ class TreeScreen(BaseScreen):
         self.tree.focus()
 
     def on_external_change(self) -> None:
+        self.visual_anchor = None
         self.refresh_tree()
         if not self.prompting:
             self.flash("updated with changes from another session")
@@ -189,6 +190,7 @@ class TreeScreen(BaseScreen):
             self.update_info()
 
     def after_change(self, keep: int | None = None, message: str | None = None) -> None:
+        self.visual_anchor = None
         self.refresh_tree(keep)
         if message:
             self.flash(message)
@@ -199,7 +201,7 @@ class TreeScreen(BaseScreen):
         tree, cid = self.tree, self.cursor
         if cid is None:
             return
-        if cid in tree.expanded and self.store.index.has_children(cid):
+        if not self.node_source.filter_active and cid in tree.expanded and self.node_source.has_children(cid):
             tree.set_expanded(cid, False)
             return
         self.do_go_parent()
@@ -217,7 +219,7 @@ class TreeScreen(BaseScreen):
 
     def do_expand_or_child(self) -> None:
         tree, cid = self.tree, self.cursor
-        if cid is None or not self.store.index.has_children(cid):
+        if cid is None or not self.node_source.has_children(cid):
             return
         if cid not in tree.expanded:
             tree.set_expanded(cid, True)
@@ -369,7 +371,7 @@ class TreeScreen(BaseScreen):
     def _fold_all(self, expanded: bool, root: int | None) -> None:
         idx = self.store.index
         ids = [i for i in idx.walk(root, include_root=root is not None) if idx.has_children(i)]
-        ops.set_expanded_many(self.store, ids, expanded)
+        self.node_source.set_expanded_many(ids, expanded)
         self.refresh_tree()
 
     def do_fold_open_all(self) -> None:
@@ -407,6 +409,7 @@ class TreeScreen(BaseScreen):
         nid = ops.create_node(self.store, name, parent, pos)
         if where == "child" and cid is not None:
             ops.set_expanded(self.store, cid, True)
+        self.visual_anchor = None
         self.refresh_tree()
         self.goto(nid, record=False)
 
@@ -431,6 +434,7 @@ class TreeScreen(BaseScreen):
         nid = ops.create_node(self.store, name, parent, type_id=tid)
         if parent is not None:
             ops.set_expanded(self.store, parent, True)
+        self.visual_anchor = None
         self.refresh_tree()
         self.goto(nid, record=False)
 
@@ -624,7 +628,7 @@ class TreeScreen(BaseScreen):
         if self.visual_anchor is not None:
             self.visual_anchor = None
             self.flash("")
-        else:
+        elif self.cursor is not None:
             self.visual_anchor = self.tree.cursor
             self.visual_base = OrderedIdSet(self.tapp.selection)
             self._cursor_moved()
@@ -788,6 +792,7 @@ class TreeScreen(BaseScreen):
         ops.move_nodes(self.store, roots, parent)
         if parent is not None:
             ops.set_expanded(self.store, parent, True)
+        self.visual_anchor = None
         self.tapp.selection.clear()
         self.after_change(roots[0], f"moved {_plural(len(roots), 'node')}")
 
@@ -797,6 +802,8 @@ class TreeScreen(BaseScreen):
         picker for both. Returns True to fall back to the picker."""
         idx = self.store.index
         while True:
+            if not idx.is_live(src) or not idx.is_live(dst):
+                raise NotFoundError("selected node is no longer in the tree")
             blocked = src == dst or src in idx.ancestors(dst)
             what = f"Move {idx.get(src).name} ⇄ into {idx.get(dst).name}"
             if blocked:
@@ -806,10 +813,13 @@ class TreeScreen(BaseScreen):
             if key in ("s", "tab"):
                 src, dst = dst, src
             elif key == "enter":
-                if blocked:
+                if not idx.is_live(src) or not idx.is_live(dst):
+                    raise NotFoundError("selected node is no longer in the tree")
+                if src == dst or src in idx.ancestors(dst):
                     continue
                 ops.move_nodes(self.store, [src], dst)
                 ops.set_expanded(self.store, dst, True)
+                self.visual_anchor = None
                 self.tapp.selection.clear()
                 self.after_change(src, f"moved {idx.get(src).name!r} into {idx.get(dst).name!r}")
                 return False
@@ -830,6 +840,7 @@ class TreeScreen(BaseScreen):
         if not targets:
             return
         keep = self.cursor
+        self.visual_anchor = None
         if not ops.shift_nodes(self.store, targets, delta):
             self.flash("can't move further")
         self.after_change(keep)
@@ -838,6 +849,7 @@ class TreeScreen(BaseScreen):
         targets = self.targets()
         if targets:
             keep = self.cursor
+            self.visual_anchor = None
             ops.indent_nodes(self.store, targets)
             self.after_change(keep)
 
@@ -853,16 +865,19 @@ class TreeScreen(BaseScreen):
             targets = kept
         if targets:
             keep = self.cursor
+            self.visual_anchor = None
             ops.outdent_nodes(self.store, targets)
             self.after_change(keep)
 
     # ---- undo ------------------------------------------------------------------------------
 
     def do_undo(self) -> None:
+        self.visual_anchor = None
         label = self.store.undo()
         self.after_change(message=f"undid: {label}" if label else "nothing to undo")
 
     def do_redo(self) -> None:
+        self.visual_anchor = None
         label = self.store.redo()
         self.after_change(message=f"redid: {label}" if label else "nothing to redo")
 
@@ -933,6 +948,7 @@ class TreeScreen(BaseScreen):
         nid = ops.create_node(self.store, name, parent, type_id=tid)
         if parent is not None:
             ops.set_expanded(self.store, parent, True)
+        self.visual_anchor = None
         self.refresh_tree()
         self.goto(nid, record=False)
 
@@ -1075,8 +1091,10 @@ class TreeScreen(BaseScreen):
         if not targets:
             return
         deep = not (args and args[0] == "shallow")
-        last = self.store.index.get(targets[-1])
-        new = ops.clone_nodes(self.store, targets, last.parent_id, last.position + 1, deep=deep)
+        roots = self.store.index.topmost(targets)
+        last = self.store.index.get(roots[-1])
+        new = ops.clone_nodes(self.store, roots, last.parent_id, last.position + 1, deep=deep)
+        self.visual_anchor = None
         self.after_change(new[0], f"cloned {_plural(len(new), 'node')}")
 
     async def cmd_fill(self, args: list[str], rest: str) -> None:
@@ -1102,6 +1120,7 @@ class TreeScreen(BaseScreen):
 
     def cmd_unhoist(self, args: list[str], rest: str) -> None:
         keep = self.tree.root
+        self.visual_anchor = None
         self.tree.root = None
         self.refresh_tree(keep)
 

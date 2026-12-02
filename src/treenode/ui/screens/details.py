@@ -309,7 +309,8 @@ class DetailsScreen(BaseScreen):
 
     async def do_edit_notes(self) -> None:
         node = self.store.get("node", self.node_id)
-        assert node is not None
+        if node is None:
+            raise NotFoundError("node not found")
         new = await self.tapp.edit_text(node["notes"])
         if new is not None and new != node["notes"]:
             ops.set_notes(self.store, self.node_id, new)
@@ -388,7 +389,10 @@ class DetailsScreen(BaseScreen):
             return
         if not row.field.is_adhoc:
             raise ValidationError("only ad-hoc fields can be promoted")
-        tid = self.store.get("node", self.node_id)["type_id"]  # type: ignore[index]
+        node = self.store.get("node", self.node_id)
+        if node is None:
+            raise NotFoundError("node not found")
+        tid = node["type_id"]
         chain = T.type_chain(self.store, tid)
         items = [PickItem(t.id, t.name) for t in reversed(chain)]
         target = await self.app.push_screen_wait(PickerScreen(

@@ -155,6 +155,13 @@ class NodeSource:
         else:
             ops.set_expanded(self.store, item_id, expanded)
 
+    def set_expanded_many(self, item_ids: list[int], expanded: bool) -> None:
+        if self.store.readonly:
+            for i in item_ids:
+                self._session[i] = expanded
+        else:
+            ops.set_expanded_many(self.store, item_ids, expanded)
+
     def label(self, item_id: int) -> Text:
         store = self.store
         e = store.index.get(item_id)
@@ -190,7 +197,18 @@ class NodeSource:
             parts = []
             for d in ops.node_fields(store, item_id):
                 if d.name.casefold() in row_fields and d.id in vals:
-                    parts.append(f"{d.name}={F.format_value(d.kind, vals[d.id])}")
+                    v = vals[d.id]
+                    if d.kind is F.Kind.NODE_LINK:
+                        shown = store.index.get(v).name if store.index.is_live(v) else f"#{v}"
+                    else:
+                        shown = F.format_value(
+                            d.kind, v,
+                            date_format=self.config["date_format"],
+                            datetime_format=self.config["datetime_format"],
+                        )
+                    if "\n" in shown:
+                        shown = shown.split("\n", 1)[0] + " …"
+                    parts.append(f"{d.name}={shown}")
             if parts:
                 t.append("  " + "  ".join(parts), style="cyan")
         if ops.missing_required(store, item_id):
