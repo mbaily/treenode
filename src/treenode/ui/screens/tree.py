@@ -450,13 +450,17 @@ class TreeScreen(BaseScreen):
         names = [self.store.index.get(i).name for i in ids]
         if plan_series(names) is None:
             raise ValidationError(f"no series pattern in {names[-1]!r}")
-        chosen = await self.app.push_screen_wait(FillScreen(names))
-        if not chosen:
+        carry_items = ops.carry_uncompleted_preview(self.store, ids[-1])
+        res = await self.app.push_screen_wait(FillScreen(names, carry_items=carry_items))
+        if not res:
             return
-        new = ops.fill_series(self.store, ids, chosen)
+        chosen, carry = res
+        new = ops.fill_series(self.store, ids, chosen, carry_uncompleted=carry)
         first = self.store.index.get(new[0]).name
         msg = f"added {first!r}" if len(new) == 1 else \
             f"added {len(new)} nodes: {first!r} … {self.store.index.get(new[-1]).name!r}"
+        if carry and carry_items:
+            msg += f" (carried over {len(carry_items)})"
         self.after_change(new[-1], msg)
 
     async def do_rename(self) -> None:

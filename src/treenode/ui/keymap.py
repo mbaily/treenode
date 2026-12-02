@@ -172,7 +172,7 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "add_sibling_below": "add sibling below", "add_sibling_above": "add sibling above",
     "add_child": "add child", "add_child_typed": "add child (choose type)",
     "fill_series": "fill series: add sibling below continuing the name (date, number...)",
-    "fill_series_preview": "fill with a preview: step the value, today, up to today, several, or edit",
+    "fill_series_preview": "fill with a preview: step, today, up to today, several, edit, or carry uncompleted (ctrl+r)",
     "rename": "rename", "details": "details screen",
     "toggle_checkbox": "toggle checkbox on current node",
     "spreadsheet": "open spreadsheet on current node",

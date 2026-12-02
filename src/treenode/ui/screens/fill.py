@@ -15,23 +15,30 @@ from treenode.ui.base import BaseScreen
 from treenode.ui.widgets import RowList
 
 HELP = ("↑/↓ step  ·  pgup/pgdn ×N  ·  ctrl+t today  ·  ctrl+o up to today  ·  "
-        "ctrl+n next  ·  type to edit  ·  enter add  ·  esc cancel")
+        "ctrl+n next  ·  ctrl+r carry  ·  enter add  ·  esc cancel")
 
 
 class FillScreen(BaseScreen):
-    """Dismisses with the names to add (in order), or None."""
+    """Dismisses with `(names, carry_uncompleted)`, or None."""
 
     DEFAULT_CSS = """
     FillScreen #fill-name { height: 3; }
     """
 
-    def __init__(self, names: list[str], today: date | None = None):
+    def __init__(
+        self,
+        names: list[str],
+        today: date | None = None,
+        carry_items: list[tuple[int, int, str]] | None = None,
+    ):
         super().__init__()
         self.names = names
         t = today or date.today()
         self.today = (t.year, t.month, t.day)
         self.has_today = can_jump_to_today(names)
         self.up_to = series_up_to_today(names, self.today) if self.has_today else []
+        self.carry_items = list(carry_items or [])
+        self.carry_uncompleted = False
         self.mode = "next"      # next | today | upto
         self.steps = 1
         self.count = 1
@@ -96,6 +103,13 @@ class FillScreen(BaseScreen):
         self.count = min(MAX_FILL, max(1, self.count + d))
         self.refresh_view()
 
+    def toggle_carry(self) -> None:
+        if not self.carry_items:
+            self.flash("no uncompleted children to carry over")
+            return
+        self.carry_uncompleted = not self.carry_uncompleted
+        self.refresh_view()
+
     def refresh_view(self) -> None:
         names = self.to_add()
         if self.edited is None:
@@ -107,13 +121,25 @@ class FillScreen(BaseScreen):
         if self.edited is not None:
             mode = "typed name"
         count = f"  ×{self.count}" if self.mode != "upto" and self.edited is None else ""
-        self.set_title(f"Fill after {self.names[-1]}   [{mode}{count}]   {HELP}")
+        carry_badge = f"  carry: {len(self.carry_items)}" if self.carry_uncompleted else ""
+        self.set_title(f"Fill after {self.names[-1]}   [{mode}{count}{carry_badge}]   {HELP}")
         rows = [Text(n) for n in names]
+        if names and self.carry_uncompleted and self.carry_items:
+            for _, depth, cname in self.carry_items:
+                rows.append(Text("  " * (depth + 1) + "↳ " + cname, style="cyan"))
         if not names:
             rows = [Text("no value for that (out of range)" if self.proposal() is None
                          else "nothing to add", style="yellow")]
         self.query_one("#fill-preview", RowList).set_rows(rows, cursor=0)
-        self.flash(f"adds {len(names)} node(s) below '{self.names[-1]}'" if names else "")
+        if names:
+            base_msg = f"adds {len(names)} node(s) below '{self.names[-1]}'"
+            if self.carry_uncompleted and self.carry_items:
+                base_msg += f" + {len(self.carry_items)} carried over"
+            elif self.carry_items:
+                base_msg += f"  (ctrl+r: carry over {len(self.carry_items)} uncompleted)"
+            self.flash(base_msg)
+        else:
+            self.flash("")
 
     # ---- events -----------------------------------------------------------------
 
@@ -138,7 +164,7 @@ class FillScreen(BaseScreen):
     def submit(self) -> None:
         names = self.to_add()
         if names:
-            self.dismiss(names)
+            self.dismiss((names, self.carry_uncompleted))
 
     async def on_key(self, event: events.Key) -> None:
         if self.prompting or self._confirm_future is not None:
@@ -159,6 +185,8 @@ class FillScreen(BaseScreen):
                 self.set_mode("upto")
             case "ctrl+n":
                 self.set_mode("next")
+            case "ctrl+r":
+                self.toggle_carry()
             case "escape":
                 self.dismiss(None)
             case _:

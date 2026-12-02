@@ -426,12 +426,151 @@ def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
         return out
 
 
-def fill_series(store: Store, ids: Iterable[int], names: list[str] | None = None) -> list[int]:
+def _completed_status(
+    db: Store | Tx,
+    node_id: int,
+    type_cache: dict[int, list[FieldDef]],
+) -> bool | None:
+    """Return True if node has a `completed` checkbox/boolean field set to true
+    or cancelled, False if it has one that is false/unset, or None if it has no
+    such field."""
+    row = db.read_one("SELECT type_id FROM node WHERE id = ?", (node_id,))
+    if row is None:
+        return None
+    tid = row["type_id"]
+    if tid in type_cache:
+        tdefs = type_cache[tid]
+    else:
+        tdefs = [
+            d for d in T.effective_type_fields(db, tid)
+            if d.kind in F.YES_NO_KINDS and d.name.casefold() == "completed"
+        ]
+        type_cache[tid] = tdefs
+    adhoc = [
+        FieldDef.from_row(r) for r in db.read(
+            "SELECT * FROM field_def WHERE owner_kind = 'node' AND owner_id = ? "
+            "AND kind IN ('checkbox', 'boolean') ORDER BY position, id",
+            (node_id,),
+        )
+        if r["name"].casefold() == "completed"
+    ]
+    defs = tdefs + adhoc
+    if not defs:
+        return None
+    raw = {
+        r["field_def_id"]: r["value_text"]
+        for r in db.read(
+            f"SELECT field_def_id, value_text FROM field_value WHERE node_id = ? "
+            f"AND field_def_id IN ({','.join('?' * len(defs))})",
+            (node_id, *[d.id for d in defs]),
+        )
+    }
+    for d in defs:
+        v = raw.get(d.id)
+        if v == "true" or v == F.CANCELLED:
+            return True
+    return False
+
+
+def plan_carry_uncompleted(
+    db: Store | Tx,
+    source_id: int,
+) -> tuple[list[int], dict[int, list[int]]]:
+    """Plan which descendants of `source_id` carry over as uncompleted.
+
+    Starts from the direct children of `source_id`:
+    - Nodes with a `completed` checkbox/boolean field set to true or cancelled
+      are skipped along with their entire subtree (uncompleted children of
+      completed parents are excluded).
+    - Nodes with an uncompleted (false/unset) `completed` field are kept, and
+      their children are filtered recursively.
+    - Plain nodes without a `completed` field are kept only if at least one
+      descendant is kept (empty containers are pruned).
+
+    Returns `(root_child_ids, kids_map)` in sibling order.
+    """
+    if not db.index.is_live(source_id):
+        return [], {}
+    type_cache: dict[int, list[FieldDef]] = {}
+    cand_kids: dict[int, list[int]] = {}
+    is_uncompleted: dict[int, bool] = {}
+    order: list[int] = []
+    top_cands: list[int] = []
+    stack: list[tuple[int, int | None]] = [
+        (c, None) for c in reversed(db.index.children(source_id))
+    ]
+    while stack:
+        nid, par = stack.pop()
+        st = _completed_status(db, nid, type_cache)
+        if st is True:
+            continue
+        is_uncompleted[nid] = (st is False)
+        order.append(nid)
+        if par is None:
+            top_cands.append(nid)
+        else:
+            cand_kids.setdefault(par, []).append(nid)
+        for c in reversed(db.index.children(nid)):
+            stack.append((c, nid))
+
+    keep: set[int] = set()
+    kids: dict[int, list[int]] = {}
+    for nid in reversed(order):
+        kept_kids = [c for c in cand_kids.get(nid, ()) if c in keep]
+        if is_uncompleted[nid] or kept_kids:
+            keep.add(nid)
+            if kept_kids:
+                kids[nid] = kept_kids
+    roots = [c for c in top_cands if c in keep]
+    return roots, kids
+
+
+def carry_uncompleted_preview(db: Store | Tx, source_id: int) -> list[tuple[int, int, str]]:
+    """Pre-order list of `(node_id, depth, name)` that would carry over from `source_id`."""
+    roots, kids = plan_carry_uncompleted(db, source_id)
+    out: list[tuple[int, int, str]] = []
+    stack: list[tuple[int, int]] = [(r, 0) for r in reversed(roots)]
+    while stack:
+        nid, depth = stack.pop()
+        out.append((nid, depth, db.index.get(nid).name))
+        for c in reversed(kids.get(nid, ())):
+            stack.append((c, depth + 1))
+    return out
+
+
+def _carry_uncompleted(
+    tx: Tx,
+    source_id: int,
+    dest_id: int,
+    *,
+    node_ids_out: list[int] | None = None,
+    def_ids_out: list[int] | None = None,
+) -> list[int]:
+    """Clone uncompleted children of `source_id` into `dest_id`. Returns top-level cloned ids."""
+    roots, kids = plan_carry_uncompleted(tx, source_id)
+    if not roots:
+        return []
+    out: list[int] = []
+    for r in roots:
+        out.append(_clone_tree(tx, r, kids, dest_id, None,
+                               node_ids_out=node_ids_out, def_ids_out=def_ids_out))
+    tx.update("node", dest_id, {"expanded": 1})
+    return out
+
+
+def fill_series(
+    store: Store,
+    ids: Iterable[int],
+    names: list[str] | None = None,
+    *,
+    carry_uncompleted: bool = False,
+) -> list[int]:
     """Add siblings just below the last of ids (tree order): by default one
     whose name continues the pattern in their names (core/series.py), or the
     given names in order (the fill preview: stepped, today, up to today). Each
     new node gets the last node's type and manual tags; one undo step.
-    Returns the new node ids."""
+    When `carry_uncompleted=True`, recursively clones uncompleted children of
+    `ids[-1]` into the last created node. Returns the new series node ids."""
     ids = list(ids)
     if not ids:
         raise ValidationError("nothing selected")
@@ -450,7 +589,10 @@ def fill_series(store: Store, ids: Iterable[int], names: list[str] | None = None
         last = _node(tx, ids[-1])
         tags = [t["tag"] for t in tx.read(
             "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual'", (ids[-1],))]
-        return _create_series(tx, names, last["parent_id"], last["position"] + 1, last["type_id"], tags)
+        created = _create_series(tx, names, last["parent_id"], last["position"] + 1, last["type_id"], tags)
+        if carry_uncompleted:
+            _carry_uncompleted(tx, ids[-1], created[-1])
+        return created
 
 
 def _create_series(tx: Tx, names: list[str], parent_id: int | None, position: int,
@@ -464,10 +606,22 @@ def _create_series(tx: Tx, names: list[str], parent_id: int | None, position: in
     return out
 
 
-def create_series(store: Store, names: list[str], parent_id: int | None, position: int | None,
-                  type_id: int | None, tags: list[str]) -> list[int]:
+def create_series(
+    store: Store,
+    names: list[str],
+    parent_id: int | None,
+    position: int | None,
+    type_id: int | None,
+    tags: list[str],
+    *,
+    carry_from_id: int | None = None,
+    carried_nodes: list[int] | None = None,
+    carried_defs: list[int] | None = None,
+) -> list[int]:
     """Siblings named `names` at position (end if None), with a type and
-    manual tags, as one undo step (sync op node.fill_series)."""
+    manual tags, as one undo step (sync op node.fill_series). When
+    `carry_from_id` is given and live, recursively clones its uncompleted
+    children into the last created sibling."""
     if not names:
         raise ValidationError("nothing to add")
     if len(names) > MAX_FILL:
@@ -477,22 +631,47 @@ def create_series(store: Store, names: list[str], parent_id: int | None, positio
             _require_live(tx, parent_id)
         if position is None:
             position = len(_sibling_ids(tx, "node", parent_id))
-        return _create_series(tx, names, parent_id, position, type_id, tags)
+        created = _create_series(tx, names, parent_id, position, type_id, tags)
+        if carry_from_id is not None and tx.index.is_live(carry_from_id):
+            _carry_uncompleted(
+                tx, carry_from_id, created[-1],
+                node_ids_out=carried_nodes, def_ids_out=carried_defs,
+            )
+        return created
 
 
-def _clone_tree(tx: Tx, src_root: int, kids: dict[int, list[int]],
-                parent_id: int | None, position: int | None) -> int:
+def _clone_tree(
+    tx: Tx,
+    src_root: int,
+    kids: dict[int, list[int]],
+    parent_id: int | None,
+    position: int | None,
+    *,
+    node_ids_out: list[int] | None = None,
+    def_ids_out: list[int] | None = None,
+) -> int:
     """Iterative (deep trees) copy of src_root and the snapshotted children."""
-    new_root = _clone_one(tx, src_root, parent_id, position)
+    new_root = _clone_one(tx, src_root, parent_id, position, def_ids_out=def_ids_out)
+    if node_ids_out is not None:
+        node_ids_out.append(new_root)
     stack = [(c, new_root) for c in reversed(kids.get(src_root, []))]
     while stack:
         src, par = stack.pop()
-        nid = _clone_one(tx, src, par, None)
+        nid = _clone_one(tx, src, par, None, def_ids_out=def_ids_out)
+        if node_ids_out is not None:
+            node_ids_out.append(nid)
         stack.extend((c, nid) for c in reversed(kids.get(src, [])))
     return new_root
 
 
-def _clone_one(tx: Tx, src_id: int, parent_id: int | None, position: int | None) -> int:
+def _clone_one(
+    tx: Tx,
+    src_id: int,
+    parent_id: int | None,
+    position: int | None,
+    *,
+    def_ids_out: list[int] | None = None,
+) -> int:
     src = _node(tx, src_id)
     nid = tx.insert("node", {
         "parent_id": parent_id, "position": -1, "type_id": src["type_id"], "name": src["name"],
@@ -501,10 +680,16 @@ def _clone_one(tx: Tx, src_id: int, parent_id: int | None, position: int | None)
     })
     _attach(tx, "node", nid, parent_id, position)
     def_map: dict[int, int] = {}
-    for d in tx.read("SELECT * FROM field_def WHERE owner_kind = 'node' AND owner_id = ?", (src_id,)):
+    for d in tx.read(
+        "SELECT * FROM field_def WHERE owner_kind = 'node' AND owner_id = ? ORDER BY position, id",
+        (src_id,),
+    ):
         old = d.pop("id")
         d["owner_id"] = nid
-        def_map[old] = tx.insert("field_def", d)
+        new_did = tx.insert("field_def", d)
+        def_map[old] = new_did
+        if def_ids_out is not None:
+            def_ids_out.append(new_did)
     for v in tx.read("SELECT * FROM field_value WHERE node_id = ?", (src_id,)):
         v["node_id"] = nid
         v["field_def_id"] = def_map.get(v["field_def_id"], v["field_def_id"])

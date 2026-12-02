@@ -257,3 +257,227 @@ def test_tui_fill_preview_screen(store):
         await ui.press("g", "plus", "escape")
         assert ui.screen_name == "TreeScreen" and len(ui.visible()) == 3
     run_ui(store, s)
+
+
+def _subtree_outline(store, root_id: int) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+
+    def walk(nid: int, depth: int) -> None:
+        for c in store.index.children(nid):
+            out.append((depth, store.index.get(c).name))
+            walk(c, depth + 1)
+
+    walk(root_id, 0)
+    return out
+
+
+def test_fill_series_carry_uncompleted_recursive(store):
+    from treenode.core.fields import CANCELLED
+
+    task_t = ops.create_type(store, "Task")
+    t_comp = ops.add_field_def(store, "type", task_t, "completed", "checkbox", allow_cancelled=True)
+    bool_t = ops.create_type(store, "BoolTask")
+    b_comp = ops.add_field_def(store, "type", bool_t, "Completed", "boolean")
+
+    journal = ops.create_node(store, "Journal")
+    # Even if the source node itself is marked completed, carry-over scans its children
+    day1 = ops.create_node(store, "Day 2026-12-01", journal, type_id=task_t)
+    ops.set_field_value(store, day1, t_comp, True)
+
+    # 1. Direct uncompleted task with notes, manual tag, and ad-hoc field -> kept with all data
+    open1 = ops.create_node(store, "Open task", day1, type_id=task_t, notes="remember milk")
+    ops.add_manual_tags(store, [open1], ["errand"])
+    est_def = ops.add_field_def(store, "node", open1, "est", "integer")
+    ops.set_field_value(store, open1, est_def, 30)
+
+    # 2. Completed parent with uncompleted child -> BOTH excluded
+    done_p = ops.create_node(store, "Done parent", day1, type_id=task_t)
+    ops.set_field_value(store, done_p, t_comp, True)
+    ops.create_node(store, "Uncompleted under done", done_p, type_id=task_t)
+
+    # 3. Cancelled parent with uncompleted child -> BOTH excluded
+    canc_p = ops.create_node(store, "Cancelled parent", day1, type_id=task_t)
+    ops.set_field_value(store, canc_p, t_comp, CANCELLED)
+    ops.create_node(store, "Uncompleted under cancelled", canc_p, type_id=task_t)
+
+    # 4. Uncompleted parent with mixed children + empty plain child
+    open_p = ops.create_node(store, "Parent open", day1, type_id=task_t)
+    done_sub = ops.create_node(store, "Done sub", open_p, type_id=task_t)
+    ops.set_field_value(store, done_sub, t_comp, True)
+    ops.create_node(store, "Open sub", open_p, type_id=task_t)
+    empty_plain = ops.create_node(store, "Empty plain sub", open_p)
+    done_in_empty = ops.create_node(store, "Done in empty", empty_plain, type_id=task_t)
+    ops.set_field_value(store, done_in_empty, t_comp, True)
+
+    # 5. Uncompleted parent whose children are ALL completed -> parent still kept (without kids)
+    open_all_done = ops.create_node(store, "Open parent all done kids", day1, type_id=task_t)
+    kid_done = ops.create_node(store, "Done kid", open_all_done, type_id=task_t)
+    ops.set_field_value(store, kid_done, t_comp, True)
+
+    # 6. Plain container chain wrapping an uncompleted boolean 'Completed' task -> kept
+    plain_keep = ops.create_node(store, "Work", day1)
+    nested_plain = ops.create_node(store, "Urgent", plain_keep)
+    ops.create_node(store, "Deep bool task", nested_plain, type_id=bool_t)
+    done_bool = ops.create_node(store, "Done bool task", nested_plain, type_id=bool_t)
+    ops.set_field_value(store, done_bool, b_comp, True)
+
+    # 7. Plain container with only completed children + empty plain leaf -> pruned
+    plain_prune = ops.create_node(store, "Pruned group", day1)
+    done_in_plain = ops.create_node(store, "Done in group", plain_prune, type_id=task_t)
+    ops.set_field_value(store, done_in_plain, t_comp, True)
+    ops.create_node(store, "Plain leaf", day1)
+
+    # 8. Ad-hoc 'completed' checkbox unchecked -> kept; non-boolean 'completed' string -> pruned
+    adhoc_open = ops.create_node(store, "Adhoc open", day1)
+    ops.add_field_def(store, "node", adhoc_open, "completed", "checkbox")
+    non_bool = ops.create_node(store, "String completed", day1)
+    s_def = ops.add_field_def(store, "node", non_bool, "completed", "string")
+    ops.set_field_value(store, non_bool, s_def, "no")
+
+    expected = [
+        (0, "Open task"),
+        (0, "Parent open"),
+        (1, "Open sub"),
+        (0, "Open parent all done kids"),
+        (0, "Work"),
+        (1, "Urgent"),
+        (2, "Deep bool task"),
+        (0, "Adhoc open"),
+    ]
+    preview = ops.carry_uncompleted_preview(store, day1)
+    assert [(d, name) for _, d, name in preview] == expected
+
+    # Default fill_series does NOT carry over
+    (plain_next,) = ops.fill_series(store, [day1])
+    assert store.index.children(plain_next) == []
+    assert store.undo() is not None
+
+    # Multi-node fill with carry_uncompleted=True puts carried tree ONLY under the last node, in one undo step
+    src_before = _subtree_outline(store, day1)
+    created = assert_undo_roundtrip(
+        store,
+        lambda: ops.fill_series(
+            store, [day1], ["Day 2026-12-02", "Day 2026-12-03"], carry_uncompleted=True
+        ),
+    )
+    day2, day3 = created
+    assert store.index.children(day2) == []
+    assert _subtree_outline(store, day3) == expected
+    assert store.get("node", day3)["expanded"] == 1
+    # Source node untouched as history
+    assert _subtree_outline(store, day1) == src_before
+
+    # Verify cloned node preserved notes, manual tags, and ad-hoc field values
+    cloned_open1 = store.index.children(day3)[0]
+    assert store.get("node", cloned_open1)["notes"] == "remember milk"
+    assert ops.effective_tags(store, cloned_open1).get("errand") == {"manual"}
+    vals = {d.name: ops.node_values(store, cloned_open1).get(d.id) for d in ops.node_fields(store, cloned_open1)}
+    assert vals["est"] == 30
+
+
+def test_sync_fill_series_carry_uncompleted(tmp_path):
+    from starlette.testclient import TestClient
+
+    from treenode.core.store import Store
+    from treenode.web.app import create_app
+
+    store = Store.open(tmp_path / "carry.db", session="web")
+    try:
+        task_t = ops.create_type(store, "Task")
+        t_comp = ops.add_field_def(store, "type", task_t, "completed", "checkbox")
+        journal = ops.create_node(store, "Journal")
+        day1 = ops.create_node(store, "Day 2026-12-01", journal)
+        t1 = ops.create_node(store, "Keep me", day1, type_id=task_t)
+        est = ops.add_field_def(store, "node", t1, "est", "integer")
+        ops.set_field_value(store, t1, est, 15)
+        t2 = ops.create_node(store, "Done me", day1, type_id=task_t)
+        ops.set_field_value(store, t2, t_comp, True)
+        ops.create_node(store, "Hidden under done", t2, type_id=task_t)
+
+        c = TestClient(create_app(store), base_url="http://testserver")
+        r = c.post(
+            "/api/sync/push",
+            headers={"X-Requested-With": "treenode"},
+            json={
+                "client_id": "c1",
+                "ops": [
+                    {
+                        "op_id": "o1",
+                        "type": "node.fill_series",
+                        "ts": "2030-01-01T00:00:00.000001Z",
+                        "payload": {
+                            "temp_ids": [-10, -11],
+                            "names": ["Day 2026-12-02", "Day 2026-12-03"],
+                            "parent_id": journal,
+                            "position": 1,
+                            "type_id": None,
+                            "tags": [],
+                            "carry_from_id": day1,
+                            "carry_temp_ids": [-12],
+                            "carry_def_temp_ids": [-13],
+                        },
+                    },
+                    # Follow-up op referencing the carried-over node's temp ID!
+                    {
+                        "op_id": "o2",
+                        "type": "node.rename",
+                        "ts": "2030-01-01T00:00:00.000002Z",
+                        "payload": {"node_id": -12, "name": "Keep me edited"},
+                    },
+                ],
+            },
+        )
+        body = r.json()
+        assert body["results"][0]["status"] == "applied", body
+        assert body["results"][1]["status"] == "applied", body
+        day2, day3 = body["results"][0]["ids"]
+        mapped_carry = body["id_map"]["node"]["-12"]
+        assert "-13" in body["id_map"]["field_def"]
+        store.sync()
+        assert store.index.children(day2) == []
+        assert store.index.children(day3) == [mapped_carry]
+        assert store.index.get(mapped_carry).name == "Keep me edited"
+        # Original untouched
+        assert [store.index.get(i).name for i in store.index.children(day1)] == ["Keep me", "Done me"]
+    finally:
+        store.close()
+
+
+def test_tui_fill_preview_carry_uncompleted(store):
+    task_t = ops.create_type(store, "Task")
+    t_comp = ops.add_field_def(store, "type", task_t, "completed", "checkbox")
+    day1 = ops.create_node(store, "Day 2026-12-01")
+    ops.create_node(store, "Open A", day1, type_id=task_t)
+    done = ops.create_node(store, "Done B", day1, type_id=task_t)
+    ops.set_field_value(store, done, t_comp, True)
+    ops.create_node(store, "Child of done", done, type_id=task_t)
+    grp = ops.create_node(store, "Group", day1)
+    ops.create_node(store, "Open C", grp, type_id=task_t)
+
+    async def s(ui):
+        # 1. Default OFF: pressing Enter does not carry over
+        await ui.press("g", "plus", "enter")
+        day2 = [c for c in store.index.roots() if store.index.get(c).name == "Day 2026-12-02"][0]
+        assert store.index.children(day2) == []
+        await ui.press("u")
+
+        # 2. Toggle ON with ctrl+r + ×2: carries over under Day 2026-12-03 only
+        await ui.goto("Day 2026-12-01")
+        await ui.press("g", "plus")
+        assert ui.screen_name == "FillScreen"
+        await ui.press("ctrl+r")
+        assert "carry: 3" in str(ui.screen.query_one("#title").render())
+        await ui.press("pageup", "enter")
+        assert ui.screen_name == "TreeScreen"
+        roots = {store.index.get(c).name: c for c in store.index.roots()}
+        assert store.index.children(roots["Day 2026-12-02"]) == []
+        assert _subtree_outline(store, roots["Day 2026-12-03"]) == [
+            (0, "Open A"),
+            (0, "Group"),
+            (1, "Open C"),
+        ]
+        # One undo removes both created days + carried-over subtree
+        await ui.press("u")
+        assert [store.index.get(c).name for c in store.index.roots()] == ["Day 2026-12-01"]
+
+    run_ui(store, s)

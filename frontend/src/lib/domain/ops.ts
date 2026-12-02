@@ -644,16 +644,208 @@ export function fillSeries(
   return { id, name, parentId, position, typeId, tags };
 }
 
+function completedStatus(
+  tables: DbTables,
+  nodeId: number,
+  typeCache: Map<number, ParsedFieldDef[]>,
+): boolean | null {
+  const row = tables.node.find((n) => n.id === nodeId);
+  if (!row) return null;
+  let tdefs = typeCache.get(row.type_id);
+  if (tdefs === undefined) {
+    tdefs = effectiveTypeFields(tables, row.type_id).filter(
+      (d) => YES_NO_KINDS.has(d.kind) && d.name.toLowerCase() === 'completed',
+    );
+    typeCache.set(row.type_id, tdefs);
+  }
+  const adhoc = tables.field_def
+    .filter(
+      (d) =>
+        d.owner_kind === 'node' &&
+        d.owner_id === nodeId &&
+        (d.kind === 'checkbox' || d.kind === 'boolean') &&
+        d.name.toLowerCase() === 'completed',
+    )
+    .sort((a, b) => a.position - b.position || a.id - b.id)
+    .map(fieldDefFromRow);
+  const defs = [...tdefs, ...adhoc];
+  if (defs.length === 0) return null;
+  const defIds = new Set(defs.map((d) => d.id));
+  for (const fv of tables.field_value) {
+    if (fv.node_id === nodeId && defIds.has(fv.field_def_id)) {
+      if (fv.value_text === 'true' || fv.value_text === CANCELLED) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Plan which descendants of `sourceId` carry over as uncompleted.
+ * Mirrors `ops.plan_carry_uncompleted` in Python.
+ */
+export function planCarryUncompleted(
+  tables: DbTables,
+  index: NodeIndex,
+  sourceId: number,
+): { roots: number[]; kids: Map<number, number[]> } {
+  if (!index.isLive(sourceId)) return { roots: [], kids: new Map() };
+  const typeCache = new Map<number, ParsedFieldDef[]>();
+  const candKids = new Map<number, number[]>();
+  const isUncompleted = new Map<number, boolean>();
+  const order: number[] = [];
+  const topCands: number[] = [];
+  const stack: [number, number | null][] = [...index.children(sourceId)]
+    .reverse()
+    .map((c) => [c, null]);
+  while (stack.length > 0) {
+    const [nid, par] = stack.pop()!;
+    const st = completedStatus(tables, nid, typeCache);
+    if (st === true) continue;
+    isUncompleted.set(nid, st === false);
+    order.push(nid);
+    if (par === null) {
+      topCands.push(nid);
+    } else {
+      const arr = candKids.get(par);
+      if (arr) arr.push(nid);
+      else candKids.set(par, [nid]);
+    }
+    for (const c of [...index.children(nid)].reverse()) {
+      stack.push([c, nid]);
+    }
+  }
+
+  const keep = new Set<number>();
+  const kids = new Map<number, number[]>();
+  for (let i = order.length - 1; i >= 0; i--) {
+    const nid = order[i];
+    const keptKids = (candKids.get(nid) ?? []).filter((c) => keep.has(c));
+    if (isUncompleted.get(nid) || keptKids.length > 0) {
+      keep.add(nid);
+      if (keptKids.length > 0) kids.set(nid, keptKids);
+    }
+  }
+  const roots = topCands.filter((c) => keep.has(c));
+  return { roots, kids };
+}
+
+export interface CarryPreviewItem {
+  id: number;
+  depth: number;
+  name: string;
+}
+
+/** Pre-order list of nodes that would carry over from `sourceId`. Mirrors `ops.carry_uncompleted_preview`. */
+export function carryUncompletedPreview(
+  tables: DbTables,
+  index: NodeIndex,
+  sourceId: number,
+): CarryPreviewItem[] {
+  const { roots, kids } = planCarryUncompleted(tables, index, sourceId);
+  const out: CarryPreviewItem[] = [];
+  const stack: [number, number][] = [...roots].reverse().map((r) => [r, 0]);
+  while (stack.length > 0) {
+    const [nid, depth] = stack.pop()!;
+    const entry = index.get(nid);
+    out.push({ id: nid, depth, name: entry ? entry.name : '' });
+    const k = kids.get(nid);
+    if (k) {
+      for (let i = k.length - 1; i >= 0; i--) stack.push([k[i], depth + 1]);
+    }
+  }
+  return out;
+}
+
+function carryUncompletedInto(
+  ctx: OpContext,
+  sourceId: number,
+  destId: number,
+): { nodeIds: number[]; defIds: number[] } {
+  const { roots, kids } = planCarryUncompleted(ctx.tables, ctx.index, sourceId);
+  if (roots.length === 0) return { nodeIds: [], defIds: [] };
+  const now = monotonicUtcNow();
+  const nodeIds: number[] = [];
+  const defIds: number[] = [];
+  const cloneOne = (srcId: number, parId: number, pos: number | null): number => {
+    const src = getNode(ctx.tables, srcId);
+    const nid = ctx.allocId();
+    ctx.tables.node.push({
+      ...src,
+      id: nid,
+      parent_id: parId,
+      position: -1,
+      created_at: now,
+      modified_at: now,
+      deleted_at: null,
+      deleted_batch: null,
+      orig_parent_id: null,
+      orig_position: null,
+      branch_id: null,
+    });
+    attachNode(ctx.tables, nid, parId, pos);
+    nodeIds.push(nid);
+    const defMap = new Map<number, number>();
+    const adhocDefs = ctx.tables.field_def
+      .filter((x) => x.owner_kind === 'node' && x.owner_id === srcId)
+      .sort((a, b) => a.position - b.position || a.id - b.id);
+    for (const d of adhocDefs) {
+      const ndid = ctx.allocId();
+      defMap.set(d.id, ndid);
+      defIds.push(ndid);
+      ctx.tables.field_def.push({ ...d, id: ndid, owner_id: nid });
+    }
+    for (const v of ctx.tables.field_value.filter((x) => x.node_id === srcId)) {
+      ctx.tables.field_value.push({
+        ...v,
+        node_id: nid,
+        field_def_id: defMap.get(v.field_def_id) ?? v.field_def_id,
+      });
+    }
+    for (const t of ctx.tables.node_tag.filter((x) => x.node_id === srcId)) {
+      ctx.tables.node_tag.push({ ...t, node_id: nid });
+    }
+    return nid;
+  };
+  for (const r of roots) {
+    const newRoot = cloneOne(r, destId, null);
+    const stack: [number, number][] = [...(kids.get(r) ?? [])]
+      .reverse()
+      .map((c) => [c, newRoot]);
+    while (stack.length > 0) {
+      const [src, par] = stack.pop()!;
+      const nid = cloneOne(src, par, null);
+      for (const c of [...(kids.get(src) ?? [])].reverse()) {
+        stack.push([c, nid]);
+      }
+    }
+  }
+  getNode(ctx.tables, destId).expanded = 1;
+  ctx.index.rebuild(ctx.tables.node);
+  return { nodeIds, defIds };
+}
+
 /**
  * The fill preview: siblings named `names`, in order, just below the last of
- * ids, each with its type and manual tags (one undo step). Mirrors Python
- * ops.fill_series(names=...).
+ * ids, each with its type and manual tags (one undo step). When
+ * `carryUncompleted` is true, recursively clones uncompleted children of
+ * `ids[ids.length - 1]` into the last created sibling. Mirrors Python
+ * ops.fill_series(names=..., carry_uncompleted=...).
  */
 export function fillSeriesNames(
   ctx: OpContext,
   ids: number[],
   names: string[],
-): { ids: number[]; parentId: number | null; position: number; typeId: number; tags: string[] } {
+  carryUncompleted = false,
+): {
+  ids: number[];
+  parentId: number | null;
+  position: number;
+  typeId: number;
+  tags: string[];
+  carryFromId: number | null;
+  carriedNodeIds: number[];
+  carriedDefIds: number[];
+} {
   if (ids.length === 0) throw new Error('nothing selected');
   if (names.length === 0) throw new Error('nothing to add');
   if (names.length > MAX_FILL) throw new Error(`at most ${MAX_FILL} nodes per fill`);
@@ -671,7 +863,15 @@ export function fillSeriesNames(
     for (const t of tags) ctx.tables.node_tag.push({ node_id: id, tag: t, source: 'manual' });
     created.push(id);
   });
-  return { ids: created, parentId, position, typeId, tags };
+  let carriedNodeIds: number[] = [];
+  let carriedDefIds: number[] = [];
+  const carryFromId = carryUncompleted ? last.id : null;
+  if (carryUncompleted) {
+    const carried = carryUncompletedInto(ctx, last.id, created[created.length - 1]);
+    carriedNodeIds = carried.nodeIds;
+    carriedDefIds = carried.defIds;
+  }
+  return { ids: created, parentId, position, typeId, tags, carryFromId, carriedNodeIds, carriedDefIds };
 }
 
 export function renameNode(ctx: OpContext, nodeId: number, name: string): void {

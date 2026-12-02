@@ -1,6 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { NodeIndex } from '../index';
+import { emptyTables } from '../types';
+import { CANCELLED } from './fields';
+import * as ops from './ops';
 import { canJumpToToday, nextInSeries, seriesNames, seriesUpToToday, type Ymd } from './series';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
@@ -137,5 +141,92 @@ print(json.dumps(out))
       'Journal 2026-11-28', 'Journal 2026-11-29', 'Journal 2026-11-30']);
     expect(seriesUpToToday(['Mon'], [2026, 11, 30])).toEqual([]);
     expect(seriesNames(['Week 9'], 3, 2)).toEqual(['Week 12', 'Week 13']);
+  });
+
+  it('carry over uncompleted children recursively matches spec and Python', () => {
+    const tables = emptyTables();
+    const index = new NodeIndex(tables.node);
+    let nextId = 10;
+    const ctx: ops.OpContext = { tables, index, allocId: () => ++nextId, defaultCurrency: 'AUD' };
+
+    const taskT = ops.createType(ctx, 'Task');
+    const tComp = ops.addFieldDef(ctx, 'type', taskT, 'completed', 'checkbox', { allow_cancelled: true });
+    const boolT = ops.createType(ctx, 'BoolTask');
+    const bComp = ops.addFieldDef(ctx, 'type', boolT, 'Completed', 'boolean');
+
+    const journal = ops.createNode(ctx, 'Journal');
+    const day1 = ops.createNode(ctx, 'Day 2026-12-01', journal, null, taskT);
+    ops.setFieldValue(ctx, day1, tComp, true);
+
+    const open1 = ops.createNode(ctx, 'Open task', day1, null, taskT, 'notes here');
+    ops.setManualTags(ctx, open1, ['errand']);
+    const estDef = ops.addFieldDef(ctx, 'node', open1, 'est', 'integer');
+    ops.setFieldValue(ctx, open1, estDef, 30);
+
+    const doneP = ops.createNode(ctx, 'Done parent', day1, null, taskT);
+    ops.setFieldValue(ctx, doneP, tComp, true);
+    ops.createNode(ctx, 'Uncompleted under done', doneP, null, taskT);
+
+    const cancP = ops.createNode(ctx, 'Cancelled parent', day1, null, taskT);
+    ops.setFieldValue(ctx, cancP, tComp, CANCELLED);
+    ops.createNode(ctx, 'Uncompleted under cancelled', cancP, null, taskT);
+
+    const openP = ops.createNode(ctx, 'Parent open', day1, null, taskT);
+    const doneSub = ops.createNode(ctx, 'Done sub', openP, null, taskT);
+    ops.setFieldValue(ctx, doneSub, tComp, true);
+    ops.createNode(ctx, 'Open sub', openP, null, taskT);
+
+    const plainKeep = ops.createNode(ctx, 'Work', day1);
+    const nestedPlain = ops.createNode(ctx, 'Urgent', plainKeep);
+    ops.createNode(ctx, 'Deep bool task', nestedPlain, null, boolT);
+    const doneBool = ops.createNode(ctx, 'Done bool task', nestedPlain, null, boolT);
+    ops.setFieldValue(ctx, doneBool, bComp, true);
+
+    const plainPrune = ops.createNode(ctx, 'Pruned group', day1);
+    const doneInPlain = ops.createNode(ctx, 'Done in group', plainPrune, null, taskT);
+    ops.setFieldValue(ctx, doneInPlain, tComp, true);
+    ops.createNode(ctx, 'Plain leaf', day1);
+
+    const preview = ops.carryUncompletedPreview(tables, index, day1);
+    expect(preview.map((x) => [x.depth, x.name])).toEqual([
+      [0, 'Open task'],
+      [0, 'Parent open'],
+      [1, 'Open sub'],
+      [0, 'Work'],
+      [1, 'Urgent'],
+      [2, 'Deep bool task'],
+    ]);
+
+    const res = ops.fillSeriesNames(ctx, [day1], ['Day 2026-12-02', 'Day 2026-12-03'], true);
+    const [day2, day3] = res.ids;
+    expect(res.carryFromId).toBe(day1);
+    expect(res.carriedNodeIds.length).toBe(6);
+    expect(res.carriedDefIds.length).toBe(1);
+    expect(index.children(day2)).toEqual([]);
+
+    const outline = (root: number): [number, string][] => {
+      const out: [number, string][] = [];
+      const walk = (nid: number, d: number) => {
+        for (const c of index.children(nid)) {
+          out.push([d, index.get(c)!.name]);
+          walk(c, d + 1);
+        }
+      };
+      walk(root, 0);
+      return out;
+    };
+    expect(outline(day3)).toEqual([
+      [0, 'Open task'],
+      [0, 'Parent open'],
+      [1, 'Open sub'],
+      [0, 'Work'],
+      [1, 'Urgent'],
+      [2, 'Deep bool task'],
+    ]);
+    expect(tables.node.find((n) => n.id === day3)!.expanded).toBe(1);
+    // Cloned ad-hoc field value preserved
+    const clonedOpen1 = index.children(day3)[0];
+    expect(tables.node.find((n) => n.id === clonedOpen1)!.notes).toBe('notes here');
+    expect(ops.nodeValues(tables, clonedOpen1).get(res.carriedDefIds[0])).toBe(30);
   });
 });

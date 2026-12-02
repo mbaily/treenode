@@ -7,6 +7,7 @@
    */
   import { onDestroy, onMount, tick } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
+  import * as ops from '../lib/domain/ops';
   import { canJumpToToday, MAX_FILL, seriesNames, seriesUpToToday, type Ymd } from '../lib/domain/series';
 
   interface Props {
@@ -23,8 +24,12 @@
   // svelte-ignore state_referenced_locally
   const names = ids.map((i) => ctrl.index.get(i)?.name ?? '');
   const lastName = names[names.length - 1] ?? '';
+  // svelte-ignore state_referenced_locally
+  const sourceId = ids[ids.length - 1];
   const hasToday = canJumpToToday(names);
   const upTo = hasToday ? seriesUpToToday(names, today) : [];
+  // svelte-ignore state_referenced_locally
+  const carryItems = sourceId !== undefined ? ops.carryUncompletedPreview(ctrl.tables, ctrl.index, sourceId) : [];
 
   type Mode = 'next' | 'today' | 'upto';
   let mode = $state<Mode>('next');
@@ -32,6 +37,7 @@
   let count = $state(1);
   /** the name typed by hand (adds just that), or null */
   let edited = $state<string | null>(null);
+  let carryUncompleted = $state(false);
   let inputEl = $state<HTMLInputElement | null>(null);
 
   let proposal = $derived.by((): string[] | null => {
@@ -60,13 +66,25 @@
   async function add() {
     if (toAdd.length === 0 || ctrl.readonly) return;
     const list = [...toAdd];
+    const carry = carryUncompleted && carryItems.length > 0;
+    const suffix = carry ? ` (+${carryItems.length} carried over)` : '';
     const msg =
-      list.length === 1 ? `added '${list[0]}'` : `added ${list.length} nodes: '${list[0]}' … '${list[list.length - 1]}'`;
-    const created = await ctrl.run(() => ctrl.client.fillSeriesNames(ids, list), ['series.added', msg]);
-    if (created) {
-      ctrl.current = created[created.length - 1];
-      onClose();
-    }
+      (list.length === 1
+        ? `added '${list[0]}'`
+        : `added ${list.length} nodes: '${list[0]}' … '${list[list.length - 1]}'`) + suffix;
+    await ctrl.run(
+      () =>
+        ctrl.client.fillSeriesNames(ids, list, {
+          carryUncompleted: carry,
+          onApplied: (created) => {
+            const target = created[created.length - 1];
+            ctrl.current = target;
+            if (carry) ctrl.ensureExpanded([target]);
+            onClose();
+          },
+        }),
+      ['series.added', msg],
+    );
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -187,6 +205,22 @@
       </label>
     </div>
 
+    <label
+      class="flex items-center gap-2 text-xs select-none {carryItems.length === 0 ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}"
+      title={carryItems.length === 0
+        ? 'No uncompleted children (completed field unchecked) under this node'
+        : `Copy ${carryItems.length} uncompleted child node(s) into the last created node`}
+    >
+      <input
+        type="checkbox"
+        class="checkbox checkbox-xs checkbox-primary"
+        bind:checked={carryUncompleted}
+        disabled={carryItems.length === 0}
+        data-fill-carry
+      />
+      <span>Carry over uncompleted children ({carryItems.length})</span>
+    </label>
+
     <div class="text-xs flex flex-col gap-0.5 min-w-0" data-fill-preview>
       {#if toAdd.length === 0}
         <span class="text-warning">{proposal === null ? 'No value for that (out of range)' : 'Nothing to add'}</span>
@@ -197,6 +231,16 @@
         {/each}
         {#if toAdd.length > 6}
           <span class="opacity-60">… {toAdd.length - 6} more, to <span class="font-mono">{toAdd[toAdd.length - 1]}</span></span>
+        {/if}
+        {#if carryUncompleted && carryItems.length > 0}
+          <div class="mt-1 pl-2 border-l border-neutral-700 flex flex-col gap-0.5 text-info/90" data-fill-carry-preview>
+            {#each carryItems.slice(0, 8) as item (item.id)}
+              <span class="truncate font-mono" style="padding-left: {item.depth * 0.75}rem">↳ {item.name}</span>
+            {/each}
+            {#if carryItems.length > 8}
+              <span class="opacity-60">… {carryItems.length - 8} more carried over</span>
+            {/if}
+          </div>
         {/if}
       {/if}
     </div>

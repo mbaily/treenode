@@ -699,9 +699,14 @@ export class TreenodeClient {
   }
 
   /** The fill preview: add `names` below the last of ids (one undo step). */
-  fillSeriesNames(ids: number[], names: string[], opts?: CmdOpts<number[]>): Promise<number[]> {
+  fillSeriesNames(
+    ids: number[],
+    names: string[],
+    opts?: CmdOpts<number[]> & { carryUncompleted?: boolean },
+  ): Promise<number[]> {
+    const carry = Boolean(opts?.carryUncompleted);
     return this.cmd('Fill series', opts, (ctx) => {
-      const r = ops.fillSeriesNames(ctx, ids, names);
+      const r = ops.fillSeriesNames(ctx, ids, names, carry);
       return [r.ids, 'node.fill_series', {
         temp_ids: r.ids,
         names,
@@ -709,6 +714,11 @@ export class TreenodeClient {
         position: r.position,
         type_id: r.typeId,
         ...(r.tags.length > 0 ? { tags: r.tags } : {}),
+        ...(r.carryFromId !== null ? {
+          carry_from_id: r.carryFromId,
+          carry_temp_ids: r.carriedNodeIds,
+          carry_def_temp_ids: r.carriedDefIds,
+        } : {}),
       }];
     });
   }

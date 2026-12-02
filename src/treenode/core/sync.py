@@ -450,10 +450,29 @@ def _apply_one(
             type_id = ROOT_TYPE_ID
             notes_warn.append("type no longer exists; used Node")
         tags = [str(t) for t in (p.get("tags") or [])]
+        carry_from_id = mapper.resolve("node", p.get("carry_from_id"))
+        if carry_from_id is not None and not store.index.is_live(carry_from_id):
+            carry_from_id = None
+            notes_warn.append("carry-over source no longer live; skipped carry-over")
+        carried_nodes: list[int] = []
+        carried_defs: list[int] = []
         with _action("Fill series"):
-            new_ids = ops.create_series(store, names, parent_id, pos, type_id, tags)
+            new_ids = ops.create_series(
+                store, names, parent_id, pos, type_id, tags,
+                carry_from_id=carry_from_id,
+                carried_nodes=carried_nodes,
+                carried_defs=carried_defs,
+            )
             for tid_temp, nid in zip(p.get("temp_ids") or [], new_ids):
                 _rec("node", tid_temp, nid)
+            carry_temps = p.get("carry_temp_ids") or []
+            if len(carry_temps) == len(carried_nodes):
+                for tid_temp, nid in zip(carry_temps, carried_nodes):
+                    _rec("node", tid_temp, nid)
+            carry_def_temps = p.get("carry_def_temp_ids") or []
+            if len(carry_def_temps) == len(carried_defs):
+                for tid_temp, did in zip(carry_def_temps, carried_defs):
+                    _rec("field_def", tid_temp, did)
         return _res(ids=new_ids)
 
     if op_type == "node.rename":

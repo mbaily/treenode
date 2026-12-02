@@ -22,7 +22,7 @@ Keys for this screen (tree)
   a                     add child
   A                     add child (choose type)
   +                     fill series: add sibling below continuing the name (date, number...)
-  g +                   fill with a preview: step the value, today, up to today, several, or edit
+  g +                   fill with a preview: step, today, up to today, several, edit, or carry uncompleted (ctrl+r)
   i, enter              rename
   e                     details screen
   c                     toggle checkbox on current node
