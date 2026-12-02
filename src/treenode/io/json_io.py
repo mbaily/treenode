@@ -31,7 +31,7 @@ from treenode.core import ops
 from treenode.core import typesys as T
 from treenode.core.store import Store, Tx
 from treenode.errors import NotFoundError, TreenodeError, ValidationError
-from treenode.io.common import Snapshot, add_manual, export_roots
+from treenode.io.common import Snapshot, add_manual, export_roots, resolve_type
 
 FORMAT = "treenode"
 VERSION = 1
@@ -141,22 +141,54 @@ def export(store: Store, roots: list[int] | None = None) -> str:
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
 
+def _check_opt_str(val: Any, label: str) -> str | None:
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValidationError(f"{label} must be a string")
+    return val
+
+
+def _check_str_list(val: Any, label: str) -> list[str]:
+    if val is None:
+        return []
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise ValidationError(f"{label} must be a list of strings")
+    return list(val)
+
+
+def _check_opt_list(val: Any, label: str) -> list[Any]:
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise ValidationError(f"{label} must be a list")
+    return val
+
+
 def _normalize_doc(raw: Any) -> dict[str, Any]:
     """Normalize a parsed JSON value (envelope, bare node, or array of nodes)
     into a standard envelope dict."""
     if isinstance(raw, list):
         for item in raw:
-            if not isinstance(item, dict) or "name" not in item:
-                raise ValidationError("JSON array items must be node objects with a 'name' field")
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise ValidationError("JSON array items must be node objects with a string 'name' field")
         return {"format": FORMAT, "version": VERSION, "nodes": raw}
     if isinstance(raw, dict):
         if "format" in raw:
             if raw.get("format") != FORMAT:
                 raise ValidationError("not a treenode JSON export")
-            if raw.get("version", 0) > VERSION:
+            ver = raw.get("version", 0)
+            if isinstance(ver, bool) or not isinstance(ver, int) or ver < 0:
+                raise ValidationError("invalid JSON export version")
+            if ver > VERSION:
                 raise ValidationError("JSON export is from a newer version")
+            for key in ("types", "nodes", "bookmarks", "saved_searches"):
+                if key in raw and raw[key] is not None and not isinstance(raw[key], list):
+                    raise ValidationError(f"JSON export '{key}' must be a list")
             return raw
         if "name" in raw:
+            if not isinstance(raw.get("name"), str):
+                raise ValidationError("node 'name' must be a string")
             return {"format": FORMAT, "version": VERSION, "nodes": [raw]}
     raise ValidationError("not a treenode JSON export (expected 'format': 'treenode' or a node with 'name')")
 
@@ -221,28 +253,30 @@ def _infer_kind_and_text(val: Any) -> tuple[F.Kind, str]:
 
 def _iter_field_entries(raw_fields: Any) -> list[dict[str, Any]]:
     """Normalize `node['fields']` (list of dicts OR shorthand dict) to a list of entries."""
-    if not raw_fields:
+    if raw_fields is None or raw_fields == [] or raw_fields == {}:
         return []
     if isinstance(raw_fields, list):
         out: list[dict[str, Any]] = []
         for f in raw_fields:
-            if not isinstance(f, dict) or "name" not in f:
-                raise ValidationError("field list entries must be objects with 'name'")
+            if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not f["name"].strip():
+                raise ValidationError("field list entries must be objects with a non-empty string 'name'")
             out.append(f)
         return out
     if isinstance(raw_fields, dict):
         out = []
         for fname, fval in raw_fields.items():
+            if not isinstance(fname, str) or not fname.strip():
+                raise ValidationError("field name cannot be empty")
             if fval is None:
                 continue
             if isinstance(fval, dict) and "value" in fval:
                 if fval["value"] is None:
                     continue
                 entry = dict(fval)
-                entry["name"] = str(fname)
+                entry["name"] = fname
                 out.append(entry)
             else:
-                out.append({"name": str(fname), "value": fval})
+                out.append({"name": fname, "value": fval})
         return out
     raise ValidationError("'fields' must be a list or an object")
 
@@ -263,16 +297,15 @@ def _build_merge_key_index(tx: Tx, scope_parent: int | None, merge_key: str) -> 
     live = set(tx.index.walk(scope_parent))
     if not live:
         return {}
+    want_key = merge_key.casefold()
     rows = tx.read(
-        "SELECT fv.node_id, fv.value_text FROM field_value fv "
-        "JOIN field_def fd ON fd.id = fv.field_def_id "
-        "WHERE LOWER(fd.name) = ?",
-        (merge_key.casefold(),),
+        "SELECT fv.node_id, fd.name, fv.value_text FROM field_value fv "
+        "JOIN field_def fd ON fd.id = fv.field_def_id"
     )
     out: dict[str, int] = {}
     for r in rows:
         nid = r["node_id"]
-        if nid in live:
+        if nid in live and r["name"].casefold() == want_key:
             val = (r["value_text"] or "").strip()
             if val and val not in out:
                 out[val] = nid
@@ -300,31 +333,42 @@ def import_doc(
 
     # ---- types --------------------------------------------------------------
     created_types: list[dict] = []
-    for t in doc.get("types", []):
+    for t in _check_opt_list(doc.get("types"), "'types'"):
+        if not isinstance(t, dict) or not isinstance(t.get("name"), str):
+            raise ValidationError("type entries must be objects with a string 'name'")
         try:
             T.find_type(tx, t["name"])
             continue
         except NotFoundError:
             pass
+        parent_name = _check_opt_str(t.get("parent"), "type 'parent'")
         try:
-            parent = T.find_type(tx, t["parent"]).id if t.get("parent") else 1
+            parent = T.find_type(tx, parent_name).id if parent_name else 1
         except NotFoundError:
             parent = 1
-        tid = ops.create_type(store, t["name"], parent, icon=t.get("icon"), color=t.get("color"))
-        if t.get("default_tags"):
-            ops.set_type_default_tags(store, tid, t["default_tags"])
-        for f in t.get("fields", []):
+        icon = _check_opt_str(t.get("icon"), "type 'icon'")
+        color = _check_opt_str(t.get("color"), "type 'color'")
+        tid = ops.create_type(store, t["name"], parent, icon=icon, color=color)
+        default_tags = _check_str_list(t.get("default_tags"), "type 'default_tags'")
+        if default_tags:
+            ops.set_type_default_tags(store, tid, default_tags)
+        for f in _check_opt_list(t.get("fields"), "type 'fields'"):
+            if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not isinstance(f.get("kind"), str):
+                raise ValidationError("type field entries must have string 'name' and 'kind'")
             opts = {k: f[k] for k in F.OPTION_KEYS if k in f}
             ops._add_field_def(tx, "type", tid, f["name"], f["kind"], ops.DEFAULT_CURRENCY, opts)
         created_types.append(t | {"id": tid})
     for t in created_types:
-        if t.get("child_type"):
+        child_type = _check_opt_str(t.get("child_type"), "type 'child_type'")
+        if child_type:
             try:
-                ops.set_type_child_type(store, t["id"], T.find_type(tx, t["child_type"]).id)
+                ops.set_type_child_type(store, t["id"], T.find_type(tx, child_type).id)
             except NotFoundError:
                 pass
         eff = {d.name.casefold(): d for d in T.effective_type_fields(tx, t["id"])}
-        for o in t.get("overrides", []):
+        for o in _check_opt_list(t.get("overrides"), "type 'overrides'"):
+            if not isinstance(o, dict) or not isinstance(o.get("field"), str):
+                raise ValidationError("type override entries must have string 'field'")
             base = eff.get(o["field"].casefold())
             if base is not None and base.owner_id != t["id"]:
                 ops.set_field_override(store, t["id"], base.id,
@@ -382,13 +426,21 @@ def import_doc(
             conv = value
         ops._write_value(tx, nid, d, conv)
 
+    type_cache: dict[str, int] = {}
+
     def resolve_explicit_type(type_name: Any) -> int | None:
-        if not type_name or not str(type_name).strip():
+        tname = _check_opt_str(type_name, "node 'type'")
+        if not tname or not tname.strip():
             return None
-        try:
-            return T.find_type(tx, str(type_name)).id
-        except NotFoundError:
-            return None
+        return resolve_type(tx, tname, type_cache)
+
+    def record_ref(n: dict[str, Any], nid: int) -> None:
+        if "ref" not in n or n["ref"] is None:
+            return
+        ref = n["ref"]
+        if isinstance(ref, bool) or not isinstance(ref, (str, int)):
+            raise ValidationError("node 'ref' must be a string or integer")
+        ref_map[ref] = nid
 
     def find_match(n: dict[str, Any], parent: int | None) -> int | None:
         if not merge:
@@ -399,7 +451,7 @@ def import_doc(
                 cand = key_index[kv]
                 if tx.index.is_live(cand):
                     return cand
-        want = str(n["name"]).casefold()
+        want = n["name"].casefold()
         for cid in tx.index.children(parent):
             if tx.index.get(cid).name.casefold() == want:
                 return cid
@@ -407,68 +459,76 @@ def import_doc(
 
     def make(n: dict[str, Any], parent: int | None, pos: int | None = None) -> tuple[int, bool]:
         """Create or merge one node and its children. Returns `(node_id, was_created)`."""
-        if not isinstance(n, dict) or "name" not in n:
-            raise ValidationError("each node must be an object with a 'name' field")
+        if not isinstance(n, dict) or not isinstance(n.get("name"), str):
+            raise ValidationError("each node must be an object with a string 'name' field")
+        name = n["name"]
+        notes = _check_opt_str(n.get("notes"), "node 'notes'")
+        tags = _check_str_list(n.get("tags"), "node 'tags'")
+        children = _check_opt_list(n.get("children"), "node 'children'")
+        type_name = _check_opt_str(n.get("type"), "node 'type'")
+
         existing = find_match(n, parent)
         if existing is not None:
             nid = existing
             cur = tx.get("node", nid)
             assert cur is not None
             upd: dict[str, Any] = {}
-            new_name = str(n["name"])
-            if new_name != cur["name"]:
-                ops._check_name(new_name)
-                upd["name"] = new_name
-            if "notes" in n and n["notes"] is not None and str(n["notes"]) != cur["notes"]:
-                upd["notes"] = str(n["notes"])
+            if name != cur["name"]:
+                ops._check_name(name)
+                upd["name"] = name
+            if "notes" in n and notes is not None and notes != cur["notes"]:
+                upd["notes"] = notes
             if "expanded" in n and n["expanded"] and not cur["expanded"]:
                 upd["expanded"] = 1
             if upd:
                 upd["modified_at"] = tx.now
                 tx.update("node", nid, upd)
-            if n.get("type"):
-                tid = resolve_explicit_type(n["type"])
+            if type_name:
+                tid = resolve_explicit_type(type_name)
                 if tid is not None and tid != cur["type_id"]:
                     ops.change_node_type(store, [nid], tid)
-            if "tags" in n and n["tags"]:
-                add_manual(tx, nid, list(n["tags"]))
+            if tags:
+                add_manual(tx, nid, tags)
             if "fields" in n:
                 for f in _iter_field_entries(n["fields"]):
                     put_value(nid, f)
             ops._recompute_parsed_tags(tx, nid)
-            if "ref" in n:
-                ref_map[n["ref"]] = nid
+            record_ref(n, nid)
             if stats is not None:
                 stats["updated"] += 1
-            for c in n.get("children", []):
+            for c in children:
                 make(c, nid, None)
             return nid, False
 
-        tid = resolve_explicit_type(n.get("type"))
-        nid = ops._create_node(tx, str(n["name"]), parent, pos, tid, str(n.get("notes", "") or ""))
-        upd = {k: n[k] for k in ("created_at", "modified_at") if n.get(k)}
+        tid = resolve_explicit_type(type_name)
+        nid = ops._create_node(tx, name, parent, pos, tid, notes or "")
+        upd = {}
+        for k in ("created_at", "modified_at"):
+            ts = _check_opt_str(n.get(k), f"node '{k}'")
+            if ts:
+                upd[k] = ts
         if n.get("expanded"):
             upd["expanded"] = 1
         if upd:
             tx.update("node", nid, upd)
-        add_manual(tx, nid, list(n.get("tags", []) or []))
+        if tags:
+            add_manual(tx, nid, tags)
         for f in _iter_field_entries(n.get("fields")):
             put_value(nid, f)
-        if "ref" in n:
-            ref_map[n["ref"]] = nid
+        record_ref(n, nid)
         if merge_key_fold:
             kv = _extract_merge_key_val(n, merge_key_fold)
             if kv is not None:
                 key_index[kv] = nid
         if stats is not None:
             stats["created"] += 1
-        for c in n.get("children", []):
+        for c in children:
             make(c, nid, None)
         ops._recompute_parsed_tags(tx, nid)
         return nid, True
 
     cur_pos = position
-    for n in doc.get("nodes", []):
+    for n in _check_opt_list(doc.get("nodes"), "'nodes'"):
         nid, was_created = make(n, parent_id, cur_pos)
         root_ids.append(nid)
         if was_created and cur_pos is not None:
@@ -485,15 +545,23 @@ def import_doc(
             ops._write_value(tx, nid, d, target)
 
     # ---- bookmarks & saved searches -------------------------------------------
-    for b in doc.get("bookmarks", []):
-        target = ref_map.get(b.get("node"))
+    for b in _check_opt_list(doc.get("bookmarks"), "'bookmarks'"):
+        if not isinstance(b, dict):
+            raise ValidationError("bookmark entries must be objects")
+        bnode = b.get("node")
+        if isinstance(bnode, bool) or not isinstance(bnode, (str, int)):
+            continue
+        target = ref_map.get(bnode)
         if target is None:
             continue
-        letter = b.get("letter")
+        letter = _check_opt_str(b.get("letter"), "bookmark 'letter'")
+        bname = _check_opt_str(b.get("name"), "bookmark 'name'")
         if letter and tx.read_one("SELECT 1 FROM bookmark WHERE letter = ?", (letter,)):
             letter = None
-        ops.set_bookmark(store, target, letter=letter, name=b.get("name"))
-    for s in doc.get("saved_searches", []):
+        ops.set_bookmark(store, target, letter=letter, name=bname)
+    for s in _check_opt_list(doc.get("saved_searches"), "'saved_searches'"):
+        if not isinstance(s, dict) or not isinstance(s.get("name"), str) or not isinstance(s.get("query"), str):
+            raise ValidationError("saved_search entries must have string 'name' and 'query'")
         if not tx.read_one("SELECT 1 FROM saved_search WHERE name = ?", (s["name"],)):
             sid = ops.save_search(store, s["name"], s["query"])
             if s.get("pinned"):

@@ -372,3 +372,90 @@ def test_resolve_target_errors(store):
     assert resolve_target(store, "Sub/Dup") == store.index.children(b)[0]
     with pytest.raises(ValidationError, match="ambiguous"):
         resolve_target(store, "Dup")
+
+
+def test_bare_json_and_jsonl_create_missing_types(store):
+    payload = '{"name": "Fix roof", "type": "Task", "fields": {"priority": 1}}\n'
+    ids = import_text(store, "jsonl", payload)
+    assert len(ids) == 1
+    assert T.get_type(store, store.get("node", ids[0])["type_id"]).name == "Task"
+
+
+def test_jsonl_cross_line_node_link_refs(store):
+    payload = (
+        '{"ref": "a", "name": "Source", "fields": [{"name": "rel", "kind": "node_link", "value": "b"}]}\n'
+        '{"ref": "b", "name": "Target"}\n'
+    )
+    ids = import_text(store, "jsonl", payload)
+    assert len(ids) == 2
+    vals = {d.name: ops.node_values(store, ids[0]).get(d.id) for d in ops.node_fields(store, ids[0])}
+    assert vals["rel"] == ids[1]
+
+
+def test_jsonl_preserves_unicode_line_separator_and_nullable_fields(store):
+    # U+2028 inside a JSON string must NOT split the JSONL line
+    payload = (
+        '{"name": "Obj", "notes": "before\u2028after", "tags": null, "children": null, "fields": null}\n'
+    )
+    ids = import_text(store, "jsonl", payload)
+    assert len(ids) == 1
+    assert store.get("node", ids[0])["notes"] == "before\u2028after"
+
+
+def test_non_ascii_merge_key(store):
+    root = ops.create_node(store, "Haus")
+    import_text(
+        store,
+        "json",
+        json.dumps([{"name": "Küche", "fields": {"Étage": "EG-1", "info": "v1"}}]),
+        where="child",
+        target_id=root,
+        merge=True,
+        merge_key="étage",
+    )
+    kid = store.index.children(root)[0]
+    ops.rename_node(store, kid, "Meine Küche")
+    stats: dict[str, int] = {}
+    import_text(
+        store,
+        "json",
+        json.dumps([{"name": "Küche", "fields": {"Étage": "EG-1", "info": "v2"}}]),
+        where="child",
+        target_id=root,
+        merge=True,
+        merge_key="ÉTAGE",
+        stats=stats,
+    )
+    assert stats == {"created": 0, "updated": 1}
+    assert len(store.index.children(root)) == 1
+    vals = {d.name: ops.node_values(store, kid).get(d.id) for d in ops.node_fields(store, kid)}
+    assert vals["info"] == "v2"
+
+
+@pytest.mark.parametrize("bad", [
+    '{"name": null}',
+    '{"name": 123}',
+    '{"name": "ok", "tags": "home"}',
+    '{"name": "ok", "tags": [1]}',
+    '{"name": "ok", "notes": 123}',
+    '{"name": "ok", "type": 123}',
+    '{"name": "ok", "created_at": [1]}',
+    '{"name": "ok", "ref": [1]}',
+    '{"name": "ok", "ref": true}',
+    '{"name": "ok", "children": "bad"}',
+    '{"name": "ok", "fields": {"": "x"}}',
+    '{"name": "ok", "fields": [{"name": 123, "value": "x"}]}',
+    '{"name": "ok", "fields": {"f": NaN}}',
+    '{"format": "treenode", "version": "1", "nodes": []}',
+    '{"format": "treenode", "version": null, "nodes": []}',
+    '{"format": "treenode", "version": true, "nodes": []}',
+    '{"format": "treenode", "version": 1, "types": 123, "nodes": []}',
+    '{"format": "treenode", "version": 1, "types": [{"name": "T", "icon": [1]}], "nodes": []}',
+    '{"format": "treenode", "version": 1, "nodes": "bad"}',
+    '[{"name": null}]',
+])
+def test_malformed_json_and_jsonl_rejected_cleanly(store, bad):
+    for fmt in ("json", "jsonl"):
+        with pytest.raises(ValidationError):
+            import_text(store, fmt, bad)
+        assert list(store.index.roots()) == []

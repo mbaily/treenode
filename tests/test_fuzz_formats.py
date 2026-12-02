@@ -133,8 +133,8 @@ def assert_intact(store: Store, what: str) -> None:
 
 # ---- import/export round trips ----------------------------------------------
 
-NOTES_FORMATS = ("json", "opml", "md", "csv")
-TYPE_TAG_FORMATS = ("json", "opml", "csv")
+NOTES_FORMATS = ("json", "jsonl", "opml", "md", "csv")
+TYPE_TAG_FORMATS = ("json", "jsonl", "opml", "csv")
 
 
 def check_roundtrip(src: Store, fmt: str, seed: int) -> None:
@@ -160,8 +160,14 @@ def check_roundtrip(src: Store, fmt: str, seed: int) -> None:
             vx = {d.name: ops.node_values(src, x).get(d.id) for d in ops.node_fields(src, x)}
             vy = {d.name: ops.node_values(dst, y).get(d.id) for d in ops.node_fields(dst, y)}
             assert vx == vy, f"{what} values of {x}"
+        elif fmt == "jsonl":
+            vx = {d.name: v for d in ops.node_fields(src, x)
+                  if (v := ops.node_values(src, x).get(d.id)) is not None}
+            vy = {d.name: v for d in ops.node_fields(dst, y)
+                  if (v := ops.node_values(dst, y).get(d.id)) is not None}
+            assert vx == vy, f"{what} values of {x}"
     # exporting the copy is a fixed point (export -> import -> export is stable)
-    if fmt != "json":
+    if fmt not in ("json", "jsonl"):
         again = export_text(dst, fmt)
         d3 = Store.memory()
         import_text(d3, fmt, again)
@@ -347,6 +353,204 @@ def check_queries(store: Store, rnd: random.Random, seed: int) -> None:
             assert grouped <= set(ids), f"seed={seed} query {q!r}: group has non-result"
 
 
+# ---- JSON/JSONL placement, subtree export, shorthand fields & merge fuzzing ----
+
+
+def _rand_shorthand_fields(rnd: random.Random, ext_id: str | None) -> dict:
+    fields: dict = {}
+    if ext_id is not None:
+        fields["ext_id"] = ext_id
+    pool = [
+        ("qty", rnd.randint(-50, 500)),
+        ("weight", round(rnd.uniform(-10, 99), 2)),
+        ("ok", rnd.choice([True, False])),
+        ("when", f"2026-{rnd.randint(1, 12):02d}-{rnd.randint(1, 28):02d}"),
+        ("link", f"https://example.com/{rnd.randint(1, 99)}"),
+        ("memo", f"l1\nl2 {rnd.randint(1, 9)}"),
+        ("label", rnd.choice(["plain", "with #hash", "a/b", 'q"uote', "日本語"])),
+        ("price", {"kind": "currency", "value": f"{rnd.randint(1, 99)}.50 AUD"}),
+        ("done", {"kind": "checkbox", "value": rnd.choice(["true", "false"])}),
+        ("empty_val", None),
+    ]
+    for k, v in rnd.sample(pool, rnd.randint(0, 5)):
+        fields[k] = v
+    return fields
+
+
+def _rand_bare_node(rnd: random.Random, depth: int, counter: list[int], with_key: bool) -> dict:
+    idx = counter[0]
+    counter[0] += 1
+    name = f"N{idx} " + rnd.choice(["Kitchen", "Garage", "Item/1", 'A "B"', "cafe", "棚"])
+    node: dict = {"name": name}
+    if rnd.random() < 0.7:
+        node["notes"] = rnd.choice(["", "note line", "line1\n\nline2 #parsed"])
+    if rnd.random() < 0.7:
+        node["tags"] = rnd.sample(["#room", "home", "a/b", "#item"], rnd.randint(0, 3))
+    ext_id = f"K{idx}" if (with_key and rnd.random() < 0.75) else None
+    fields = _rand_shorthand_fields(rnd, ext_id)
+    if fields:
+        node["fields"] = fields
+    if depth < 2 and rnd.random() < 0.65:
+        node["children"] = [
+            _rand_bare_node(rnd, depth + 1, counter, with_key)
+            for _ in range(rnd.randint(1, 3))
+        ]
+    return node
+
+
+def check_serialized_io_fuzz(src: Store, rnd: random.Random, seed: int) -> None:
+    import json
+
+    live = list(src.index.walk())
+    if live:
+        # 1. Clean subtree export: never includes saved_searches; only used type closure
+        picks = rnd.sample(live, min(len(live), rnd.randint(1, 3)))
+        sub_text = export_text(src, "json", picks)
+        parsed = json.loads(sub_text)
+        assert "saved_searches" not in parsed, f"seed={seed}: subtree export included saved_searches"
+        # Import subtree with random placement (--child/--below/--above/--top) across any format + undo
+        pfmt = rnd.choice(["json", "jsonl", "opml", "md", "csv", "txt"])
+        sub_payload = sub_text if pfmt == "json" else export_text(src, pfmt, picks)
+        dst = Store.memory()
+        import_text(dst, "json", export_text(src, "json"))
+        dst_live = list(dst.index.walk())
+        if dst_live:
+            where = rnd.choice(["child", "below", "above", "top"])
+            target = None if where == "top" else rnd.choice(dst_live)
+            before = dump(dst), index_snapshot(dst)
+            if where in ("below", "above") and target is not None:
+                te = dst.index.get(target)
+                sib_before = list(dst.index.children(te.parent_id))
+                want_pos = te.position + (1 if where == "below" else 0)
+            got = import_text(dst, pfmt, sub_payload, where=where, target_id=target)
+            assert_intact(dst, f"seed={seed} subtree fmt={pfmt} where={where}")
+            if where in ("below", "above") and target is not None and got:
+                sib_after = list(dst.index.children(te.parent_id))
+                assert sib_after[want_pos:want_pos + len(got)] == got, (
+                    f"seed={seed} fmt={pfmt} placement {where} wrong slot"
+                )
+                assert len(sib_after) == len(sib_before) + len(got)
+            if got:
+                assert dst.undo() is not None
+                assert (dump(dst), index_snapshot(dst)) == before, f"seed={seed} placement undo"
+
+    # 2. Bare JSON / JSONL + shorthand fields + placement + non-destructive merge/upsert
+    fmt = rnd.choice(["json", "jsonl"])
+    counter = [0]
+    wave1 = [_rand_bare_node(rnd, 0, counter, with_key=True) for _ in range(rnd.randint(1, 4))]
+    if fmt == "json":
+        payload1 = json.dumps(wave1[0] if len(wave1) == 1 and rnd.random() < 0.5 else wave1)
+    else:
+        payload1 = "\n".join(json.dumps(n) for n in wave1) + "\n"
+
+    ms = Store.memory()
+    anchor = ops.create_node(ms, "Anchor")
+    stats1: dict[str, int] = {}
+    import_text(ms, fmt, payload1, where="child", target_id=anchor,
+                merge=True, merge_key="ext_id", stats=stats1)
+    assert_intact(ms, f"seed={seed} merge wave1 fmt={fmt}")
+    assert stats1["created"] >= len(wave1) and stats1["updated"] == 0
+
+    # User customizations in treenode: rename some keyed nodes, add tags/fields/children
+    user_tags: dict[int, str] = {}
+    user_fields: dict[int, str] = {}
+    user_kids: dict[int, int] = {}
+    for nid in list(ms.index.walk(anchor)):
+        vals = {d.name: ops.node_values(ms, nid).get(d.id) for d in ops.node_fields(ms, nid)}
+        if "ext_id" in vals and rnd.random() < 0.5:
+            ops.rename_node(ms, nid, f"UserRenamed_{nid}")
+        if rnd.random() < 0.5:
+            ops.add_manual_tags(ms, [nid], ["usertag"])
+            user_tags[nid] = "usertag"
+        if rnd.random() < 0.4:
+            fd = ops.add_field_def(ms, "node", nid, "user_only", "string")
+            ops.set_field_value(ms, nid, fd, f"keep_{nid}")
+            user_fields[nid] = f"keep_{nid}"
+        if rnd.random() < 0.3:
+            user_kids[nid] = ops.create_node(ms, f"UserChild_{nid}", nid)
+
+    # Wave 2: mutate wave1 copy (change notes/fields/names, add a new item) and merge again
+    wave2 = json.loads(json.dumps(wave1))
+    for n in wave2:
+        if rnd.random() < 0.5:
+            n["notes"] = f"updated note {seed}"
+        else:
+            n.pop("notes", None)  # omitted -> must preserve existing notes
+        n["tags"] = ["#wave2"]
+        if isinstance(n.get("fields"), dict):
+            n["fields"]["wave"] = 2
+    wave2.append(_rand_bare_node(rnd, 0, counter, with_key=True))
+    payload2 = json.dumps(wave2) if fmt == "json" else "\n".join(json.dumps(n) for n in wave2) + "\n"
+
+    before_w2 = dump(ms), index_snapshot(ms)
+    stats2: dict[str, int] = {}
+    import_text(ms, fmt, payload2, where="child", target_id=anchor,
+                merge=True, merge_key="ext_id", stats=stats2)
+    assert_intact(ms, f"seed={seed} merge wave2 fmt={fmt}")
+    assert stats2["updated"] >= 1 and stats2["created"] >= 1
+
+    # Non-destructive invariants: user tags, user fields, and user children survived!
+    for nid, tag in user_tags.items():
+        assert tag in manual_tags(ms, nid), f"seed={seed}: merge dropped user tag on {nid}"
+    for nid, val in user_fields.items():
+        got_vals = {d.name: ops.node_values(ms, nid).get(d.id) for d in ops.node_fields(ms, nid)}
+        assert got_vals.get("user_only") == val, f"seed={seed}: merge dropped user field on {nid}"
+    for parent_nid, kid_nid in user_kids.items():
+        assert ms.index.is_live(kid_nid) and ms.index.get(kid_nid).parent_id == parent_nid, (
+            f"seed={seed}: merge dropped user child {kid_nid}"
+        )
+
+    # Undo/redo roundtrip of merge
+    after_w2 = dump(ms), index_snapshot(ms)
+    assert ms.undo() is not None
+    assert (dump(ms), index_snapshot(ms)) == before_w2, f"seed={seed}: merge undo diverged"
+    assert ms.redo() is not None
+    assert (dump(ms), index_snapshot(ms)) == after_w2, f"seed={seed}: merge redo diverged"
+
+    # 3. Adversarial malformed payloads must raise TreenodeError cleanly with zero mutations
+    bad_payloads = [
+        '{"name": null}',
+        '{"name": 123}',
+        '{"name": ["a"]}',
+        '{"name": ""}',
+        '{"name": "   "}',
+        '{"name": "line1\\nline2"}',
+        '{"name": "ok", "notes": 123}',
+        '{"name": "ok", "type": 123}',
+        '{"name": "ok", "tags": "home"}',
+        '{"name": "ok", "tags": [123]}',
+        '{"name": "ok", "tags": 123}',
+        '{"name": "ok", "created_at": [1]}',
+        '{"name": "ok", "ref": [1, 2]}',
+        '{"name": "ok", "ref": true}',
+        '{"name": "ok", "fields": 123}',
+        '{"name": "ok", "fields": ["bad"]}',
+        '{"name": "ok", "fields": {"": "v"}}',
+        '{"name": "ok", "fields": [{"name": 123, "value": "1"}]}',
+        '{"name": "ok", "fields": [{"name": "x", "kind": "nope", "value": "1"}]}',
+        '{"name": "ok", "fields": {"x": {"kind": "integer", "value": "not_int"}}}',
+        '{"name": "ok", "children": "not_a_list"}',
+        '{"name": "ok", "children": 123}',
+        '{"name": "ok", "children": [123]}',
+        '{"format": "treenode", "version": 999, "nodes": []}',
+        '{"format": "treenode", "version": "1", "nodes": []}',
+        '{"format": "treenode", "version": null, "nodes": []}',
+        '{"format": "treenode", "version": true, "nodes": []}',
+        '{"format": "treenode", "version": 1, "types": 123, "nodes": []}',
+        '{"format": "treenode", "version": 1, "types": [{"name": "T", "icon": [1]}], "nodes": []}',
+        '{"format": "wrong", "nodes": []}',
+        '[1, 2, 3]',
+        '[{"name": null}]',
+    ]
+    for bad in rnd.sample(bad_payloads, 4):
+        bs = Store.memory()
+        b0 = dump(bs)
+        for bfmt in ("json", "jsonl"):
+            with pytest.raises(TreenodeError):
+                import_text(bs, bfmt, bad)
+            assert dump(bs) == b0, f"seed={seed} bad {bfmt} left dirty state: {bad}"
+
+
 # ---- driver -----------------------------------------------------------------------
 
 
@@ -355,9 +559,10 @@ def test_fuzz_formats(seed):
     rnd = random.Random(seed)
     src = build(rnd, rnd.randint(1, 30))
     assert_intact(src, f"seed={seed} build")
-    for fmt in ("json", "opml", "md", "csv", "txt"):
+    for fmt in ("json", "jsonl", "opml", "md", "csv", "txt"):
         check_roundtrip(src, fmt, seed)
         check_mangled_import(src, fmt, rnd, seed)
+    check_serialized_io_fuzz(src, rnd, seed)
     for _ in range(3):
         check_subtreedoc(src, rnd, seed)
         check_mangled_subtreedoc(src, rnd, seed)

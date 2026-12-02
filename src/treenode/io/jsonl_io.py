@@ -33,7 +33,8 @@ def import_(
     stats: dict[str, int] | None = None,
 ) -> list[int]:
     docs: list[dict[str, Any]] = []
-    for lineno, raw_line in enumerate(text.splitlines(), 1):
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for lineno, raw_line in enumerate(lines, 1):
         line = raw_line.strip()
         if not line:
             continue
@@ -46,20 +47,25 @@ def import_(
         except ValidationError as e:
             raise ValidationError(f"line {lineno}: {e}") from e
 
-    all_roots: list[int] = []
-    cur_pos = position
+    combined: dict[str, Any] = {
+        "format": json_io.FORMAT,
+        "version": json_io.VERSION,
+        "types": [],
+        "nodes": [],
+        "bookmarks": [],
+        "saved_searches": [],
+    }
     for doc in docs:
-        before_sibs = len(tx.index.children(parent_id)) if cur_pos is not None else 0
-        try:
-            got = json_io.import_doc(
-                tx, doc, parent_id,
-                position=cur_pos, merge=merge, merge_key=merge_key, stats=stats,
-            )
-        except TreenodeError:
-            raise
-        except (KeyError, TypeError, AttributeError, ValueError, IndexError) as e:
-            raise ValidationError(f"malformed JSONL item ({type(e).__name__}: {e})") from None
-        all_roots.extend(got)
-        if cur_pos is not None:
-            cur_pos += max(0, len(tx.index.children(parent_id)) - before_sibs)
-    return all_roots
+        combined["types"].extend(doc.get("types") or [])
+        combined["nodes"].extend(doc.get("nodes") or [])
+        combined["bookmarks"].extend(doc.get("bookmarks") or [])
+        combined["saved_searches"].extend(doc.get("saved_searches") or [])
+    try:
+        return json_io.import_doc(
+            tx, combined, parent_id,
+            position=position, merge=merge, merge_key=merge_key, stats=stats,
+        )
+    except TreenodeError:
+        raise
+    except (KeyError, TypeError, AttributeError, ValueError, IndexError) as e:
+        raise ValidationError(f"malformed JSONL item ({type(e).__name__}: {e})") from None
