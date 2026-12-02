@@ -214,29 +214,6 @@ class TreenodeApp(App[None]):
 
         threading.Thread(target=_worker, name="treenode-sync", daemon=True).start()
 
-    def _remap_ui_ids(self, id_map: dict[str, dict[str, int]]) -> None:
-        nmap = id_map.get("node")
-        if not nmap:
-            return
-        int_map = {int(k): int(v) for k, v in nmap.items()}
-        if self.selection:
-            self.selection = OrderedIdSet(int_map.get(i, i) for i in self.selection)
-        if self.jumps:
-            self.jumps = [int_map.get(i, i) for i in self.jumps]
-        if self.register is not None:
-            kind, ids = self.register
-            self.register = (kind, [int_map.get(i, i) for i in ids])
-        try:
-            scr = self.tree_screen
-            if scr.tree.root is not None and scr.tree.root in int_map:
-                scr.tree.root = int_map[scr.tree.root]
-            if scr.visual_anchor is not None and scr.visual_anchor in int_map:
-                scr.visual_anchor = int_map[scr.visual_anchor]
-            if scr.tree.cursor_id is not None and scr.tree.cursor_id in int_map:
-                scr.tree.cursor_id = int_map[scr.tree.cursor_id]
-        except RuntimeError:
-            pass
-
     def _refresh_status_bar(self) -> None:
         try:
             update = getattr(self.screen, "update_info", None)
@@ -269,12 +246,14 @@ class TreenodeApp(App[None]):
         assert res is not None
         self.sync_state = "synced"
         self.sync_error = None
-        if res.remapped:
-            self._remap_ui_ids(res.remapped)
         pulled_external = self.store.sync()
         self._last_pushed_version = self.store.version
 
         scr = self.screen
+        if res.remapped.get("node"):
+            tree_screen = self.tree_screen
+            if scr is not tree_screen:
+                tree_screen.refresh_tree()
         if pulled_external or res.changed:
             keep = getattr(getattr(scr, "tree", None), "cursor_id", None)
             refresh_tree = getattr(scr, "refresh_tree", None)

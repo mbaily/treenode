@@ -1,6 +1,6 @@
 [project]
 name = "treenode"
-version = "0.1.7"
+version = "0.1.8"
 description = "Keyboard-driven hierarchical tree node editor (Textual TUI, SQLite storage)"
 readme = "README.md"
 requires-python = ">=3.14"

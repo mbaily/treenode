@@ -310,6 +310,8 @@ def trash_nodes(store: Store, ids: Iterable[int]) -> int | None:
     """Soft-delete. Returns the trash batch id (None if nothing to do)."""
     ids = list(ids)
     with store.action(f"Delete {_plural(len(ids), 'node')}") as tx:
+        remapped = store.remapped_node_ids(ids)
+        ids = [remapped.get(i, i) for i in ids]
         for i in ids:
             _require_live(tx, i)
         roots = tx.index.topmost(ids)

@@ -85,11 +85,32 @@ class TreeScreen(BaseScreen):
 
     # ---- helpers ---------------------------------------------------------------
 
+    def _remap_node_refs(self, tree: TreeView, keep: int | None) -> int | None:
+        app = self.tapp
+        register_ids = app.register[1] if app.register else []
+        refs = [*app.selection, *app.jumps, *register_ids, *self.visual_base]
+        refs.extend(i for i in (tree.root, keep, self.visual_anchor) if i is not None)
+        remapped = self.store.remapped_node_ids(refs)
+        if not remapped:
+            return keep
+        app.selection = OrderedIdSet(remapped.get(i, i) for i in app.selection)
+        app.jumps = [remapped.get(i, i) for i in app.jumps]
+        if app.register:
+            app.register = (app.register[0], [remapped.get(i, i) for i in register_ids])
+        if tree.root is not None:
+            tree.root = remapped.get(tree.root, tree.root)
+        if self.visual_anchor is not None:
+            self.visual_anchor = remapped.get(self.visual_anchor, self.visual_anchor)
+            self.visual_base = OrderedIdSet(remapped.get(i, i) for i in self.visual_base)
+        return remapped.get(keep, keep) if keep is not None else None
+
     def refresh_tree(self, keep: int | None = None) -> None:
         app = self.tapp
         idx = self.store.index
-        app.selection.intersection_update({i for i in app.selection if idx.is_live(i)})
         tree = self.tree
+        if self.store.is_replica:
+            keep = self._remap_node_refs(tree, tree.cursor_id if keep is None else keep)
+        app.selection.intersection_update({i for i in app.selection if idx.is_live(i)})
         if tree.root is not None and not idx.is_live(tree.root):
             tree.root = None
         src = self.node_source

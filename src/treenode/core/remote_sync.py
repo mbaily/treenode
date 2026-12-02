@@ -925,7 +925,10 @@ def _apply_full_snapshot_tx(
             [(k, v[0], v[1]) for k, v in lww.items()],
         )
 
-    store._meta_set("remote_file_uuid", str(snap.get("file_uuid") or ""))
+    file_uuid = str(snap.get("file_uuid") or "")
+    if file_uuid != store.meta_get("remote_file_uuid", ""):
+        conn.execute("DELETE FROM sync_id_map WHERE client_id = ?", (store.meta_get("remote_client_id"),))
+    store._meta_set("remote_file_uuid", file_uuid)
     store._meta_set("remote_seq", str(int(snap.get("seq", 0))))
     store._meta_set("remote_last_synced_at", monotonic_utc_now())
     store._meta_set("remote_readonly", "1" if snap.get("readonly") else "0")
@@ -1208,6 +1211,12 @@ def sync_once(
             if id_map:
                 if _remap_local_sqlite(store.conn, id_map):
                     need_full_pull = True
+                # The UI or another process can see the remap before the pull finishes.
+                store.conn.executemany(
+                    "INSERT OR REPLACE INTO sync_id_map(client_id, entity_kind, client_uid, server_id) "
+                    "VALUES (?, 'node', ?, ?)",
+                    [(client_id, old, new) for old, new in id_map.get("node", {}).items()],
+                )
             for c in new_conflicts:
                 store.conn.execute(
                     "INSERT INTO sync_conflict(created_at, op_id, op_type, reason, payload_json) "

@@ -666,6 +666,80 @@ def test_tui_remote_sync_and_conflicts_screen(tmp_path: Path) -> None:
 # 9. Multi-Replica Randomized Sync Fuzzer
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("pull_pending", [True, False])
+def test_tui_delete_new_node_across_sync_id_remap(tmp_path: Path, pull_pending: bool) -> None:
+    import asyncio
+    from threading import Event
+
+    from treenode.ui.app import TreenodeApp
+
+    server = Store.open(tmp_path / "server.db")
+    neighbor = ops.create_node(server, "Keep this node")
+    web_transport = make_web_transport(server)
+    pull_started = Event()
+    release_pull = Event()
+
+    def transport(method, url, headers, body, timeout):
+        if "/api/sync/pull?" in url:
+            pull_started.set()
+            assert release_pull.wait(10), "timed out waiting to release sync pull"
+        return web_transport(method, url, headers, body, timeout)
+
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    cfg = Config(json.loads(json.dumps(DEFAULTS)))
+    cfg.data["sync"]["auto"] = False
+    app = TreenodeApp(replica, cfg, raise_errors=True, sync_transport=transport)
+    app.SYNC_INTERVAL = 60
+
+    async def wait_for_sync() -> None:
+        async with asyncio.timeout(5):
+            while app._sync_running:
+                await asyncio.sleep(0.01)
+        assert app.sync_error is None
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.press("o", "n", "e", "w", "enter")
+            await pilot.pause()
+            tree = app.tree_screen
+            temp_id = tree.cursor
+            assert temp_id is not None and temp_id < 0
+
+            app.trigger_sync()
+            try:
+                assert await asyncio.to_thread(pull_started.wait, 5)
+                server_id = server.index.children(None)[1]
+                assert server_id > 0
+                if not pull_pending:
+                    release_pull.set()
+                    await wait_for_sync()
+                    assert tree.cursor == server_id
+
+                await pilot.press("d", "d")
+                assert not tree.status.error, tree.status.message
+                assert tree.cursor == neighbor
+                assert app.register == ("deleted", [server_id])
+                assert replica.get("node", server_id)["deleted_at"] is not None
+            finally:
+                release_pull.set()
+                await wait_for_sync()
+
+            app.trigger_sync()
+            await wait_for_sync()
+            assert server.get("node", server_id)["deleted_at"] is not None
+            assert server.index.children(None) == [neighbor]
+            assert replica.outbox_count() == 0
+
+    try:
+        asyncio.run(run())
+    finally:
+        release_pull.set()
+        replica.close()
+        server.close()
+
+
 def _pick_live(store: Store, rng: random.Random) -> int | None:
     live = list(store.index.walk())
     return rng.choice(live) if live else None

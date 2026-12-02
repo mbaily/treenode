@@ -304,6 +304,21 @@ class Store(_Reader):
         val = self.meta_get("remote_url")
         return val.strip() if val and val.strip() else None
 
+    def remapped_node_ids(self, ids: Iterable[int]) -> dict[int, int]:
+        """Resolve replaced temporary IDs against this connection's current index."""
+        if not self.is_replica:
+            return {}
+        missing = {str(i) for i in ids if i < 0 and i not in self.index}
+        if not missing:
+            return {}
+        rows = self.read(
+            "SELECT client_uid, server_id FROM sync_id_map "
+            "WHERE client_id = (SELECT value FROM meta WHERE key = 'remote_client_id') "
+            "AND entity_kind = 'node' AND client_uid IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(missing)),),
+        )
+        return {int(row["client_uid"]): row["server_id"] for row in rows if row["server_id"] in self.index}
+
     def remote_info(self) -> dict[str, Any] | None:
         url = self.remote_url()
         if not url:
@@ -347,6 +362,7 @@ class Store(_Reader):
             raise ReadOnlyError()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            self.conn.execute("DELETE FROM sync_id_map WHERE client_id = ?", (self.meta_get("remote_client_id"),))
             for k in (
                 "remote_url", "remote_file_uuid", "remote_seq", "remote_client_id",
                 "remote_next_temp_id", "remote_last_synced_at", "remote_need_full_pull",
