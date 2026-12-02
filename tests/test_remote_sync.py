@@ -488,7 +488,8 @@ def test_tui_remote_sync_and_conflicts_screen(tmp_path: Path) -> None:
 
     srv = Store.open(tmp_path / "srv.db")
     r0 = ops.create_node(srv, "Inbox", notes="server original")
-    transport = make_web_transport(srv)
+    offline = [False]
+    transport = make_web_transport(srv, offline=offline)
     url = "https://example.test"
 
     a_path = tmp_path / "tui_a.db"
@@ -496,8 +497,14 @@ def test_tui_remote_sync_and_conflicts_screen(tmp_path: Path) -> None:
     sa = Store.open(a_path)
     cfg = Config(json.loads(json.dumps(DEFAULTS)))
     cfg.data["sync"]["auto"] = False  # deterministic manual trigger in test
+    cfg.data["sync"]["interval"] = 60  # trigger background passes explicitly
 
     app = TreenodeApp(sa, cfg, raise_errors=True, sync_transport=transport)
+
+    async def wait_for_sync() -> None:
+        async with asyncio.timeout(5):
+            while app._sync_running:
+                await asyncio.sleep(0.01)
 
     async def _run() -> None:
         async with app.run_test(size=(120, 35)) as pilot:
@@ -515,11 +522,8 @@ def test_tui_remote_sync_and_conflicts_screen(tmp_path: Path) -> None:
 
             # Trigger sync via `:sync` command (runs in background thread)
             await app.tree_screen.run_command("sync")
-            for _ in range(50):
-                await asyncio.sleep(0.05)
-                await pilot.pause()
-                if not app._sync_running and sa.outbox_count() == 0:
-                    break
+            assert "syncing…" in app.tree_screen.status.info
+            await wait_for_sync()
 
             assert sa.outbox_count() == 0
             assert sa.conflict_count() == 1
@@ -543,6 +547,23 @@ def test_tui_remote_sync_and_conflicts_screen(tmp_path: Path) -> None:
             assert sa.conflict_count() == 0
             await pilot.press("q")
             await pilot.pause()
+
+            await app.tree_screen.run_command("sync auto on")
+            status = app.tree_screen.status
+            synced_info = status.info
+            assert "[synced]" in synced_info
+            offline[0] = True
+            app._auto_sync_tick()
+            assert status.info == synced_info
+            await wait_for_sync()
+            assert "[offline]" in status.info
+
+            offline_info = status.info
+            offline[0] = False
+            app._auto_sync_tick()
+            assert status.info == offline_info
+            await wait_for_sync()
+            assert status.info == synced_info
 
     try:
         asyncio.run(_run())

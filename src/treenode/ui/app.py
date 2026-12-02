@@ -152,10 +152,20 @@ class TreenodeApp(App[None]):
             if manual:
                 raise ValidationError("cannot sync while open --readonly")
             return
-        if self.store.path is None:
-            # In-memory store (tests): run directly on current thread
+        db_path = self.store.path
+        if db_path is not None:
+            with self._sync_lock:
+                if self._sync_running:
+                    self._sync_again = True
+                    return
+                self._sync_running = True
+
+        if manual:
             self.sync_state = "syncing"
             self._refresh_status_bar()
+
+        if db_path is None:
+            # In-memory store (tests): run directly on current thread
             try:
                 res = sync_once(
                     self.store,
@@ -168,15 +178,6 @@ class TreenodeApp(App[None]):
                 self._on_sync_finished(None, e, manual)
             return
 
-        with self._sync_lock:
-            if self._sync_running:
-                self._sync_again = True
-                return
-            self._sync_running = True
-        self.sync_state = "syncing"
-        self._refresh_status_bar()
-
-        db_path = self.store.path
         undo_depth = self.store.undo_depth
         transport = self.sync_transport
         ca_cert = self.sync_ca_cert
