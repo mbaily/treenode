@@ -40,8 +40,8 @@ class NodeLinkScreen(BaseScreen):
     """
     BINDINGS = [
         Binding("s", "swap", show=False),
-        Binding("f2", "toggle_paths", show=False),
-        Binding("f3", "toggle_bidirectional", show=False),
+        Binding("p", "toggle_paths", show=False),
+        Binding("b", "toggle_bidirectional", show=False),
         Binding("enter", "accept", show=False, priority=True),
         Binding("escape", "cancel", show=False),
     ]
@@ -77,19 +77,21 @@ class NodeLinkScreen(BaseScreen):
     def show_direction(self) -> None:
         if self.show_paths:
             source, target = self.source.path, self.target.path
-            path_hint = "F2 show names"
+            path_hint = "p show names"
         else:
             source, target = self.source.name, self.target.name
-            path_hint = "F2 show paths"
+            path_hint = "p show paths"
         self.query_one("#link-source", Static).update(source)
         self.query_one("#link-target", Static).update(target)
         self.query_one("#link-hint", Static).update(
-            f"Tab change focus · s swap nodes · {path_hint} · F3 bidirectional · Enter add · Esc cancel"
+            f"Tab focus options · s swap nodes · {path_hint} · b bidirectional · Enter add · Esc cancel"
         )
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "swap":
             return self.focused is not None and self.focused.id == "link-direction"
+        if action in ("toggle_paths", "toggle_bidirectional"):
+            return self.focused is not None and not isinstance(self.focused, Input)
         return super().check_action(action, parameters)
 
     def action_swap(self) -> None:

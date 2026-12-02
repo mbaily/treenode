@@ -170,23 +170,23 @@ def test_add_node_link_between_selected_nodes(store):
 
         await ui.press("enter")
         assert "Enter a link field name" in ui.status
-        await ui.type("Related tasks")
-        assert name.value == "Related tasks"
+        await ui.type("Project steps")
+        assert name.value == "Project steps"
         assert shown_nodes() == ("Target", "Source")
-        await ui.press("f2")
-        assert name.has_focus
+        await ui.press("tab", "p")
+        assert direction.has_focus
         assert shown_nodes() == ("Right / Target", "Left / Source")
-        await ui.press("tab", "s")
+        await ui.press("s")
         assert shown_nodes() == ("Left / Source", "Right / Target")
-        await ui.press("f2")
+        await ui.press("p")
         assert direction.has_focus
         assert shown_nodes() == ("Source", "Target")
-        assert name.value == "Related tasks"
+        assert name.value == "Project steps"
 
         await ui.press("enter")
         assert ui.screen_name == "TreeScreen"
         field, = ops.node_fields(store, source)
-        assert (field.name, field.kind.value) == ("Related tasks", "node_link")
+        assert (field.name, field.kind.value) == ("Project steps", "node_link")
         assert ops.node_values(store, source)[field.id] == target
         assert ops.node_fields(store, target) == []
         assert ui.cursor_name == "Other"
@@ -212,19 +212,21 @@ def test_add_bidirectional_node_link_from_tree(store):
         await ui.press("space", "space", "g", "L")
         checkbox = ui.screen.query_one("#link-bidirectional")
         assert not checkbox.value
-        await ui.type("Related")
-        await ui.press("f3")
+        await ui.type("Related book")
+        assert ui.screen.query_one("#link-field-name").value == "Related book"
+        assert not checkbox.value
+        await ui.press("tab", "b")
         assert checkbox.value
-        assert ui.screen.query_one("#link-field-name").has_focus
-        await ui.press("tab", "s", "tab", "space")
+        assert ui.screen.query_one("#link-direction").has_focus
+        await ui.press("s", "tab", "space")
         assert checkbox.has_focus and not checkbox.value
-        await ui.press("space", "enter")
+        await ui.press("b", "enter")
         assert ui.screen_name == "TreeScreen"
 
         source_link, = ops.node_fields(store, source)
         target_link, = ops.node_fields(store, target)
-        assert source_link.name == "Related_back"
-        assert target_link.name == "Related"
+        assert source_link.name == "Related book_back"
+        assert target_link.name == "Related book"
         assert source_link.kind.value == target_link.kind.value == "node_link"
         assert ops.node_values(store, source) == {source_link.id: target}
         assert ops.node_values(store, target) == {target_link.id: source}
