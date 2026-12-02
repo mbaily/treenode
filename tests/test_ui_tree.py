@@ -214,7 +214,7 @@ def test_cut_paste_moves_selection(store):
         await ui.press("x")
         assert "cut 2 nodes" in ui.status
         await ui.goto("A1")
-        await ui.press("p")                 # as children of A1
+        await ui.press("g", "P")            # as children of A1
         assert ui.children("A1") == ["B", "C"]
         assert ui.children(None) == ["A"]
         assert ui.app.register is None
@@ -230,8 +230,13 @@ def test_cut_paste_sibling_position(store):
         await ui.goto("C")
         await ui.press("x")
         await ui.goto("A1")
-        await ui.press("P")
+        await ui.press("p")                 # sibling below A1
         assert ui.children("A") == ["A1", "C", "A2"]
+        await ui.goto("B")
+        await ui.press("x")
+        await ui.goto("A1")
+        await ui.press("P")                 # sibling above A1
+        assert ui.children("A") == ["B", "A1", "C", "A2"]
     run_ui(store, s)
 
 
@@ -248,7 +253,7 @@ def test_delete_then_paste_restores_from_trash_and_preserves_id(store):
 
         # Paste as sibling after A1 -> removed from trash, same ID preserved
         await ui.goto("A1")
-        await ui.press("P")
+        await ui.press("p")
         assert ui.children("A") == ["A1", "C", "A2"]
         assert ops.trash_items(ui.store) == []
         assert ui.app.register is None
@@ -295,12 +300,17 @@ def test_yank_paste_clones_and_copies_text(store):
 
     async def s(ui):
         await ui.goto("A2")
-        await ui.press("y")
+        await ui.press("y")                 # lowercase y is unbound
+        assert ui.copied == []
+        assert ui.app.register is None
+        await ui.press("Y")
         assert ui.copied == ["A2\n  A2a\n"]
         await ui.goto("C")
-        await ui.press("p")
+        await ui.press("g", "P")            # clone as child of C
         assert ui.children("C") == ["A2"]
-        await ui.press("p")                 # yank register persists: clone again
+        await ui.goto("C")
+        await ui.press("P")                 # clone as sibling above C (yank register persists)
+        assert ui.children(None) == ["A", "B", "A2", "C"]
         assert len([i for i in ui.store.index.walk() if ui.store.index.get(i).name == "A2"]) == 3
     run_ui(store, s)
 
@@ -603,7 +613,7 @@ def test_edit_notes_via_editor(store):
 
 def test_operations_on_empty_tree_are_harmless(store):
     async def s(ui):
-        for keys in (["d", "d"], ["x"], ["y"], ["p"], ["J"], ["greater_than_sign"], ["i"], ["e"],
+        for keys in (["d", "d"], ["x"], ["Y"], ["p"], ["P"], ["g", "P"], ["J"], ["greater_than_sign"], ["i"], ["e"],
                      ["z", "a"], ["space"], ["V"], ["asterisk"], ["T"], ["M"], ["E"], ["g", "h"]):
             await ui.press(*keys)
             if ui.screen_name != "TreeScreen":

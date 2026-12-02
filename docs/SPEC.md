@@ -300,9 +300,9 @@ All operations are undoable (§12) and act on selection-or-cursor where it makes
 | Change type | `:type NAME` or `T` (type picker). |
 | Move up/down among siblings | `K`/`J` |
 | Indent / outdent | `>` / `<` |
-| **Bulk move** | `x` cut then `p`/`P` paste as child/sibling of cursor; or `M` move-to via picker. Order of moved nodes preserved. |
+| **Bulk move** | `x` cut then `p`/`P`/`gP` paste as sibling below/above/child of cursor; or `M` move-to via picker. Order of moved nodes preserved. |
 | **Bulk delete** | `dd` (or `d` in visual mode) → moves to Trash (soft delete). Confirmation if > 1 node. |
-| **Clone** | `y` yank then `p`/`P` → deep clone (node + subtree, fields, manual tags). `:clone shallow` clones the node only. Clones get new timestamps; name unchanged. |
+| **Clone** | `Y` yank then `p`/`P`/`gP` → deep clone (node + subtree, fields, manual tags). `:clone shallow` clones the node only. Clones get new timestamps; name unchanged. |
 | Sort children | `:sort name|type|created|modified|FIELD [desc]` — reorders the cursor node's children. |
 | Fold | `za` toggle, `zo`/`zc` open/close, `zR`/`zM` open/close all; state persisted. |
 | Hoist | `gh` hoist cursor node (acts as root, breadcrumb shown); `gu` un-hoist one level. Session-only. |
@@ -318,7 +318,7 @@ All operations are undoable (§12) and act on selection-or-cursor where it makes
 
 ### 11.2 Clipboard
 
-- `y` additionally copies the yanked subtree(s) to the **system clipboard** as indented plain text (2 spaces per level, `- ` bullet-free, one node name per line).
+- `Y` additionally copies the yanked subtree(s) to the **system clipboard** as indented plain text (2 spaces per level, `- ` bullet-free, one node name per line).
 - `gp` pastes system-clipboard text as new nodes under the cursor, using indentation to build hierarchy (tabs or consistent spaces), parsing hashtags.
 - `:yank path` / `:yank name` copies the cursor node's path / name.
 - Implementation: write via Textual's OSC 52 support plus `wl-copy` / `xclip` / `xsel` if available; read via `wl-paste` / `xclip` / `xsel`. Fail with a status message if none work.
@@ -387,7 +387,7 @@ Every action has a stable id; `keybindings` maps action id → list of keys, ove
 | `#` | edit manual tags |
 | `Space` `V` `*` `ga` `gi` `Esc` | selection (§8) |
 | `dd` (`d` in visual) | delete to trash |
-| `x` / `y` / `p` / `P` | cut / yank / paste child / paste sibling |
+| `x` / `Y` / `p` / `P` / `gP` | cut / yank / paste sibling below / paste sibling above / paste child |
 | `gp` | paste clipboard text as nodes |
 | `M` | move to (picker) |
 | `J` / `K` | move down / up among siblings |

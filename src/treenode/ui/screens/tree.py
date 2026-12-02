@@ -707,7 +707,7 @@ class TreeScreen(BaseScreen):
         self.flash(f"yanked {_plural(len(roots), 'subtree')} (copied as text) — p/P to clone")
         self.update_info()
 
-    def _paste(self, as_child: bool) -> None:
+    def _paste(self, where: str) -> None:
         reg = self.tapp.register
         if not reg:
             raise ValidationError("nothing cut or yanked")
@@ -729,11 +729,12 @@ class TreeScreen(BaseScreen):
         cid = self.cursor
         if cid is None:
             parent, pos = self.tree.root, None
-        elif as_child:
+        elif where == "child":
             parent, pos = cid, None
         else:
             e = self.store.index.get(cid)
-            parent, pos = e.parent_id, e.position + 1
+            parent = e.parent_id
+            pos = e.position + (1 if where == "below" else 0)
         if kind == "deleted":
             restored = ops.restore_nodes_to(self.store, ids, parent, pos)
             self.tapp.register = None
@@ -745,17 +746,20 @@ class TreeScreen(BaseScreen):
         else:
             new = ops.clone_nodes(self.store, ids, parent, pos)
             first, msg = new[0], f"cloned {_plural(len(new), 'subtree')}"
-        if as_child and cid is not None:
+        if where == "child" and cid is not None:
             ops.set_expanded(self.store, cid, True)
         self.tapp.selection.clear()
         self.after_change(first, msg)
         self.goto(first, record=False)
 
-    def do_paste_child(self) -> None:
-        self._paste(True)
-
     def do_paste_sibling(self) -> None:
-        self._paste(False)
+        self._paste("below")
+
+    def do_paste_sibling_above(self) -> None:
+        self._paste("above")
+
+    def do_paste_child(self) -> None:
+        self._paste("child")
 
     def do_paste_clipboard(self) -> None:
         text = clipboard.paste()

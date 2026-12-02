@@ -1,8 +1,8 @@
 Keys for this screen (tree)
   j, down               cursor down
   k, up                 cursor up
-  h                     go to parent (collapses nothing)
   left                  collapse / go to parent
+  h                     go to parent (keeps it expanded)
   l, right              expand / first child
   g g, home             top
   G, end                bottom
@@ -15,13 +15,14 @@ Keys for this screen (tree)
   n                     next match
   N                     previous match
   ctrl+p                fuzzy find by path
+  f                     live hierarchical tree filter (v2 query)
   :                     command palette
   o                     add sibling below
   O                     add sibling above
   a                     add child
   A                     add child (choose type)
   +                     fill series: add sibling below continuing the name (date, number...)
-  g +                   fill with a preview: step (up/down), today (ctrl+t), up to today (ctrl+o), xN (pgup/pgdn)
+  g +                   fill with a preview: step the value, today, up to today, several, or edit
   i, enter              rename
   e                     details screen
   c                     toggle checkbox on current node
@@ -29,6 +30,7 @@ Keys for this screen (tree)
   v                     view notes as Markdown
   E                     edit notes in $EDITOR
   ctrl+g                edit name, tags, notes & text fields in $EDITOR
+  g n                   edit names & notes of the whole subtree in $EDITOR (one doc)
   T                     change type
   #                     edit manual tags
   space                 toggle selection
@@ -36,15 +38,16 @@ Keys for this screen (tree)
   *                     select subtree
   g a                   select all visible
   g i                   invert selection
-  escape                end visual / clear selection
+  escape                end visual / clear selection / clear tree filter
   d d                   delete to trash (d in visual; p/P to paste)
   d f                   delete custom field on selection
   x                     cut (for move)
-  y                     yank (copy; also to clipboard)
-  p                     paste as children
-  P                     paste as siblings below
+  Y                     yank (copy; also to clipboard)
+  p                     paste as siblings below
+  P                     paste as siblings above
+  g P                   paste as children
   g p                   paste clipboard text as nodes
-  M                     move to (picker); 2 selected: first selected into the other (s swap, enter, p picker)
+  M                     move to (picker); 2 selected: first selected into the other (s swap, enter move, p picker)
   J                     move down among siblings
   K                     move up among siblings
   >                     indent
@@ -80,6 +83,8 @@ Commands (press : )
   :bookmark NAME                              bookmark cursor node with a name
   :searches                                   saved searches
   :search QUERY | save NAME QUERY             run a query / save it
+  :filter [QUERY]                             live hierarchical tree filter (blank clears)
+  :unfilter                                   clear active tree filter
   :select QUERY                               add query matches to selection
   :select! QUERY                              replace selection with query matches
   :field add NAME KIND [VALUE] | delete [NAME]add/delete a custom field on the selection (or cursor node)
@@ -91,8 +96,8 @@ Commands (press : )
   :dbsnapshot [LABEL]                         take a whole-database snapshot
   :dbsnapshots                                open whole-database snapshots
   :sort name|type|created|modified|FIELD [desc]sort children of cursor node
-  :fill                                       fill series: add sibling below continuing the name pattern (also +)
   :clone shallow                              clone cursor/selection without children (as siblings)
+  :fill                                       fill series: add sibling below continuing the name pattern (also +)
   :yank path|name                             copy path or name of cursor node
   :hoist                                      hoist cursor node
   :unhoist                                    remove all hoisting
@@ -117,5 +122,8 @@ Query syntax (:search, :select, :tags, Tags filter)
   due<=+7d  modified>=today  depth<=2                     Relative dates (today/yesterday/tomorrow/±Nd/w/m/y/h) & metadata
   parent:(...)  child:(...)  ancestor:(...)  descendant:(...)Tree-relational subqueries
   sort:due  sort:-modified                                Sort results ascending or descending (missing values last)
+  group:tagset  group:tag                                 Group results by the exact set of matching tags (most tags first) or by each tag
+  group:type  group:status                                Group results by type, parent, or any field's value (group:-key reverses)
+  group:due/week  group:ancestor                          Group by date bucket (day/week/month/year; also created, modified) or top-level ancestor (ancestor/N)
 
 Rebind keys in ~/.config/treenode/config.json under "keybindings", e.g. {"tree.delete": ["d d", "delete"]}

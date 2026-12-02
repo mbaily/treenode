@@ -256,9 +256,10 @@ on them.
 |-----|--------|
 | `d d` | **Delete to trash.** Deleting a subtree, or more nodes than `confirm_bulk_delete_over` (default 1), asks for confirmation first. Deleted nodes can be pasted back with `p` / `P` or restored from `:trash`. |
 | `x` | **Cut** the nodes for a move. They stay where they are until you paste. |
-| `y` | **Yank (copy).** Remembers the subtrees so `p`/`P` can clone them. It also copies them to the system clipboard as indented text. |
-| `p` | **Paste as children** of the cursor node. What paste does depends on the last register action: after cut it **moves** the nodes, after yank it **clones** them, and after delete it **restores** them from the trash. |
-| `P` | Paste as siblings below the cursor node. |
+| `Y` | **Yank (copy).** Remembers the subtrees so `p`/`P`/`g P` can clone them. It also copies them to the system clipboard as indented text. |
+| `p` | **Paste as siblings below** the cursor node. What paste does depends on the last register action: after cut it **moves** the nodes, after yank it **clones** them, and after delete it **restores** them from the trash. |
+| `P` | Paste as siblings **above** the cursor node. |
+| `g P` | Paste as **children** of the cursor node. |
 | `g p` | **Paste clipboard text as nodes** under the cursor. Indented text becomes a hierarchy, one node per line, with 2 spaces or a tab per level. |
 | `M` | **Move to…** Pick the new parent from a list, or choose `(top level)`. With exactly **two** nodes selected, `M` asks instead: *Move A ⇄ into B*, where A is the one you selected first; `s` (or Tab) swaps them, `Enter` moves A in as B's last child, `p` opens the picker to move both, `Esc` cancels. |
 | `J` / `K` | Move the nodes down / up among their siblings. |
@@ -1067,7 +1068,7 @@ A picker shows at most 500 rows; keep typing to narrow the list.
 | `txt` | `.txt` | Indented plain text: one name per line, 2 spaces per level. |
 
 - An import is a single undo step.
-- **Clipboard:** `y` copies the subtrees as indented text. `:yank path|name`
+- **Clipboard:** `Y` copies the subtrees as indented text. `:yank path|name`
   copies the path or name. `g p` pastes indented text as new nodes.
 - **How copying works:** treenode writes to the clipboard with the terminal's
   OSC 52 escape code, which works over SSH, and also with `wl-copy`, `xclip`,

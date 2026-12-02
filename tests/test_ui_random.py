@@ -46,7 +46,7 @@ def intents(rnd):
         ["g", "t", "G", "greater_than_sign", "q"],
         ["T", "enter"], ["T", *k("t"), "enter"],
         ["number_sign", *k("#" + rnd.choice(["x", "y", "z/w"])), "enter"],
-        ["y"], ["y", "j", "p"], ["d", "d", "y"], ["x", "j", "j", "p"], ["x", "k", "P"],
+        ["Y"], ["Y", "j", "p"], ["Y", "j", "P"], ["Y", "j", "g", "P"], ["d", "d", "y"], ["x", "j", "j", "p"], ["x", "k", "P"], ["x", "j", "g", "P"],
         ["V", "j", "j", "V", "x", "G", "p"], ["space", "space", "d", "d", "y"],
         ["M", "enter"], ["M", *k("top"), "enter"],
         ["space", "j", "space", "M", "s", "enter"], ["space", "j", "space", "M", "p", "enter", "q"],
