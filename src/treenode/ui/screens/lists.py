@@ -970,3 +970,110 @@ class CheckScreen(ListScreen):
         self.issues = check(self.store)
         self.flash(f"redid: {label}" if label else "nothing to redo")
         self.reload()
+
+
+# ---- sync conflicts -------------------------------------------------------------------------
+
+def _conflict_preview(c: dict[str, Any]) -> str:
+    p = c.get("payload") or {}
+    if not isinstance(p, dict):
+        return ""
+    if "notes" in p and isinstance(p["notes"], str):
+        first = p["notes"].strip().splitlines()[0] if p["notes"].strip() else "(empty)"
+        return f"notes: {first[:60]}"
+    if "name" in p and isinstance(p["name"], str):
+        return f"name: {p['name'][:60]}"
+    if "value" in p:
+        return f"value: {str(p['value'])[:60]}"
+    if "label" in p and isinstance(p["label"], str):
+        return p["label"][:60]
+    nid = p.get("node_id")
+    if nid is not None:
+        return f"node #{nid}"
+    return ""
+
+
+def _conflict_copy_text(c: dict[str, Any]) -> str:
+    import json
+    p = c.get("payload") or {}
+    if isinstance(p, dict):
+        if isinstance(p.get("notes"), str):
+            return p["notes"]
+        if isinstance(p.get("name"), str) and c.get("op_type") == "node.rename":
+            return p["name"]
+    return json.dumps(p, ensure_ascii=False, indent=2)
+
+
+class ConflictsScreen(ListScreen):
+    KEYMAP = LIST_KEYS | {
+        "open": ["enter"],
+        "yank": ["y"],
+        "dismiss": ["d"],
+        "clear": ["C", "D"],
+        "refresh": ["r"],
+    }
+    SCREEN_NAME = "conflicts"
+    TITLE_TEXT = "Sync conflicts"
+    HELP = "(enter: jump/inspect · y: copy superseded value · d: dismiss · C: clear all · q: back)"
+
+    def empty_text(self) -> str:
+        return "(no sync conflicts)"
+
+    def load(self) -> list[tuple[Any, Text]]:
+        self.store.sync()
+        rows = self.store.list_conflicts(limit=200)
+        out: list[tuple[Any, Text]] = []
+        for c in rows:
+            t = Text()
+            t.append(f"{_when(c['created_at'])}  ", style="dim")
+            t.append(f"{c['op_type']}  ", style="bold yellow")
+            t.append(c["reason"], style="red")
+            prev = _conflict_preview(c)
+            if prev:
+                t.append(f"  · {prev}", style="dim")
+            out.append((c, t))
+        return out
+
+    def do_open(self) -> None:
+        c = self.current
+        if c is None:
+            return
+        p = c.get("payload") or {}
+        nid = p.get("node_id") if isinstance(p, dict) else None
+        if isinstance(nid, int) and self.store.index.is_live(nid):
+            self.tapp.goto_node(nid)
+            return
+        prev = _conflict_preview(c)
+        self.flash(f"{c['op_type']}: {c['reason']}" + (f" ({prev})" if prev else ""))
+
+    def do_yank(self) -> None:
+        c = self.current
+        if c is None:
+            return
+        text = _conflict_copy_text(c)
+        self.tapp.copy_to_system(text)
+        self.flash("copied superseded value to clipboard")
+
+    def do_dismiss(self) -> None:
+        c = self.current
+        if c is None:
+            return
+        self.store.dismiss_conflict(c["id"])
+        self.reload(self.lst.cursor)
+        self.update_info()
+        self.flash("conflict dismissed")
+
+    async def do_clear(self) -> None:
+        n = self.store.conflict_count()
+        if n == 0:
+            self.flash("no conflicts to clear")
+            return
+        if await self.confirm(f"Dismiss all {n} sync conflict(s)?"):
+            self.store.clear_conflicts()
+            self.reload(0)
+            self.update_info()
+            self.flash("all conflicts dismissed")
+
+    def do_refresh(self) -> None:
+        self.reload(self.lst.cursor)
+        self.flash("refreshed")

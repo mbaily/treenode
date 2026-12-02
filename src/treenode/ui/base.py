@@ -191,6 +191,9 @@ class BaseScreen(Screen[Any]):
             parts.append(f"{len(app.selection)} selected")
         if app.store.readonly:
             parts.append("[RO]")
+        badge = app.sync_badge()
+        if badge:
+            parts.append(badge)
         parts.append(app.store.path.name if app.store.path else "memory")
         return "  ".join(parts)
 

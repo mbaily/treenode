@@ -15,6 +15,7 @@ DEFAULTS: dict[str, Any] = {
     "date_format": "%Y-%m-%d",
     "datetime_format": "%Y-%m-%d %H:%M",
     "tree": {"show_tags": True, "row_fields": [], "indent": 2},
+    "sync": {"auto": True, "interval": 5},
     "keybindings": {},
 }
 

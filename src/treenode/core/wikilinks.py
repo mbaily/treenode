@@ -29,7 +29,7 @@ from treenode.core.tags import _TAG_RE, _clean
 WIKI_SCHEME = "treenode-wiki://"
 
 _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
-_ID_RE = re.compile(r"^#(\d+)(?:#(.*))?$")
+_ID_RE = re.compile(r"^#(-?\d+)(?:#(.*))?$")
 _MD_SCAN = MarkdownIt("commonmark", {"html": False})
 
 LinkStatus = Literal["ok", "self_anchor", "ambiguous", "broken"]

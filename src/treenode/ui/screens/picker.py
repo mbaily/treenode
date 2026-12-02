@@ -227,6 +227,8 @@ COMMANDS: list[CommandSpec] = [
     CommandSpec("undo", "clear", "clear undo history"),
     CommandSpec("undolist", "", "undo history"),
     CommandSpec("log", "[here]", "event log (all sessions; 'here' for cursor node)"),
+    CommandSpec("sync", "[full | auto [on|off] | status]", "sync replica with remote server (also g y)"),
+    CommandSpec("conflicts", "", "inspect or dismiss superseded sync conflicts"),
     CommandSpec("import", "[FMT] PATH [--child|--below|--above|--top] [--merge] [--merge-key FIELD]",
                 "import file (json|jsonl|opml|md|csv|txt)"),
     CommandSpec("export", "[FMT] PATH [--subtree]", "export whole tree or cursor/selection subtrees"),

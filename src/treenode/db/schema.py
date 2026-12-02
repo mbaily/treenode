@@ -1,12 +1,13 @@
 """SQLite schema, initialisation and migrations."""
 
 import sqlite3
+import threading
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -127,11 +128,12 @@ CREATE TABLE saved_search (
 );
 
 CREATE TABLE undo_group (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    label      TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    undone     INTEGER NOT NULL DEFAULT 0,
-    session    TEXT NOT NULL DEFAULT 'tui'   -- who did it: undo is per session
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    label         TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    undone        INTEGER NOT NULL DEFAULT 0,
+    session       TEXT NOT NULL DEFAULT 'tui',  -- who did it: undo is per session
+    sync_ops_json TEXT NULL                     -- popped unsynced outbox ops (for local redo)
 );
 CREATE INDEX undo_group_session ON undo_group(session, undone, id);
 
@@ -223,11 +225,44 @@ CREATE TABLE event_log_node (
     PRIMARY KEY (event_id, node_id)
 );
 CREATE INDEX event_log_node_nid ON event_log_node(node_id, event_id);
+
+CREATE TABLE sync_outbox (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_id         TEXT NOT NULL UNIQUE,
+    op_type       TEXT NOT NULL,
+    ts            TEXT NOT NULL,
+    payload_json  TEXT NOT NULL,
+    undo_group_id INTEGER NULL
+);
+
+CREATE TABLE sync_conflict (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at   TEXT NOT NULL,
+    op_id        TEXT NOT NULL,
+    op_type      TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}'
+);
 """
+
+
+_TS_LOCK = threading.Lock()
+_LAST_TS: datetime | None = None
 
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def monotonic_utc_now() -> str:
+    """Strictly monotonic 27-char UTC microsecond ISO-8601 timestamp."""
+    global _LAST_TS
+    with _TS_LOCK:
+        now = datetime.now(UTC)
+        if _LAST_TS is not None and now <= _LAST_TS:
+            now = _LAST_TS + timedelta(microseconds=1)
+        _LAST_TS = now
+        return now.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def get_version(conn: sqlite3.Connection) -> int | None:
@@ -477,6 +512,43 @@ def _migrate_7_to_8(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _migrate_8_to_9(conn: sqlite3.Connection) -> None:
+    """Desktop/laptop replica outbox, conflict log, and unsynced-undo tracking."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) >= 9:
+            conn.execute("COMMIT")
+            return
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(undo_group)")}
+        if "sync_ops_json" not in cols:
+            conn.execute("ALTER TABLE undo_group ADD COLUMN sync_ops_json TEXT NULL")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sync_outbox (
+                seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+                op_id         TEXT NOT NULL UNIQUE,
+                op_type       TEXT NOT NULL,
+                ts            TEXT NOT NULL,
+                payload_json  TEXT NOT NULL,
+                undo_group_id INTEGER NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sync_conflict (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at   TEXT NOT NULL,
+                op_id        TEXT NOT NULL,
+                op_type      TEXT NOT NULL,
+                reason       TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}'
+            )
+        """)
+        conn.execute("UPDATE meta SET value = '9' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 MIGRATIONS: dict[int, object] = {
     1: _migrate_1_to_2,
     2: _migrate_2_to_3,
@@ -485,6 +557,7 @@ MIGRATIONS: dict[int, object] = {
     5: _migrate_5_to_6,
     6: _migrate_6_to_7,
     7: _migrate_7_to_8,
+    8: _migrate_8_to_9,
 }
 
 

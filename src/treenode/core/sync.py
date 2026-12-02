@@ -20,7 +20,7 @@ from treenode.core import typesys as T
 from treenode.core import versioning as V
 from treenode.core.fields import Kind
 from treenode.core.query import resolve_node_ref, run_query
-from treenode.core.store import Store
+from treenode.core.store import ConflictError, Store
 from treenode.core.tags import normalize_tag
 from treenode.db.schema import ROOT_TYPE_ID, SCHEMA_VERSION, utc_now
 from treenode.errors import (
@@ -317,55 +317,58 @@ def apply_sync_ops(
     store.sync()
     mapper = _IdMapper(store, client_id)
     results: list[dict[str, Any]] = []
+    prev_suppress = store._suppress_outbox
+    store._suppress_outbox = True
+    try:
+        for raw_op in ops_list:
+            if not isinstance(raw_op, dict):
+                results.append({"op_id": None, "status": "error", "error": "op must be an object"})
+                continue
+            op_id = str(raw_op.get("op_id") or "")
+            op_type = str(raw_op.get("type") or "")
+            ts = normalize_ts(raw_op.get("ts"))
+            payload = raw_op.get("payload") if isinstance(raw_op.get("payload"), dict) else {}
 
-    for raw_op in ops_list:
-        if not isinstance(raw_op, dict):
-            results.append({"op_id": None, "status": "error", "error": "op must be an object"})
-            continue
-        op_id = str(raw_op.get("op_id") or "")
-        op_type = str(raw_op.get("type") or "")
-        ts = normalize_ts(raw_op.get("ts"))
-        payload = raw_op.get("payload") if isinstance(raw_op.get("payload"), dict) else {}
+            if not op_id or not op_type:
+                results.append({"op_id": op_id or None, "status": "error", "error": "op_id and type required"})
+                continue
 
-        if not op_id or not op_type:
-            results.append({"op_id": op_id or None, "status": "error", "error": "op_id and type required"})
-            continue
+            # 1. Idempotency check
+            prev = store.read_one(
+                "SELECT result_json FROM sync_client_op WHERE client_id = ? AND op_id = ?",
+                (client_id, op_id),
+            )
+            if prev is not None:
+                cached = json.loads(prev["result_json"])
+                cached["duplicate"] = True
+                # Include any id mappings produced by this op in response id_map
+                if isinstance(cached.get("created"), dict):
+                    for k, mapping in cached["created"].items():
+                        if isinstance(mapping, dict):
+                            for uid, sid in mapping.items():
+                                mapper.new_mappings.setdefault(k, {})[uid] = sid
+                results.append(cached)
+                continue
 
-        # 1. Idempotency check
-        prev = store.read_one(
-            "SELECT result_json FROM sync_client_op WHERE client_id = ? AND op_id = ?",
-            (client_id, op_id),
-        )
-        if prev is not None:
-            cached = json.loads(prev["result_json"])
-            cached["duplicate"] = True
-            # Include any id mappings produced by this op in response id_map
-            if isinstance(cached.get("created"), dict):
-                for k, mapping in cached["created"].items():
-                    if isinstance(mapping, dict):
-                        for uid, sid in mapping.items():
-                            mapper.new_mappings.setdefault(k, {})[uid] = sid
-            results.append(cached)
-            continue
-
-        # 2. Apply op
-        try:
-            res = _apply_one(store, mapper, client_id, op_id, op_type, ts, payload, default_currency)
-        except TreenodeError as e:
-            res = {"op_id": op_id, "status": "error", "error": str(e)}
-
-        # Record idempotency entry (even for lww_skipped; don't cache transient errors?)
-        # Actually caching applied + lww_skipped prevents retries from re-executing.
-        if res["status"] in ("applied", "lww_skipped"):
-            store.conn.execute("BEGIN IMMEDIATE")
+            # 2. Apply op
             try:
-                _save_client_op(store, client_id, op_id, res)
-                store.conn.execute("COMMIT")
-            except BaseException:
-                store.conn.execute("ROLLBACK")
-                raise
+                res = _apply_one(store, mapper, client_id, op_id, op_type, ts, payload, default_currency)
+            except TreenodeError as e:
+                res = {"op_id": op_id, "status": "error", "error": str(e)}
 
-        results.append(res)
+            # Record idempotency entry (applied + lww_skipped prevents retries from re-executing).
+            if res["status"] in ("applied", "lww_skipped"):
+                store.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    _save_client_op(store, client_id, op_id, res)
+                    store.conn.execute("COMMIT")
+                except BaseException:
+                    store.conn.execute("ROLLBACK")
+                    raise
+
+            results.append(res)
+    finally:
+        store._suppress_outbox = prev_suppress
 
     stale_base = base_seq is not None and store.scalar(
         "SELECT 1 FROM sync_change WHERE seq > ? AND client_id IS NOT ? LIMIT 1",
@@ -608,7 +611,8 @@ def _apply_one(
         text = str(p.get("text") or "")
         if not text.strip():
             return _res("lww_skipped", reason="empty outline")
-        new_ids = import_text(store, "txt", text, parent_id=parent_id)
+        with _action("Import txt"):
+            new_ids = import_text(store, "txt", text, parent_id=parent_id)
         return _res(ids=new_ids)
 
     if op_type == "node.import_text":
@@ -619,10 +623,25 @@ def _apply_one(
         parent_id = mapper.resolve("node", p.get("parent_id"))
         if parent_id is not None and not store.index.is_live(parent_id):
             parent_id = None
+        target_id = mapper.resolve("node", p.get("target_id"))
+        if target_id is not None and not store.index.is_live(target_id):
+            target_id = None
+        where = p.get("where")
+        if where in ("below", "above", "child") and target_id is None and parent_id is None:
+            where = "top"
+        pos = int(p["position"]) if p.get("position") is not None else None
+        merge = bool(p.get("merge", False))
+        merge_key = p.get("merge_key")
         text = str(p.get("text") or "")
         if not text.strip():
             return _res("lww_skipped", reason="empty import")
-        new_ids = import_text(store, fmt, text, parent_id=parent_id)
+        label = f"Merge {fmt}" if (merge or merge_key) else f"Import {fmt}"
+        with _action(label):
+            new_ids = import_text(
+                store, fmt, text, parent_id=parent_id,
+                position=pos, where=where, target_id=target_id,
+                merge=merge, merge_key=merge_key,
+            )
         return _res(ids=new_ids)
 
     if op_type == "node.change_type":
@@ -1394,7 +1413,185 @@ def _apply_one(
         store.clear_undo()
         return _res()
 
+    # ---- Row-level Replay (Desktop Replica Undo/Redo & Compound Ops) --------
+    if op_type == "tx.replay":
+        raw_ops = p.get("ops")
+        if not isinstance(raw_ops, list):
+            raise ValidationError("tx.replay requires ops list")
+        reverse = bool(p.get("reverse", False))
+        label = str(p.get("label") or ("Undo" if reverse else "Redo"))
+        remapped = _remap_replay_ops(store, mapper, raw_ops)
+        if not _replay_lww_ok(store, remapped, reverse, ts, writer):
+            return _res("lww_skipped", reason="superseded by a newer change on server")
+        try:
+            store.apply_remote_replay(
+                label, remapped, reverse=reverse, ts=ts, writer=writer, client_id=client_id
+            )
+        except ConflictError as e:
+            return _res("lww_skipped", reason=str(e))
+        return _res()
+
     raise ValidationError(f"unknown sync op type: {op_type!r}")
+
+
+def _remap_replay_dict(
+    store: Store, mapper: _IdMapper, table: str, d: dict[str, Any], def_kinds: dict[int, str]
+) -> dict[str, Any]:
+    out = dict(d)
+    nmap = mapper.node_map()
+    if table == "type":
+        for col in ("id", "parent_id", "child_type_id"):
+            if col in out and out[col] is not None:
+                out[col] = mapper.resolve("type", out[col])
+    elif table == "type_default_tag":
+        if "type_id" in out and out["type_id"] is not None:
+            out["type_id"] = mapper.resolve("type", out["type_id"])
+    elif table == "node":
+        for col in ("id", "parent_id", "orig_parent_id"):
+            if col in out and out[col] is not None:
+                out[col] = mapper.resolve("node", out[col])
+        if "type_id" in out and out["type_id"] is not None:
+            out["type_id"] = mapper.resolve("type", out["type_id"])
+        if "branch_id" in out and out["branch_id"] is not None:
+            out["branch_id"] = mapper.resolve("node_branch", out["branch_id"])
+        if isinstance(out.get("notes"), str) and nmap:
+            out["notes"] = remap_wikilinks_text(out["notes"], nmap)
+    elif table == "node_tag":
+        if "node_id" in out and out["node_id"] is not None:
+            out["node_id"] = mapper.resolve("node", out["node_id"])
+    elif table == "field_def":
+        for col in ("id", "overrides_def_id"):
+            if col in out and out[col] is not None:
+                out[col] = mapper.resolve("field_def", out[col])
+        if "owner_id" in out and out["owner_id"] is not None:
+            kind = out.get("owner_kind")
+            if kind is None and "id" in out:
+                cur = store.get("field_def", out["id"])
+                kind = cur["owner_kind"] if cur is not None else "node"
+            out["owner_id"] = mapper.resolve("type" if kind == "type" else "node", out["owner_id"])
+    elif table == "field_value":
+        if "node_id" in out and out["node_id"] is not None:
+            out["node_id"] = mapper.resolve("node", out["node_id"])
+        if "field_def_id" in out and out["field_def_id"] is not None:
+            out["field_def_id"] = mapper.resolve("field_def", out["field_def_id"])
+        did = out.get("field_def_id")
+        fkind = def_kinds.get(did) if isinstance(did, int) else None
+        if fkind is None and isinstance(did, int):
+            r = store.get("field_def", did)
+            if r is not None:
+                fkind = r["kind"]
+                def_kinds[did] = fkind
+        if fkind == "node_link" and isinstance(out.get("value_text"), str) and nmap:
+            mapped = nmap.get(out["value_text"])
+            if mapped is not None:
+                out["value_text"] = str(mapped)
+                out["value_num"] = mapped
+        elif fkind == "text" and isinstance(out.get("value_text"), str) and nmap:
+            out["value_text"] = remap_wikilinks_text(out["value_text"], nmap)
+    elif table == "bookmark":
+        if "id" in out and out["id"] is not None:
+            out["id"] = mapper.resolve("bookmark", out["id"])
+        if "node_id" in out and out["node_id"] is not None:
+            out["node_id"] = mapper.resolve("node", out["node_id"])
+    elif table == "saved_search":
+        if "id" in out and out["id"] is not None:
+            out["id"] = mapper.resolve("saved_search", out["id"])
+    elif table == "node_branch":
+        if "id" in out and out["id"] is not None:
+            out["id"] = mapper.resolve("node_branch", out["id"])
+        for col in ("node_id", "stash_node_id"):
+            if col in out and out[col] is not None:
+                out[col] = mapper.resolve("node", out[col])
+        if "base_snapshot_id" in out and out["base_snapshot_id"] is not None:
+            out["base_snapshot_id"] = mapper.resolve("node_snapshot", out["base_snapshot_id"])
+    elif table == "node_snapshot":
+        if "id" in out and out["id"] is not None:
+            out["id"] = mapper.resolve("node_snapshot", out["id"])
+        if "node_id" in out and out["node_id"] is not None:
+            out["node_id"] = mapper.resolve("node", out["node_id"])
+    return out
+
+
+def _remap_replay_ops(store: Store, mapper: _IdMapper, raw_ops: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def_kinds: dict[int, str] = {}
+    for op in raw_ops:
+        if op.get("t") == "field_def" and isinstance(op.get("row"), dict):
+            row = op["row"]
+            if "id" in row and "kind" in row:
+                try:
+                    rid = mapper.resolve("field_def", row["id"])
+                    if rid is not None:
+                        def_kinds[rid] = row["kind"]
+                except NotFoundError:
+                    pass
+    out: list[dict[str, Any]] = []
+    for op in raw_ops:
+        t = str(op.get("t") or "")
+        kind = str(op.get("op") or "")
+        if kind == "u":
+            pk = _remap_replay_dict(store, mapper, t, op["pk"], def_kinds)
+            old = _remap_replay_dict(store, mapper, t, op["old"], def_kinds)
+            new = _remap_replay_dict(store, mapper, t, op["new"], def_kinds)
+            out.append({"t": t, "op": "u", "pk": pk, "old": old, "new": new})
+        else:
+            row = _remap_replay_dict(store, mapper, t, op["row"], def_kinds)
+            out.append({"t": t, "op": kind, "row": row})
+    return out
+
+
+def _replay_lww_ok(
+    store: Store, ops_list: list[dict[str, Any]], reverse: bool, ts: str, writer: str
+) -> bool:
+    """Verify every LWW key touched by `tx.replay` wins against current server state."""
+    from treenode.core.store import _NODE_LWW_COLS, _TYPE_LWW_COLS
+
+    keys: set[str] = set()
+    for op in ops_list:
+        t, kind = op["t"], op["op"]
+        if t == "node":
+            if kind == "u":
+                nid = op["pk"]["id"]
+                cols = op["old"] if reverse else op["new"]
+                for col in _NODE_LWW_COLS:
+                    if col in cols and col != "position":
+                        keys.add(f"node:{nid}:{col}")
+            else:
+                nid = op["row"]["id"]
+                for col in _NODE_LWW_COLS:
+                    if col != "position":
+                        keys.add(f"node:{nid}:{col}")
+        elif t == "field_value":
+            d = op["pk"] if kind == "u" else op["row"]
+            keys.add(f"fv:{d['node_id']}:{d['field_def_id']}")
+        elif t == "node_tag":
+            d = op["pk"] if kind == "u" else op["row"]
+            if d.get("source") == "manual":
+                keys.add(f"ntag:{d['node_id']}:{d['tag']}")
+        elif t == "type":
+            if kind == "u":
+                tid = op["pk"]["id"]
+                cols = op["old"] if reverse else op["new"]
+                for col in _TYPE_LWW_COLS:
+                    if col in cols and col != "position":
+                        keys.add(f"type:{tid}:{col}")
+            else:
+                tid = op["row"]["id"]
+                for col in _TYPE_LWW_COLS:
+                    if col != "position":
+                        keys.add(f"type:{tid}:{col}")
+        elif t == "type_default_tag":
+            d = op["pk"] if kind == "u" else op["row"]
+            keys.add(f"ttag:{d['type_id']}:{d['tag']}")
+        elif t == "field_def":
+            did = op["pk"]["id"] if kind == "u" else op["row"]["id"]
+            keys.add(f"fdef:{did}")
+        elif t == "bookmark":
+            bid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
+            keys.add(f"bm:{bid}")
+        elif t == "saved_search":
+            sid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
+            keys.add(f"ss:{sid}")
+    return all(lww_wins(store, k, ts, writer) for k in keys)
 
 
 def _resolve_field_value_input(

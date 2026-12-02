@@ -13,6 +13,14 @@ from textual.theme import Theme
 
 from treenode import clipboard
 from treenode.config import Config
+from treenode.core.remote_sync import (
+    SyncAuthError,
+    SyncError,
+    SyncOfflineError,
+    SyncResult,
+    Transport,
+    sync_once,
+)
 from treenode.core.store import Store
 from treenode.errors import ValidationError
 from treenode.ui.selection import OrderedIdSet
@@ -45,7 +53,8 @@ class TreenodeApp(App[None]):
 
     def __init__(self, store: Store, config: Config, *,
                  editor_hook: Callable[[str], str | None] | None = None,
-                 raise_errors: bool = False):
+                 raise_errors: bool = False,
+                 sync_transport: Transport | None = None):
         super().__init__()
         self.store = store
         self.config = config
@@ -56,6 +65,16 @@ class TreenodeApp(App[None]):
         self.jump_pos = 0
         self.editor_hook = editor_hook
         self.raise_errors = raise_errors
+        self.sync_transport = sync_transport
+        sync_cfg = config.data.get("sync") or {}
+        self.auto_sync: bool = bool(sync_cfg.get("auto", True))
+        self.sync_interval: float = max(1.0, float(sync_cfg.get("interval", 5) or 5))
+        self.sync_state: str = "synced" if store.is_replica else ""
+        self.sync_error: str | None = None
+        self._sync_lock = threading.Lock()
+        self._sync_running = False
+        self._sync_again = False
+        self._last_pushed_version = store.version
         self.url_opener: Callable[[str], None] = lambda url: threading.Thread(
             target=webbrowser.open, args=(url,), daemon=True).start()
         self.register_theme(BLACK_THEME)
@@ -67,19 +86,210 @@ class TreenodeApp(App[None]):
         from treenode.ui.screens.tree import TreeScreen
         self.push_screen(TreeScreen())
         self.set_interval(self.SYNC_INTERVAL, self.check_external_changes)
+        if self.store.is_replica and not self.store.readonly:
+            self.set_interval(self.sync_interval, self._auto_sync_tick)
+            if self.auto_sync:
+                self.set_timer(0.3, self._auto_sync_tick)
         for w in self.config.warnings:
             self.notify(w, severity="warning", timeout=8, markup=False)
 
     def check_external_changes(self) -> bool:
         """Pick up edits made by other processes (another TUI, the web app)
         and refresh the visible screen."""
-        if not self.store.sync():
-            return False
+        changed = self.store.sync()
+        if changed:
+            scr = self.screen
+            refresh = getattr(scr, "on_external_change", None)
+            if refresh is not None:
+                refresh()
+        if (
+            self.store.is_replica
+            and not self.store.readonly
+            and self.auto_sync
+            and self.store.version != self._last_pushed_version
+            and self.store.outbox_count() > 0
+        ):
+            self._last_pushed_version = self.store.version
+            self.trigger_sync(manual=False)
+        return changed
+
+    # ---- remote sync -----------------------------------------------------------
+
+    def sync_badge(self) -> str:
+        """Compact status bar indicator for remote replicas (empty for standalone DBs)."""
+        if not self.store.is_replica:
+            return ""
+        pending = self.store.outbox_count()
+        conflicts = self.store.conflict_count()
+        parts: list[str] = []
+        if self.sync_state == "syncing":
+            parts.append("syncing…")
+        elif self.sync_state == "offline":
+            parts.append("offline")
+        elif self.sync_state == "error":
+            parts.append("sync err")
+        elif pending == 0:
+            parts.append("synced" if self.auto_sync else "synced·manual")
+        if pending > 0:
+            parts.append(f"{pending} pending")
+        if conflicts > 0:
+            parts.append(f"!{conflicts} conflict" + ("" if conflicts == 1 else "s"))
+        return "[" + " · ".join(parts) + "]" if parts else ""
+
+    def _auto_sync_tick(self) -> None:
+        if not self.auto_sync or not self.store.is_replica or self.store.readonly:
+            return
+        self.trigger_sync(manual=False)
+
+    def trigger_sync(self, *, force_full: bool = False, manual: bool = False) -> None:
+        """Start a remote sync pass (off the UI thread when file-backed)."""
+        if not self.store.is_replica:
+            if manual:
+                raise ValidationError("not a remote replica (use `treenode clone` to create one)")
+            return
+        if self.store.readonly:
+            if manual:
+                raise ValidationError("cannot sync while open --readonly")
+            return
+        if self.store.path is None:
+            # In-memory store (tests): run directly on current thread
+            self.sync_state = "syncing"
+            self._refresh_status_bar()
+            try:
+                res = sync_once(self.store, force_full=force_full, transport=self.sync_transport)
+                self._on_sync_finished(res, None, manual)
+            except Exception as e:
+                self._on_sync_finished(None, e, manual)
+            return
+
+        with self._sync_lock:
+            if self._sync_running:
+                self._sync_again = True
+                return
+            self._sync_running = True
+        self.sync_state = "syncing"
+        self._refresh_status_bar()
+
+        db_path = self.store.path
+        undo_depth = self.store.undo_depth
+        transport = self.sync_transport
+
+        def _worker() -> None:
+            res: SyncResult | None = None
+            err: Exception | None = None
+            wstore: Store | None = None
+            try:
+                wstore = Store.open(db_path, readonly=False, undo_depth=undo_depth)
+                res = sync_once(wstore, force_full=force_full, transport=transport)
+            except Exception as e:
+                err = e
+            finally:
+                if wstore is not None:
+                    try:
+                        wstore.close()
+                    except Exception:
+                        pass
+            try:
+                self.call_from_thread(self._on_sync_finished, res, err, manual)
+            except Exception:
+                with self._sync_lock:
+                    self._sync_running = False
+
+        threading.Thread(target=_worker, name="treenode-sync", daemon=True).start()
+
+    def _remap_ui_ids(self, id_map: dict[str, dict[str, int]]) -> None:
+        nmap = id_map.get("node")
+        if not nmap:
+            return
+        int_map = {int(k): int(v) for k, v in nmap.items()}
+        if self.selection:
+            self.selection = OrderedIdSet(int_map.get(i, i) for i in self.selection)
+        if self.jumps:
+            self.jumps = [int_map.get(i, i) for i in self.jumps]
+        if self.register is not None:
+            kind, ids = self.register
+            self.register = (kind, [int_map.get(i, i) for i in ids])
+        try:
+            scr = self.tree_screen
+            if scr.tree.root is not None and scr.tree.root in int_map:
+                scr.tree.root = int_map[scr.tree.root]
+            if scr.visual_anchor is not None and scr.visual_anchor in int_map:
+                scr.visual_anchor = int_map[scr.visual_anchor]
+            if scr.tree.cursor_id is not None and scr.tree.cursor_id in int_map:
+                scr.tree.cursor_id = int_map[scr.tree.cursor_id]
+        except RuntimeError:
+            pass
+
+    def _refresh_status_bar(self) -> None:
+        try:
+            update = getattr(self.screen, "update_info", None)
+            if callable(update):
+                update()
+        except Exception:
+            pass
+
+    def _on_sync_finished(self, res: SyncResult | None, err: Exception | None, manual: bool) -> None:
+        rerun = False
+        with self._sync_lock:
+            self._sync_running = False
+            rerun = self._sync_again
+            self._sync_again = False
+
+        if err is not None:
+            if isinstance(err, SyncOfflineError):
+                self.sync_state = "offline"
+                self.sync_error = str(err)
+            else:
+                self.sync_state = "error"
+                self.sync_error = str(err)
+            self._refresh_status_bar()
+            if manual or isinstance(err, SyncAuthError):
+                flash = getattr(self.screen, "flash", None)
+                if callable(flash):
+                    flash(str(err), error=True)
+            return
+
+        assert res is not None
+        self.sync_state = "synced"
+        self.sync_error = None
+        if res.remapped:
+            self._remap_ui_ids(res.remapped)
+        pulled_external = self.store.sync()
+        self._last_pushed_version = self.store.version
+
         scr = self.screen
-        refresh = getattr(scr, "on_external_change", None)
-        if refresh is not None:
-            refresh()
-        return True
+        if pulled_external or res.changed:
+            keep = getattr(getattr(scr, "tree", None), "cursor_id", None)
+            refresh_tree = getattr(scr, "refresh_tree", None)
+            if callable(refresh_tree):
+                refresh_tree(keep=keep)
+            else:
+                reload_fn = getattr(scr, "reload", None)
+                if callable(reload_fn):
+                    reload_fn()
+        self._refresh_status_bar()
+
+        flash = getattr(scr, "flash", None)
+        if callable(flash):
+            if res.conflicts:
+                n = len(res.conflicts)
+                flash(
+                    f"sync: {n} conflict{'s' if n != 1 else ''} logged (:conflicts to view)",
+                    error=True,
+                )
+            elif manual:
+                parts: list[str] = []
+                if res.pushed:
+                    parts.append(f"pushed {res.pushed}")
+                if res.pulled_full:
+                    parts.append("pulled full")
+                elif res.pulled_changes:
+                    parts.append(f"pulled {res.pulled_changes}")
+                summary = ", ".join(parts) if parts else "up to date"
+                flash(f"synced: {summary} (seq {res.seq})")
+
+        if rerun or (self.auto_sync and res.pending > 0):
+            self.trigger_sync(manual=False)
 
     # ---- navigation ------------------------------------------------------------
 

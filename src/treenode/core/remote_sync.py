@@ -1,0 +1,1148 @@
+"""Centralized HTTPS sync client for desktop/laptop TUI & CLI replicas.
+
+Pure core module (never imports `ui` or `web`). Speaks the exact same
+`/api/sync/{full,pull,push}` protocol as the Svelte 5 PWA (`frontend/src/lib/sync.ts`),
+using Python stdlib `urllib.request` (zero extra production dependencies) with
+an injectable transport for fast deterministic testing and fuzzing.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import sqlite3
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from treenode import __version__
+from treenode.core.store import Store, _q
+from treenode.core.sync import SYNC_TABLES, remap_wikilinks_text
+from treenode.db.schema import TABLE_KEYS, monotonic_utc_now
+from treenode.errors import TreenodeError, ValidationError
+
+DEFAULT_TIMEOUT = 15.0
+
+# Table PKs including db_snapshot (not in TABLE_KEYS because it's non-undoable)
+_ALL_SYNC_PKS: dict[str, tuple[str, ...]] = {
+    **TABLE_KEYS,
+    "db_snapshot": ("id",),
+}
+
+# Ops whose side effects touch many rows / server-side generated IDs -> force full pull after push
+_STRUCTURAL_PREFIXES = (
+    "branch.",
+    "node_snapshot.",
+    "db_snapshot.",
+    "node.clone",
+    "node.paste_outline",
+    "node.import_text",
+    "node.sort",
+    "tag.rename",
+    "field_def.move_to_node",
+    "field_def.promote",
+    "tx.replay",
+)
+
+# Columns that hold entity IDs (negative until mapped by server)
+_TEMP_ID_COLUMNS: dict[str, tuple[str, ...]] = {
+    "type": ("id", "parent_id", "child_type_id"),
+    "type_default_tag": ("type_id",),
+    "node": ("id", "parent_id", "orig_parent_id", "type_id", "branch_id"),
+    "node_tag": ("node_id",),
+    "field_def": ("id", "owner_id", "overrides_def_id"),
+    "field_value": ("node_id", "field_def_id"),
+    "bookmark": ("id", "node_id"),
+    "saved_search": ("id",),
+    "node_branch": ("id", "node_id", "stash_node_id", "base_snapshot_id"),
+    "node_snapshot": ("id", "node_id"),
+    "db_snapshot": ("id",),
+}
+
+_NEG_HASH_RE = re.compile(r"^#(-\d+)$")
+
+
+class SyncError(TreenodeError):
+    """Base error for remote sync failures."""
+
+
+class SyncOfflineError(SyncError):
+    """Network unreachable, connection refused, DNS failure, or timeout."""
+
+
+class SyncAuthError(SyncError):
+    """Remote server rejected credentials (HTTP 401/403)."""
+
+
+class SyncServerError(SyncError):
+    """Remote server returned an unexpected error (400/404/500/503)."""
+
+
+# (method, url, headers, body, timeout) -> (status_code, response_bytes)
+Transport = Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, bytes]]
+
+
+@dataclass
+class SyncResult:
+    pushed: int = 0
+    pulled_changes: int = 0
+    pulled_full: bool = False
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
+    remapped: dict[str, dict[str, int]] = field(default_factory=dict)
+    seq: int = 0
+    changed: bool = False
+    pending: int = 0
+    readonly: bool = False
+
+
+# =============================================================================
+# URL normalization & credentials store (~/.config/treenode/remotes.json, 0600)
+# =============================================================================
+
+def remotes_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "treenode" / "remotes.json"
+
+
+def normalize_remote_url(raw_url: str) -> tuple[str, str | None, str | None]:
+    """Validate and normalize a remote DB mount URL.
+    Strips trailing slash and any embedded `user:pass@` (returned separately
+    so credentials are never persisted inside `.db` files)."""
+    s = raw_url.strip()
+    if not s:
+        raise ValidationError("remote URL cannot be empty")
+    parts = urllib.parse.urlsplit(s)
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        raise ValidationError(f"invalid remote URL (expected http:// or https://): {raw_url!r}")
+    username = urllib.parse.unquote(parts.username) if parts.username is not None else None
+    password = urllib.parse.unquote(parts.password) if parts.password is not None else None
+    host = parts.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    path = parts.path.rstrip("/")
+    clean = urllib.parse.urlunsplit((parts.scheme.lower(), netloc, path, "", ""))
+    return clean, username, password
+
+
+def url_origin(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    return f"{parts.scheme.lower()}://{netloc}"
+
+
+def default_local_filename(url: str) -> str:
+    """Derive `<name>.db` from a remote mount URL (e.g. `.../my_lists` -> `my_lists.db`)."""
+    parts = urllib.parse.urlsplit(url)
+    seg = [p for p in parts.path.split("/") if p]
+    name = seg[-1] if seg else (parts.hostname or "treenode")
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "treenode"
+    return name if name.endswith(".db") else f"{name}.db"
+
+
+def _read_remotes_file(path: Path) -> dict[str, dict[str, str]]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                str(k): v for k, v in data.items()
+                if isinstance(v, dict) and isinstance(v.get("username"), str) and isinstance(v.get("password"), str)
+            }
+    except (ValueError, OSError):
+        pass
+    return {}
+
+
+def load_auth(url: str, *, path: Path | None = None) -> tuple[str, str] | None:
+    """Look up Basic Auth credentials for `url`:
+    1. `TREENODE_SYNC_USER` (+ `TREENODE_SYNC_PASSWORD`) env vars;
+    2. `~/.config/treenode/remotes.json` (longest matching URL prefix / origin)."""
+    env_user = os.environ.get("TREENODE_SYNC_USER")
+    if env_user is not None and env_user != "":
+        return env_user, os.environ.get("TREENODE_SYNC_PASSWORD", "")
+    clean, emb_u, emb_p = normalize_remote_url(url)
+    if emb_u is not None:
+        return emb_u, emb_p or ""
+    p = path or remotes_path()
+    entries = _read_remotes_file(p)
+    if not entries:
+        return None
+    origin = url_origin(clean)
+    best_key = ""
+    best_val: dict[str, str] | None = None
+    for key, val in entries.items():
+        k = key.rstrip("/")
+        if clean == k or clean.startswith(k + "/") or origin == k:
+            if len(k) > len(best_key):
+                best_key = k
+                best_val = val
+    if best_val is not None:
+        return best_val["username"], best_val["password"]
+    return None
+
+
+def save_auth(
+    url: str,
+    username: str,
+    password: str,
+    *,
+    path: Path | None = None,
+    by_origin: bool = True,
+) -> Path:
+    """Persist Basic Auth credentials to `remotes.json` with strict `0600` permissions."""
+    clean, _, _ = normalize_remote_url(url)
+    key = url_origin(clean) if by_origin else clean
+    p = path or remotes_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    entries = _read_remotes_file(p)
+    entries[key] = {"username": username, "password": password}
+    raw = json.dumps(entries, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".remotes-", suffix=".tmp", dir=str(p.parent))
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(raw)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, p)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return p
+
+
+# =============================================================================
+# HTTP transport
+# =============================================================================
+
+def urllib_transport(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None,
+    timeout: float,
+) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(resp.status), resp.read()
+    except urllib.error.HTTPError as e:
+        try:
+            data = e.read()
+        except OSError:
+            data = b""
+        return int(e.code), data
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        reason = getattr(e, "reason", e)
+        raise SyncOfflineError(f"offline: {reason}") from e
+
+
+def _http_json(
+    method: str,
+    url: str,
+    *,
+    auth: tuple[str, str] | None = None,
+    body_obj: dict[str, Any] | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    headers: dict[str, str] = {
+        "Accept": "application/json",
+        "User-Agent": f"treenode/{__version__}",
+    }
+    body: bytes | None = None
+    if method == "POST":
+        headers["Content-Type"] = "application/json"
+        headers["X-Requested-With"] = "treenode"
+        body = json.dumps(body_obj or {}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if auth is not None:
+        token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
+
+    fn = transport or urllib_transport
+    status, raw = fn(method, url, headers, body, timeout)
+
+    parsed: dict[str, Any] | None = None
+    if raw:
+        try:
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(obj, dict):
+                parsed = obj
+        except ValueError:
+            parsed = None
+
+    if status == 401:
+        raise SyncAuthError("authentication required (HTTP 401)")
+    if status == 403:
+        err = (parsed or {}).get("error") or ""
+        if "read-only" in err.lower() or "readonly" in err.lower():
+            raise SyncServerError(f"remote database is read-only: {err}")
+        raise SyncAuthError(f"access forbidden (HTTP 403){': ' + err if err else ''}")
+    if status in (404, 503):
+        err = (parsed or {}).get("error") or "database not found or unmounted"
+        raise SyncServerError(f"{err} (HTTP {status})")
+    if status >= 400:
+        err = (parsed or {}).get("error") or raw.decode("utf-8", errors="replace")[:200]
+        raise SyncServerError(f"sync request failed (HTTP {status}): {err}")
+    if parsed is None:
+        raise SyncServerError("server returned invalid JSON")
+    return parsed
+
+
+# =============================================================================
+# Local SQLite remapping, snapshot loading & delta application
+# =============================================================================
+
+def _map_id(mapping: dict[str, int] | None, val: Any) -> Any:
+    if val is None or not mapping:
+        return val
+    mapped = mapping.get(str(val))
+    return mapped if mapped is not None else val
+
+
+def _remap_outbox_payload(op_type: str, payload: dict[str, Any], id_map: dict[str, dict[str, int]]) -> dict[str, Any]:
+    """Remap temp IDs inside a pending outbox op payload (matches `frontend/src/lib/lww.ts:remapOutbox`)."""
+    nmap = id_map.get("node")
+    tmap = id_map.get("type")
+    fmap = id_map.get("field_def")
+    bmap = id_map.get("bookmark")
+    smap = id_map.get("saved_search")
+    brmap = id_map.get("node_branch")
+    nsmap = id_map.get("node_snapshot")
+    dsmap = id_map.get("db_snapshot")
+
+    def mlist(m: dict[str, int] | None, vals: Any) -> Any:
+        if not isinstance(vals, list) or not m:
+            return vals
+        return [_map_id(m, v) for v in vals]
+
+    p = dict(payload)
+    if "node_id" in p:
+        p["node_id"] = _map_id(nmap, p["node_id"])
+    if "src_node_id" in p:
+        p["src_node_id"] = _map_id(nmap, p["src_node_id"])
+    if "dst_node_id" in p:
+        p["dst_node_id"] = _map_id(nmap, p["dst_node_id"])
+    if "target_id" in p:
+        p["target_id"] = _map_id(nmap, p["target_id"])
+    if "carry_from_id" in p:
+        p["carry_from_id"] = _map_id(nmap, p["carry_from_id"])
+    if "parent_id" in p:
+        p["parent_id"] = _map_id(tmap if op_type.startswith("type.") else nmap, p["parent_id"])
+    if "ids" in p:
+        p["ids"] = mlist(nmap, p["ids"])
+    if "type_id" in p:
+        p["type_id"] = _map_id(tmap, p["type_id"])
+    if "child_type_id" in p:
+        p["child_type_id"] = _map_id(tmap, p["child_type_id"])
+    if "def_id" in p:
+        p["def_id"] = _map_id(fmap, p["def_id"])
+    if "base_def_id" in p:
+        p["base_def_id"] = _map_id(fmap, p["base_def_id"])
+    if "adhoc_def_id" in p:
+        p["adhoc_def_id"] = _map_id(fmap, p["adhoc_def_id"])
+    if "owner_id" in p:
+        p["owner_id"] = _map_id(tmap if p.get("owner_kind") == "type" else nmap, p["owner_id"])
+    if "bookmark_id" in p:
+        p["bookmark_id"] = _map_id(bmap, p["bookmark_id"])
+    if "search_id" in p:
+        p["search_id"] = _map_id(smap, p["search_id"])
+    if "branch_id" in p:
+        p["branch_id"] = _map_id(brmap, p["branch_id"])
+    if "from_snapshot_id" in p:
+        p["from_snapshot_id"] = _map_id(nsmap, p["from_snapshot_id"])
+    if "snapshot_id" in p:
+        p["snapshot_id"] = _map_id(dsmap if op_type.startswith("db_snapshot.") else nsmap, p["snapshot_id"])
+
+    if op_type == "node.edit_subtree" and nmap:
+        renames = p.get("renames")
+        if isinstance(renames, dict):
+            p["renames"] = {str(_map_id(nmap, k)): v for k, v in renames.items()}
+        notes_map = p.get("notes")
+        if isinstance(notes_map, dict):
+            p["notes"] = {
+                str(_map_id(nmap, k)): remap_wikilinks_text(v, nmap) if isinstance(v, str) else v
+                for k, v in notes_map.items()
+            }
+        creates = p.get("creates")
+        if isinstance(creates, list):
+            new_creates = []
+            for c in creates:
+                if isinstance(c, dict):
+                    cc = dict(c)
+                    cc["parent_id"] = _map_id(nmap, cc.get("parent_id"))
+                    cc["after_id"] = _map_id(nmap, cc.get("after_id"))
+                    cc["type_id"] = _map_id(tmap, cc.get("type_id"))
+                    if isinstance(cc.get("notes"), str):
+                        cc["notes"] = remap_wikilinks_text(cc["notes"], nmap)
+                    new_creates.append(cc)
+            p["creates"] = new_creates
+
+    if op_type == "tx.replay" and isinstance(p.get("ops"), list):
+        p["ops"] = [_remap_undo_op_dict(o, id_map) for o in p["ops"]]
+
+    if isinstance(p.get("notes"), str) and nmap:
+        p["notes"] = remap_wikilinks_text(p["notes"], nmap)
+
+    if isinstance(p.get("value"), str) and nmap:
+        m = _NEG_HASH_RE.match(p["value"].strip())
+        if m and m.group(1) in nmap:
+            p["value"] = f"#{nmap[m.group(1)]}"
+        else:
+            p["value"] = remap_wikilinks_text(p["value"], nmap)
+    elif isinstance(p.get("value"), int) and nmap and op_type == "field_value.set":
+        p["value"] = _map_id(nmap, p["value"])
+
+    return p
+
+
+def _remap_row_dict(
+    table: str,
+    d: dict[str, Any],
+    id_map: dict[str, dict[str, int]],
+    def_kinds: dict[int, str],
+) -> dict[str, Any]:
+    out = dict(d)
+    nmap = id_map.get("node")
+    tmap = id_map.get("type")
+    fmap = id_map.get("field_def")
+    bmap = id_map.get("bookmark")
+    smap = id_map.get("saved_search")
+    brmap = id_map.get("node_branch")
+    nsmap = id_map.get("node_snapshot")
+    dsmap = id_map.get("db_snapshot")
+
+    if table == "type":
+        for col in ("id", "parent_id", "child_type_id"):
+            if col in out:
+                out[col] = _map_id(tmap, out[col])
+    elif table == "type_default_tag":
+        if "type_id" in out:
+            out["type_id"] = _map_id(tmap, out["type_id"])
+    elif table == "node":
+        for col in ("id", "parent_id", "orig_parent_id"):
+            if col in out:
+                out[col] = _map_id(nmap, out[col])
+        if "type_id" in out:
+            out["type_id"] = _map_id(tmap, out["type_id"])
+        if "branch_id" in out:
+            out["branch_id"] = _map_id(brmap, out["branch_id"])
+        if isinstance(out.get("notes"), str) and nmap:
+            out["notes"] = remap_wikilinks_text(out["notes"], nmap)
+    elif table == "node_tag":
+        if "node_id" in out:
+            out["node_id"] = _map_id(nmap, out["node_id"])
+    elif table == "field_def":
+        for col in ("id", "overrides_def_id"):
+            if col in out:
+                out[col] = _map_id(fmap, out[col])
+        if "owner_id" in out:
+            out["owner_id"] = _map_id(tmap if out.get("owner_kind") == "type" else nmap, out["owner_id"])
+    elif table == "field_value":
+        if "node_id" in out:
+            out["node_id"] = _map_id(nmap, out["node_id"])
+        if "field_def_id" in out:
+            out["field_def_id"] = _map_id(fmap, out["field_def_id"])
+        did = out.get("field_def_id")
+        fkind = def_kinds.get(did) if isinstance(did, int) else None
+        if fkind == "node_link" and isinstance(out.get("value_text"), str) and nmap:
+            mapped = nmap.get(out["value_text"])
+            if mapped is not None:
+                out["value_text"] = str(mapped)
+                out["value_num"] = mapped
+        elif fkind == "text" and isinstance(out.get("value_text"), str) and nmap:
+            out["value_text"] = remap_wikilinks_text(out["value_text"], nmap)
+    elif table == "bookmark":
+        if "id" in out:
+            out["id"] = _map_id(bmap, out["id"])
+        if "node_id" in out:
+            out["node_id"] = _map_id(nmap, out["node_id"])
+    elif table == "saved_search":
+        if "id" in out:
+            out["id"] = _map_id(smap, out["id"])
+    elif table == "node_branch":
+        if "id" in out:
+            out["id"] = _map_id(brmap, out["id"])
+        for col in ("node_id", "stash_node_id"):
+            if col in out:
+                out[col] = _map_id(nmap, out[col])
+        if "base_snapshot_id" in out:
+            out["base_snapshot_id"] = _map_id(nsmap, out["base_snapshot_id"])
+    elif table == "node_snapshot":
+        if "id" in out:
+            out["id"] = _map_id(nsmap, out["id"])
+        if "node_id" in out:
+            out["node_id"] = _map_id(nmap, out["node_id"])
+    elif table == "db_snapshot":
+        if "id" in out:
+            out["id"] = _map_id(dsmap, out["id"])
+    return out
+
+
+def _remap_undo_op_dict(
+    op: dict[str, Any],
+    id_map: dict[str, dict[str, int]],
+    def_kinds: dict[int, str] | None = None,
+) -> dict[str, Any]:
+    dk = def_kinds if def_kinds is not None else {}
+    t = op["t"]
+    kind = op["op"]
+    if kind == "u":
+        return {
+            "t": t,
+            "op": "u",
+            "pk": _remap_row_dict(t, op["pk"], id_map, dk),
+            "old": _remap_row_dict(t, op["old"], id_map, dk),
+            "new": _remap_row_dict(t, op["new"], id_map, dk),
+        }
+    return {"t": t, "op": kind, "row": _remap_row_dict(t, op["row"], id_map, dk)}
+
+
+def _remap_lww_key(key: str, id_map: dict[str, dict[str, int]]) -> str:
+    parts = key.split(":")
+    if not parts:
+        return key
+    pfx = parts[0]
+    if pfx == "node" and len(parts) >= 3:
+        m = _map_id(id_map.get("node"), parts[1])
+        return f"node:{m}:{':'.join(parts[2:])}"
+    if pfx == "fv" and len(parts) == 3:
+        mn = _map_id(id_map.get("node"), parts[1])
+        mf = _map_id(id_map.get("field_def"), parts[2])
+        return f"fv:{mn}:{mf}"
+    if pfx == "ntag" and len(parts) >= 3:
+        m = _map_id(id_map.get("node"), parts[1])
+        return f"ntag:{m}:{':'.join(parts[2:])}"
+    if pfx == "type" and len(parts) >= 3:
+        m = _map_id(id_map.get("type"), parts[1])
+        return f"type:{m}:{':'.join(parts[2:])}"
+    if pfx == "ttag" and len(parts) >= 3:
+        m = _map_id(id_map.get("type"), parts[1])
+        return f"ttag:{m}:{':'.join(parts[2:])}"
+    if pfx == "fdef" and len(parts) == 2:
+        m = _map_id(id_map.get("field_def"), parts[1])
+        return f"fdef:{m}"
+    if pfx == "bm" and len(parts) == 2:
+        m = _map_id(id_map.get("bookmark"), parts[1])
+        return f"bm:{m}"
+    if pfx == "ss" and len(parts) == 2:
+        m = _map_id(id_map.get("saved_search"), parts[1])
+        return f"ss:{m}"
+    return key
+
+
+def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, int]]) -> bool:
+    """Apply `id_map` across all local SQLite tables, outbox, undo log, and LWW keys.
+    Must be called inside an active transaction with `PRAGMA defer_foreign_keys = ON`.
+    Returns True if any dedup collision occurred (caller should follow with a full pull)."""
+    if not any(id_map.values()):
+        return False
+
+    had_collision = False
+    nmap = {int(k): int(v) for k, v in (id_map.get("node") or {}).items()}
+    tmap = {int(k): int(v) for k, v in (id_map.get("type") or {}).items()}
+    fmap = {int(k): int(v) for k, v in (id_map.get("field_def") or {}).items()}
+    bmap = {int(k): int(v) for k, v in (id_map.get("bookmark") or {}).items()}
+    smap = {int(k): int(v) for k, v in (id_map.get("saved_search") or {}).items()}
+    brmap = {int(k): int(v) for k, v in (id_map.get("node_branch") or {}).items()}
+    nsmap = {int(k): int(v) for k, v in (id_map.get("node_snapshot") or {}).items()}
+    dsmap = {int(k): int(v) for k, v in (id_map.get("db_snapshot") or {}).items()}
+
+    # Snapshot field_def kinds before remapping so we know node_link / text fields
+    def_kinds: dict[int, str] = {}
+    for r in conn.execute("SELECT id, kind FROM field_def"):
+        def_kinds[r["id"]] = r["kind"]
+        if r["id"] in fmap:
+            def_kinds[fmap[r["id"]]] = r["kind"]
+
+    # 1. Types
+    for old, new in tmap.items():
+        if conn.execute("SELECT 1 FROM type WHERE id = ?", (new,)).fetchone() is not None:
+            had_collision = True
+            conn.execute("UPDATE type SET parent_id = ? WHERE parent_id = ?", (new, old))
+            conn.execute("UPDATE type SET child_type_id = ? WHERE child_type_id = ?", (new, old))
+            conn.execute("UPDATE node SET type_id = ? WHERE type_id = ?", (new, old))
+            conn.execute(
+                "UPDATE field_def SET owner_id = ? WHERE owner_kind = 'type' AND owner_id = ?",
+                (new, old),
+            )
+            conn.execute("DELETE FROM type_default_tag WHERE type_id = ?", (old,))
+            conn.execute("DELETE FROM type WHERE id = ?", (old,))
+        else:
+            conn.execute("UPDATE type SET id = ? WHERE id = ?", (new, old))
+            conn.execute("UPDATE type SET parent_id = ? WHERE parent_id = ?", (new, old))
+            conn.execute("UPDATE type SET child_type_id = ? WHERE child_type_id = ?", (new, old))
+            conn.execute("UPDATE type_default_tag SET type_id = ? WHERE type_id = ?", (new, old))
+            conn.execute("UPDATE node SET type_id = ? WHERE type_id = ?", (new, old))
+            conn.execute(
+                "UPDATE field_def SET owner_id = ? WHERE owner_kind = 'type' AND owner_id = ?",
+                (new, old),
+            )
+
+    # 2. Nodes
+    for old, new in nmap.items():
+        if conn.execute("SELECT 1 FROM node WHERE id = ?", (new,)).fetchone() is not None:
+            had_collision = True
+            conn.execute("UPDATE node SET parent_id = ? WHERE parent_id = ?", (new, old))
+            conn.execute("UPDATE node SET orig_parent_id = ? WHERE orig_parent_id = ?", (new, old))
+            conn.execute("DELETE FROM node_tag WHERE node_id = ?", (old,))
+            conn.execute("DELETE FROM field_value WHERE node_id = ?", (old,))
+            conn.execute("DELETE FROM field_def WHERE owner_kind = 'node' AND owner_id = ?", (old,))
+            conn.execute("UPDATE bookmark SET node_id = ? WHERE node_id = ?", (new, old))
+            conn.execute("UPDATE node_branch SET node_id = ? WHERE node_id = ?", (new, old))
+            conn.execute("UPDATE node_branch SET stash_node_id = ? WHERE stash_node_id = ?", (new, old))
+            conn.execute("UPDATE node_snapshot SET node_id = ? WHERE node_id = ?", (new, old))
+            conn.execute("DELETE FROM node WHERE id = ?", (old,))
+        else:
+            conn.execute("UPDATE node SET id = ? WHERE id = ?", (new, old))
+            conn.execute("UPDATE node SET parent_id = ? WHERE parent_id = ?", (new, old))
+            conn.execute("UPDATE node SET orig_parent_id = ? WHERE orig_parent_id = ?", (new, old))
+            conn.execute("UPDATE node_tag SET node_id = ? WHERE node_id = ?", (new, old))
+            conn.execute("UPDATE field_value SET node_id = ? WHERE node_id = ?", (new, old))
+            conn.execute(
+                "UPDATE field_def SET owner_id = ? WHERE owner_kind = 'node' AND owner_id = ?",
+                (new, old),
+            )
+            conn.execute("UPDATE bookmark SET node_id = ? WHERE node_id = ?", (new, old))
+            conn.execute("UPDATE node_branch SET node_id = ? WHERE node_id = ?", (new, old))
+            conn.execute("UPDATE node_branch SET stash_node_id = ? WHERE stash_node_id = ?", (new, old))
+            conn.execute("UPDATE node_snapshot SET node_id = ? WHERE node_id = ?", (new, old))
+            conn.execute(
+                "UPDATE OR IGNORE event_log_node SET node_id = ? WHERE node_id = ?", (new, old)
+            )
+            conn.execute("DELETE FROM event_log_node WHERE node_id = ?", (old,))
+
+    # 3. Field defs
+    for old, new in fmap.items():
+        if conn.execute("SELECT 1 FROM field_def WHERE id = ?", (new,)).fetchone() is not None:
+            had_collision = True
+            conn.execute("UPDATE field_def SET overrides_def_id = ? WHERE overrides_def_id = ?", (new, old))
+            conn.execute("UPDATE OR IGNORE field_value SET field_def_id = ? WHERE field_def_id = ?", (new, old))
+            conn.execute("DELETE FROM field_value WHERE field_def_id = ?", (old,))
+            conn.execute("DELETE FROM field_def WHERE id = ?", (old,))
+        else:
+            conn.execute("UPDATE field_def SET id = ? WHERE id = ?", (new, old))
+            conn.execute("UPDATE field_def SET overrides_def_id = ? WHERE overrides_def_id = ?", (new, old))
+            conn.execute("UPDATE field_value SET field_def_id = ? WHERE field_def_id = ?", (new, old))
+
+    # 4. Bookmarks, saved searches, branches, snapshots
+    for old, new in bmap.items():
+        if conn.execute("SELECT 1 FROM bookmark WHERE id = ?", (new,)).fetchone() is not None:
+            had_collision = True
+            conn.execute("DELETE FROM bookmark WHERE id = ?", (old,))
+        else:
+            conn.execute("UPDATE bookmark SET id = ? WHERE id = ?", (new, old))
+
+    for old, new in smap.items():
+        if conn.execute("SELECT 1 FROM saved_search WHERE id = ?", (new,)).fetchone() is not None:
+            had_collision = True
+            conn.execute("DELETE FROM saved_search WHERE id = ?", (old,))
+        else:
+            conn.execute("UPDATE saved_search SET id = ? WHERE id = ?", (new, old))
+
+    for old, new in brmap.items():
+        if conn.execute("SELECT 1 FROM node_branch WHERE id = ?", (new,)).fetchone() is not None:
+            had_collision = True
+            conn.execute("UPDATE node SET branch_id = ? WHERE branch_id = ?", (new, old))
+            conn.execute("DELETE FROM node_branch WHERE id = ?", (old,))
+        else:
+            conn.execute("UPDATE node_branch SET id = ? WHERE id = ?", (new, old))
+            conn.execute("UPDATE node SET branch_id = ? WHERE branch_id = ?", (new, old))
+
+    for old, new in nsmap.items():
+        if conn.execute("SELECT 1 FROM node_snapshot WHERE id = ?", (new,)).fetchone() is not None:
+            had_collision = True
+            conn.execute("UPDATE node_branch SET base_snapshot_id = ? WHERE base_snapshot_id = ?", (new, old))
+            conn.execute("DELETE FROM node_snapshot WHERE id = ?", (old,))
+        else:
+            conn.execute("UPDATE node_snapshot SET id = ? WHERE id = ?", (new, old))
+            conn.execute("UPDATE node_branch SET base_snapshot_id = ? WHERE base_snapshot_id = ?", (new, old))
+
+    for old, new in dsmap.items():
+        if conn.execute("SELECT 1 FROM db_snapshot WHERE id = ?", (new,)).fetchone() is not None:
+            had_collision = True
+            conn.execute("DELETE FROM db_snapshot WHERE id = ?", (old,))
+        else:
+            conn.execute("UPDATE db_snapshot SET id = ? WHERE id = ?", (new, old))
+
+    # 5. Wikilinks in node.notes and text/node_link field_value rows
+    str_nmap = id_map.get("node")
+    if str_nmap:
+        for r in conn.execute("SELECT id, notes FROM node WHERE notes LIKE '%[[#-%'"):
+            updated = remap_wikilinks_text(r["notes"], str_nmap)
+            if updated != r["notes"]:
+                conn.execute("UPDATE node SET notes = ? WHERE id = ?", (updated, r["id"]))
+        for r in conn.execute(
+            "SELECT fv.node_id, fv.field_def_id, fv.value_text, fd.kind "
+            "FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
+            "WHERE fd.kind IN ('node_link', 'text')"
+        ):
+            if r["kind"] == "node_link":
+                mapped = str_nmap.get(r["value_text"])
+                if mapped is not None:
+                    conn.execute(
+                        "UPDATE field_value SET value_text = ?, value_num = ? "
+                        "WHERE node_id = ? AND field_def_id = ?",
+                        (str(mapped), mapped, r["node_id"], r["field_def_id"]),
+                    )
+            elif "[[#-" in r["value_text"]:
+                updated = remap_wikilinks_text(r["value_text"], str_nmap)
+                if updated != r["value_text"]:
+                    conn.execute(
+                        "UPDATE field_value SET value_text = ? WHERE node_id = ? AND field_def_id = ?",
+                        (updated, r["node_id"], r["field_def_id"]),
+                    )
+
+    # 6. Remaining sync_outbox ops
+    for r in conn.execute("SELECT seq, op_type, payload_json FROM sync_outbox"):
+        payload = json.loads(r["payload_json"])
+        remapped = _remap_outbox_payload(r["op_type"], payload, id_map)
+        new_json = json.dumps(remapped, ensure_ascii=False, separators=(",", ":"))
+        if new_json != r["payload_json"]:
+            conn.execute("UPDATE sync_outbox SET payload_json = ? WHERE seq = ?", (new_json, r["seq"]))
+
+    # 7. Local undo_op and stashed undo_group.sync_ops_json (so undo/redo after sync works!)
+    for r in conn.execute("SELECT group_id, seq, op FROM undo_op"):
+        op = json.loads(r["op"])
+        remapped = _remap_undo_op_dict(op, id_map, def_kinds)
+        new_json = json.dumps(remapped, ensure_ascii=False, separators=(",", ":"))
+        if new_json != r["op"]:
+            conn.execute(
+                "UPDATE undo_op SET op = ? WHERE group_id = ? AND seq = ?",
+                (new_json, r["group_id"], r["seq"]),
+            )
+    for r in conn.execute("SELECT id, sync_ops_json FROM undo_group WHERE sync_ops_json IS NOT NULL"):
+        items = json.loads(r["sync_ops_json"])
+        new_items = [
+            {"type": it["type"], "payload": _remap_outbox_payload(it["type"], it["payload"], id_map)}
+            for it in items
+        ]
+        new_json = json.dumps(new_items, ensure_ascii=False, separators=(",", ":"))
+        if new_json != r["sync_ops_json"]:
+            conn.execute("UPDATE undo_group SET sync_ops_json = ? WHERE id = ?", (new_json, r["id"]))
+
+    # 8. Local sync_lww keys
+    lww_updates: list[tuple[str, str, str, str]] = []
+    for r in conn.execute("SELECT entity_key, ts, writer FROM sync_lww"):
+        nk = _remap_lww_key(r["entity_key"], id_map)
+        if nk != r["entity_key"]:
+            lww_updates.append((r["entity_key"], nk, r["ts"], r["writer"]))
+    for old_k, new_k, ts, writer in lww_updates:
+        conn.execute("DELETE FROM sync_lww WHERE entity_key = ?", (old_k,))
+        conn.execute(
+            "INSERT INTO sync_lww(entity_key, ts, writer) VALUES (?, ?, ?) "
+            "ON CONFLICT(entity_key) DO UPDATE SET ts = excluded.ts, writer = excluded.writer "
+            "WHERE excluded.ts > sync_lww.ts "
+            "   OR (excluded.ts = sync_lww.ts AND excluded.writer >= sync_lww.writer)",
+            (new_k, ts, writer),
+        )
+
+    return had_collision
+
+
+def _has_temp_rows(conn: sqlite3.Connection) -> bool:
+    for table, cols in _TEMP_ID_COLUMNS.items():
+        cond = " OR ".join(f"{_q(c)} < 0" for c in cols)
+        if conn.execute(f"SELECT 1 FROM {_q(table)} WHERE {cond} LIMIT 1").fetchone() is not None:
+            return True
+    return False
+
+
+def _upsert_row(conn: sqlite3.Connection, table: str, row: dict[str, Any]) -> None:
+    keys = _ALL_SYNC_PKS[table]
+    where = " AND ".join(f"{_q(k)} = ?" for k in keys)
+    pk_vals = [row[k] for k in keys]
+    exists = conn.execute(f"SELECT 1 FROM {_q(table)} WHERE {where}", pk_vals).fetchone() is not None
+    if exists:
+        non_pk = [c for c in row if c not in keys]
+        if non_pk:
+            sets = ", ".join(f"{_q(c)} = ?" for c in non_pk)
+            conn.execute(
+                f"UPDATE {_q(table)} SET {sets} WHERE {where}",
+                [*[row[c] for c in non_pk], *pk_vals],
+            )
+    else:
+        cols = list(row)
+        conn.execute(
+            f"INSERT INTO {_q(table)} ({', '.join(map(_q, cols))}) "
+            f"VALUES ({', '.join('?' * len(cols))})",
+            [row[c] for c in cols],
+        )
+
+
+def _delete_row(conn: sqlite3.Connection, table: str, pk: dict[str, Any]) -> None:
+    keys = _ALL_SYNC_PKS[table]
+    where = " AND ".join(f"{_q(k)} = ?" for k in keys)
+    conn.execute(f"DELETE FROM {_q(table)} WHERE {where}", [pk[k] for k in keys])
+
+
+def _apply_full_snapshot_tx(
+    store: Store,
+    snap: dict[str, Any],
+    *,
+    preserve_expanded: bool = True,
+) -> None:
+    """Replace all synced tables + LWW from a full server snapshot (inside active tx)."""
+    conn = store.conn
+    conn.execute("PRAGMA defer_foreign_keys = ON")
+    expanded_map: dict[int, int] = {}
+    if preserve_expanded:
+        expanded_map = {
+            r["id"]: r["expanded"] for r in conn.execute("SELECT id, expanded FROM node")
+        }
+
+    for table in reversed(SYNC_TABLES):
+        conn.execute(f"DELETE FROM {_q(table)}")
+
+    tables_data: dict[str, list[dict[str, Any]]] = snap.get("tables") or {}
+    for table in SYNC_TABLES:
+        rows = tables_data.get(table) or []
+        if not rows:
+            continue
+        cols = list(rows[0].keys())
+        sql = (
+            f"INSERT INTO {_q(table)} ({', '.join(map(_q, cols))}) "
+            f"VALUES ({', '.join('?' * len(cols))})"
+        )
+        if table == "node" and expanded_map:
+            batch = []
+            for r in rows:
+                exp = expanded_map.get(r["id"], r.get("expanded", 0))
+                batch.append([exp if c == "expanded" else r[c] for c in cols])
+            conn.executemany(sql, batch)
+        else:
+            conn.executemany(sql, [[r[c] for c in cols] for r in rows])
+
+    conn.execute("DELETE FROM sync_lww")
+    lww = snap.get("lww") or {}
+    if lww:
+        conn.executemany(
+            "INSERT INTO sync_lww(entity_key, ts, writer) VALUES (?, ?, ?)",
+            [(k, v[0], v[1]) for k, v in lww.items()],
+        )
+
+    store._meta_set("remote_file_uuid", str(snap.get("file_uuid") or ""))
+    store._meta_set("remote_seq", str(int(snap.get("seq", 0))))
+    store._meta_set("remote_last_synced_at", monotonic_utc_now())
+    store._meta_set("remote_readonly", "1" if snap.get("readonly") else "0")
+    store._meta_del("remote_need_full_pull")
+
+
+def _apply_changes_tx(
+    store: Store,
+    pull: dict[str, Any],
+    *,
+    preserve_expanded: bool = True,
+) -> int:
+    """Apply incremental `sync_change` deltas + LWW merge (inside active tx)."""
+    conn = store.conn
+    conn.execute("PRAGMA defer_foreign_keys = ON")
+    changes: list[dict[str, Any]] = pull.get("changes") or []
+
+    for ch in changes:
+        table = ch["table"]
+        if table not in _ALL_SYNC_PKS:
+            continue
+        op = ch["op"]
+        row = ch.get("row")
+        if op == "d" or row is None:
+            _delete_row(conn, table, ch["pk"])
+        else:
+            if table == "node" and preserve_expanded:
+                cur = conn.execute("SELECT expanded FROM node WHERE id = ?", (row["id"],)).fetchone()
+                if cur is not None:
+                    row = {**row, "expanded": cur["expanded"]}
+            _upsert_row(conn, table, row)
+
+    lww = pull.get("lww") or {}
+    if lww:
+        conn.executemany(
+            "INSERT INTO sync_lww(entity_key, ts, writer) VALUES (?, ?, ?) "
+            "ON CONFLICT(entity_key) DO UPDATE SET ts = excluded.ts, writer = excluded.writer "
+            "WHERE excluded.ts > sync_lww.ts "
+            "   OR (excluded.ts = sync_lww.ts AND excluded.writer >= sync_lww.writer)",
+            [(k, v[0], v[1]) for k, v in lww.items()],
+        )
+
+    cur_seq = int(store.meta_get("remote_seq", "0") or "0")
+    new_seq = int(pull.get("seq", cur_seq))
+    if new_seq > cur_seq:
+        store._meta_set("remote_seq", str(new_seq))
+    store._meta_set("remote_file_uuid", str(pull.get("file_uuid") or ""))
+    store._meta_set("remote_last_synced_at", monotonic_utc_now())
+    store._meta_set("remote_readonly", "1" if pull.get("readonly") else "0")
+    return len(changes)
+
+
+# =============================================================================
+# Public API: clone_remote & sync_once
+# =============================================================================
+
+def clone_remote(
+    url: str,
+    local_path: str | Path,
+    *,
+    username: str | None = None,
+    password: str | None = None,
+    save_credentials: bool = True,
+    remotes_file: Path | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    transport: Transport | None = None,
+) -> SyncResult:
+    """Clone a remote `treenode-web` database into a new local SQLite replica."""
+    clean_url, emb_u, emb_p = normalize_remote_url(url)
+    dest = Path(local_path).expanduser()
+    if dest.exists() and dest.stat().st_size > 0:
+        raise ValidationError(f"destination already exists: {dest}")
+
+    auth: tuple[str, str] | None = None
+    explicit_auth = False
+    if username is not None:
+        auth = (username, password or "")
+        explicit_auth = True
+    elif emb_u is not None:
+        auth = (emb_u, emb_p or "")
+        explicit_auth = True
+    else:
+        auth = load_auth(clean_url, path=remotes_file)
+
+    snap = _http_json(
+        "GET", f"{clean_url}/api/sync/full",
+        auth=auth, timeout=timeout, transport=transport,
+    )
+    if not snap.get("full") or "tables" not in snap:
+        raise SyncServerError("server did not return a valid full snapshot")
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    store = Store.open(dest, readonly=False)
+    try:
+        store.conn.execute("BEGIN IMMEDIATE")
+        try:
+            store._meta_set("remote_url", clean_url)
+            store._meta_set("remote_client_id", str(uuid.uuid4()))
+            store._meta_set("remote_next_temp_id", "-1")
+            _apply_full_snapshot_tx(store, snap, preserve_expanded=False)
+            store.conn.execute("COMMIT")
+            store._is_replica = True
+            store.index.rebuild()
+            store.version += 1
+        except BaseException:
+            store.conn.execute("ROLLBACK")
+            raise
+    except BaseException:
+        store.close()
+        try:
+            if dest.exists():
+                dest.unlink()
+        except OSError:
+            pass
+        raise
+    else:
+        store.close()
+
+    if save_credentials and explicit_auth and auth is not None:
+        save_auth(clean_url, auth[0], auth[1], path=remotes_file)
+
+    return SyncResult(
+        pushed=0,
+        pulled_changes=sum(len(v) for v in (snap.get("tables") or {}).values()),
+        pulled_full=True,
+        seq=int(snap.get("seq", 0)),
+        changed=True,
+        pending=0,
+        readonly=bool(snap.get("readonly")),
+    )
+
+
+def sync_once(
+    store: Store,
+    *,
+    username: str | None = None,
+    password: str | None = None,
+    remotes_file: Path | None = None,
+    force_full: bool = False,
+    timeout: float = DEFAULT_TIMEOUT,
+    transport: Transport | None = None,
+) -> SyncResult:
+    """Run one bidirectional push + pull sync pass on a replica `Store`.
+
+    Never holds a SQLite transaction across network I/O, so concurrent local TUI
+    edits are safe and non-blocking."""
+    store.sync()
+    info = store.remote_info()
+    if info is None:
+        raise ValidationError("database is not linked to a remote (use `treenode clone` or `treenode remote set-url`)")
+
+    remote_url = info["url"]
+    client_id = info["client_id"]
+    if not client_id:
+        client_id = str(uuid.uuid4())
+        store.set_remote(remote_url, client_id=client_id)
+
+    auth: tuple[str, str] | None
+    if username is not None:
+        auth = (username, password or "")
+    else:
+        auth = load_auth(remote_url, path=remotes_file)
+
+    result = SyncResult(seq=info["seq"], readonly=info["readonly"])
+
+    # ---- 1. Read pending outbox snapshot ------------------------------------
+    outbox_rows = store.read(
+        "SELECT seq, op_id, op_type, ts, payload_json FROM sync_outbox ORDER BY seq"
+    )
+    need_full_pull = bool(force_full or info["need_full_pull"])
+
+    # ---- 2. Push pending outbox if non-empty --------------------------------
+    if outbox_rows:
+        batch = [
+            {
+                "op_id": r["op_id"],
+                "type": r["op_type"],
+                "ts": r["ts"],
+                "payload": json.loads(r["payload_json"]),
+            }
+            for r in outbox_rows
+        ]
+        if any(o["type"].startswith(_STRUCTURAL_PREFIXES) for o in batch):
+            need_full_pull = True
+
+        push_resp = _http_json(
+            "POST",
+            f"{remote_url}/api/sync/push",
+            auth=auth,
+            body_obj={
+                "client_id": client_id,
+                "ops": batch,
+                "base_seq": info["seq"],
+            },
+            timeout=timeout,
+            transport=transport,
+        )
+        if not push_resp.get("ok"):
+            raise SyncServerError(str(push_resp.get("error") or "sync push failed"))
+
+        if push_resp.get("stale_base"):
+            need_full_pull = True
+
+        pushed_ids = [o["op_id"] for o in batch]
+        id_map: dict[str, dict[str, int]] = push_resp.get("id_map") or {}
+        op_results: list[dict[str, Any]] = push_resp.get("results") or []
+        by_id = {o["op_id"]: o for o in batch}
+
+        new_conflicts: list[dict[str, Any]] = []
+        now = monotonic_utc_now()
+        for r in op_results:
+            st = r.get("status")
+            if st in ("lww_skipped", "error"):
+                need_full_pull = True
+                oid = str(r.get("op_id") or "")
+                orig = by_id.get(oid)
+                reason = str(r.get("reason") or r.get("error") or "superseded by a newer change")
+                new_conflicts.append({
+                    "created_at": now,
+                    "op_id": oid,
+                    "op_type": orig["type"] if orig else "unknown",
+                    "reason": reason,
+                    "payload": orig["payload"] if orig else {},
+                })
+
+        # Commit pushed outbox removal, ID remapping, and conflicts atomically
+        store.conn.execute("BEGIN IMMEDIATE")
+        try:
+            store._sync()
+            store.conn.execute("PRAGMA defer_foreign_keys = ON")
+            placeholders = ",".join("?" * len(pushed_ids))
+            store.conn.execute(
+                f"DELETE FROM sync_outbox WHERE op_id IN ({placeholders})",
+                pushed_ids,
+            )
+            if id_map:
+                if _remap_local_sqlite(store.conn, id_map):
+                    need_full_pull = True
+            for c in new_conflicts:
+                store.conn.execute(
+                    "INSERT INTO sync_conflict(created_at, op_id, op_type, reason, payload_json) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        c["created_at"],
+                        c["op_id"],
+                        c["op_type"],
+                        c["reason"],
+                        json.dumps(c["payload"], ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
+            remaining = int(store.scalar("SELECT COUNT(*) FROM sync_outbox") or 0)
+            if remaining == 0 and _has_temp_rows(store.conn):
+                need_full_pull = True
+            if need_full_pull:
+                store._meta_set("remote_need_full_pull", "1")
+            store.conn.execute("COMMIT")
+            store.index.rebuild()
+            store.version += 1
+        except BaseException:
+            store.conn.execute("ROLLBACK")
+            store.index.rebuild()
+            raise
+
+        result.pushed = len(batch)
+        result.remapped = id_map
+        result.conflicts = new_conflicts
+        if id_map:
+            result.changed = True
+
+    # ---- 3. Pull latest server state (full or incremental delta) ------------
+    cur_uuid = store.meta_get("remote_file_uuid") or ""
+    cur_seq = int(store.meta_get("remote_seq", "0") or "0")
+    if need_full_pull or not cur_uuid:
+        pull_url = f"{remote_url}/api/sync/full"
+    else:
+        qs = urllib.parse.urlencode({"since": cur_seq, "file_uuid": cur_uuid})
+        pull_url = f"{remote_url}/api/sync/pull?{qs}"
+
+    pull = _http_json("GET", pull_url, auth=auth, timeout=timeout, transport=transport)
+
+    # Apply pulled state only if outbox is empty (avoid overwriting concurrent local edits)
+    store.conn.execute("BEGIN IMMEDIATE")
+    try:
+        store._sync()
+        pending = int(store.scalar("SELECT COUNT(*) FROM sync_outbox") or 0)
+        if pending == 0:
+            if pull.get("full"):
+                _apply_full_snapshot_tx(store, pull, preserve_expanded=True)
+                result.pulled_full = True
+                result.pulled_changes = sum(len(v) for v in (pull.get("tables") or {}).values())
+                result.changed = True
+            else:
+                n = _apply_changes_tx(store, pull, preserve_expanded=True)
+                result.pulled_changes = n
+                if n > 0:
+                    result.changed = True
+        result.seq = int(store.meta_get("remote_seq", "0") or "0")
+        result.pending = pending
+        result.readonly = bool(pull.get("readonly"))
+        store.conn.execute("COMMIT")
+        if result.changed:
+            store.index.rebuild()
+            store.version += 1
+    except BaseException:
+        store.conn.execute("ROLLBACK")
+        store.index.rebuild()
+        raise
+
+    return result

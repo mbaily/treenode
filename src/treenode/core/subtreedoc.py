@@ -252,25 +252,40 @@ def plan(store: Store, root_id: int, doc: list[Section],
 def apply_plan(store: Store, p: Plan) -> list[int]:
     """Apply as one undo step (call inside an action to group). Returns new
     node ids in plan order. Nodes deleted meanwhile are skipped."""
-    created: list[int] = []
-    with store.action("Edit subtree notes"):
-        for nid, name in p.renames.items():
-            if store.index.is_live(nid):
-                ops.rename_node(store, nid, name)
-        for nid, notes in p.notes.items():
-            if store.index.is_live(nid):
-                ops.set_notes(store, nid, notes)
-        for c in p.creates:
-            parent = created[c.parent_new] if c.parent_new is not None else c.parent_id
-            if parent is None or not store.index.is_live(parent):
-                created.append(-1)
-                continue
-            after = created[c.after_new] if c.after_new is not None else c.after_id
-            kids = store.index.children(parent)
-            pos = kids.index(after) + 1 if after is not None and after in kids else (
-                len(kids) if after is not None else 0)
-            created.append(ops.create_node(store, c.name, parent, pos, notes=c.notes))
-    return [i for i in created if i >= 0]
+    created: list[int | None] = []
+    with store.action("Edit subtree notes") as tx:
+        with tx.suppress_sync():
+            for nid, name in p.renames.items():
+                if store.index.is_live(nid):
+                    ops.rename_node(store, nid, name)
+            for nid, notes in p.notes.items():
+                if store.index.is_live(nid):
+                    ops.set_notes(store, nid, notes)
+            creates_payload: list[dict[str, object]] = []
+            for c in p.creates:
+                parent = created[c.parent_new] if c.parent_new is not None else c.parent_id
+                if parent is None or not store.index.is_live(parent):
+                    created.append(None)
+                    continue
+                after = created[c.after_new] if c.after_new is not None else c.after_id
+                kids = store.index.children(parent)
+                pos = kids.index(after) + 1 if after is not None and after in kids else (
+                    len(kids) if after is not None else 0)
+                nid = ops.create_node(store, c.name, parent, pos, notes=c.notes)
+                created.append(nid)
+                creates_payload.append({
+                    "parent_id": parent,
+                    "after_id": after,
+                    "name": c.name,
+                    "notes": c.notes,
+                    "temp_id": nid,
+                })
+        tx.emit_sync("node.edit_subtree", {
+            "renames": {str(k): v for k, v in p.renames.items()},
+            "notes": {str(k): v for k, v in p.notes.items()},
+            "creates": creates_payload,
+        })
+    return [i for i in created if i is not None]
 
 
 def apply(store: Store, root_id: int, doc: list[Section],

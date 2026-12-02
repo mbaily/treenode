@@ -116,7 +116,12 @@ def create_node(store: Store, name: str, parent_id: int | None = None,
     """type_id None: the parent's type decides (its "new children are"
     setting), else plain Node."""
     with store.action(f"Create {name!r}") as tx:
-        return _create_node(tx, name, parent_id, position, type_id, notes)
+        nid = _create_node(tx, name, parent_id, position, type_id, notes)
+        tx.emit_sync("node.create", {
+            "name": name, "parent_id": parent_id, "position": position,
+            "type_id": type_id, "notes": notes, "temp_id": nid,
+        })
+        return nid
 
 
 def _create_node(tx: Tx, name: str, parent_id: int | None, position: int | None,
@@ -154,6 +159,7 @@ def rename_node(store: Store, node_id: int, name: str) -> None:
         if tx.update("node", node_id, {"name": name}):
             _touch(tx, node_id)
             _recompute_parsed_tags(tx, node_id)
+            tx.emit_sync("node.rename", {"node_id": node_id, "name": name})
 
 
 def set_notes(store: Store, node_id: int, notes: str) -> None:
@@ -162,6 +168,7 @@ def set_notes(store: Store, node_id: int, notes: str) -> None:
         if tx.update("node", node_id, {"notes": notes}):
             _touch(tx, node_id)
             _recompute_parsed_tags(tx, node_id)
+            tx.emit_sync("node.set_notes", {"node_id": node_id, "notes": notes})
 
 
 def set_expanded(store: Store, node_id: int, expanded: bool) -> None:
@@ -198,6 +205,8 @@ def move_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
             if index is None:
                 index = at - k
             _touch(tx, r)
+        if roots:
+            tx.emit_sync("node.move", {"ids": roots, "parent_id": parent_id, "position": position})
         return roots
 
 
@@ -213,6 +222,7 @@ def shift_node(store: Store, node_id: int, delta: int) -> bool:
             return False
         _detach(tx, "node", node_id)
         _attach(tx, "node", node_id, row["parent_id"], j)
+        tx.emit_sync("node.shift", {"ids": [node_id], "delta": delta})
         return True
 
 
@@ -221,6 +231,7 @@ def indent_nodes(store: Store, ids: Iterable[int]) -> None:
     ids = list(ids)
     with store.action(f"Indent {_plural(len(ids), 'node')}") as tx:
         _require_all_live(tx, ids)
+        moved: list[int] = []
         for r in tx.index.topmost(ids):
             row = _node(tx, r)
             sibs = _sibling_ids(tx, "node", row["parent_id"])
@@ -231,6 +242,9 @@ def indent_nodes(store: Store, ids: Iterable[int]) -> None:
             _detach(tx, "node", r)
             _attach(tx, "node", r, new_parent, None)
             tx.update("node", new_parent, {"expanded": 1})
+            moved.append(r)
+        if moved:
+            tx.emit_sync("node.indent", {"ids": moved})
 
 
 def outdent_nodes(store: Store, ids: Iterable[int]) -> None:
@@ -238,6 +252,7 @@ def outdent_nodes(store: Store, ids: Iterable[int]) -> None:
     ids = list(ids)
     with store.action(f"Outdent {_plural(len(ids), 'node')}") as tx:
         _require_all_live(tx, ids)
+        moved: list[int] = []
         for r in reversed(tx.index.topmost(ids)):
             row = _node(tx, r)
             if row["parent_id"] is None:
@@ -245,6 +260,9 @@ def outdent_nodes(store: Store, ids: Iterable[int]) -> None:
             parent = _node(tx, row["parent_id"])
             _detach(tx, "node", r)
             _attach(tx, "node", r, parent["parent_id"], parent["position"] + 1)
+            moved.append(r)
+        if moved:
+            tx.emit_sync("node.outdent", {"ids": list(reversed(moved))})
 
 
 def sort_children(store: Store, parent_id: int | None, key: str = "name",
@@ -282,6 +300,8 @@ def sort_children(store: Store, parent_id: int | None, key: str = "name",
         missing = [k for k in kids if sort_key(k)[0] == 1]
         for i, k in enumerate(present + missing):
             tx.update("node", k, {"position": i})
+        if kids:
+            tx.emit_sync("node.sort", {"parent_id": parent_id, "key": key, "descending": descending})
 
 
 # ---- trash ------------------------------------------------------------------
@@ -306,6 +326,7 @@ def trash_nodes(store: Store, ids: Iterable[int]) -> int | None:
                 "deleted_at": tx.now, "deleted_batch": batch, "orig_parent_id": parent,
                 "orig_position": pos, "parent_id": None,
             })
+        tx.emit_sync("node.trash", {"ids": roots})
         return batch
 
 
@@ -323,6 +344,7 @@ def restore_nodes(store: Store, ids: Iterable[int]) -> list[int]:
     fallback = []
     with store.action(f"Restore {_plural(len(ids), 'node')}") as tx:
         rows = sorted((_node(tx, i) for i in ids), key=lambda r: r["orig_position"] or 0)
+        restored: list[int] = []
         for r in rows:
             if r["deleted_at"] is None:
                 continue
@@ -333,6 +355,9 @@ def restore_nodes(store: Store, ids: Iterable[int]) -> list[int]:
             tx.update("node", r["id"], {"deleted_at": None, "deleted_batch": None,
                                         "orig_parent_id": None, "orig_position": None})
             _attach(tx, "node", r["id"], parent, r["orig_position"] if parent == r["orig_parent_id"] else None)
+            restored.append(r["id"])
+        if restored:
+            tx.emit_sync("node.restore", {"ids": restored})
     return fallback
 
 
@@ -366,6 +391,7 @@ def restore_nodes_to(store: Store, ids: Iterable[int], parent_id: int | None,
             if pos is not None:
                 pos += 1
             restored.append(r["id"])
+        tx.emit_sync("node.restore_to", {"ids": restored, "parent_id": parent_id, "position": position})
         return restored
 
 
@@ -379,6 +405,8 @@ def purge_nodes(store: Store, ids: Iterable[int]) -> None:
             if row["deleted_at"] is None:
                 raise ValidationError("only trashed nodes can be purged")
         hard_delete_subtrees(tx, ids)
+        if ids:
+            tx.emit_sync("node.purge", {"ids": ids})
 
 
 def empty_trash(store: Store) -> int:
@@ -423,6 +451,11 @@ def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
         for k, r in enumerate(roots):
             pos = None if position is None else position + k
             out.append(_clone_tree(tx, r, kids, parent_id, pos))
+        if out:
+            tx.emit_sync("node.clone", {
+                "ids": roots, "parent_id": parent_id, "position": position,
+                "deep": deep, "temp_ids": out,
+            })
         return out
 
 
@@ -589,9 +622,21 @@ def fill_series(
         last = _node(tx, ids[-1])
         tags = [t["tag"] for t in tx.read(
             "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual'", (ids[-1],))]
-        created = _create_series(tx, names, last["parent_id"], last["position"] + 1, last["type_id"], tags)
+        pos = last["position"] + 1
+        created = _create_series(tx, names, last["parent_id"], pos, last["type_id"], tags)
+        c_nodes: list[int] = []
+        c_defs: list[int] = []
         if carry_uncompleted:
-            _carry_uncompleted(tx, ids[-1], created[-1])
+            _carry_uncompleted(tx, ids[-1], created[-1], node_ids_out=c_nodes, def_ids_out=c_defs)
+        payload: dict[str, Any] = {
+            "names": names, "parent_id": last["parent_id"], "position": pos,
+            "type_id": last["type_id"], "tags": tags, "temp_ids": created,
+        }
+        if carry_uncompleted:
+            payload["carry_from_id"] = ids[-1]
+            payload["carry_temp_ids"] = c_nodes
+            payload["carry_def_temp_ids"] = c_defs
+        tx.emit_sync("node.fill_series", payload)
         return created
 
 
@@ -632,11 +677,22 @@ def create_series(
         if position is None:
             position = len(_sibling_ids(tx, "node", parent_id))
         created = _create_series(tx, names, parent_id, position, type_id, tags)
+        c_nodes: list[int] = carried_nodes if carried_nodes is not None else []
+        c_defs: list[int] = carried_defs if carried_defs is not None else []
         if carry_from_id is not None and tx.index.is_live(carry_from_id):
             _carry_uncompleted(
                 tx, carry_from_id, created[-1],
-                node_ids_out=carried_nodes, def_ids_out=carried_defs,
+                node_ids_out=c_nodes, def_ids_out=c_defs,
             )
+        payload: dict[str, Any] = {
+            "names": names, "parent_id": parent_id, "position": position,
+            "type_id": type_id, "tags": tags, "temp_ids": created,
+        }
+        if carry_from_id is not None:
+            payload["carry_from_id"] = carry_from_id
+            payload["carry_temp_ids"] = list(c_nodes)
+            payload["carry_def_temp_ids"] = list(c_defs)
+        tx.emit_sync("node.fill_series", payload)
         return created
 
 
@@ -729,22 +785,30 @@ def _recompute_parsed_tags(tx: Tx, node_id: int) -> None:
 def add_manual_tags(store: Store, ids: Iterable[int], tags: Iterable[str]) -> None:
     ids, norm = list(ids), [normalize_tag(t) for t in tags]
     with store.action(f"Tag {' '.join('#' + t for t in norm)}") as tx:
+        changed = False
         for nid in ids:
             _require_live(tx, nid)
             for t in norm:
                 pk = {"node_id": nid, "tag": t, "source": "manual"}
                 if tx.get("node_tag", pk) is None:
                     tx.insert("node_tag", pk)
+                    changed = True
+        if changed:
+            tx.emit_sync("node.bulk_tags", {"ids": ids, "add": norm, "remove": []})
 
 
 def remove_manual_tags(store: Store, ids: Iterable[int], tags: Iterable[str]) -> None:
     ids, norm = list(ids), [normalize_tag(t) for t in tags]
     with store.action(f"Untag {' '.join('#' + t for t in norm)}") as tx:
+        changed = False
         for nid in ids:
             for t in norm:
                 pk = {"node_id": nid, "tag": t, "source": "manual"}
                 if tx.get("node_tag", pk) is not None:
                     tx.delete("node_tag", pk)
+                    changed = True
+        if changed:
+            tx.emit_sync("node.bulk_tags", {"ids": ids, "add": [], "remove": norm})
 
 
 def effective_tags(store: Store | Tx, node_id: int) -> dict[str, set[str]]:
@@ -831,6 +895,11 @@ def set_field_value(store: Store, node_id: int, def_id: int, value: Any,
             _touch(tx, node_id)
             if d.kind in F.TAG_PARSED_KINDS:
                 _recompute_parsed_tags(tx, node_id)
+            raw_val = value if d.kind is Kind.NODE_LINK else F.canonical_text(d.kind, value)
+            tx.emit_sync("field_value.set", {
+                "node_id": node_id, "def_id": def_id, "value": raw_val,
+                "default_currency": default_currency,
+            })
 
 
 def clear_field_value(store: Store, node_id: int, def_id: int) -> None:
@@ -845,6 +914,7 @@ def clear_field_value(store: Store, node_id: int, def_id: int) -> None:
             _touch(tx, node_id)
             if d.kind in F.TAG_PARSED_KINDS:
                 _recompute_parsed_tags(tx, node_id)
+            tx.emit_sync("field_value.clear", {"node_id": node_id, "def_id": def_id})
 
 
 def _write_value(tx: Tx, node_id: int, d: FieldDef, value: Any) -> bool:
@@ -895,7 +965,13 @@ def add_field_def(store: Store, owner_kind: str, owner_id: int, name: str, kind:
     """Add a type field (owner_kind='type') or ad-hoc field (owner_kind='node').
     Options: required, default_value, min_value, max_value, regex, enum_values, rollup."""
     with store.action(f"Add field {name!r}") as tx:
-        return _add_field_def(tx, owner_kind, owner_id, name, kind, default_currency, opts)
+        did = _add_field_def(tx, owner_kind, owner_id, name, kind, default_currency, opts)
+        tx.emit_sync("field_def.add", {
+            "owner_kind": owner_kind, "owner_id": owner_id, "name": name.strip(),
+            "kind": _parse_kind(kind).value, "default_currency": default_currency,
+            "temp_id": did, **opts,
+        })
+        return did
 
 
 def _add_field_def(tx: Tx, owner_kind: str, owner_id: int, name: str, kind: Kind | str,
@@ -965,11 +1041,20 @@ def update_field_def(store: Store, def_id: int, *, name: str | None = None,
             "SELECT node_id FROM field_value WHERE field_def_id = ?", (def_id,))}
         for nid in affected:
             _recompute_parsed_tags(tx, nid)
+        payload: dict[str, Any] = {
+            "def_id": def_id, "default_currency": default_currency, **opts,
+        }
+        if name is not None:
+            payload["name"] = name
+        if kind is not None:
+            payload["kind"] = _parse_kind(kind).value
+        tx.emit_sync("field_def.update", payload)
 
 
 def delete_field_def(store: Store, def_id: int) -> None:
     with store.action("Delete field") as tx:
         _delete_def(tx, def_id)
+        tx.emit_sync("field_def.delete", {"def_id": def_id})
 
 
 def _delete_def(tx: Tx, def_id: int) -> None:
@@ -1001,6 +1086,9 @@ def set_field_override(store: Store, type_id: int, base_def_id: int,
         if existing is not None:
             tx.delete("field_def", existing["id"])
         if not opts:
+            tx.emit_sync("field_def.override", {
+                "type_id": type_id, "base_def_id": base_def_id, "reset": True,
+            })
             return
         merged = {k: getattr(base, k) for k in F.OPTION_KEYS} | opts
         _, merged = _prepare_def(base.kind, merged, DEFAULT_CURRENCY)
@@ -1010,6 +1098,9 @@ def set_field_override(store: Store, type_id: int, base_def_id: int,
             **T.def_options_row(merged),
         })
         _reconcile_type_subtree(tx, type_id, DEFAULT_CURRENCY)
+        tx.emit_sync("field_def.override", {
+            "type_id": type_id, "base_def_id": base_def_id, **opts,
+        })
 
 
 def promote_field(store: Store, adhoc_def_id: int, type_id: int | None = None) -> int:
@@ -1025,7 +1116,11 @@ def promote_field(store: Store, adhoc_def_id: int, type_id: int | None = None) -
         if target not in [t.id for t in T.type_chain(tx, node_type)]:
             raise ValidationError("target type must be the node's type or an ancestor")
         opts = {k: getattr(a, k) for k in F.OPTION_KEYS}
-        return _add_field_def(tx, "type", target, a.name, a.kind, DEFAULT_CURRENCY, opts)
+        new_did = _add_field_def(tx, "type", target, a.name, a.kind, DEFAULT_CURRENCY, opts)
+        tx.emit_sync("field_def.promote", {
+            "adhoc_def_id": adhoc_def_id, "type_id": type_id, "temp_id": new_did,
+        })
+        return new_did
 
 
 def move_field_to_node(store: Store, src_node_id: int, def_id: int, dst_node_id: int) -> int:
@@ -1082,6 +1177,10 @@ def move_field_to_node(store: Store, src_node_id: int, def_id: int, dst_node_id:
         if d.kind in F.TAG_PARSED_KINDS:
             _recompute_parsed_tags(tx, src_node_id)
             _recompute_parsed_tags(tx, dst_node_id)
+        tx.emit_sync("field_def.move_to_node", {
+            "src_node_id": src_node_id, "def_id": def_id, "dst_node_id": dst_node_id,
+            "temp_id": dst_def.id,
+        })
         return dst_def.id
 
 
@@ -1218,6 +1317,10 @@ def create_type(store: Store, name: str, parent_id: int = ROOT_TYPE_ID,
         tid = tx.insert("type", {"parent_id": parent_id, "position": -1, "name": name,
                                  "icon": icon, "color": color})
         _attach(tx, "type", tid, parent_id, position)
+        tx.emit_sync("type.create", {
+            "name": name, "parent_id": parent_id, "position": position,
+            "icon": icon, "color": color, "temp_id": tid,
+        })
         return tid
 
 
@@ -1225,14 +1328,19 @@ def rename_type(store: Store, type_id: int, name: str) -> None:
     with store.action(f"Rename type to {name!r}") as tx:
         if T.get_type(tx, type_id).builtin:
             raise ValidationError("the built-in type cannot be renamed")
-        tx.update("type", type_id, {"name": _check_type_name(tx, name, exclude=type_id)})
+        clean = _check_type_name(tx, name, exclude=type_id)
+        if tx.update("type", type_id, {"name": clean}):
+            tx.emit_sync("type.rename", {"type_id": type_id, "name": clean})
 
 
 def set_type_style(store: Store, type_id: int, *, icon: str | None = None,
                    color: str | None = None) -> None:
     with store.action("Edit type style") as tx:
         T.get_type(tx, type_id)
-        tx.update("type", type_id, {"icon": icon or None, "color": color or None})
+        if tx.update("type", type_id, {"icon": icon or None, "color": color or None}):
+            tx.emit_sync("type.style", {
+                "type_id": type_id, "icon": icon or None, "color": color or None,
+            })
 
 
 def set_type_child_type(store: Store, type_id: int, child_type_id: int | None) -> None:
@@ -1242,7 +1350,10 @@ def set_type_child_type(store: Store, type_id: int, child_type_id: int | None) -
         T.get_type(tx, type_id)
         if child_type_id is not None:
             T.get_type(tx, child_type_id)
-        tx.update("type", type_id, {"child_type_id": child_type_id})
+        if tx.update("type", type_id, {"child_type_id": child_type_id}):
+            tx.emit_sync("type.child_type", {
+                "type_id": type_id, "child_type_id": child_type_id,
+            })
 
 
 def set_type_default_tags(store: Store, type_id: int, tags: Iterable[str]) -> None:
@@ -1254,6 +1365,8 @@ def set_type_default_tags(store: Store, type_id: int, tags: Iterable[str]) -> No
             tx.delete("type_default_tag", {"type_id": type_id, "tag": t})
         for t in sorted(norm - have):
             tx.insert("type_default_tag", {"type_id": type_id, "tag": t})
+        if have != norm:
+            tx.emit_sync("type.style", {"type_id": type_id, "tags": sorted(norm)})
 
 
 def move_type(store: Store, type_id: int, parent_id: int, position: int | None = None) -> None:
@@ -1282,18 +1395,25 @@ def move_type(store: Store, type_id: int, parent_id: int, position: int | None =
                     if o.overrides_def_id is not None and o.overrides_def_id not in inherited:
                         tx.delete("field_def", o.id)
             _reconcile_type_subtree(tx, type_id, DEFAULT_CURRENCY, defaults_for=None)
+        tx.emit_sync("type.move", {
+            "type_id": type_id, "parent_id": parent_id, "position": position,
+        })
 
 
 def change_node_type(store: Store, ids: Iterable[int], type_id: int) -> None:
     ids = list(ids)
     with store.action(f"Change type of {_plural(len(ids), 'node')}") as tx:
         T.get_type(tx, type_id)
+        changed: list[int] = []
         for nid in ids:
             _require_live(tx, nid)
             if tx.update("node", nid, {"type_id": type_id}):
                 _touch(tx, nid)
                 _reconcile_fields(tx, nid)
                 _recompute_parsed_tags(tx, nid)
+                changed.append(nid)
+        if changed:
+            tx.emit_sync("node.change_type", {"ids": changed, "type_id": type_id})
 
 
 def delete_type(store: Store, type_id: int, reassign: bool = False) -> None:
@@ -1334,6 +1454,7 @@ def delete_type(store: Store, type_id: int, reassign: bool = False) -> None:
         tx.delete("type", type_id)
         for nid in sorted(nodes):
             _recompute_parsed_tags(tx, nid)
+        tx.emit_sync("type.delete", {"type_id": type_id, "reassign": reassign})
 
 
 # =============================================================================
@@ -1351,13 +1472,18 @@ def set_bookmark(store: Store, node_id: int, *, letter: str | None = None,
             if old is not None:
                 tx.delete("bookmark", old["id"])
         label = name or tx.index.get(node_id).name
-        return tx.insert("bookmark", {"letter": letter, "name": label, "node_id": node_id,
-                                      "position": _count(tx, "bookmark")})
+        bid = tx.insert("bookmark", {"letter": letter, "name": label, "node_id": node_id,
+                                     "position": _count(tx, "bookmark")})
+        tx.emit_sync("bookmark.add", {
+            "node_id": node_id, "letter": letter, "name": name, "temp_id": bid,
+        })
+        return bid
 
 
 def delete_bookmark(store: Store, bookmark_id: int) -> None:
     with store.action("Delete bookmark") as tx:
         tx.delete("bookmark", bookmark_id)
+        tx.emit_sync("bookmark.delete", {"bookmark_id": bookmark_id})
 
 
 def save_search(store: Store, name: str, query: str) -> int:
@@ -1369,14 +1495,18 @@ def save_search(store: Store, name: str, query: str) -> int:
         old = tx.read_one("SELECT id FROM saved_search WHERE name = ?", (name,))
         if old is not None:
             tx.update("saved_search", old["id"], {"query": q})
+            tx.emit_sync("saved_search.save", {"name": name, "query": q, "temp_id": old["id"]})
             return old["id"]
-        return tx.insert("saved_search", {"name": name, "query": q,
-                                          "position": _count(tx, "saved_search")})
+        sid = tx.insert("saved_search", {"name": name, "query": q,
+                                         "position": _count(tx, "saved_search")})
+        tx.emit_sync("saved_search.save", {"name": name, "query": q, "temp_id": sid})
+        return sid
 
 
 def delete_search(store: Store, search_id: int) -> None:
     with store.action("Delete saved search") as tx:
         tx.delete("saved_search", search_id)
+        tx.emit_sync("saved_search.delete", {"search_id": search_id})
 
 
 def _count(tx: Tx, table: str) -> int:
@@ -1387,7 +1517,8 @@ def rename_bookmark(store: Store, bookmark_id: int, name: str) -> None:
     with store.action("Rename bookmark") as tx:
         if not name.strip():
             raise ValidationError("bookmark name cannot be empty")
-        tx.update("bookmark", bookmark_id, {"name": name.strip()})
+        if tx.update("bookmark", bookmark_id, {"name": name.strip()}):
+            tx.emit_sync("bookmark.rename", {"bookmark_id": bookmark_id, "name": name.strip()})
 
 
 def shift_bookmark(store: Store, bookmark_id: int, delta: int) -> bool:
@@ -1400,6 +1531,7 @@ def shift_bookmark(store: Store, bookmark_id: int, delta: int) -> bool:
         ids.insert(j, ids.pop(i))
         for pos, b in enumerate(ids):
             tx.update("bookmark", b, {"position": pos})
+        tx.emit_sync("bookmark.shift", {"bookmark_id": bookmark_id, "delta": delta})
         return True
 
 
@@ -1411,7 +1543,12 @@ def rename_search(store: Store, search_id: int, name: str) -> None:
         other = tx.read_one("SELECT id FROM saved_search WHERE name = ?", (name,))
         if other is not None and other["id"] != search_id:
             raise NameConflictError(f"a saved search named {name!r} exists")
-        tx.update("saved_search", search_id, {"name": name})
+        if tx.update("saved_search", search_id, {"name": name}):
+            row = tx.get("saved_search", search_id)
+            assert row is not None
+            tx.emit_sync("saved_search.update", {
+                "search_id": search_id, "name": name, "query": row["query"],
+            })
 
 
 def set_search_pinned(store: Store, search_id: int, pinned: bool) -> None:
@@ -1419,7 +1556,8 @@ def set_search_pinned(store: Store, search_id: int, pinned: bool) -> None:
     with store.action(f"{'Pin' if pinned else 'Unpin'} saved search") as tx:
         if tx.get("saved_search", search_id) is None:
             raise NotFoundError(f"saved search {search_id} not found")
-        tx.update("saved_search", search_id, {"pinned": 1 if pinned else 0})
+        if tx.update("saved_search", search_id, {"pinned": 1 if pinned else 0}):
+            tx.emit_sync("saved_search.pin", {"search_id": search_id, "pinned": bool(pinned)})
 
 
 def shift_search(store: Store, search_id: int, delta: int) -> bool:
@@ -1434,6 +1572,7 @@ def shift_search(store: Store, search_id: int, delta: int) -> bool:
         ids.insert(j, ids.pop(i))
         for pos, s in enumerate(ids):
             tx.update("saved_search", s, {"position": pos})
+        tx.emit_sync("saved_search.shift", {"search_id": search_id, "delta": delta})
         return True
 
 
@@ -1470,6 +1609,8 @@ def shift_nodes(store: Store, ids: Iterable[int], delta: int) -> bool:
             _detach(tx, "node", r)
             _attach(tx, "node", r, row["parent_id"], j)
             moved = True
+        if moved:
+            tx.emit_sync("node.shift", {"ids": ids, "delta": step})
     return moved
 
 
@@ -1542,6 +1683,10 @@ def toggle_checkbox(store: Store, ids: Iterable[int], name: str, *, def_id: int 
             if st != new:
                 _write_value(tx, nid, d, new)
                 _touch(tx, nid)
+                tx.emit_sync("field_value.set", {
+                    "node_id": nid, "def_id": d.id,
+                    "value": F.canonical_text(d.kind, new),
+                })
         return new
 
 
@@ -1584,6 +1729,11 @@ def update_sheet(store: Store, node_id: int, def_id: int, sheet: Any,
             return
         if _write_value(tx, node_id, d, sheet):
             _touch(tx, node_id)
+            if store.is_replica:
+                tx.emit_sync("sheet.update", {
+                    "node_id": node_id, "def_id": def_id,
+                    "sheet_json": sheet.dumps(), "label": label,
+                })
 
 
 # =============================================================================
@@ -1615,6 +1765,7 @@ def add_adhoc_field_to_many(store: Store, ids: Iterable[int], name: str, kind: K
     from their type) are skipped. Returns (added, skipped)."""
     ids = list(ids)
     added = skipped = 0
+    temp_ids: dict[str, int] = {}
     with store.action(f"Add field {name!r} to {_plural(len(ids), 'node')}") as tx:
         for nid in ids:
             _require_live(tx, nid)
@@ -1622,6 +1773,7 @@ def add_adhoc_field_to_many(store: Store, ids: Iterable[int], name: str, kind: K
                 skipped += 1
                 continue
             did = _add_field_def(tx, "node", nid, name, kind, default_currency, dict(opts))
+            temp_ids[str(nid)] = did
             if value is not None and value.strip() != "":
                 d = _get_def(tx, did)
                 v = F.parse(d.kind, value, default_currency=default_currency)
@@ -1635,6 +1787,11 @@ def add_adhoc_field_to_many(store: Store, ids: Iterable[int], name: str, kind: K
             added += 1
         if not added:
             raise ValidationError(f"every selected node already has a field named {name!r}")
+        tx.emit_sync("field_def.bulk_add", {
+            "ids": ids, "name": name, "kind": _parse_kind(kind).value,
+            "value": value, "default_currency": default_currency,
+            "temp_ids": temp_ids, **opts,
+        })
     return added, skipped
 
 
@@ -1655,4 +1812,5 @@ def delete_adhoc_field_from_many(store: Store, ids: Iterable[int], name: str) ->
                     n += 1
         if not n:
             raise ValidationError(f"no selected node has a custom field named {name!r}")
+        tx.emit_sync("field_def.bulk_delete", {"ids": ids, "name": name})
     return n

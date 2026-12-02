@@ -90,4 +90,8 @@ def rename_tag(store: Store, old: str, new: str, include_nested: bool = True) ->
             ops._touch(tx, nid)
             ops._recompute_parsed_tags(tx, nid)
             changed.add(nid)
+        if tx.ops:
+            tx.emit_sync("tag.rename", {
+                "old": old, "new": new, "include_nested": include_nested,
+            })
     return len(changed)

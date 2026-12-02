@@ -9,6 +9,7 @@ diverge. Undo/redo simply replay the inverse/forward ops.
 
 import json
 import sqlite3
+import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,7 @@ from typing import Any
 
 from treenode.core.index import NodeIndex
 from treenode.db.connection import connect
-from treenode.db.schema import TABLE_KEYS, ensure_schema, utc_now
+from treenode.db.schema import TABLE_KEYS, ensure_schema, monotonic_utc_now, utc_now
 from treenode.errors import NotFoundError, ReadOnlyError, TreenodeError
 
 DEFAULT_UNDO_DEPTH = 1000
@@ -92,26 +93,50 @@ class Tx(_Reader):
         self.store = store
         self.conn = store.conn
         self.ops: list[dict] = []
-        self.now = utc_now()
+        self.sync_ops: list[tuple[str, dict[str, Any]]] = []
+        self._suppress_sync_depth = 0
+        self.now = monotonic_utc_now()
 
     @property
     def index(self) -> NodeIndex:
         return self.store.index
 
+    def emit_sync(self, op_type: str, payload: dict[str, Any]) -> None:
+        """Queue a high-level sync op to be persisted to `sync_outbox` on commit
+        (no-op on standalone local DBs or while suppressed)."""
+        if self.store.is_replica and self._suppress_sync_depth == 0 and not self.store._suppress_outbox:
+            self.sync_ops.append((op_type, payload))
+
+    @contextmanager
+    def suppress_sync(self) -> Iterator[None]:
+        """Suppress inner `emit_sync` calls when an outer op emits one combined op."""
+        self._suppress_sync_depth += 1
+        try:
+            yield
+        finally:
+            self._suppress_sync_depth -= 1
+
     def insert(self, table: str, row: dict) -> int:
+        keys = TABLE_KEYS[table]
+        if (
+            self.store.is_replica
+            and not self.store._suppress_outbox
+            and keys == ("id",)
+            and "id" not in row
+        ):
+            row = {**row, "id": self.store._alloc_temp_id()}
         cols = list(row)
         cur = self.conn.execute(
             f"INSERT INTO {_q(table)} ({', '.join(map(_q, cols))}) "
             f"VALUES ({', '.join('?' * len(cols))})",
             [row[c] for c in cols],
         )
-        keys = TABLE_KEYS[table]
         pk = {"id": cur.lastrowid} if keys == ("id",) and "id" not in row else _pk(table, row)
         full = self.get(table, pk)
         assert full is not None
         self.ops.append({"t": table, "op": "i", "row": full})
         self.store._index_event(table, "i", full)
-        return cur.lastrowid if keys == ("id",) else 0
+        return full["id"] if keys == ("id",) else 0
 
     def update(self, table: str, pk: dict | int, changes: dict,
                always: tuple[str, ...] = ()) -> bool:
@@ -195,8 +220,11 @@ class Store(_Reader):
         self.session = session
         self.version = 0
         self._tx: Tx | None = None
+        self._suppress_outbox = False
+        self._is_replica = False
         try:
             ensure_schema(conn, readonly)
+            self._is_replica = self._load_is_replica()
             self.index = NodeIndex(conn)
             self._data_version = self._dv()
         except BaseException:
@@ -243,9 +271,184 @@ class Store(_Reader):
         if dv == self._data_version:
             return False
         self._data_version = dv
+        self._is_replica = self._load_is_replica()
         self.index.rebuild()
         self.version += 1
         return True
+
+    # ---- replica metadata & outbox -----------------------------------------
+
+    def _load_is_replica(self) -> bool:
+        val = self.scalar("SELECT value FROM meta WHERE key = 'remote_url'")
+        return bool(val and str(val).strip())
+
+    @property
+    def is_replica(self) -> bool:
+        return self._is_replica
+
+    def meta_get(self, key: str, default: str | None = None) -> str | None:
+        val = self.scalar("SELECT value FROM meta WHERE key = ?", (key,))
+        return str(val) if val is not None else default
+
+    def _meta_set(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+    def _meta_del(self, key: str) -> None:
+        self.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+
+    def remote_url(self) -> str | None:
+        val = self.meta_get("remote_url")
+        return val.strip() if val and val.strip() else None
+
+    def remote_info(self) -> dict[str, Any] | None:
+        url = self.remote_url()
+        if not url:
+            return None
+        return {
+            "url": url,
+            "file_uuid": self.meta_get("remote_file_uuid") or "",
+            "seq": int(self.meta_get("remote_seq", "0") or "0"),
+            "client_id": self.meta_get("remote_client_id") or "",
+            "last_synced_at": self.meta_get("remote_last_synced_at"),
+            "need_full_pull": self.meta_get("remote_need_full_pull") == "1",
+            "readonly": self.meta_get("remote_readonly") == "1",
+            "pending": self.outbox_count(),
+            "conflicts": self.conflict_count(),
+        }
+
+    def set_remote(self, url: str, *, client_id: str | None = None) -> None:
+        """Mark (or update) this database as a replica of `url`."""
+        if self.readonly:
+            raise ReadOnlyError()
+        clean = url.strip().rstrip("/")
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._meta_set("remote_url", clean)
+            if client_id or not self.meta_get("remote_client_id"):
+                self._meta_set("remote_client_id", client_id or str(uuid.uuid4()))
+            if self.meta_get("remote_next_temp_id") is None:
+                self._meta_set("remote_next_temp_id", "-1")
+            if self.meta_get("remote_seq") is None:
+                self._meta_set("remote_seq", "0")
+            self.conn.execute("COMMIT")
+            self._is_replica = True
+            self.version += 1
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def clear_remote(self) -> None:
+        """Convert this replica back into a standalone local database."""
+        if self.readonly:
+            raise ReadOnlyError()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            for k in (
+                "remote_url", "remote_file_uuid", "remote_seq", "remote_client_id",
+                "remote_next_temp_id", "remote_last_synced_at", "remote_need_full_pull",
+                "remote_readonly",
+            ):
+                self._meta_del(k)
+            self.conn.execute("DELETE FROM sync_outbox")
+            self.conn.execute("COMMIT")
+            self._is_replica = False
+            self.version += 1
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def _alloc_temp_id(self) -> int:
+        """Allocate the next negative temporary ID (must run inside an active write tx)."""
+        raw = self.meta_get("remote_next_temp_id", "-1")
+        tid = int(raw) if raw is not None else -1
+        if tid >= 0:
+            tid = -1
+        self._meta_set("remote_next_temp_id", str(tid - 1))
+        return tid
+
+    def enqueue_outbox_op(
+        self,
+        op_type: str,
+        payload: dict[str, Any],
+        *,
+        ts: str | None = None,
+        undo_group_id: int | None = None,
+    ) -> str:
+        """Insert one op into `sync_outbox` (must run inside an active write tx)."""
+        op_id = str(uuid.uuid4())
+        op_ts = ts or monotonic_utc_now()
+        self.conn.execute(
+            "INSERT INTO sync_outbox(op_id, op_type, ts, payload_json, undo_group_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                op_id,
+                op_type,
+                op_ts,
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                undo_group_id,
+            ),
+        )
+        return op_id
+
+    def outbox_count(self) -> int:
+        return int(self.scalar("SELECT COUNT(*) FROM sync_outbox") or 0)
+
+    def conflict_count(self) -> int:
+        return int(self.scalar("SELECT COUNT(*) FROM sync_conflict") or 0)
+
+    def list_conflicts(self, limit: int = 100) -> list[dict[str, Any]]:
+        rows = self.read(
+            "SELECT id, created_at, op_id, op_type, reason, payload_json "
+            "FROM sync_conflict ORDER BY id DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                payload = json.loads(r["payload_json"])
+            except ValueError:
+                payload = {}
+            out.append({
+                "id": r["id"],
+                "created_at": r["created_at"],
+                "op_id": r["op_id"],
+                "op_type": r["op_type"],
+                "reason": r["reason"],
+                "payload": payload,
+            })
+        return out
+
+    def dismiss_conflict(self, conflict_id: int) -> bool:
+        if self.readonly:
+            raise ReadOnlyError()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self.conn.execute("DELETE FROM sync_conflict WHERE id = ?", (conflict_id,))
+            self.conn.execute("COMMIT")
+            if cur.rowcount:
+                self.version += 1
+            return cur.rowcount > 0
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def clear_conflicts(self) -> int:
+        if self.readonly:
+            raise ReadOnlyError()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self.conn.execute("DELETE FROM sync_conflict")
+            self.conn.execute("COMMIT")
+            if cur.rowcount:
+                self.version += 1
+            return cur.rowcount
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
 
     # ---- index sync --------------------------------------------------------
 
@@ -288,7 +491,7 @@ class Store(_Reader):
             self._sync()  # we hold the write lock: now see everyone's commits
             yield tx
             if tx.ops:
-                self._record(label, tx.ops)
+                gid = self._record(label, tx.ops)
                 self._record_sync(
                     tx.ops,
                     ts=lww_ts or tx.now,
@@ -297,6 +500,22 @@ class Store(_Reader):
                     full_sync_marker=full_sync_marker,
                 )
                 self._record_event(label, tx.ops, ts=lww_ts or tx.now)
+                if self.is_replica and not self._suppress_outbox:
+                    if tx.sync_ops:
+                        for op_type, payload in tx.sync_ops:
+                            self.enqueue_outbox_op(
+                                op_type, payload, ts=tx.now, undo_group_id=gid
+                            )
+                    else:
+                        self.enqueue_outbox_op(
+                            "tx.replay",
+                            {"label": label, "reverse": False, "ops": tx.ops},
+                            ts=tx.now,
+                            undo_group_id=gid,
+                        )
+            elif self.is_replica and not self._suppress_outbox and tx.sync_ops:
+                for op_type, payload in tx.sync_ops:
+                    self.enqueue_outbox_op(op_type, payload, ts=tx.now)
             self.conn.execute("COMMIT")
             if tx.ops:
                 self.version += 1
@@ -454,7 +673,7 @@ class Store(_Reader):
 
     # ---- undo log ----------------------------------------------------------
 
-    def _record(self, label: str, ops: list[dict]) -> None:
+    def _record(self, label: str, ops: list[dict]) -> int:
         c = self.conn
         # a new action discards *this session's* redo branch
         c.execute("DELETE FROM undo_op WHERE group_id IN "
@@ -463,11 +682,13 @@ class Store(_Reader):
         gid = c.execute(
             "INSERT INTO undo_group(label, created_at, session) VALUES (?, ?, ?)",
             (label, utc_now(), self.session)).lastrowid
+        assert gid is not None
         c.executemany(
             "INSERT INTO undo_op(group_id, seq, op) VALUES (?, ?, ?)",
             [(gid, i, json.dumps(op)) for i, op in enumerate(ops)],
         )
         self._prune()
+        return gid
 
     def _prune(self) -> None:
         cutoff = self.scalar(
@@ -479,16 +700,17 @@ class Store(_Reader):
             self.conn.execute("DELETE FROM undo_group WHERE session = ? AND id <= ?",
                               (self.session, cutoff))
 
-    def _check(self, op: dict, reverse: bool) -> bool:
+    def _check(self, op: dict, reverse: bool, *, ignore: set[str] | None = None) -> bool:
         """Before replaying op, the rows must still be as the op left them
         (for undo) or as it found them (for redo). Returns False if the op
         should be skipped (a position change for a node trashed since)."""
+        ign = _NO_CONFLICT if ignore is None else ignore
         table, kind = op["t"], op["op"]
         if kind == "u":
             expect = op["new"] if reverse else op["old"]
             cur = self.get(table, op["pk"])
             ok = cur is not None and all(
-                cur[k] == v for k, v in expect.items() if k not in _NO_CONFLICT)
+                cur[k] == v for k, v in expect.items() if k not in ign)
             moved = {"parent_id", "position"} & set(expect)
             if ok and table == "node" and moved and "deleted_at" not in expect \
                     and cur["deleted_at"] is not None:
@@ -508,7 +730,7 @@ class Store(_Reader):
                 ok = cur is None and self._soft_refs_exist(table, row)
             else:                             # about to delete: must be unchanged
                 ok = cur is not None and all(
-                    cur[k] == v for k, v in row.items() if k not in _NO_CONFLICT)
+                    cur[k] == v for k, v in row.items() if k not in ign)
                 ok = ok and not self._has_soft_dependents(table, row)
         if not ok:
             raise ConflictError("changed by another session since — cannot "
@@ -546,11 +768,13 @@ class Store(_Reader):
                                  (row["id"],)) is not None
         return False
 
-    def _apply(self, op: dict, reverse: bool) -> None:
+    def _apply(self, op: dict, reverse: bool, *, stamp_now: str | None = None) -> None:
         table = op["t"]
         kind = op["op"]
         if kind == "u":
-            values = op["old"] if reverse else op["new"]
+            values = dict(op["old"] if reverse else op["new"])
+            if stamp_now is not None and table == "node" and "modified_at" in values:
+                values["modified_at"] = stamp_now
             _exec_update(self.conn, table, op["pk"], values)
             self._index_event(table, "u", op["pk"] | values)
             return
@@ -575,12 +799,13 @@ class Store(_Reader):
             group_id, label = g["id"], g["label"]
             ops = [json.loads(r["op"]) for r in self.read(
                 "SELECT op FROM undo_op WHERE group_id = ? ORDER BY seq", (group_id,))]
+            check_ignore = (_NO_CONFLICT | {"modified_at", "created_at", "updated_at"}) if self.is_replica else None
             for op in reversed(ops) if reverse else ops:
-                if self._check(op, reverse):
+                if self._check(op, reverse, ignore=check_ignore):
                     self._apply(op, reverse)
             # other sessions may have added/removed siblings meanwhile: close
             # gaps/duplicates (a no-op when nobody else touched these lists)
-            self._renumber(self._affected_parents(ops))
+            renumbered = self._renumber(self._affected_parents(ops))
             # row-by-row checks can't see combined effects (e.g. a redone
             # indent plus someone else's move forming a cycle): validate
             if not self._valid_after(ops):
@@ -588,16 +813,22 @@ class Store(_Reader):
                                     + ("undo" if reverse else "redo"))
             self.conn.execute("UPDATE undo_group SET undone = ? WHERE id = ?", (undone, group_id))
             if ops:
-                now = utc_now()
+                now = monotonic_utc_now()
                 self._record_sync(
                     ops, ts=now, writer=self.session,
                     client_id=None, replaying=True, reverse=reverse,
                 )
+                if renumbered:
+                    self._record_sync(
+                        renumbered, ts=now, writer=self.session, client_id=None,
+                    )
                 self._record_event(
                     ("Undo: " if reverse else "Redo: ") + label,
                     ops,
                     ts=now,
                 )
+                if self.is_replica and not self._suppress_outbox:
+                    self._record_replay_outbox(group_id, label, ops, reverse, now)
             self.conn.execute("COMMIT")
             self.version += 1
             return label
@@ -607,6 +838,99 @@ class Store(_Reader):
             self.index.rebuild()
             raise ConflictError("changed by another session since — cannot "
                                 + ("undo" if reverse else "redo")) from None
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            self.index.rebuild()
+            raise
+
+    def _record_replay_outbox(
+        self, group_id: int, label: str, ops: list[dict], reverse: bool, now: str
+    ) -> None:
+        """Keep `sync_outbox` in sync when a replica performs local undo/redo."""
+        if reverse:
+            grp_rows = self.read(
+                "SELECT seq, op_type, payload_json FROM sync_outbox "
+                "WHERE undo_group_id = ? ORDER BY seq",
+                (group_id,),
+            )
+            max_seq = self.scalar("SELECT MAX(seq) FROM sync_outbox")
+            if grp_rows and max_seq == grp_rows[-1]["seq"]:
+                # Exact unsynced tail: pop cleanly and stash on undo_group for redo
+                saved = [
+                    {"type": r["op_type"], "payload": json.loads(r["payload_json"])}
+                    for r in grp_rows
+                ]
+                self.conn.execute(
+                    "UPDATE undo_group SET sync_ops_json = ? WHERE id = ?",
+                    (json.dumps(saved, ensure_ascii=False, separators=(",", ":")), group_id),
+                )
+                self.conn.execute("DELETE FROM sync_outbox WHERE undo_group_id = ?", (group_id,))
+                return
+            self.enqueue_outbox_op(
+                "tx.replay",
+                {"label": f"Undo: {label}", "reverse": True, "ops": ops},
+                ts=now,
+            )
+        else:
+            raw = self.scalar("SELECT sync_ops_json FROM undo_group WHERE id = ?", (group_id,))
+            if raw:
+                saved = json.loads(raw)
+                for item in saved:
+                    self.enqueue_outbox_op(
+                        item["type"], item["payload"], ts=now, undo_group_id=group_id
+                    )
+                self.conn.execute(
+                    "UPDATE undo_group SET sync_ops_json = NULL WHERE id = ?", (group_id,)
+                )
+                return
+            self.enqueue_outbox_op(
+                "tx.replay",
+                {"label": f"Redo: {label}", "reverse": False, "ops": ops},
+                ts=now,
+            )
+
+    def apply_remote_replay(
+        self,
+        label: str,
+        ops: list[dict],
+        *,
+        reverse: bool,
+        ts: str,
+        writer: str,
+        client_id: str | None = None,
+    ) -> None:
+        """Apply a `tx.replay` op received from a remote replica (undo/redo or compound).
+        Raises ConflictError if the server state diverged incompatibly."""
+        if self.readonly:
+            raise ReadOnlyError()
+        ignore = _NO_CONFLICT | {"modified_at", "created_at", "updated_at"}
+        stamp = row_stamp(ts, monotonic_utc_now())
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._sync()
+            for op in reversed(ops) if reverse else ops:
+                if self._check(op, reverse, ignore=ignore):
+                    self._apply(op, reverse, stamp_now=stamp)
+            renumbered = self._renumber(self._affected_parents(ops))
+            if not self._valid_after(ops):
+                raise ConflictError("changed on server since — replay skipped")
+            if ops:
+                self._record_sync(
+                    ops, ts=ts, writer=writer, client_id=client_id,
+                    replaying=True, reverse=reverse,
+                )
+                if renumbered:
+                    self._record_sync(
+                        renumbered, ts=ts, writer=writer, client_id=client_id,
+                    )
+                self._record_event(label, ops, ts=ts)
+            self.conn.execute("COMMIT")
+            if ops:
+                self.version += 1
+        except sqlite3.IntegrityError:
+            self.conn.execute("ROLLBACK")
+            self.index.rebuild()
+            raise ConflictError("changed on server since — replay skipped") from None
         except BaseException:
             self.conn.execute("ROLLBACK")
             self.index.rebuild()
@@ -745,8 +1069,10 @@ class Store(_Reader):
                         return False
         return True
 
-    def _renumber(self, parents: set[tuple[str, int | None]]) -> None:
-        """Make live sibling positions 0..n-1, keeping their order."""
+    def _renumber(self, parents: set[tuple[str, int | None]]) -> list[dict]:
+        """Make live sibling positions 0..n-1, keeping their order. Returns
+        update ops for any rows whose position changed (for sync_change)."""
+        changed: list[dict] = []
         for table, parent in parents:
             extra = " AND deleted_at IS NULL AND branch_id IS NULL" if table == "node" else ""
             kids = self.read(f"SELECT id, position FROM {_q(table)} WHERE parent_id IS ? "
@@ -755,6 +1081,11 @@ class Store(_Reader):
                 if k["position"] != i:
                     _exec_update(self.conn, table, {"id": k["id"]}, {"position": i})
                     self._index_event(table, "u", {"id": k["id"], "position": i})
+                    changed.append({
+                        "t": table, "op": "u", "pk": {"id": k["id"]},
+                        "old": {"position": k["position"]}, "new": {"position": i},
+                    })
+        return changed
 
     def _last_active(self) -> dict | None:
         return self.read_one("SELECT id, label FROM undo_group WHERE undone = 0 AND session = ? "

@@ -1,0 +1,731 @@
+"""Tests and randomized multi-replica sync fuzzer for desktop/laptop HTTPS sync."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import random
+import sqlite3
+import stat
+from pathlib import Path
+from typing import Any
+
+import pytest
+from starlette.testclient import TestClient
+
+from treenode import cli
+from treenode.config import DEFAULTS, Config
+from treenode.core import check as checkmod
+from treenode.core import nodedoc, ops, subtreedoc, tagops
+from treenode.core import typesys as T
+from treenode.core import versioning as V
+from treenode.core.remote_sync import (
+    SyncAuthError,
+    SyncOfflineError,
+    SyncServerError,
+    Transport,
+    clone_remote,
+    default_local_filename,
+    load_auth,
+    normalize_remote_url,
+    save_auth,
+    sync_once,
+)
+from treenode.core.store import ConflictError, Store
+from treenode.core.sync import SYNC_TABLES
+from treenode.db.schema import ROOT_TYPE_ID, SCHEMA_VERSION
+from treenode.errors import SchemaError, TreenodeError, ValidationError
+from treenode.web.app import create_app
+
+from conftest import fuzz_seeds
+
+
+# ---------------------------------------------------------------------------
+# Helpers: in-process Starlette transport + snapshot comparison
+# ---------------------------------------------------------------------------
+
+def make_web_transport(
+    server_store: Store,
+    *,
+    prefix: str = "",
+    basic_auth: tuple[str, str] | None = None,
+    offline: list[bool] | None = None,
+    drop_after_post: list[bool] | None = None,
+) -> Transport:
+    """Wrap a real Starlette `create_app(server_store)` as a `Transport` callable."""
+    app = create_app(server_store)
+    tc = TestClient(app)
+
+    def _transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> tuple[int, bytes]:
+        if offline and offline[0]:
+            raise SyncOfflineError("offline: simulated disconnect")
+        if basic_auth is not None:
+            want = "Basic " + base64.b64encode(
+                f"{basic_auth[0]}:{basic_auth[1]}".encode("utf-8")
+            ).decode("ascii")
+            if headers.get("Authorization") != want:
+                return 401, b'{"ok":false,"error":"unauthorized"}'
+        # Strip scheme://host and optional subpath prefix
+        from urllib.parse import urlsplit
+        sp = urlsplit(url)
+        path = sp.path
+        if prefix and path.startswith(prefix):
+            path = path[len(prefix):] or "/"
+        if sp.query:
+            path = f"{path}?{sp.query}"
+        resp = tc.request(method, path, headers=headers, content=body)
+        if method == "POST" and drop_after_post and drop_after_post[0]:
+            drop_after_post[0] = False
+            raise SyncOfflineError("offline: connection dropped after server applied push")
+        return resp.status_code, resp.content
+
+    return _transport
+
+
+def canonical_tables(store: Store) -> dict[str, list[dict[str, Any]]]:
+    """Canonical representation of all 11 SYNC_TABLES (ignoring local UI `expanded` fold state)."""
+    store.sync()
+    out: dict[str, list[dict[str, Any]]] = {}
+    for t in SYNC_TABLES:
+        rows = store.read(f'SELECT * FROM "{t}"')
+        cleaned = []
+        for r in rows:
+            d = dict(r)
+            if t == "node":
+                d.pop("expanded", None)
+            cleaned.append(d)
+        cleaned.sort(key=lambda r: json.dumps(r, sort_keys=True))
+        out[t] = cleaned
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 1. Schema v8 -> v9 migration & readonly safety
+# ---------------------------------------------------------------------------
+
+def test_schema_v8_to_v9_migration(tmp_path: Path) -> None:
+    db = tmp_path / "v8.db"
+    s = Store.open(db)
+    nid = ops.create_node(s, "Existing")
+    s.close()
+
+    # Simulate a schema v8 database
+    conn = sqlite3.connect(db)
+    conn.execute("DROP TABLE sync_outbox")
+    conn.execute("DROP TABLE sync_conflict")
+    conn.execute("UPDATE meta SET value = '8' WHERE key = 'schema_version'")
+    conn.commit()
+    conn.close()
+
+    # Read-only refuses unmigrated v8 cleanly
+    with pytest.raises(SchemaError):
+        Store.open(db, readonly=True)
+
+    # Read-write migrates cleanly to v9
+    s2 = Store.open(db)
+    try:
+        assert int(s2.meta_get("schema_version", "0") or "0") == SCHEMA_VERSION
+        assert s2.get("node", nid)["name"] == "Existing"
+        assert s2.outbox_count() == 0
+        assert s2.conflict_count() == 0
+        assert not s2.is_replica
+    finally:
+        s2.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. Credentials store (0600) & URL normalization
+# ---------------------------------------------------------------------------
+
+def test_credentials_store_and_url_normalization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TREENODE_SYNC_USER", raising=False)
+    monkeypatch.delenv("TREENODE_SYNC_PASSWORD", raising=False)
+
+    clean, u, p = normalize_remote_url("https://alice:s3cr3t@notes.example.com/treenode_web/work/")
+    assert clean == "https://notes.example.com/treenode_web/work"
+    assert (u, p) == ("alice", "s3cr3t")
+    assert default_local_filename(clean) == "work.db"
+
+    rf = tmp_path / "remotes.json"
+    save_auth(clean, "alice", "s3cr3t", path=rf)
+    mode = stat.S_IMODE(os.stat(rf).st_mode)
+    assert mode == 0o600
+    assert load_auth(clean, path=rf) == ("alice", "s3cr3t")
+    # Origin-scoped auth also covers sibling mounts on the same host
+    assert load_auth("https://notes.example.com/treenode_web/personal", path=rf) == ("alice", "s3cr3t")
+    assert load_auth("https://other.example.com/treenode_web/work", path=rf) is None
+
+    # Env vars override file
+    monkeypatch.setenv("TREENODE_SYNC_USER", "envuser")
+    monkeypatch.setenv("TREENODE_SYNC_PASSWORD", "envpass")
+    assert load_auth(clean, path=rf) == ("envuser", "envpass")
+
+
+# ---------------------------------------------------------------------------
+# 3. Clone, Basic Auth, offline edits, temp-ID remapping & LWW conflicts
+# ---------------------------------------------------------------------------
+
+def test_clone_push_pull_with_basic_auth_and_conflicts(tmp_path: Path) -> None:
+    srv_path = tmp_path / "server.db"
+    srv = Store.open(srv_path)
+    root = ops.create_node(srv, "Projects", notes="initial note")
+    task_t = ops.create_type(srv, "Task")
+    done_def = ops.add_field_def(srv, "type", task_t, "completed", "checkbox")
+    t1 = ops.create_node(srv, "Alpha", parent_id=root, type_id=task_t)
+
+    transport = make_web_transport(
+        srv, prefix="/treenode_web/work", basic_auth=("matt", "pw123")
+    )
+    url = "https://example.test/treenode_web/work"
+    rf = tmp_path / "remotes.json"
+
+    # Without auth -> SyncAuthError
+    with pytest.raises(SyncAuthError):
+        clone_remote(url, tmp_path / "fail.db", remotes_file=rf, transport=transport)
+    assert not (tmp_path / "fail.db").exists()
+
+    # Clone Laptop A and Laptop B with credentials
+    a_path = tmp_path / "laptop_a.db"
+    b_path = tmp_path / "laptop_b.db"
+    res_a = clone_remote(
+        url, a_path, username="matt", password="pw123", remotes_file=rf, transport=transport
+    )
+    assert res_a.pulled_full
+    # Laptop B uses saved credentials from remotes.json automatically!
+    res_b = clone_remote(url, b_path, remotes_file=rf, transport=transport)
+    assert res_b.pulled_full
+
+    sa = Store.open(a_path)
+    sb = Store.open(b_path)
+    try:
+        assert sa.is_replica and sb.is_replica
+        # Password is never stored inside SQLite
+        assert "pw123" not in (sa.remote_url() or "")
+
+        # --- Offline edits on Laptop A ---
+        # Create offline temp nodes with cross-wikilink and node_link field
+        n_off1 = ops.create_node(sa, "Offline One", parent_id=root)
+        assert n_off1 < 0
+        n_off2 = ops.create_node(sa, "Offline Two", parent_id=n_off1, notes=f"See [[#{n_off1}]]")
+        link_def = ops.add_field_def(sa, "node", n_off2, "related", "node_link")
+        ops.set_field_value(sa, n_off2, link_def, n_off1)
+        ops.add_manual_tags(sa, [n_off1], ["laptop-a"])
+        # Edit `root` name & notes on A (earlier timestamp)
+        ops.rename_node(sa, root, "Projects A")
+        ops.set_notes(sa, root, "notes from A (older)")
+        # Fill series with carry-over on A
+        ops.toggle_checkbox(sa, [t1], "completed")
+        d1 = ops.create_node(sa, "2026-12-01", parent_id=root)
+        c_todo = ops.create_node(sa, "Unfinished child", parent_id=d1, type_id=task_t)
+        ops.fill_series(sa, [d1], carry_uncompleted=True)
+
+        # --- Concurrent offline edits on Laptop B (newer timestamp for root.notes) ---
+        ops.set_notes(sb, root, "notes from B (newer)")
+        ops.create_node(sb, "Beta from B", parent_id=root, type_id=task_t)
+        ops.set_bookmark(sb, t1, letter="a", name="Alpha Mark")
+
+        # Sync B first (so B's newer notes land on server), then sync A, then sync B!
+        rb1 = sync_once(sb, remotes_file=rf, transport=transport)
+        assert rb1.pushed > 0
+        assert not rb1.conflicts
+
+        ra1 = sync_once(sa, remotes_file=rf, transport=transport)
+        assert ra1.pushed > 0
+        # A's older root.notes lost LWW against B's newer notes -> conflict logged!
+        assert len(ra1.conflicts) == 1
+        assert ra1.conflicts[0]["op_type"] == "node.set_notes"
+        assert sa.conflict_count() == 1
+        # A's root.name ("Projects A") WON because B didn't touch name!
+        assert sa.get("node", root)["name"] == "Projects A"
+        assert sa.get("node", root)["notes"] == "notes from B (newer)"
+        # Offline temp IDs were remapped to real positive IDs, including wikilinks & node_link!
+        mapped_off1 = ra1.remapped["node"][str(n_off1)]
+        mapped_off2 = ra1.remapped["node"][str(n_off2)]
+        assert mapped_off1 > 0 and mapped_off2 > 0
+        assert f"[[#{mapped_off1}]]" in sa.get("node", mapped_off2)["notes"]
+
+        rb2 = sync_once(sb, remotes_file=rf, transport=transport)
+        assert rb2.pulled_changes > 0 or rb2.pulled_full
+
+        assert canonical_tables(sa) == canonical_tables(srv)
+        assert canonical_tables(sb) == canonical_tables(srv)
+        assert checkmod.check(srv) == []
+        assert checkmod.check(sa) == []
+        assert checkmod.check(sb) == []
+        assert c_todo < 0  # original variable was temp; DB has only positive IDs now
+        assert all(r["id"] > 0 for r in sa.read("SELECT id FROM node"))
+    finally:
+        sa.close()
+        sb.close()
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Full TUI Undo & Redo (before sync, after sync, and conflict handling)
+# ---------------------------------------------------------------------------
+
+def test_replica_undo_redo_before_and_after_sync(tmp_path: Path) -> None:
+    srv = Store.open(tmp_path / "srv.db")
+    r0 = ops.create_node(srv, "Root")
+    transport = make_web_transport(srv)
+    url = "https://example.test"
+
+    a_path = tmp_path / "a.db"
+    b_path = tmp_path / "b.db"
+    clone_remote(url, a_path, transport=transport)
+    clone_remote(url, b_path, transport=transport)
+    sa = Store.open(a_path)
+    sb = Store.open(b_path)
+    try:
+        # Case A: Unsynced tail undo pops outbox cleanly; redo re-queues cleanly
+        n1 = ops.create_node(sa, "Draft", parent_id=r0)
+        ops.rename_node(sa, n1, "Draft Edited")
+        assert sa.outbox_count() == 2
+        assert sa.undo() is not None
+        assert sa.outbox_count() == 1
+        assert sa.get("node", n1)["name"] == "Draft"
+        assert sa.redo() is not None
+        assert sa.outbox_count() == 2
+        assert sa.get("node", n1)["name"] == "Draft Edited"
+
+        # Sync A -> temp ID n1 remapped to positive server ID (including inside undo_op!)
+        res = sync_once(sa, transport=transport)
+        real_n1 = res.remapped["node"][str(n1)]
+        assert real_n1 > 0
+        assert sa.outbox_count() == 0
+
+        # Case B: Undo ALREADY-SYNCED edit locally (even offline!) -> syncs via tx.replay!
+        assert sa.undo() is not None
+        assert sa.get("node", real_n1)["name"] == "Draft"
+        assert sa.outbox_count() == 1
+        sync_once(sa, transport=transport)
+        assert srv.get("node", real_n1)["name"] == "Draft"
+
+        # Redo ALREADY-SYNCED undo -> syncs back to "Draft Edited"!
+        assert sa.redo() is not None
+        assert sa.get("node", real_n1)["name"] == "Draft Edited"
+        sync_once(sa, transport=transport)
+        assert srv.get("node", real_n1)["name"] == "Draft Edited"
+
+        # Case C: Conflicting undo — B modifies same node on server; A's offline undo is skipped safely
+        sync_once(sb, transport=transport)
+        ops.rename_node(sb, real_n1, "Winner From B")
+        sync_once(sb, transport=transport)
+
+        # A hasn't pulled yet, undoes its own rename offline, then syncs
+        assert sa.undo() is not None
+        res_c = sync_once(sa, transport=transport)
+        assert len(res_c.conflicts) == 1
+        assert res_c.conflicts[0]["op_type"] == "tx.replay"
+        # Both converge to server's winning state!
+        assert sa.get("node", real_n1)["name"] == "Winner From B"
+        assert canonical_tables(sa) == canonical_tables(srv)
+        assert canonical_tables(sb) == canonical_tables(srv)
+    finally:
+        sa.close()
+        sb.close()
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Dropped push retry (idempotency), offline resilience, file_uuid change
+# ---------------------------------------------------------------------------
+
+def test_dropped_push_idempotency_and_file_uuid_reset(tmp_path: Path) -> None:
+    srv = Store.open(tmp_path / "srv.db")
+    r0 = ops.create_node(srv, "Home")
+    offline = [False]
+    drop_post = [False]
+    transport = make_web_transport(srv, offline=offline, drop_after_post=drop_post)
+    url = "https://example.test"
+
+    a_path = tmp_path / "a.db"
+    clone_remote(url, a_path, transport=transport)
+    sa = Store.open(a_path)
+    try:
+        # Offline failure preserves outbox
+        offline[0] = True
+        n_loc = ops.create_node(sa, "Created Offline", parent_id=r0)
+        with pytest.raises(SyncOfflineError):
+            sync_once(sa, transport=transport)
+        assert sa.outbox_count() == 1
+
+        # Back online, but response drops AFTER server committed the push!
+        offline[0] = False
+        drop_post[0] = True
+        with pytest.raises(SyncOfflineError):
+            sync_once(sa, transport=transport)
+        assert sa.outbox_count() == 1
+        assert len(srv.read("SELECT id FROM node WHERE name = 'Created Offline'")) == 1
+
+        # Retry pushes the exact same op_id -> idempotent, zero duplicates!
+        res = sync_once(sa, transport=transport)
+        assert res.pushed == 1
+        assert sa.outbox_count() == 0
+        assert len(srv.read("SELECT id FROM node WHERE name = 'Created Offline'")) == 1
+        assert canonical_tables(sa) == canonical_tables(srv)
+        assert n_loc < 0
+
+        # Server file_uuid changes (e.g. server DB replaced) -> automatic full resync!
+        srv.conn.execute("UPDATE meta SET value = 'brand-new-uuid' WHERE key = 'file_uuid'")
+        srv.conn.commit()
+        ops.create_node(srv, "After Replacement")
+        res2 = sync_once(sa, transport=transport)
+        assert res2.pulled_full
+        assert sa.meta_get("remote_file_uuid") == "brand-new-uuid"
+        assert canonical_tables(sa) == canonical_tables(srv)
+    finally:
+        sa.close()
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Subtree doc, node doc, JSON import, and local fold preservation
+# ---------------------------------------------------------------------------
+
+def test_subtreedoc_nodedoc_import_and_fold_preservation(tmp_path: Path) -> None:
+    srv = Store.open(tmp_path / "srv.db")
+    root = ops.create_node(srv, "Handbook", notes="v1")
+    child = ops.create_node(srv, "Chapter 1", parent_id=root)
+    transport = make_web_transport(srv)
+    url = "https://example.test"
+
+    a_path = tmp_path / "a.db"
+    clone_remote(url, a_path, transport=transport)
+    sa = Store.open(a_path)
+    try:
+        # Local fold state
+        ops.set_expanded(sa, root, True)
+
+        # Subtree doc edit (renames + notes + new child)
+        base_txt = subtreedoc.render(sa, root)
+        base = subtreedoc.parse(base_txt)
+        txt = base_txt + "\n@@@   Chapter 2\nDraft body\n"
+        parsed = subtreedoc.parse(txt)
+        assert subtreedoc.apply(sa, root, parsed, base)
+
+        # Node doc edit ($EDITOR style)
+        nd_txt = nodedoc.render(sa, child) + "\nExtra paragraph\n"
+        nodedoc.apply(sa, child, nodedoc.parse(nd_txt))
+
+        # Spreadsheet edit on a replica
+        from treenode.core.sheet import Sheet
+        sh_def = ops.add_field_def(sa, "node", child, "Budget", "spreadsheet")
+        ops.update_sheet(sa, child, sh_def, Sheet.empty().set_cell(0, 0, "10").set_cell(0, 1, "=A1*2"))
+
+        sync_once(sa, transport=transport)
+        assert canonical_tables(sa) == canonical_tables(srv)
+        # Local expanded fold state preserved across full/delta pull!
+        assert sa.get("node", root)["expanded"] == 1
+    finally:
+        sa.close()
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. CLI subcommands (`clone`, `sync`, `remote`, `--no-auto-sync`)
+# ---------------------------------------------------------------------------
+
+def test_cli_parse_and_remote_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    ns = cli.parse_args(["clone", "https://example.test/work", str(tmp_path / "w.db"), "--user", "u"])
+    assert ns.subcommand == "clone"
+    assert ns.user == "u"
+
+    ns2 = cli.parse_args(["sync", str(tmp_path / "w.db"), "--full"])
+    assert ns2.subcommand == "sync" and ns2.full is True
+
+    ns3 = cli.parse_args([str(tmp_path / "w.db"), "--no-auto-sync"])
+    assert ns3.subcommand is None and ns3.no_auto_sync is True
+
+    # End-to-end `remote set-url` -> `remote status` -> `remote unlink`
+    db = tmp_path / "local.db"
+    s = Store.open(db)
+    ops.create_node(s, "Hello")
+    s.close()
+
+    assert cli.main(["remote", str(db), "set-url", "https://example.test/work/"]) == 0
+    assert "https://example.test/work" in capsys.readouterr().out
+    assert cli.main(["remote", str(db), "status"]) == 0
+    out = capsys.readouterr().out
+    assert "remote:" in out and "https://example.test/work" in out
+    assert cli.main(["remote", str(db), "unlink"]) == 0
+    assert "unlinked" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# 8. TUI integration: status badge, `:sync`, `g y`, `:sync auto off`, `:conflicts`
+# ---------------------------------------------------------------------------
+
+def test_tui_remote_sync_and_conflicts_screen(tmp_path: Path) -> None:
+    import asyncio
+    from treenode.ui.app import TreenodeApp
+    from treenode.ui.screens.lists import ConflictsScreen
+
+    srv = Store.open(tmp_path / "srv.db")
+    r0 = ops.create_node(srv, "Inbox", notes="server original")
+    transport = make_web_transport(srv)
+    url = "https://example.test"
+
+    a_path = tmp_path / "tui_a.db"
+    clone_remote(url, a_path, transport=transport)
+    sa = Store.open(a_path)
+    cfg = Config(json.loads(json.dumps(DEFAULTS)))
+    cfg.data["sync"]["auto"] = False  # deterministic manual trigger in test
+
+    app = TreenodeApp(sa, cfg, raise_errors=True, sync_transport=transport)
+
+    async def _run() -> None:
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause()
+            # Status bar shows replica badge
+            assert "synced·manual" in app.sync_badge()
+
+            # Make an offline edit in TUI store -> badge shows pending
+            n_new = ops.create_node(sa, "From TUI", parent_id=r0)
+            ops.set_notes(sa, r0, "stale tui note")
+            assert "2 pending" in app.sync_badge()
+
+            # Meanwhile server gets a newer edit on r0.notes -> will cause conflict
+            ops.set_notes(srv, r0, "newer server note")
+
+            # Trigger sync via `:sync` command (runs in background thread)
+            await app.tree_screen.run_command("sync")
+            for _ in range(50):
+                await asyncio.sleep(0.05)
+                await pilot.pause()
+                if not app._sync_running and sa.outbox_count() == 0:
+                    break
+
+            assert sa.outbox_count() == 0
+            assert sa.conflict_count() == 1
+            assert "!1 conflict" in app.sync_badge()
+            assert sa.get("node", r0)["notes"] == "newer server note"
+            assert n_new < 0
+
+            # Toggle auto-sync live via `:sync auto on` / `:sync auto off`
+            await app.tree_screen.run_command("sync auto on")
+            assert app.auto_sync is True
+            await app.tree_screen.run_command("sync auto off")
+            assert app.auto_sync is False
+
+            # Open `:conflicts`, copy superseded text, dismiss conflict
+            await app.tree_screen.run_command("conflicts")
+            await pilot.pause()
+            assert isinstance(app.screen, ConflictsScreen)
+            assert len(app.screen.items) == 1
+            await pilot.press("d")
+            await pilot.pause()
+            assert sa.conflict_count() == 0
+            await pilot.press("q")
+            await pilot.pause()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sa.close()
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Multi-Replica Randomized Sync Fuzzer
+# ---------------------------------------------------------------------------
+
+def _pick_live(store: Store, rng: random.Random) -> int | None:
+    live = list(store.index.walk())
+    return rng.choice(live) if live else None
+
+
+def _random_mutation(store: Store, rng: random.Random, step: int) -> None:
+    """Apply one random valid mutation (including undo/redo) to `store`."""
+    live = list(store.index.walk())
+    trashed = [r["id"] for r in ops.trash_items(store)]
+    types = [t.id for t in T.all_types(store)]
+    choice = rng.randrange(22)
+
+    try:
+        if choice in (0, 1, 2) or not live:
+            parent = rng.choice([None, *live]) if live else None
+            tid = rng.choice(types) if types else ROOT_TYPE_ID
+            name = f"N{step}" + (" #auto" if rng.random() < 0.25 else "")
+            notes = f"note {step}"
+            if live and rng.random() < 0.35:
+                notes += f" see [[#{rng.choice(live)}]]"
+            ops.create_node(store, name, parent_id=parent, type_id=tid, notes=notes)
+
+        elif choice == 3:
+            nid = rng.choice(live)
+            ops.rename_node(store, nid, f"Ren{step}")
+
+        elif choice == 4:
+            nid = rng.choice(live)
+            extra = f" [[#{rng.choice(live)}]]" if rng.random() < 0.3 else ""
+            ops.set_notes(store, nid, f"Body {step}{extra}")
+
+        elif choice == 5:
+            nid = rng.choice(live)
+            if rng.random() < 0.5:
+                ops.add_manual_tags(store, [nid], [f"t{rng.randrange(5)}"])
+            else:
+                ops.remove_manual_tags(store, [nid], [f"t{rng.randrange(5)}"])
+
+        elif choice == 6 and len(live) >= 2:
+            nid = rng.choice(live)
+            parent = rng.choice([None, *live])
+            ops.move_nodes(store, [nid], parent)
+
+        elif choice == 7:
+            nid = rng.choice(live)
+            ops.shift_nodes(store, [nid], rng.choice([-1, 1]))
+
+        elif choice == 8:
+            nid = rng.choice(live)
+            if rng.random() < 0.5:
+                ops.indent_nodes(store, [nid])
+            else:
+                ops.outdent_nodes(store, [nid])
+
+        elif choice == 9:
+            parent = rng.choice([None, *live])
+            ops.sort_children(store, parent, key=rng.choice(["name", "created"]), descending=rng.random() < 0.5)
+
+        elif choice == 10 and len(live) >= 2:
+            nid = rng.choice(live)
+            ops.trash_nodes(store, [nid])
+
+        elif choice == 11 and trashed:
+            ops.restore_nodes(store, [rng.choice(trashed)])
+
+        elif choice == 12 and trashed and rng.random() < 0.4:
+            ops.purge_nodes(store, [rng.choice(trashed)])
+
+        elif choice == 13:
+            nid = rng.choice(live)
+            ops.clone_nodes(store, [nid], rng.choice([None, *live]), deep=rng.random() < 0.6)
+
+        elif choice == 14:
+            nid = rng.choice(live)
+            kind = rng.choice(["string", "integer", "checkbox", "node_link"])
+            fname = f"f{rng.randrange(4)}"
+            did = ops.add_field_def(store, "node", nid, fname, kind)
+            if kind == "string":
+                ops.set_field_value(store, nid, did, f"v{step}")
+            elif kind == "integer":
+                ops.set_field_value(store, nid, did, str(step))
+            elif kind == "checkbox":
+                ops.set_field_value(store, nid, did, "true")
+            elif kind == "node_link":
+                ops.set_field_value(store, nid, did, rng.choice(live))
+
+        elif choice == 15:
+            nid = rng.choice(live)
+            defs = ops.node_fields(store, nid)
+            if defs:
+                d = rng.choice(defs)
+                if rng.random() < 0.3:
+                    ops.clear_field_value(store, nid, d.id)
+                elif d.kind.value == "string":
+                    ops.set_field_value(store, nid, d.id, f"sv{step}")
+                elif d.kind.value == "integer":
+                    ops.set_field_value(store, nid, d.id, str(step))
+                elif d.kind.value == "checkbox":
+                    ops.toggle_checkbox(store, [nid], d.name, def_id=d.id)
+                elif d.kind.value == "node_link":
+                    ops.set_field_value(store, nid, d.id, rng.choice(live))
+
+        elif choice == 16:
+            ops.create_type(store, f"Type{step}", parent_id=rng.choice(types))
+
+        elif choice == 17:
+            nid = rng.choice(live)
+            ops.change_node_type(store, [nid], rng.choice(types))
+
+        elif choice == 18:
+            nid = rng.choice(live)
+            ops.set_bookmark(store, nid, name=f"BM{step}")
+
+        elif choice == 19:
+            ops.save_search(store, f"S{rng.randrange(3)}", f"t{rng.randrange(4)}")
+
+        elif choice == 20:
+            # Subtree doc edit
+            nid = rng.choice(live)
+            base_txt = subtreedoc.render(store, nid)
+            base = subtreedoc.parse(base_txt)
+            txt = base_txt + f"\n@@@   SubNew{step}\nBody {step}\n"
+            subtreedoc.apply(store, nid, subtreedoc.parse(txt), base)
+
+        elif choice == 21:
+            # Undo or redo (both before and after syncing!)
+            if rng.random() < 0.7:
+                store.undo()
+            else:
+                store.redo()
+    except (TreenodeError, ConflictError, ValueError):
+        pass
+
+
+@pytest.mark.parametrize("seed", fuzz_seeds(range(12)))
+def test_remote_sync_fuzz(tmp_path: Path, seed: int) -> None:
+    """Seeded multi-replica fuzz test: 2 desktop replicas + direct server edits,
+    offline periods, retries, undo/redo before & after sync -> exact convergence."""
+    rng = random.Random(seed)
+    srv = Store.open(tmp_path / f"srv_{seed}.db")
+    drop_post = [False]
+    transport = make_web_transport(srv, drop_after_post=drop_post)
+    url = "https://fuzz.test"
+
+    # Seed small initial tree
+    r0 = ops.create_node(srv, "Root0", notes="start")
+    ops.create_node(srv, "Child0", parent_id=r0)
+
+    pa = tmp_path / f"a_{seed}.db"
+    pb = tmp_path / f"b_{seed}.db"
+    clone_remote(url, pa, transport=transport)
+    clone_remote(url, pb, transport=transport)
+    sa = Store.open(pa)
+    sb = Store.open(pb)
+
+    try:
+        for step in range(32):
+            actor = rng.choices(["a", "b", "srv", "sync_a", "sync_b", "drop_a"], weights=[5, 5, 2, 2, 2, 1])[0]
+            if actor == "a":
+                _random_mutation(sa, rng, step)
+            elif actor == "b":
+                _random_mutation(sb, rng, step)
+            elif actor == "srv":
+                _random_mutation(srv, rng, step)
+            elif actor == "sync_a":
+                sync_once(sa, transport=transport)
+            elif actor == "sync_b":
+                sync_once(sb, transport=transport)
+            elif actor == "drop_a":
+                drop_post[0] = True
+                try:
+                    sync_once(sa, transport=transport)
+                except SyncOfflineError:
+                    pass
+                drop_post[0] = False
+
+        # Final convergence round: push all pending, then pull all latest
+        sync_once(sa, transport=transport)
+        sync_once(sb, transport=transport)
+        sync_once(sa, transport=transport)
+
+        assert sa.outbox_count() == 0
+        assert sb.outbox_count() == 0
+        assert [i for i in checkmod.check(srv) if i.kind != "broken_wikilink"] == []
+        assert [i for i in checkmod.check(sa) if i.kind != "broken_wikilink"] == []
+        assert [i for i in checkmod.check(sb) if i.kind != "broken_wikilink"] == []
+        assert canonical_tables(sa) == canonical_tables(srv)
+        assert canonical_tables(sb) == canonical_tables(srv)
+    finally:
+        sa.close()
+        sb.close()
+        srv.close()

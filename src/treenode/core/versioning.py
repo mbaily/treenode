@@ -921,6 +921,11 @@ def create_branch(store: Store, node_id: int, name: str, *,
         tx.update("node_branch", new_bid, {"stash_node_id": stash_id})
         if switch:
             _switch_branch_tx(tx, node_id, new_bid)
+        tx.emit_sync("branch.create", {
+            "node_id": node_id, "name": name,
+            "from_snapshot_id": from_snapshot_id, "switch": switch,
+            "temp_id": new_bid,
+        })
         return new_bid
 
 
@@ -930,7 +935,9 @@ def switch_branch(store: Store, node_id: int, branch_id: int) -> str:
     label = f"Switch branch to {target['name']!r}" if target else "Switch branch"
     with store.action(label) as tx:
         ops._require_live(tx, node_id)
-        return _switch_branch_tx(tx, node_id, branch_id)
+        bname = _switch_branch_tx(tx, node_id, branch_id)
+        tx.emit_sync("branch.switch", {"node_id": node_id, "branch_id": branch_id})
+        return bname
 
 
 def rename_branch(store: Store, branch_id: int, new_name: str) -> None:
@@ -949,6 +956,7 @@ def rename_branch(store: Store, branch_id: int, new_name: str) -> None:
         if clash is not None and clash["id"] != branch_id:
             raise NameConflictError(f"branch {new_name!r} already exists on this node")
         tx.update("node_branch", branch_id, {"name": new_name, "updated_at": tx.now})
+        tx.emit_sync("branch.rename", {"branch_id": branch_id, "name": new_name})
 
 
 def delete_branch(store: Store, branch_id: int) -> None:
@@ -974,6 +982,7 @@ def delete_branch(store: Store, branch_id: int) -> None:
         rest = tx.read("SELECT * FROM node_branch WHERE node_id = ?", (nid,))
         if len(rest) == 1 and rest[0]["name"].casefold() == MAIN_BRANCH and rest[0]["is_active"]:
             tx.delete("node_branch", rest[0]["id"])
+        tx.emit_sync("branch.delete", {"branch_id": branch_id})
 
 
 def promote_branch(store: Store, branch_id: int) -> int:
@@ -1034,6 +1043,9 @@ def promote_branch(store: Store, branch_id: int) -> int:
         rest = tx.read("SELECT * FROM node_branch WHERE node_id = ?", (nid,))
         if len(rest) == 1 and rest[0]["name"].casefold() == MAIN_BRANCH and rest[0]["is_active"]:
             tx.delete("node_branch", rest[0]["id"])
+        tx.emit_sync("branch.promote", {
+            "branch_id": branch_id, "temp_snapshot_id": safety_snap_id,
+        })
         return safety_snap_id
 
 
@@ -1072,6 +1084,9 @@ def fork_branch_to_sibling(store: Store, branch_id: int, name: str | None = None
         })
         ops._attach(tx, "node", new_id, owner["parent_id"], owner["position"] + 1)
         _apply_subtree_payload(tx, new_id, payload, branch_id=None, reuse_ids=False)
+        tx.emit_sync("branch.fork", {
+            "branch_id": branch_id, "name": name, "temp_id": new_id,
+        })
         return new_id
 
 
@@ -1085,7 +1100,7 @@ def create_node_snapshot(store: Store, node_id: int, label: str = "") -> int:
         ops._require_live(tx, node_id)
         bname = active_branch_name(tx, node_id) or MAIN_BRANCH
         payload, cnt = serialize_subtree(tx, node_id)
-        return tx.insert("node_snapshot", {
+        sid = tx.insert("node_snapshot", {
             "node_id": node_id,
             "label": label,
             "branch_name": bname,
@@ -1093,6 +1108,10 @@ def create_node_snapshot(store: Store, node_id: int, label: str = "") -> int:
             "created_at": tx.now,
             "payload": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
         })
+        tx.emit_sync("node_snapshot.create", {
+            "node_id": node_id, "label": label, "temp_id": sid,
+        })
+        return sid
 
 
 def list_node_snapshots(db: Store | Tx, node_id: int) -> list[SnapshotInfo]:
@@ -1124,6 +1143,7 @@ def delete_node_snapshot(store: Store, snapshot_id: int) -> None:
         for br in tx.read("SELECT id FROM node_branch WHERE base_snapshot_id = ?", (snapshot_id,)):
             tx.update("node_branch", br["id"], {"base_snapshot_id": None})
         tx.delete("node_snapshot", snapshot_id)
+        tx.emit_sync("node_snapshot.delete", {"snapshot_id": snapshot_id})
 
 
 def restore_node_snapshot(store: Store, snapshot_id: int, *,
@@ -1176,12 +1196,19 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
             })
             ops._attach(tx, "node", new_id, owner["parent_id"], owner["position"] + 1)
             _apply_subtree_payload(tx, new_id, payload, branch_id=None, reuse_ids=False)
+            tx.emit_sync("node_snapshot.restore", {
+                "snapshot_id": snapshot_id, "mode": "copy",
+                "copy_name": copy_name, "temp_id": new_id,
+            })
             return new_id
 
     if mode == "inplace":
         with store.action(f"Restore snapshot {srow['label']!r}") as tx:
             ops._require_live(tx, nid)
             _apply_subtree_payload(tx, nid, payload, reuse_ids=True)
+            tx.emit_sync("node_snapshot.restore", {
+                "snapshot_id": snapshot_id, "mode": "inplace",
+            })
             return nid
 
     raise ValidationError(f"unknown restore mode {mode!r}")
@@ -1207,7 +1234,7 @@ def _dump_db_payload(db: Store | Tx) -> tuple[dict[str, Any], int]:
     return {"v": 1, "tables": tables}, live_count
 
 
-def create_db_snapshot(store: Store, label: str = "") -> int:
+def create_db_snapshot(store: Store, label: str = "", *, _emit_sync: bool = True) -> int:
     """Create a compressed whole-DB snapshot stored inside `db_snapshot`.
     Does not disturb the undo/redo stack."""
     if store.readonly:
@@ -1219,11 +1246,18 @@ def create_db_snapshot(store: Store, label: str = "") -> int:
         payload, live_count = _dump_db_payload(store)
         blob = _compress_json(payload)
         now = utc_now()
-        cur = store.conn.execute(
-            "INSERT INTO db_snapshot(label, node_count, created_at, payload_gz) VALUES (?, ?, ?, ?)",
-            (label, live_count, now, blob),
-        )
-        sid = cur.lastrowid
+        if store.is_replica and not store._suppress_outbox:
+            sid = store._alloc_temp_id()
+            store.conn.execute(
+                "INSERT INTO db_snapshot(id, label, node_count, created_at, payload_gz) VALUES (?, ?, ?, ?, ?)",
+                (sid, label, live_count, now, blob),
+            )
+        else:
+            cur = store.conn.execute(
+                "INSERT INTO db_snapshot(label, node_count, created_at, payload_gz) VALUES (?, ?, ?, ?)",
+                (label, live_count, now, blob),
+            )
+            sid = cur.lastrowid
         assert sid is not None
         store._record_sync_row(
             "db_snapshot", "i", {"id": sid},
@@ -1231,6 +1265,8 @@ def create_db_snapshot(store: Store, label: str = "") -> int:
             ts=now,
         )
         store.record_event(f"DB snapshot {label!r}", ts=now)
+        if _emit_sync and store.is_replica and not store._suppress_outbox:
+            store.enqueue_outbox_op("db_snapshot.create", {"label": label, "temp_id": sid}, ts=now)
         store.conn.execute("COMMIT")
         store.version += 1
         return sid
@@ -1269,6 +1305,8 @@ def delete_db_snapshot(store: Store, snapshot_id: int) -> None:
         store._record_sync_row("db_snapshot", "d", {"id": snapshot_id}, None)
         lbl = snap_row["label"] if snap_row is not None else f"#{snapshot_id}"
         store.record_event(f"Delete DB snapshot {lbl!r}")
+        if store.is_replica and not store._suppress_outbox:
+            store.enqueue_outbox_op("db_snapshot.delete", {"snapshot_id": snapshot_id})
         store.conn.execute("COMMIT")
         store.version += 1
     except BaseException:
@@ -1309,9 +1347,12 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
 
     safety_id: int | None = None
     if auto_snapshot:
-        safety_id = create_db_snapshot(store, f"Before restore: {snap_label}")
+        safety_id = create_db_snapshot(store, f"Before restore: {snap_label}", _emit_sync=False)
 
     with store.action(f"Restore DB snapshot {snap_label!r}", full_sync_marker=True) as tx:
+        tx.emit_sync("db_snapshot.restore", {
+            "snapshot_id": snapshot_id, "auto_snapshot": auto_snapshot,
+        })
         # ---- 1. Clear current database in FK-safe, undo-reversible order ----
         for r in tx.read("SELECT * FROM bookmark"):
             tx.delete("bookmark", r["id"])

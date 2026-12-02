@@ -7,7 +7,7 @@ This file is automatically loaded by Antigravity sessions and subagents working 
 ## Repository Architecture & Permanent Invariants
 
 - **Storage & Core (`src/treenode/db/`, `src/treenode/core/`):**
-  - SQLite is the single source of truth per database file (`schema.py`, `SCHEMA_VERSION = 8` with `sync_change`, `sync_lww`, `sync_client_op`, `sync_id_map`, and append-only `event_log`/`event_log_node`; v7 adds `saved_search.pinned`, v8 adds cross-session `event_log`).
+  - SQLite is the single source of truth per database file (`schema.py`, `SCHEMA_VERSION = 9` with `sync_change`, `sync_lww`, `sync_client_op`, `sync_id_map`, append-only `event_log`/`event_log_node`, and desktop-replica `sync_outbox`/`sync_conflict`; v7 adds `saved_search.pinned`, v8 adds cross-session `event_log`, v9 adds desktop/laptop replica outbox/conflict tables and `undo_group.sync_ops_json`).
   - `core` never imports `ui` or `web`.
   - Every data mutation MUST go through `Store.action()` / `core/ops.py` (or `versioning.py` / `sheet.py` helpers using `Store.action()`) so it is atomic, recorded in the per-session undo log (`undo_group` / `undo_op`), and tracked in `sync_change` / `sync_lww`.
   - **Simultaneous editing:** Multiple TUI processes and browser sessions can edit the same `.db` concurrently. Web sync endpoints (`core/sync.py`) apply mutations through `core` ops (calling `store.sync()`, respecting `PRAGMA data_version`, field-level LWW timestamps normalized to 6-digit UTC microseconds, and per-session undo) so TUI sessions and other browsers see edits live within ~1–2 seconds.

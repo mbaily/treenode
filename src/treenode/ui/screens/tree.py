@@ -1127,6 +1127,9 @@ class TreeScreen(BaseScreen):
         from treenode.ui.screens.lists import EventLogScreen
         self.app.push_screen(EventLogScreen())
 
+    def do_sync_now(self) -> None:
+        self.tapp.trigger_sync(manual=True)
+
     def do_back(self) -> None:
         pass  # the main screen is never dismissed
 
@@ -1409,6 +1412,43 @@ class TreeScreen(BaseScreen):
             self.app.push_screen(EventLogScreen())
         else:
             raise ValidationError("usage: log [here]")
+
+    def cmd_sync(self, args: list[str], rest: str) -> None:
+        if not args:
+            self.tapp.trigger_sync(manual=True)
+            return
+        sub = args[0].lower()
+        if sub == "full":
+            self.tapp.trigger_sync(force_full=True, manual=True)
+            return
+        if sub == "auto":
+            if len(args) == 1:
+                self.tapp.auto_sync = not self.tapp.auto_sync
+            elif args[1].lower() in ("on", "true", "1", "yes"):
+                self.tapp.auto_sync = True
+            elif args[1].lower() in ("off", "false", "0", "no"):
+                self.tapp.auto_sync = False
+            else:
+                raise ValidationError("usage: sync auto [on|off]")
+            self.update_info()
+            self.flash(f"background auto-sync {'on' if self.tapp.auto_sync else 'off'}")
+            return
+        if sub == "status":
+            info = self.store.remote_info()
+            if info is None:
+                self.flash("standalone local database (no remote)")
+                return
+            auto = "on" if self.tapp.auto_sync else "off"
+            self.flash(
+                f"{info['url']} · seq {info['seq']} · {info['pending']} pending"
+                f" · {info['conflicts']} conflict(s) · auto {auto}"
+            )
+            return
+        raise ValidationError("usage: sync [full | auto [on|off] | status]")
+
+    def cmd_conflicts(self, args: list[str], rest: str) -> None:
+        from treenode.ui.screens.lists import ConflictsScreen
+        self.app.push_screen(ConflictsScreen())
 
     def cmd_import(self, args: list[str], rest: str) -> None:
         from pathlib import Path
