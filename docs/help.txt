@@ -28,6 +28,8 @@ Keys for this screen (tree)  —  numeric count prefixes supported (e.g. 5j, 10G
   ctrl+p                fuzzy find by path
   g /                   full-text search (names, notes & text fields)
   f                     live hierarchical tree filter (v2 query)
+  g o                   toggle the incomplete-items tree filter
+  g O                   show incomplete items in a flat results list
   :                     command palette
   o                     add sibling below
   O                     add sibling above

@@ -22,6 +22,8 @@ from treenode.ui.screens.picker import CommandPalette, PickerScreen, PickItem, n
 from treenode.ui.sources import NodeSource
 from treenode.ui.widgets import TreeView
 
+_INCOMPLETE_QUERY = "completed=false"
+
 
 def _plural(n: int, w: str) -> str:
     return f"{n} {w}" if n == 1 else f"{n} {w}s"
@@ -394,6 +396,15 @@ class TreeScreen(BaseScreen):
             self.status.set("")
             return
         self.apply_tree_filter(v)
+
+    def do_toggle_incomplete_filter(self) -> None:
+        if self.node_source.filter_query == _INCOMPLETE_QUERY:
+            self.clear_tree_filter()
+        else:
+            self.apply_tree_filter(_INCOMPLETE_QUERY)
+
+    def do_search_incomplete(self) -> None:
+        self.show_results(_INCOMPLETE_QUERY, title="Incomplete items")
 
     def do_jump_back(self) -> None:
         for _ in range(self.take_count()):

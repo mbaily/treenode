@@ -877,6 +877,34 @@ def test_tui_add_child_typed_and_delete_field_picker(store):
     run_ui(store, s)
 
 
+def test_incomplete_item_shortcuts(store):
+    task_type = ops.create_type(store, "Task")
+    completed = ops.add_field_def(store, "type", task_type, "Completed", "checkbox")
+    project = ops.create_node(store, "Project")
+    first = ops.create_node(store, "Unset", project, type_id=task_type)
+    second = ops.create_node(store, "Unchecked", project, type_id=task_type)
+    checked = ops.create_node(store, "Checked", project, type_id=task_type)
+    ops.set_field_value(store, second, completed, False)
+    ops.set_field_value(store, checked, completed, True)
+    ops.set_expanded_many(store, [project], True)
+    ops.create_node(store, "Unrelated")
+
+    async def s(ui):
+        await ui.press("g", "o")
+        assert ui.visible() == ["Project", "  Unset", "  Unchecked"]
+
+        await ui.press("g", "O")
+        assert ui.screen_name == "SearchResultsScreen"
+        assert ui.screen.ids == [first, second]
+        await ui.press("q")
+        assert ui.visible() == ["Project", "  Unset", "  Unchecked"]
+
+        await ui.press("g", "o")
+        assert ui.visible() == ["Project", "  Unset", "  Unchecked", "  Checked", "Unrelated"]
+
+    run_ui(store, s)
+
+
 def test_tui_live_hierarchical_tree_filter(store):
     t = ops.create_type(store, "Task")
     d = ops.add_field_def(store, "type", t, "completed", "checkbox", default_value="false")

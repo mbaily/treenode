@@ -143,6 +143,8 @@ and `f` with the [query language](#6-query-language).
 | Key / command | Action |
 |---------------|--------|
 | `f` | Prompts `Filter tree (blank to clear):` and re-filters the tree as you type. The prompt starts with the current filter. `Enter` applies it; `Esc` restores the previous filter. |
+| `g o` | Toggle the `completed=false` filter. Press it again to show the full tree. |
+| `g O` | Show `completed=false` matches in a flat results list. |
 | `:filter QUERY` | Apply a filter directly. `:filter` with no query clears it. |
 | `:unfilter` | Clear the filter. |
 | `Esc` | Clears the filter once there is no visual mode or selection left to clear. |
