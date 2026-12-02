@@ -1,12 +1,13 @@
-"""Dialog for adding a link between two nodes selected in the tree."""
+"""Screen for adding a link between two nodes selected in the tree."""
 
 from dataclasses import dataclass
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
-from textual.screen import ModalScreen
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Input, Label, Static
+
+from treenode.ui.base import BaseScreen
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,19 +17,25 @@ class LinkNode:
     path: str
 
 
-class NodeLinkDialog(ModalScreen[tuple[str, int, int] | None]):
-    CSS = """
-    NodeLinkDialog { align: center middle; background: $background 65%; }
-    NodeLinkDialog #link-dialog {
-        width: 90%; max-width: 76; height: auto; max-height: 100%;
-        padding: 1 2; border: round $primary; background: $surface;
-        overflow-y: auto;
+class NodeLinkScreen(BaseScreen):
+    TITLE_TEXT = "Add node link"
+    SCREEN_NAME = "node_link"
+    KEYMAP = {}
+    SUPPORTS_COUNT = False
+
+    DEFAULT_CSS = """
+    NodeLinkScreen #link-form { background: $surface; }
+    NodeLinkScreen .link-row { height: auto; }
+    NodeLinkScreen .link-label { width: 16; text-style: bold; }
+    NodeLinkScreen .link-value { width: 1fr; }
+    NodeLinkScreen #link-name-row, NodeLinkScreen #link-source-row { margin-bottom: 1; }
+    NodeLinkScreen #link-field-name {
+        width: 1fr; height: 1; padding: 0; border: none; background: $boost;
     }
-    NodeLinkDialog #link-title { text-style: bold; margin-bottom: 1; }
-    NodeLinkDialog #link-direction { padding: 0 1; }
-    NodeLinkDialog #link-direction:focus { background: $primary 40%; }
-    NodeLinkDialog #link-hint { color: $text-muted; margin-top: 1; }
-    NodeLinkDialog #link-error { color: $error; }
+    NodeLinkScreen #link-field-name:focus { border: none; background: $accent 30%; }
+    NodeLinkScreen #link-direction { height: auto; }
+    NodeLinkScreen #link-direction:focus { background: $accent 45%; }
+    NodeLinkScreen #link-hint { color: $text-muted; margin-top: 1; }
     """
     BINDINGS = [
         Binding("s", "swap", show=False),
@@ -43,18 +50,24 @@ class NodeLinkDialog(ModalScreen[tuple[str, int, int] | None]):
         self.target = target
         self.show_paths = False
 
-    def compose(self) -> ComposeResult:
-        with Vertical(id="link-dialog"):
-            yield Label("Add node link", id="link-title")
-            yield Label("Link field name")
-            yield Input(id="link-field-name", select_on_focus=False)
-            direction = Static(id="link-direction", markup=False)
+    def compose_body(self) -> ComposeResult:
+        with VerticalScroll(id="link-form", can_focus=False):
+            with Horizontal(id="link-name-row", classes="link-row"):
+                yield Label("Link field name", classes="link-label")
+                yield Input(id="link-field-name", select_on_focus=False)
+            direction = Vertical(id="link-direction")
             direction.can_focus = True
-            yield direction
+            with direction:
+                with Horizontal(id="link-source-row", classes="link-row"):
+                    yield Label("Add field to", classes="link-label")
+                    yield Static(id="link-source", classes="link-value", markup=False)
+                with Horizontal(classes="link-row"):
+                    yield Label("Link to", classes="link-label")
+                    yield Static(id="link-target", classes="link-value", markup=False)
             yield Static(id="link-hint")
-            yield Static(id="link-error")
 
     def on_mount(self) -> None:
+        super().on_mount()
         self.show_direction()
         self.query_one("#link-field-name", Input).focus()
 
@@ -65,9 +78,8 @@ class NodeLinkDialog(ModalScreen[tuple[str, int, int] | None]):
         else:
             source, target = self.source.name, self.target.name
             path_hint = "F2 show paths"
-        self.query_one("#link-direction", Static).update(
-            f"Add field to {source}\n\nLink to {target}"
-        )
+        self.query_one("#link-source", Static).update(source)
+        self.query_one("#link-target", Static).update(target)
         self.query_one("#link-hint", Static).update(
             f"Tab change focus · s swap nodes · {path_hint} · Enter add · Esc cancel"
         )
@@ -86,13 +98,14 @@ class NodeLinkDialog(ModalScreen[tuple[str, int, int] | None]):
         self.show_direction()
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        self.query_one("#link-error", Static).update("")
+        if event.input.id == "link-field-name":
+            self.flash("")
 
     def action_accept(self) -> None:
         field = self.query_one("#link-field-name", Input)
         name = field.value.strip()
         if not name:
-            self.query_one("#link-error", Static).update("Enter a link field name.")
+            self.flash("Enter a link field name.", error=True)
             field.focus()
             return
         self.dismiss((name, self.source.node_id, self.target.node_id))

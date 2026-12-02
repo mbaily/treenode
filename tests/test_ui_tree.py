@@ -151,24 +151,36 @@ def test_add_node_link_between_selected_nodes(store):
         await ui.goto("Other")
         await ui.press("g", "L")
         assert ui.cursor_name == "Other"
-        assert ui.screen_name == "NodeLinkDialog"
+        assert ui.screen_name == "NodeLinkScreen"
+        title = ui.screen.query_one("#title")
+        assert title.render().plain.startswith("Add node link")
+        assert title.region.width == ui.screen.size.width
+        assert ui.screen.status.region.y == ui.screen.size.height - 1
         direction = ui.screen.query_one("#link-direction")
         name = ui.screen.query_one("#link-field-name")
-        assert direction.render().plain == "Add field to Target\n\nLink to Source"
+        source_value = ui.screen.query_one("#link-source")
+        target_value = ui.screen.query_one("#link-target")
+        assert name.region.x == source_value.region.x == target_value.region.x
+        assert target_value.region.y == source_value.region.bottom + 1
+
+        def shown_nodes():
+            return source_value.render().plain, target_value.render().plain
+
+        assert shown_nodes() == ("Target", "Source")
 
         await ui.press("enter")
-        assert "Enter a link field name" in ui.screen.query_one("#link-error").render().plain
+        assert "Enter a link field name" in ui.status
         await ui.type("Related tasks")
         assert name.value == "Related tasks"
-        assert direction.render().plain == "Add field to Target\n\nLink to Source"
+        assert shown_nodes() == ("Target", "Source")
         await ui.press("f2")
         assert name.has_focus
-        assert direction.render().plain == "Add field to Right / Target\n\nLink to Left / Source"
+        assert shown_nodes() == ("Right / Target", "Left / Source")
         await ui.press("tab", "s")
-        assert direction.render().plain == "Add field to Left / Source\n\nLink to Right / Target"
+        assert shown_nodes() == ("Left / Source", "Right / Target")
         await ui.press("f2")
         assert direction.has_focus
-        assert direction.render().plain == "Add field to Source\n\nLink to Target"
+        assert shown_nodes() == ("Source", "Target")
         assert name.value == "Related tasks"
 
         await ui.press("enter")
@@ -203,7 +215,7 @@ def test_add_node_link_requires_two_selected_nodes_and_can_cancel(store):
             await ui.press("escape", "g", "g")
 
         await ui.press("space", "space", "g", "L")
-        assert ui.screen_name == "NodeLinkDialog"
+        assert ui.screen_name == "NodeLinkScreen"
         await ui.type("Related")
         await ui.press("escape")
         assert ui.screen_name == "TreeScreen"

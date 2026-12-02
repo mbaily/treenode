@@ -17,7 +17,7 @@ from treenode.io import FORMATS, export_file, export_text, import_file, import_t
 from treenode.ui.base import BaseScreen
 from treenode.ui.selection import OrderedIdSet
 from treenode.ui.keymap import TREE_KEYS, Match
-from treenode.ui.screens.node_link import LinkNode, NodeLinkDialog
+from treenode.ui.screens.node_link import LinkNode, NodeLinkScreen
 from treenode.ui.screens.picker import CommandPalette, PickerScreen, PickItem, node_items
 from treenode.ui.sources import NodeSource
 from treenode.ui.widgets import TreeView
@@ -1331,7 +1331,7 @@ class TreeScreen(BaseScreen):
         idx = self.store.index
         if not idx.is_live(source) or not idx.is_live(target):
             raise NotFoundError("a selected node is no longer in the tree")
-        result = await self.app.push_screen_wait(NodeLinkDialog(
+        result = await self.app.push_screen_wait(NodeLinkScreen(
             LinkNode(source, idx.get(source).name, idx.path(source, " / ")),
             LinkNode(target, idx.get(target).name, idx.path(target, " / ")),
         ))

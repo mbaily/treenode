@@ -243,7 +243,7 @@ otherwise. Selected rows are marked in the tree, and the status bar shows
 | `*` | Select the cursor node and its whole subtree. |
 | `g a` | Select every visible row. |
 | `g i` | Invert the selection over the visible rows. |
-| `g L` | Add a `node_link` field between exactly two selected nodes. The dialog starts with the first selected node as the source. Press `F2` to toggle between node names and full paths. Type the field name, press `Tab` then `s` to swap the nodes if needed, and press `Enter` to add the link. |
+| `g L` | Open the **Add node link** screen for exactly two selected nodes. The first selected node is the source. Press `F2` to toggle between node names and full paths. Type the field name, press `Tab` then `s` to swap the nodes if needed, and press `Enter` to add the link. |
 | `Esc` | Leaves visual mode first. On the next press it clears the selection, and after that it clears the tree filter. |
 | `:select QUERY` | Add the nodes matching a query to the selection. |
 | `:select! QUERY` | Replace the selection with the nodes matching a query. |
