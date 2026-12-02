@@ -170,6 +170,7 @@ and `f` with the [query language](#6-query-language).
 | `g +` | **Fill with a preview:** step the value, jump to today, catch up to today, add several, or type the name. |
 | `i` / `Enter` | **Rename** the node. The prompt starts with the current name. |
 | `e` | Open the [details screen](#9-details-screen). |
+| `g d` | **Follow a node link** from the highlighted node. If it has several filled `node_link` fields, pick one by field name and target path. Use `ctrl+o` to jump back. |
 | `c` | **Toggle the checkbox** on the node. If the node has several checkbox fields, pick one. Checkboxes cycle ☐ → ☑, then → ☒ cancelled when that field allows it, then back to ☐. |
 | `S` | Open the node's [spreadsheet](#12-spreadsheets). If it has none, treenode offers to add a `Sheet` field. If it has several, pick one. |
 | `v` | View the node's notes as rendered [Markdown](#11-markdown-viewer-and-wiki-links). |
@@ -242,7 +243,7 @@ otherwise. Selected rows are marked in the tree, and the status bar shows
 | `*` | Select the cursor node and its whole subtree. |
 | `g a` | Select every visible row. |
 | `g i` | Invert the selection over the visible rows. |
-| `g L` | Add a `node_link` field between exactly two selected nodes. The dialog starts with the first selected node as the source. Type the field name, press `Tab` then `s` to swap the nodes if needed, and press `Enter` to add the link. |
+| `g L` | Add a `node_link` field between exactly two selected nodes. The dialog starts with the first selected node as the source. Press `F2` to toggle between node names and full paths. Type the field name, press `Tab` then `s` to swap the nodes if needed, and press `Enter` to add the link. |
 | `Esc` | Leaves visual mode first. On the next press it clears the selection, and after that it clears the tree filter. |
 | `:select QUERY` | Add the nodes matching a query to the selection. |
 | `:select! QUERY` | Replace the selection with the nodes matching a query. |

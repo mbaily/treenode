@@ -1,10 +1,19 @@
 """Dialog for adding a link between two nodes selected in the tree."""
 
+from dataclasses import dataclass
+
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Input, Label, Static
+
+
+@dataclass(frozen=True, slots=True)
+class LinkNode:
+    node_id: int
+    name: str
+    path: str
 
 
 class NodeLinkDialog(ModalScreen[tuple[str, int, int] | None]):
@@ -23,14 +32,16 @@ class NodeLinkDialog(ModalScreen[tuple[str, int, int] | None]):
     """
     BINDINGS = [
         Binding("s", "swap", show=False),
+        Binding("f2", "toggle_paths", show=False),
         Binding("enter", "accept", show=False, priority=True),
         Binding("escape", "cancel", show=False),
     ]
 
-    def __init__(self, source: tuple[int, str], target: tuple[int, str]) -> None:
+    def __init__(self, source: LinkNode, target: LinkNode) -> None:
         super().__init__()
         self.source = source
         self.target = target
+        self.show_paths = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="link-dialog"):
@@ -40,7 +51,7 @@ class NodeLinkDialog(ModalScreen[tuple[str, int, int] | None]):
             direction = Static(id="link-direction", markup=False)
             direction.can_focus = True
             yield direction
-            yield Static("Tab change focus · s swap nodes · Enter add · Esc cancel", id="link-hint")
+            yield Static(id="link-hint")
             yield Static(id="link-error")
 
     def on_mount(self) -> None:
@@ -48,10 +59,17 @@ class NodeLinkDialog(ModalScreen[tuple[str, int, int] | None]):
         self.query_one("#link-field-name", Input).focus()
 
     def show_direction(self) -> None:
-        source_id, source_path = self.source
-        target_id, target_path = self.target
+        if self.show_paths:
+            source, target = self.source.path, self.target.path
+            path_hint = "F2 show names"
+        else:
+            source, target = self.source.name, self.target.name
+            path_hint = "F2 show paths"
         self.query_one("#link-direction", Static).update(
-            f"Add field to {source_path} (#{source_id})\nLink to {target_path} (#{target_id})"
+            f"Add field to {source}\n\nLink to {target}"
+        )
+        self.query_one("#link-hint", Static).update(
+            f"Tab change focus · s swap nodes · {path_hint} · Enter add · Esc cancel"
         )
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
@@ -61,6 +79,10 @@ class NodeLinkDialog(ModalScreen[tuple[str, int, int] | None]):
 
     def action_swap(self) -> None:
         self.source, self.target = self.target, self.source
+        self.show_direction()
+
+    def action_toggle_paths(self) -> None:
+        self.show_paths = not self.show_paths
         self.show_direction()
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -73,7 +95,7 @@ class NodeLinkDialog(ModalScreen[tuple[str, int, int] | None]):
             self.query_one("#link-error", Static).update("Enter a link field name.")
             field.focus()
             return
-        self.dismiss((name, self.source[0], self.target[0]))
+        self.dismiss((name, self.source.node_id, self.target.node_id))
 
     def action_cancel(self) -> None:
         self.dismiss(None)

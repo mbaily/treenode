@@ -137,28 +137,38 @@ def test_selection_space_visual_and_bulk_delete(store):
 
 
 def test_add_node_link_between_selected_nodes(store):
-    source = ops.create_node(store, "Source")
-    target = ops.create_node(store, "Target")
+    left = ops.create_node(store, "Left")
+    right = ops.create_node(store, "Right")
+    source = ops.create_node(store, "Source", left)
+    target = ops.create_node(store, "Target", right)
     ops.create_node(store, "Other")
 
     async def s(ui):
         await ui.goto("Target")
         await ui.press("space")
         await ui.goto("Source")
-        await ui.press("space", "j", "g", "L")
+        await ui.press("space")
+        await ui.goto("Other")
+        await ui.press("g", "L")
         assert ui.cursor_name == "Other"
         assert ui.screen_name == "NodeLinkDialog"
         direction = ui.screen.query_one("#link-direction")
         name = ui.screen.query_one("#link-field-name")
-        assert direction.render().plain == f"Add field to Target (#{target})\nLink to Source (#{source})"
+        assert direction.render().plain == "Add field to Target\n\nLink to Source"
 
         await ui.press("enter")
         assert "Enter a link field name" in ui.screen.query_one("#link-error").render().plain
         await ui.type("Related tasks")
         assert name.value == "Related tasks"
-        assert direction.render().plain.startswith("Add field to Target")
+        assert direction.render().plain == "Add field to Target\n\nLink to Source"
+        await ui.press("f2")
+        assert name.has_focus
+        assert direction.render().plain == "Add field to Right / Target\n\nLink to Left / Source"
         await ui.press("tab", "s")
-        assert direction.render().plain == f"Add field to Source (#{source})\nLink to Target (#{target})"
+        assert direction.render().plain == "Add field to Left / Source\n\nLink to Right / Target"
+        await ui.press("f2")
+        assert direction.has_focus
+        assert direction.render().plain == "Add field to Source\n\nLink to Target"
         assert name.value == "Related tasks"
 
         await ui.press("enter")
@@ -198,6 +208,67 @@ def test_add_node_link_requires_two_selected_nodes_and_can_cancel(store):
         await ui.press("escape")
         assert ui.screen_name == "TreeScreen"
         assert all(ops.node_fields(store, node) == [] for node in nodes)
+
+    run_ui(store, s)
+
+
+def test_follow_single_node_link_from_tree_and_jump_back(store):
+    base = ops.create_type(store, "Base")
+    subtype = ops.create_type(store, "Subtype", base)
+    link = ops.add_field_def(store, "type", base, "Reference", "node_link")
+    source = ops.create_node(store, "Source", type_id=subtype)
+    folder = ops.create_node(store, "Folder")
+    target = ops.create_node(store, "Target", folder)
+    other = ops.create_node(store, "Other")
+    ops.add_field_def(store, "node", source, "Empty link", "node_link")
+    ops.set_field_value(store, source, link, target)
+
+    async def s(ui):
+        await ui.goto("Other")
+        await ui.press("space")
+        await ui.goto("Source")
+        assert "  Target" not in ui.visible()
+        await ui.press("g", "d")
+        assert ui.screen_name == "TreeScreen"
+        assert ui.cursor_name == "Target"
+        assert ui.app.selection == {other}
+
+        await ui.press("g", "d")
+        assert "no link fields with a value" in ui.status
+        await ui.press("ctrl+o")
+        assert ui.cursor_name == "Source"
+
+    run_ui(store, s)
+
+
+def test_follow_node_link_picker_shows_paths_and_unavailable_targets(store):
+    source = ops.create_node(store, "Source")
+    folder = ops.create_node(store, "Folder")
+    target = ops.create_node(store, "Target", folder)
+    old_target = ops.create_node(store, "Old target")
+    current_link = ops.add_field_def(store, "node", source, "Current", "node_link")
+    old_link = ops.add_field_def(store, "node", source, "Old", "node_link")
+    ops.set_field_value(store, source, current_link, target)
+    ops.set_field_value(store, source, old_link, old_target)
+    ops.trash_nodes(store, [old_target])
+
+    async def s(ui):
+        await ui.press("g", "d")
+        assert ui.screen_name == "PickerScreen"
+        assert [(item.name, item.path) for item in ui.screen.items] == [
+            ("Current", "Folder / Target"), ("Old", f"#{old_target} (unavailable)"),
+        ]
+        await ui.press("escape")
+        assert ui.cursor_name == "Source"
+
+        await ui.press("g", "d")
+        await ui.enter_text("Old")
+        assert ui.cursor_name == "Source"
+        assert "node is not in the tree" in ui.status
+
+        await ui.press("g", "d")
+        await ui.enter_text("Current")
+        assert ui.cursor_name == "Target"
 
     run_ui(store, s)
 

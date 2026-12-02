@@ -37,6 +37,7 @@ Keys for this screen (tree)  —  numeric count prefixes supported (e.g. 5j, 10G
   g +                   fill with a preview: step, today, up to today, several, edit, or carry uncompleted (ctrl+r)
   i, r, enter           rename
   e                     details screen
+  g d                   follow a link field on the highlighted node (picker if several)
   c                     toggle checkbox on current node
   S                     open spreadsheet on current node
   v                     view notes as Markdown

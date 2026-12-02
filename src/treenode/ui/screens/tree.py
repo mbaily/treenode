@@ -17,7 +17,7 @@ from treenode.io import FORMATS, export_file, export_text, import_file, import_t
 from treenode.ui.base import BaseScreen
 from treenode.ui.selection import OrderedIdSet
 from treenode.ui.keymap import TREE_KEYS, Match
-from treenode.ui.screens.node_link import NodeLinkDialog
+from treenode.ui.screens.node_link import LinkNode, NodeLinkDialog
 from treenode.ui.screens.picker import CommandPalette, PickerScreen, PickItem, node_items
 from treenode.ui.sources import NodeSource
 from treenode.ui.widgets import TreeView
@@ -589,6 +589,35 @@ class TreeScreen(BaseScreen):
     def do_details(self) -> None:
         from treenode.ui.screens.details import DetailsScreen
         self.app.push_screen(DetailsScreen(self.require_cursor()))
+
+    async def do_follow_node_link(self) -> None:
+        source = self.require_cursor()
+        with self.store.read_snapshot():
+            values = ops.node_values(self.store, source)
+            links = [
+                (field.name, values[field.id]) for field in ops.node_fields(self.store, source)
+                if field.kind is F.Kind.NODE_LINK and field.id in values
+            ]
+        if not links:
+            raise ValidationError("no link fields with a value on this node")
+
+        if len(links) == 1:
+            _, target = links[0]
+        else:
+            idx = self.store.index
+            items = [
+                PickItem(target, name, path=idx.path(target, " / ") if idx.is_live(target)
+                         else f"#{target} (unavailable)")
+                for name, target in links
+            ]
+            target = await self.app.push_screen_wait(PickerScreen("Follow node link", items))
+            if target is None:
+                return
+
+        if self.store.sync():
+            self.refresh_tree()
+        target, = self.store.resolve_node_ids([target])
+        self.goto(target)
 
     async def do_toggle_checkbox(self) -> None:
         cid = self.require_cursor()
@@ -1303,7 +1332,8 @@ class TreeScreen(BaseScreen):
         if not idx.is_live(source) or not idx.is_live(target):
             raise NotFoundError("a selected node is no longer in the tree")
         result = await self.app.push_screen_wait(NodeLinkDialog(
-            (source, idx.path(source, " / ")), (target, idx.path(target, " / ")),
+            LinkNode(source, idx.get(source).name, idx.path(source, " / ")),
+            LinkNode(target, idx.get(target).name, idx.path(target, " / ")),
         ))
         if result is None:
             return
