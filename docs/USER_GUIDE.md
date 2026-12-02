@@ -254,7 +254,7 @@ on them.
 
 | Key | Action |
 |-----|--------|
-| `d d` | **Delete to trash.** Deleting a subtree, or more nodes than `confirm_bulk_delete_over` (default 1), asks for confirmation first. Deleted nodes can be pasted back with `p` / `P` or restored from `:trash`. |
+| `d d` | **Delete to trash.** Moves the cursor node (or selection) and its subtree to the trash immediately, with no confirmation. Deleted nodes can be pasted back with `p` / `P` / `g P`, undone with `u`, or restored from `:trash`. |
 | `x` | **Cut** the nodes for a move. They stay where they are until you paste. |
 | `Y` | **Yank (copy).** Remembers the subtrees so `p`/`P`/`g P` can clone them. It also copies them to the system clipboard as indented text. |
 | `p` | **Paste as siblings below** the cursor node. What paste does depends on the last register action: after cut it **moves** the nodes, after yank it **clones** them, and after delete it **restores** them from the trash. |
@@ -1119,7 +1119,6 @@ when treenode starts, and the default is used instead.
   "date_format": "%Y-%m-%d",
   "datetime_format": "%Y-%m-%d %H:%M",
   "tree": { "show_tags": true, "row_fields": [], "indent": 2 },
-  "confirm_bulk_delete_over": 1,
   "keybindings": {}
 }
 ```
@@ -1134,7 +1133,6 @@ when treenode starts, and the default is used instead.
 | `tree.show_tags` | show tags on tree rows |
 | `tree.row_fields` | field names to show on tree rows, e.g. `["due", "status"]` |
 | `tree.indent` | spaces per tree level |
-| `confirm_bulk_delete_over` | deleting more than this many selected nodes asks to confirm (deleting a subtree always asks) |
 | `keybindings` | key overrides; see below |
 
 ### Web app toasts (`~/.config/treenode/web-toasts.json`)

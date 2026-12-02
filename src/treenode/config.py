@@ -15,13 +15,12 @@ DEFAULTS: dict[str, Any] = {
     "date_format": "%Y-%m-%d",
     "datetime_format": "%Y-%m-%d %H:%M",
     "tree": {"show_tags": True, "row_fields": [], "indent": 2},
-    "confirm_bulk_delete_over": 1,
     "keybindings": {},
 }
 
 
 # keys from older versions that are accepted silently but no longer used
-IGNORED_KEYS = {"theme"}
+IGNORED_KEYS = {"theme", "confirm_bulk_delete_over"}
 
 
 def config_path() -> Path:

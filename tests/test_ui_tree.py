@@ -97,7 +97,7 @@ def test_fold_state_persists_and_is_not_undoable(store):
     run_ui(store, s)
 
 
-def test_delete_single_and_bulk_with_confirm(store):
+def test_delete_single_and_subtree_without_confirm(store):
     seed(store)
 
     async def s(ui):
@@ -106,12 +106,9 @@ def test_delete_single_and_bulk_with_confirm(store):
         assert ui.visible() == ["A", "  A1", "  A2", "    A2a", "C"]
         assert ui.cursor_name == "C"
         await ui.goto("A")
-        await ui.press("d", "d")  # has descendants: confirm
-        assert "Delete 4 nodes" in ui.status
-        await ui.press("n")
-        assert ui.visible()[0] == "A"
-        await ui.press("d", "d", "y")
+        await ui.press("d", "d")  # subtree: also deletes immediately without confirm
         assert ui.visible() == ["C"]
+        assert "deleted 4 nodes to trash" in ui.status
         await ui.press("u")
         assert ui.visible()[0] == "A"
     run_ui(store, s)
@@ -133,7 +130,7 @@ def test_selection_space_visual_and_bulk_delete(store):
         assert {ui.store.index.get(i).name for i in ui.app.selection} == {"A1", "A2", "A2a"}
         await ui.press("j", "j", "j", "space")   # add C (cursor on C)
         assert len(ui.app.selection) == 4
-        await ui.press("d", "d", "y")
+        await ui.press("d", "d")
         assert ui.visible() == ["A", "B"]
         assert ui.app.selection == set()
     run_ui(store, s)
@@ -151,14 +148,9 @@ def test_visual_mode_single_d_deletes(store):
         assert ui.app.selection == set()
         assert ui.app.register is not None and ui.app.register[0] == "deleted"
 
-        # Multiple nodes in visual mode: one 'd' prompts confirm; 'n' cancels, 'd' + 'y' deletes
+        # Multiple nodes in visual mode: one 'd' deletes immediately without confirm
         await ui.goto("A1")
         await ui.press("V", "j", "j", "d")
-        assert "Delete 3 nodes" in ui.status
-        await ui.press("n")
-        assert ui.screen.visual_anchor is not None
-        assert {ui.store.index.get(i).name for i in ui.app.selection} == {"A1", "A2", "A2a"}
-        await ui.press("d", "y")
         assert ui.visible() == ["A", "B"]
         assert ui.screen.visual_anchor is None
         assert ui.app.selection == set()
@@ -168,7 +160,7 @@ def test_visual_mode_single_d_deletes(store):
         await ui.press("V", "j", "escape", "d")
         assert ui.status == "d …"
         assert ui.visible() == ["A", "B"]
-        await ui.press("d", "y")
+        await ui.press("d")
         assert ui.visible() == []
     run_ui(store, s)
 

@@ -301,7 +301,7 @@ All operations are undoable (§12) and act on selection-or-cursor where it makes
 | Move up/down among siblings | `K`/`J` |
 | Indent / outdent | `>` / `<` |
 | **Bulk move** | `x` cut then `p`/`P`/`gP` paste as sibling below/above/child of cursor; or `M` move-to via picker. Order of moved nodes preserved. |
-| **Bulk delete** | `dd` (or `d` in visual mode) → moves to Trash (soft delete). Confirmation if > 1 node. |
+| **Bulk delete** | `dd` (or `d` in visual mode) → moves to Trash (soft delete, no confirmation; undoable with `u` or pasteable back). |
 | **Clone** | `Y` yank then `p`/`P`/`gP` → deep clone (node + subtree, fields, manual tags). `:clone shallow` clones the node only. Clones get new timestamps; name unchanged. |
 | Sort children | `:sort name|type|created|modified|FIELD [desc]` — reorders the cursor node's children. |
 | Fold | `za` toggle, `zo`/`zc` open/close, `zR`/`zM` open/close all; state persisted. |
@@ -348,7 +348,6 @@ Location: `$XDG_CONFIG_HOME/treenode/config.json` (default `~/.config/treenode/c
   "date_format": "%Y-%m-%d",
   "datetime_format": "%Y-%m-%d %H:%M",
   "tree": { "show_tags": true, "row_fields": [], "indent": 2 },
-  "confirm_bulk_delete_over": 1,
   "keybindings": { "move_down": ["j", "down"], "...": "..." }
 }
 ```

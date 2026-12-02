@@ -661,16 +661,12 @@ class TreeScreen(BaseScreen):
 
     # ---- delete / move / clone ----------------------------------------------------------
 
-    async def do_delete(self) -> None:
+    def do_delete(self) -> None:
         targets = self.targets()
         if not targets:
             return
         roots = self.store.index.topmost(targets)
         n = len(roots) + sum(len(self.store.index.descendants(r)) for r in roots)
-        if len(targets) > self.tapp.config["confirm_bulk_delete_over"] or n > len(roots):
-            if not await self.confirm(f"Delete {_plural(n, 'node')} to trash?"):
-                self.flash("cancelled")
-                return
         # cursor goes to the next visible row not being deleted
         tree = self.tree
         doomed = set(roots)

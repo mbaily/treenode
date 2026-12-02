@@ -34,6 +34,13 @@ def test_config_bool_not_accepted_for_int(tmp_path):
     assert load_config(p)["undo_depth"] == 1000
 
 
+def test_config_legacy_keys_ignored_silently(tmp_path):
+    p = tmp_path / "config.json"
+    p.write_text(json.dumps({"theme": "dark", "confirm_bulk_delete_over": 1}))
+    cfg = load_config(p)
+    assert cfg.warnings == []
+
+
 def test_config_invalid_json(tmp_path):
     p = tmp_path / "config.json"
     p.write_text("{nope")

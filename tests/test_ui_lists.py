@@ -185,7 +185,7 @@ def test_readonly_mode(tmp_path):
         await ui.press("o")
         await ui.enter_text("x")
         assert "read-only" in ui.status
-        await ui.press("d", "d", "y")
+        await ui.press("d", "d")
         assert "read-only" in ui.status
         await ui.press("u")
         assert "read-only" in ui.status
