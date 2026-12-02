@@ -136,6 +136,72 @@ def test_selection_space_visual_and_bulk_delete(store):
     run_ui(store, s)
 
 
+def test_add_node_link_between_selected_nodes(store):
+    source = ops.create_node(store, "Source")
+    target = ops.create_node(store, "Target")
+    ops.create_node(store, "Other")
+
+    async def s(ui):
+        await ui.goto("Target")
+        await ui.press("space")
+        await ui.goto("Source")
+        await ui.press("space", "j", "g", "L")
+        assert ui.cursor_name == "Other"
+        assert ui.screen_name == "NodeLinkDialog"
+        direction = ui.screen.query_one("#link-direction")
+        name = ui.screen.query_one("#link-field-name")
+        assert direction.render().plain == f"Add field to Target (#{target})\nLink to Source (#{source})"
+
+        await ui.press("enter")
+        assert "Enter a link field name" in ui.screen.query_one("#link-error").render().plain
+        await ui.type("Related tasks")
+        assert name.value == "Related tasks"
+        assert direction.render().plain.startswith("Add field to Target")
+        await ui.press("tab", "s")
+        assert direction.render().plain == f"Add field to Source (#{source})\nLink to Target (#{target})"
+        assert name.value == "Related tasks"
+
+        await ui.press("enter")
+        assert ui.screen_name == "TreeScreen"
+        field, = ops.node_fields(store, source)
+        assert (field.name, field.kind.value) == ("Related tasks", "node_link")
+        assert ops.node_values(store, source)[field.id] == target
+        assert ops.node_fields(store, target) == []
+        assert ui.cursor_name == "Other"
+
+        await ui.press("u")
+        assert ops.node_fields(store, source) == []
+        await ui.press("ctrl+r")
+        assert ops.node_values(store, source)[field.id] == target
+
+        await ui.press("g", "L")
+        await ui.enter_text("Reverse")
+        reverse, = ops.node_fields(store, target)
+        assert ops.node_values(store, target)[reverse.id] == source
+
+    run_ui(store, s)
+
+
+def test_add_node_link_requires_two_selected_nodes_and_can_cancel(store):
+    nodes = [ops.create_node(store, name) for name in ("A", "B", "C")]
+
+    async def s(ui):
+        for marks in ((), ("space",), ("space", "space", "space")):
+            await ui.press(*marks, "g", "L")
+            assert ui.screen_name == "TreeScreen"
+            assert "select exactly two" in ui.status
+            await ui.press("escape", "g", "g")
+
+        await ui.press("space", "space", "g", "L")
+        assert ui.screen_name == "NodeLinkDialog"
+        await ui.type("Related")
+        await ui.press("escape")
+        assert ui.screen_name == "TreeScreen"
+        assert all(ops.node_fields(store, node) == [] for node in nodes)
+
+    run_ui(store, s)
+
+
 def test_visual_mode_single_d_deletes(store):
     seed(store)
 

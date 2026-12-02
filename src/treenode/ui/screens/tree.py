@@ -17,6 +17,7 @@ from treenode.io import FORMATS, export_file, export_text, import_file, import_t
 from treenode.ui.base import BaseScreen
 from treenode.ui.selection import OrderedIdSet
 from treenode.ui.keymap import TREE_KEYS, Match
+from treenode.ui.screens.node_link import NodeLinkDialog
 from treenode.ui.screens.picker import CommandPalette, PickerScreen, PickItem, node_items
 from treenode.ui.sources import NodeSource
 from treenode.ui.widgets import TreeView
@@ -1293,6 +1294,28 @@ class TreeScreen(BaseScreen):
 
     def cmd_select_bang(self, args: list[str], rest: str) -> None:
         self.cmd_select(args, rest, replace=True)
+
+    async def do_add_node_link(self) -> None:
+        if len(self.tapp.selection) != 2:
+            raise ValidationError("select exactly two nodes with Space")
+        source, target = self.tapp.selection
+        idx = self.store.index
+        if not idx.is_live(source) or not idx.is_live(target):
+            raise NotFoundError("a selected node is no longer in the tree")
+        result = await self.app.push_screen_wait(NodeLinkDialog(
+            (source, idx.path(source, " / ")), (target, idx.path(target, " / ")),
+        ))
+        if result is None:
+            return
+        name, source, target = result
+
+        with self.store.action(f"Add node link {name!r}"):
+            source, target = self.store.resolve_node_ids([source, target])
+            if not idx.is_live(source) or not idx.is_live(target):
+                raise NotFoundError("a selected node is no longer in the tree")
+            did = ops.add_field_def(self.store, "node", source, name, F.Kind.NODE_LINK)
+            ops.set_field_value(self.store, source, did, target)
+        self.after_change(message=f"added link field {name!r}")
 
     async def do_delete_field(self) -> None:
         targets = self.targets()

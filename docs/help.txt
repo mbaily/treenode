@@ -53,6 +53,7 @@ Keys for this screen (tree)  —  numeric count prefixes supported (e.g. 5j, 10G
   escape                end visual / clear selection / clear tree filter
   d d                   delete to trash (d in visual; p/P to paste)
   d f                   delete custom field on selection
+  g L                   add a node link field between two selected nodes
   x                     cut (for move)
   Y, y y                yank (y in visual; copy & clipboard)
   p                     paste as siblings below
