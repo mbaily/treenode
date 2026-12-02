@@ -1177,7 +1177,7 @@
     {:else if view.kind === 'types'}
       <TypesView {ctrl} onSearchQuery={triggerSearchQuery} />
     {:else if view.kind === 'history'}
-      <HistoryView {ctrl} />
+      <HistoryView {ctrl} onOpenNode={(id) => goNode(id, true)} />
     {:else if view.kind === 'snapshots'}
       <SnapshotsView {ctrl} onHome={() => goHome(true)} />
     {:else if view.kind === 'tools'}

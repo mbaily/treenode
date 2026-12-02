@@ -1230,6 +1230,7 @@ def create_db_snapshot(store: Store, label: str = "") -> int:
             {"id": sid, "label": label, "node_count": live_count, "created_at": now, "payload_gz": blob},
             ts=now,
         )
+        store.record_event(f"DB snapshot {label!r}", ts=now)
         store.conn.execute("COMMIT")
         store.version += 1
         return sid
@@ -1261,10 +1262,13 @@ def delete_db_snapshot(store: Store, snapshot_id: int) -> None:
     store.conn.execute("BEGIN IMMEDIATE")
     try:
         store._sync()
+        snap_row = store.read_one("SELECT label FROM db_snapshot WHERE id = ?", (snapshot_id,))
         cur = store.conn.execute("DELETE FROM db_snapshot WHERE id = ?", (snapshot_id,))
         if cur.rowcount == 0:
             raise NotFoundError("DB snapshot not found")
         store._record_sync_row("db_snapshot", "d", {"id": snapshot_id}, None)
+        lbl = snap_row["label"] if snap_row is not None else f"#{snapshot_id}"
+        store.record_event(f"Delete DB snapshot {lbl!r}")
         store.conn.execute("COMMIT")
         store.version += 1
     except BaseException:

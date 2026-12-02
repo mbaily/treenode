@@ -1317,3 +1317,40 @@ def test_tree_h_goes_to_parent_left_collapses(page):
     assert current() == f"row-{k}"
     pg.keyboard.press("ArrowLeft")               # collapsed: parent
     assert current() == f"row-{p}"
+
+
+def test_event_log_history_and_node_details(page):
+    """Web History view shows cross-session Event log (TUI + Web) with filters,
+    and Node Details shows a collapsible per-node Event log."""
+    pg, store, tui, base = page
+    n = ops.create_node(tui, "LogTarget")
+    pg.reload()
+    pg.wait_for_selector(f"#row-{n}")
+
+    # Rename in the web UI so we have both a TUI event and a Web event
+    pg.click(f"#row-{n} a:has-text('LogTarget')")
+    pg.wait_for_selector("input[name=name]")
+    pg.fill("input[name=name]", "LogTarget Web")
+    pg.press("input[name=name]", "Enter")
+    pg.wait_for_selector("h1:has-text('LogTarget Web'), input[name=name][value='LogTarget Web']")
+
+    # Expand per-node Event log on Node Details
+    pg.click("[data-node-event-log] summary")
+    pg.wait_for_selector("[data-node-event-row]:has-text('Create')")
+    node_rows = pg.eval_on_selector_all("[data-node-event-row]", "els => els.map(e => e.innerText)")
+    assert any("LogTarget Web" in r and "web" in r for r in node_rows)
+    assert any("Create 'LogTarget'" in r and "tui" in r for r in node_rows)
+
+    # Open History page -> Event log shows both sources and filters by source
+    pg.click("[aria-label=History]")
+    pg.wait_for_selector("[data-event-row]:has-text('LogTarget Web')")
+    pg.click("[data-event-source='tui']")
+    pg.wait_for_selector("[data-event-row]:has-text('LogTarget Web')", state="detached")
+    tui_rows = pg.eval_on_selector_all("[data-event-row]", "els => els.map(e => e.innerText)")
+    assert tui_rows and all("tui" in r for r in tui_rows)
+
+    pg.click("[data-event-source='web']")
+    pg.wait_for_selector("[data-event-row]:has-text('LogTarget Web')")
+    pg.wait_for_selector("[data-event-row]:has-text(\"Create 'LogTarget'\")", state="detached")
+    web_rows = pg.eval_on_selector_all("[data-event-row]", "els => els.map(e => e.innerText)")
+    assert web_rows and all("web" in r for r in web_rows)

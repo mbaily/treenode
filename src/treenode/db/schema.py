@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -206,6 +206,23 @@ CREATE TABLE sync_id_map (
     server_id   INTEGER NOT NULL,
     PRIMARY KEY (client_id, entity_kind, client_uid)
 );
+
+CREATE TABLE event_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    label      TEXT NOT NULL,
+    nodes_json TEXT NOT NULL DEFAULT '[]',
+    node_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX event_log_created ON event_log(created_at);
+
+CREATE TABLE event_log_node (
+    event_id INTEGER NOT NULL REFERENCES event_log(id) ON DELETE CASCADE,
+    node_id  INTEGER NOT NULL,
+    PRIMARY KEY (event_id, node_id)
+);
+CREATE INDEX event_log_node_nid ON event_log_node(node_id, event_id);
 """
 
 
@@ -427,6 +444,39 @@ def _migrate_6_to_7(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _migrate_7_to_8(conn: sqlite3.Connection) -> None:
+    """Append-only cross-session event log (never auto-pruned)."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) >= 8:
+            conn.execute("COMMIT")
+            return
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS event_log (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                source     TEXT NOT NULL,
+                label      TEXT NOT NULL,
+                nodes_json TEXT NOT NULL DEFAULT '[]',
+                node_count INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS event_log_created ON event_log(created_at)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS event_log_node (
+                event_id INTEGER NOT NULL REFERENCES event_log(id) ON DELETE CASCADE,
+                node_id  INTEGER NOT NULL,
+                PRIMARY KEY (event_id, node_id)
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS event_log_node_nid ON event_log_node(node_id, event_id)")
+        conn.execute("UPDATE meta SET value = '8' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 MIGRATIONS: dict[int, object] = {
     1: _migrate_1_to_2,
     2: _migrate_2_to_3,
@@ -434,6 +484,7 @@ MIGRATIONS: dict[int, object] = {
     4: _migrate_4_to_5,
     5: _migrate_5_to_6,
     6: _migrate_6_to_7,
+    7: _migrate_7_to_8,
 }
 
 

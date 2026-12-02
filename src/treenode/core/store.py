@@ -9,7 +9,7 @@ diverge. Undo/redo simply replay the inverse/forward ops.
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +22,7 @@ from treenode.errors import NotFoundError, ReadOnlyError, TreenodeError
 
 DEFAULT_UNDO_DEPTH = 1000
 MAX_SYNC_LOG = 50_000
+MAX_EVENT_NODES = 20
 _NODE_LWW_COLS = ("name", "notes", "type_id", "parent_id", "position", "deleted_at")
 _TYPE_LWW_COLS = ("name", "icon", "color", "child_type_id", "parent_id", "position")
 
@@ -295,6 +296,7 @@ class Store(_Reader):
                     client_id=client_id,
                     full_sync_marker=full_sync_marker,
                 )
+                self._record_event(label, tx.ops, ts=lww_ts or tx.now)
             self.conn.execute("COMMIT")
             if tx.ops:
                 self.version += 1
@@ -586,9 +588,15 @@ class Store(_Reader):
                                     + ("undo" if reverse else "redo"))
             self.conn.execute("UPDATE undo_group SET undone = ? WHERE id = ?", (undone, group_id))
             if ops:
+                now = utc_now()
                 self._record_sync(
-                    ops, ts=utc_now(), writer=self.session,
+                    ops, ts=now, writer=self.session,
                     client_id=None, replaying=True, reverse=reverse,
+                )
+                self._record_event(
+                    ("Undo: " if reverse else "Redo: ") + label,
+                    ops,
+                    ts=now,
                 )
             self.conn.execute("COMMIT")
             self.version += 1
@@ -814,3 +822,149 @@ class Store(_Reader):
         except BaseException:
             self.conn.execute("ROLLBACK")
             raise
+
+    # ---- append-only cross-session event log -------------------------------
+
+    def _record_event(self, label: str, ops: list[dict], *,
+                      ts: str | None = None, source: str | None = None) -> None:
+        """Append a compact summary row to `event_log` (must run inside an active write tx)."""
+        node_names: dict[int, str] = {}
+        affected: list[int] = []
+        seen: set[int] = set()
+        pos_only_nodes: list[int] = []
+
+        def add(nid: int) -> None:
+            if nid not in seen:
+                seen.add(nid)
+                affected.append(nid)
+
+        for op in ops:
+            t, kind = op["t"], op["op"]
+            if t == "node":
+                if kind in ("i", "d"):
+                    row = op["row"]
+                    nid = row["id"]
+                    node_names[nid] = row["name"]
+                    add(nid)
+                else:
+                    nid = op["pk"]["id"]
+                    if "name" in op["new"]:
+                        node_names[nid] = op["new"]["name"]
+                    if set(op["new"]) - {"position"}:
+                        add(nid)
+                    else:
+                        pos_only_nodes.append(nid)
+            elif t in ("node_tag", "field_value", "bookmark", "node_branch", "node_snapshot"):
+                data = op.get("pk") or op.get("row") or {}
+                nid = data.get("node_id")
+                if isinstance(nid, int):
+                    add(nid)
+            elif t == "field_def":
+                row = op.get("row") or self.get("field_def", op["pk"])
+                if row is not None and row.get("owner_kind") == "node":
+                    add(row["owner_id"])
+
+        if not affected and pos_only_nodes:
+            # Pure reorder (e.g. sort_children): attribute to the shared parent node if any
+            parents: set[int | None] = set()
+            for nid in pos_only_nodes:
+                r = self.get("node", nid)
+                if r is not None:
+                    parents.add(r["parent_id"])
+            if len(parents) == 1:
+                only = next(iter(parents))
+                if only is not None:
+                    add(only)
+
+        summary: list[dict[str, Any]] = []
+        for nid in affected[:MAX_EVENT_NODES]:
+            r = self.get("node", nid)
+            name = r["name"] if r is not None else node_names.get(nid, f"#{nid}")
+            summary.append({"id": nid, "name": name})
+
+        self._insert_event_row(label, summary, affected, ts=ts, source=source)
+
+    def _insert_event_row(self, label: str, summary: list[dict[str, Any]],
+                          node_ids: list[int], *, ts: str | None = None,
+                          source: str | None = None) -> None:
+        now = ts or utc_now()
+        src = source or self.session
+        nodes_json = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+        cur = self.conn.execute(
+            "INSERT INTO event_log(created_at, source, label, nodes_json, node_count) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (now, src, label, nodes_json, len(node_ids)),
+        )
+        eid = cur.lastrowid
+        if eid is not None and node_ids:
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO event_log_node(event_id, node_id) VALUES (?, ?)",
+                [(eid, nid) for nid in node_ids],
+            )
+
+    def record_event(self, label: str, node_ids: Iterable[int] = (), *,
+                     ts: str | None = None, source: str | None = None) -> None:
+        """Record an event for non-action mutations (e.g. whole-DB snapshot create/delete)."""
+        ids = list(dict.fromkeys(node_ids))
+        summary = []
+        for nid in ids[:MAX_EVENT_NODES]:
+            r = self.get("node", nid)
+            summary.append({"id": nid, "name": r["name"] if r is not None else f"#{nid}"})
+        self._insert_event_row(label, summary, ids, ts=ts, source=source)
+
+    def event_log(
+        self,
+        *,
+        node_id: int | None = None,
+        source: str | None = None,
+        query: str | None = None,
+        before_id: int | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Query the append-only cross-session event log (newest first)."""
+        joins = ""
+        where: list[str] = []
+        params: list[Any] = []
+        if node_id is not None:
+            joins = " JOIN event_log_node eln ON eln.event_id = e.id"
+            where.append("eln.node_id = ?")
+            params.append(node_id)
+        if source and source != "all":
+            if source == "web":
+                where.append("(e.source = 'web' OR e.source LIKE 'web:%')")
+            elif source == "tui":
+                where.append("e.source = 'tui'")
+            else:
+                where.append("e.source = ?")
+                params.append(source)
+        if query and query.strip():
+            q = f"%{query.strip().lower()}%"
+            where.append("(LOWER(e.label) LIKE ? OR LOWER(e.nodes_json) LIKE ?)")
+            params.extend([q, q])
+        if before_id is not None:
+            where.append("e.id < ?")
+            params.append(before_id)
+        sql = (
+            "SELECT e.id, e.created_at, e.source, e.label, e.nodes_json, e.node_count "
+            f"FROM event_log e{joins}"
+        )
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY e.id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        rows = self.read(sql, params)
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                nodes = json.loads(r["nodes_json"])
+            except ValueError:
+                nodes = []
+            out.append({
+                "id": r["id"],
+                "created_at": r["created_at"],
+                "source": r["source"],
+                "label": r["label"],
+                "nodes": nodes,
+                "node_count": r["node_count"],
+            })
+        return out

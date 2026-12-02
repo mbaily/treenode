@@ -24,6 +24,7 @@
   import MarkdownReaderModal from './MarkdownReaderModal.svelte';
   import { missingFileLinkMessage, showHeadingInUrl } from '../lib/mdlinks';
   import NodeVersioningSection from './NodeVersioningSection.svelte';
+  import NodeEventLogSection from './NodeEventLogSection.svelte';
 
   interface Props {
     ctrl: DbController;
@@ -1377,6 +1378,7 @@
     {/if}
 
     <NodeVersioningSection {ctrl} nodeId={node.id} />
+    <NodeEventLogSection {ctrl} nodeId={node.id} />
   </div>
 
   {#if ambiguousPicker}

@@ -5,7 +5,13 @@
  * (`rev`) and turns client errors into toasts.
  */
 
-import { TreenodeClient, type HistoryResult, type LocalOpResult } from './client';
+import {
+  TreenodeClient,
+  type EventLogPage,
+  type EventLogQuery,
+  type HistoryResult,
+  type LocalOpResult,
+} from './client';
 import type * as ops from './domain/ops';
 import { getExpandedSync, getPref, setExpandedSync, setPref } from './idb';
 import { getSettings } from './settings';
@@ -576,5 +582,9 @@ export class DbController {
 
   async clearUndo(): Promise<void> {
     await this.history('history.cleared', () => this.client.clearUndo(this.status));
+  }
+
+  async fetchEvents(opts: EventLogQuery = {}): Promise<EventLogPage> {
+    return this.client.fetchEvents(opts);
   }
 }

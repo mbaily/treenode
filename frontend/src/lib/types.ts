@@ -180,6 +180,27 @@ export interface UndoHistoryItem {
   undone: number;
 }
 
+export interface EventLogNodeRef {
+  id: number;
+  name: string;
+}
+
+export interface EventLogItem {
+  id: number;
+  created_at: string;
+  source: string;
+  label: string;
+  nodes: EventLogNodeRef[];
+  node_count: number;
+}
+
+export interface EventLogResponse {
+  ok: boolean;
+  events: EventLogItem[];
+  has_more: boolean;
+  error?: string;
+}
+
 /** entity_key -> [ts, writer] */
 export type LwwMap = Record<string, [string, string]>;
 

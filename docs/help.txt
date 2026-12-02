@@ -67,6 +67,7 @@ Keys for this screen (tree)
   g b                   node branches (switch/create/diff/promote)
   g s                   node snapshots (take/diff/restore)
   g S                   whole-database snapshots
+  g l                   event log (all sessions)
   u                     undo
   ctrl+r                redo
   f1                    help
@@ -103,6 +104,7 @@ Commands (press : )
   :unhoist                                    remove all hoisting
   :undo clear                                 clear undo history
   :undolist                                   undo history
+  :log [here]                                 event log (all sessions; 'here' for cursor node)
   :import FMT PATH [--top]                    import file under cursor node (json|opml|md|csv|txt)
   :export FMT PATH [--subtree]                export whole tree or cursor/selection subtrees
   :check [--repair]                           integrity check

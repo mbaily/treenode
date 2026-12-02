@@ -20,7 +20,7 @@ import * as V from './domain/versioning';
 import * as subtreedoc from './domain/subtreedoc';
 import { monotonicUtcNow, remapOutbox, remapTables, withFixedNow } from './lww';
 import { SyncEngine, type FetchLike } from './sync';
-import type { DbTables, IdMap, SyncOp, UndoHistoryItem } from './types';
+import type { DbTables, EventLogItem, EventLogNodeRef, EventLogResponse, IdMap, SyncOp, UndoHistoryItem } from './types';
 
 export interface LocalUndoEntry {
   id: number;
@@ -79,13 +79,66 @@ function checkboxRaw(v: unknown): string {
   return v === CANCELLED ? CANCELLED : v ? 'true' : 'false';
 }
 
+export interface EventLogQuery {
+  nodeId?: number;
+  source?: 'all' | 'tui' | 'web' | string;
+  q?: string;
+  beforeId?: number;
+  limit?: number;
+}
+
+export interface EventLogPage {
+  events: EventLogItem[];
+  hasMore: boolean;
+  offline?: boolean;
+}
+
+function diffEventNodes(before: DbTables, after: DbTables): EventLogNodeRef[] {
+  const beforeMap = new Map(before.node.map((n) => [n.id, n]));
+  const afterMap = new Map(after.node.map((n) => [n.id, n]));
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  const add = (id: number) => {
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  };
+  for (const [id, n] of afterMap) {
+    const prev = beforeMap.get(id);
+    if (!prev) {
+      add(id);
+    } else if (
+      prev.name !== n.name ||
+      prev.notes !== n.notes ||
+      prev.parent_id !== n.parent_id ||
+      prev.type_id !== n.type_id ||
+      prev.deleted_at !== n.deleted_at ||
+      prev.branch_id !== n.branch_id ||
+      prev.modified_at !== n.modified_at
+    ) {
+      add(id);
+    }
+  }
+  for (const [id] of beforeMap) {
+    if (!afterMap.has(id)) add(id);
+  }
+  return ids.slice(0, 20).map((id) => ({
+    id,
+    name: afterMap.get(id)?.name ?? beforeMap.get(id)?.name ?? `#${id}`,
+  }));
+}
+
 export class TreenodeClient {
   readonly engine: SyncEngine;
   /** Local undo stack (local DBs, and edits made while offline). */
   localUndo: LocalUndoEntry[] = [];
+  /** Local event log for standalone browser-only DBs. */
+  localEvents: EventLogItem[] = [];
   /** Called after every local change (the UI redraws from it). */
   onLocalChange?: () => void;
   private nextUndoId = 1;
+  private nextEventId = 1;
 
   constructor(opts: ClientOptions | SyncEngine) {
     this.engine = opts instanceof SyncEngine ? opts : new SyncEngine(opts);
@@ -190,7 +243,65 @@ export class TreenodeClient {
         { id: this.nextUndoId++, label, created_at: ts, undone: 0, before, after, opId: op.op_id, op },
       ];
     }
+    if (this.engine.mode === 'local') {
+      const nodes = diffEventNodes(before, after);
+      this.localEvents.push({
+        id: this.nextEventId++,
+        created_at: ts,
+        source: 'local',
+        label,
+        nodes,
+        node_count: nodes.length,
+      });
+    }
     return result;
+  }
+
+  async fetchEvents(opts: EventLogQuery = {}): Promise<EventLogPage> {
+    const limit = Math.max(1, Math.min(500, opts.limit ?? 100));
+    if (this.engine.mode === 'local') {
+      const q = (opts.q ?? '').trim().toLowerCase();
+      const filtered: EventLogItem[] = [];
+      for (let i = this.localEvents.length - 1; i >= 0; i--) {
+        const ev = this.localEvents[i];
+        if (opts.beforeId !== undefined && ev.id >= opts.beforeId) continue;
+        if (opts.nodeId !== undefined && !ev.nodes.some((n) => n.id === opts.nodeId)) continue;
+        if (q) {
+          const hit =
+            ev.label.toLowerCase().includes(q) ||
+            ev.nodes.some((n) => n.name.toLowerCase().includes(q));
+          if (!hit) continue;
+        }
+        filtered.push(ev);
+        if (filtered.length > limit) break;
+      }
+      return {
+        events: filtered.slice(0, limit),
+        hasMore: filtered.length > limit,
+      };
+    }
+    const qs = new URLSearchParams();
+    qs.set('limit', String(limit));
+    if (opts.nodeId !== undefined) qs.set('node_id', String(opts.nodeId));
+    if (opts.source && opts.source !== 'all') qs.set('source', opts.source);
+    if (opts.q && opts.q.trim()) qs.set('q', opts.q.trim());
+    if (opts.beforeId !== undefined) qs.set('before_id', String(opts.beforeId));
+    try {
+      const resp = await this.engine.fetchFn(`${this.engine.apiBase}/api/events?${qs.toString()}`, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!resp.ok) {
+        return { events: [], hasMore: false, offline: resp.status === 503 };
+      }
+      const data = (await resp.json()) as EventLogResponse;
+      return {
+        events: data.events ?? [],
+        hasMore: Boolean(data.has_more),
+      };
+    } catch {
+      return { events: [], hasMore: false, offline: true };
+    }
   }
 
   // ---- Undo / redo ----------------------------------------------------------
@@ -269,6 +380,17 @@ export class TreenodeClient {
       for (const g of entries) {
         g.undone = 1;
         if (e.mode !== 'local') g.requeue = true;
+        else {
+          const nodes = diffEventNodes(g.after, g.before);
+          this.localEvents.push({
+            id: this.nextEventId++,
+            created_at: monotonicUtcNow(),
+            source: 'local',
+            label: `Undo: ${g.label}`,
+            nodes,
+            node_count: nodes.length,
+          });
+        }
       }
       e.outbox = e.outbox.filter((o) => !ids.has(o.op_id));
     } else {
@@ -276,6 +398,17 @@ export class TreenodeClient {
         g.undone = 0;
         if (g.requeue && g.op && !e.outbox.some((o) => o.op_id === g.op!.op_id)) e.outbox = [...e.outbox, g.op];
         g.requeue = false;
+        if (e.mode === 'local') {
+          const nodes = diffEventNodes(g.before, g.after);
+          this.localEvents.push({
+            id: this.nextEventId++,
+            created_at: monotonicUtcNow(),
+            source: 'local',
+            label: `Redo: ${g.label}`,
+            nodes,
+            node_count: nodes.length,
+          });
+        }
       }
       if (e.mode !== 'local') void e.syncNow(); // push the re-queued ops
     }

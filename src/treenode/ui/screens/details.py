@@ -37,6 +37,7 @@ DETAIL_KEYS = LIST_KEYS | {
     "edit_tags": ["#"],
     "branches": ["B"],
     "snapshots": ["s"],
+    "event_log": ["L"],
     "undo": ["u"],
     "redo": ["ctrl+r"],
 }
@@ -447,6 +448,10 @@ class DetailsScreen(BaseScreen):
     def do_snapshots(self) -> None:
         from treenode.ui.screens.versioning import NodeSnapshotsScreen
         self.app.push_screen(NodeSnapshotsScreen(self.node_id))
+
+    def do_event_log(self) -> None:
+        from treenode.ui.screens.lists import EventLogScreen
+        self.app.push_screen(EventLogScreen(node_id=self.node_id))
 
     def do_undo(self) -> None:
         label = self.store.undo()

@@ -331,6 +331,7 @@ All operations are undoable (§12) and act on selection-or-cursor where it makes
 - `u` undo, `Ctrl-r` redo; a new action after undo discards the redo branch.
 - **Persists across sessions.** Depth limited by config `undo_depth` (default 1000 groups); oldest pruned.
 - `:undo clear` (with confirmation) empties history. Undo history screen (`:undolist`) shows labelled groups and can undo/redo to any point.
+- **Event log** (`event_log` / `event_log_node`, schema v8): append-only, cross-session compact log of every action (including undo/redo and whole-DB snapshots), never auto-pruned and unaffected by `:undo clear`. Viewable in TUI (`g l`, `:log [here]`, Details `L`) and web (History page + collapsible Event log on Node Details via `GET /api/events`).
 - Covers everything that mutates the file: nodes, notes, fields, field defs, types, tags, bookmarks, saved searches, trash, purge, import, tag rename. Not covered: fold state, hoist, cursor, selection.
 
 ---

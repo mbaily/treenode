@@ -293,6 +293,34 @@ def build_routes(state: WebState) -> list[Route]:
         )
         return JSONResponse(res)
 
+    async def api_events(ctx: Ctx) -> Response:
+        assert ctx.store is not None
+        qp = ctx.request.query_params
+        node_id: int | None = None
+        if raw_nid := qp.get("node_id"):
+            node_id = _parse_int(raw_nid, "node_id")
+        before_id: int | None = None
+        if raw_before := qp.get("before_id"):
+            before_id = _parse_int(raw_before, "before_id")
+        limit = 100
+        if raw_limit := qp.get("limit"):
+            limit = max(1, min(500, _parse_int(raw_limit, "limit")))
+        source = (qp.get("source") or "").strip() or None
+        query = (qp.get("q") or "").strip() or None
+        rows = ctx.store.event_log(
+            node_id=node_id,
+            source=source,
+            query=query,
+            before_id=before_id,
+            limit=limit + 1,
+        )
+        has_more = len(rows) > limit
+        return JSONResponse({
+            "ok": True,
+            "events": rows[:limit],
+            "has_more": has_more,
+        })
+
     async def api_export_fmt(ctx: Ctx) -> Response:
         assert ctx.store is not None
         fmt = ctx.request.path_params["fmt"].lower()
@@ -401,6 +429,7 @@ def build_routes(state: WebState) -> list[Route]:
         get("/api/sync/full", api_sync_full),
         get("/api/sync/pull", api_sync_pull),
         post("/api/sync/push", api_sync_push),
+        get("/api/events", api_events),
         get("/api/export/{fmt}", api_export_fmt),
         post("/api/import/{fmt}", api_import_fmt),
         get("/api/check", api_check),

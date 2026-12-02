@@ -741,6 +741,137 @@ class UndoHistoryScreen(ListScreen):
             self.reload()
 
 
+# ---- event log ------------------------------------------------------------------------------
+
+def _short_source(src: str) -> str:
+    if src == "web" or src.startswith("web:"):
+        return "web"
+    return src
+
+
+class EventLogScreen(ListScreen):
+    KEYMAP = LIST_KEYS | {
+        "open": ["enter"],
+        "filter": ["/"],
+        "cycle_source": ["s"],
+        "toggle_node_scope": ["a"],
+        "refresh": ["r"],
+        "load_more": ["m"],
+    }
+    SCREEN_NAME = "event_log"
+    TITLE_TEXT = "Event log"
+    HELP = "(enter: jump · /: filter · s: source · a: scope · m: more · r: refresh · q: back)"
+
+    def __init__(self, node_id: int | None = None) -> None:
+        super().__init__()
+        self._initial_node_id = node_id
+        self.node_id = node_id
+        self.source_filter = "all"
+        self.search_text = ""
+        self.limit = 200
+        self.has_more = False
+
+    def empty_text(self) -> str:
+        if self.search_text or self.source_filter != "all" or self.node_id is not None:
+            return "(no matching events)"
+        return "(no events yet)"
+
+    def _update_title(self) -> None:
+        parts = [self.TITLE_TEXT]
+        if self.node_id is not None:
+            row = self.store.get("node", self.node_id)
+            nlabel = row["name"] if row is not None else f"#{self.node_id}"
+            parts.append(f"— {nlabel}")
+        if self.source_filter != "all":
+            parts.append(f"[{self.source_filter}]")
+        if self.search_text:
+            parts.append(f"[filter: {self.search_text}]")
+        if self.has_more:
+            parts.append("[more: m]")
+        self.set_title(" ".join(parts) + f"   {self.HELP}")
+
+    def load(self) -> list[tuple[Any, Text]]:
+        self.store.sync()
+        rows = self.store.event_log(
+            node_id=self.node_id,
+            source=self.source_filter,
+            query=self.search_text or None,
+            limit=self.limit + 1,
+        )
+        self.has_more = len(rows) > self.limit
+        rows = rows[:self.limit]
+        self._update_title()
+        out = []
+        for ev in rows:
+            src = _short_source(ev["source"])
+            src_style = "cyan" if src == "web" else "green" if src == "tui" else "dim"
+            t = Text()
+            t.append(f"{_when(ev['created_at'])}  ", style="dim")
+            t.append(f"[{src:<3}]  ", style=src_style)
+            t.append(ev["label"], style="bold")
+            nodes = ev.get("nodes") or []
+            if nodes:
+                shown = ", ".join(n["name"] for n in nodes[:4])
+                extra = ev.get("node_count", len(nodes)) - min(len(nodes), 4)
+                if extra > 0:
+                    shown += f" (+{extra} more)"
+                t.append(f"  · {shown}", style="dim")
+            out.append((ev, t))
+        return out
+
+    def do_open(self) -> None:
+        ev = self.current
+        if ev is None:
+            return
+        for n in ev.get("nodes") or []:
+            nid = n.get("id")
+            if isinstance(nid, int) and self.store.index.is_live(nid):
+                self.tapp.goto_node(nid)
+                return
+        self.flash("no live node for this event")
+
+    async def do_filter(self) -> None:
+        v = await self.ask("Filter log (blank clears):", self.search_text)
+        if v is None:
+            return
+        self.search_text = v.strip()
+        self.reload(0)
+
+    def do_cycle_source(self) -> None:
+        order = ("all", "tui", "web")
+        self.source_filter = order[(order.index(self.source_filter) + 1) % len(order)]
+        self.reload(0)
+        self.flash(f"source: {self.source_filter}")
+
+    def do_toggle_node_scope(self) -> None:
+        if self.node_id is not None:
+            self.node_id = None
+            self.reload(0)
+            self.flash("showing all events")
+        elif self._initial_node_id is not None:
+            self.node_id = self._initial_node_id
+            self.reload(0)
+            self.flash("filtered to node")
+        else:
+            ev = self.current
+            if ev and ev.get("nodes"):
+                self.node_id = ev["nodes"][0]["id"]
+                self.reload(0)
+                self.flash(f"filtered to {ev['nodes'][0]['name']!r}")
+
+    def do_refresh(self) -> None:
+        self.reload(self.lst.cursor)
+        self.flash("refreshed")
+
+    def do_load_more(self) -> None:
+        if not self.has_more:
+            self.flash("end of event log")
+            return
+        self.limit += 200
+        self.reload(self.lst.cursor)
+        self.flash(f"showing up to {self.limit} events")
+
+
 # ---- check results -------------------------------------------------------------------------------
 
 class CheckScreen(ListScreen):

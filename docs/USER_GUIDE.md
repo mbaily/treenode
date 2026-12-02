@@ -310,6 +310,7 @@ list holds the last 100 positions.
 | `u` | Undo. The status line shows what was undone. |
 | `ctrl+r` | Redo. |
 | `:undolist` | Open the [Undo history](#146-undo-history) screen. |
+| `:log [here]` / `g l` | Open the append-only cross-session **event log** (all TUI and web edits; never auto-pruned). `:log here` (or `L` on Details) filters to the current node. |
 | `:undo clear` | Clear all undo history (asks to confirm). |
 
 - Undo is **persistent**: it survives restarts.
@@ -409,6 +410,7 @@ Press `:` to open the palette. Type a command and its arguments, then press
 | `:hoist` / `:unhoist` | Hoist the cursor node / remove all hoisting. |
 | `:undo clear` | Clear the undo history. |
 | `:undolist` | Open the Undo history. |
+| `:log [here]` | Open the append-only cross-session event log (`here` filters to the cursor node). |
 | `:import [FMT] PATH [--top]` | Import a file under the cursor node, or at top level with `--top`. |
 | `:export [FMT] PATH [--subtree]` | Export the whole tree (or the hoisted subtree), or only the selection / cursor subtrees with `--subtree`. |
 | `:check [--repair]` | Run the integrity check. `--repair` fixes what it can first. |

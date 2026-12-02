@@ -886,6 +886,10 @@ class TreeScreen(BaseScreen):
         from treenode.ui.screens.versioning import DbSnapshotsScreen
         self.app.push_screen(DbSnapshotsScreen())
 
+    def do_event_log(self) -> None:
+        from treenode.ui.screens.lists import EventLogScreen
+        self.app.push_screen(EventLogScreen())
+
     def do_back(self) -> None:
         pass  # the main screen is never dismissed
 
@@ -1140,6 +1144,15 @@ class TreeScreen(BaseScreen):
     def cmd_undolist(self, args: list[str], rest: str) -> None:
         from treenode.ui.screens.lists import UndoHistoryScreen
         self.app.push_screen(UndoHistoryScreen())
+
+    def cmd_log(self, args: list[str], rest: str) -> None:
+        from treenode.ui.screens.lists import EventLogScreen
+        if args and args[0].lower() in ("here", "node"):
+            self.app.push_screen(EventLogScreen(node_id=self.require_cursor()))
+        elif not args:
+            self.app.push_screen(EventLogScreen())
+        else:
+            raise ValidationError("usage: log [here]")
 
     def cmd_import(self, args: list[str], rest: str) -> None:
         top = "--top" in args

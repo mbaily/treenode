@@ -222,6 +222,7 @@ COMMANDS: list[CommandSpec] = [
     CommandSpec("unhoist", "", "remove all hoisting"),
     CommandSpec("undo", "clear", "clear undo history"),
     CommandSpec("undolist", "", "undo history"),
+    CommandSpec("log", "[here]", "event log (all sessions; 'here' for cursor node)"),
     CommandSpec("import", "FMT PATH [--top]", "import file under cursor node (json|opml|md|csv|txt)"),
     CommandSpec("export", "FMT PATH [--subtree]", "export whole tree or cursor/selection subtrees"),
     CommandSpec("check", "[--repair]", "integrity check"),
