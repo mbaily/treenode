@@ -109,10 +109,11 @@ export default async function ({ h, arg, log }: Ctx) {
     return cs.join('');
   };
 
-  // setup: a type with a checkbox and a date field
+  // setup: a type with checkboxes ('Done' + 'completed' with cancelled) and a date field
   const typeId = c().resolveId('type', await c().createType(`FuzzTodo${seed}`, 1));
   await h.settle();
   await c().addFieldDef('type', c().resolveId('type', typeId), 'Done', 'checkbox', { default_value: 'false' });
+  await c().addFieldDef('type', c().resolveId('type', typeId), 'completed', 'checkbox', { default_value: 'false', allow_cancelled: true });
   await c().addFieldDef('type', c().resolveId('type', typeId), 'Due', 'date');
   await checkSynced();
   const tid = () => c().resolveId('type', typeId);
@@ -125,7 +126,7 @@ export default async function ({ h, arg, log }: Ctx) {
     ['notes', 3, async () => { const n = someNode(); if (n) await c().setNotes(n, rnd() < 0.3 ? 'Long notes line #tag\n'.repeat(200) : `short ${rnd()}`); }],
     ['tags', 2, async () => { const n = someNode(); if (n) await c().setManualTags(n, rnd() < 0.5 ? ['home', `t${Math.floor(rnd() * 5)}`] : []); }],
     ['toggle', 6, async () => {
-      const d = defOf('Done');
+      const d = defOf(rnd() < 0.5 ? 'Done' : 'completed');
       const n = pick(c().tables.node.filter((x) => c().index.isLive(x.id) && x.type_id === tid()).map((x) => x.id).concat([-999]));
       if (d && n !== -999) await c().toggleFieldValue(n, d);
     }],
@@ -139,8 +140,8 @@ export default async function ({ h, arg, log }: Ctx) {
     ['indent', 2, async () => { const n = someNode(); if (n) await (rnd() < 0.5 ? c().indentNodes([n]) : c().outdentNodes([n])); }],
     ['clone', 1, async () => { const n = someNode(); if (n) { const e = c().index.get(n)!; await c().cloneNodes([n], e.parent_id, e.position + 1, rnd() < 0.5); } }],
     ['fill', 2, async () => { const n = someNode(); if (n) await c().fillSeries([n]); }],
-    // the Fill… preview: stepped, ×N, from today, up to today (node.fill_series)
-    ['fill-preview', 2, async () => {
+    // the Fill… preview: stepped, ×N, from today, up to today, and carry-over uncompleted (node.fill_series)
+    ['fill-preview', 3, async () => {
       const n = someNode();
       if (!n) return;
       const last = c().index.get(n)!.name;
@@ -151,7 +152,7 @@ export default async function ({ h, arg, log }: Ctx) {
       const names = r < 0.4 ? seriesNames([base], 1 + Math.floor(rnd() * 3), 1 + Math.floor(rnd() * 3))
         : r < 0.7 ? seriesNames([base], Math.floor(rnd() * 3) - 1, 1 + Math.floor(rnd() * 2), today)
           : seriesUpToToday([base], today).slice(0, 12);
-      if (names && names.length) await c().fillSeriesNames([n], names);
+      if (names && names.length) await c().fillSeriesNames([n], names, { carryUncompleted: rnd() < 0.65 });
     }],
     ['trash', 2, async () => { const n = someNode(); if (n) await c().trashNodes([n]); }],
     ['restore', 1, async () => {
@@ -214,9 +215,14 @@ export default async function ({ h, arg, log }: Ctx) {
     ['other-device', 4, async () => {
       // another device edits through the server directly
       const ids = c().tables.node.filter((n) => n.id > 0 && c().index.isLive(n.id)).map((n) => n.id);
-      const op = rnd() < 0.5 && ids.length
-        ? { type: 'node.rename', payload: { node_id: pick(ids), name: `other ${Math.floor(rnd() * 100)}` } }
-        : { type: 'node.create', payload: { temp_id: -1, name: `from other ${Math.floor(rnd() * 100)}` } };
+      const todoIds = c().tables.node.filter((n) => n.id > 0 && c().index.isLive(n.id) && n.type_id === tid()).map((n) => n.id);
+      const compDef = defOf('completed');
+      const r = rnd();
+      const op = r < 0.35 && todoIds.length && compDef
+        ? { type: 'field_value.set', payload: { node_id: pick(todoIds), def_id: compDef, value: pick([true, false, 'cancelled']) } }
+        : r < 0.7 && ids.length
+          ? { type: 'node.rename', payload: { node_id: pick(ids), name: `other ${Math.floor(rnd() * 100)}` } }
+          : { type: 'node.create', payload: { temp_id: -1, name: `from other ${Math.floor(rnd() * 100)}` } };
       await fetch(`${c().engine.apiBase}/api/sync/push`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Requested-With': 'treenode' },

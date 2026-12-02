@@ -1,10 +1,16 @@
 """Fill series (core/series.py, ops.fill_series, TUI `+` / :fill)."""
 
+import random
+
 import pytest
 
-from conftest import assert_undo_roundtrip
+from conftest import assert_undo_roundtrip, dump, fuzz_seeds, index_snapshot
 from treenode.core import ops
+from treenode.core.check import check
+from treenode.core.fields import CANCELLED, YES_NO_KINDS
+from treenode.core.index import NodeIndex
 from treenode.core.series import next_in_series
+from treenode.core.store import Store
 from treenode.errors import ValidationError
 from uihelp import run_ui
 
@@ -481,3 +487,192 @@ def test_tui_fill_preview_carry_uncompleted(store):
         assert [store.index.get(c).name for c in store.index.roots()] == ["Day 2026-12-01"]
 
     run_ui(store, s)
+
+
+def _oracle_carry_tree(store: Store, source_id: int) -> list[tuple[int, dict]]:
+    """Independent recursive reference oracle for uncompleted carry-over."""
+    def node_state(nid: int) -> bool | None:
+        defs = [
+            d for d in ops.node_fields(store, nid)
+            if d.kind in YES_NO_KINDS and d.name.casefold() == "completed"
+        ]
+        if not defs:
+            return None
+        vals = ops.node_values(store, nid)
+        for d in defs:
+            v = vals.get(d.id)
+            if v is True or v == CANCELLED:
+                return True
+        return False
+
+    def snap_node(nid: int) -> dict:
+        row = store.get("node", nid)
+        assert row is not None
+        vals = ops.node_values(store, nid)
+        return {
+            "name": row["name"],
+            "type_id": row["type_id"],
+            "notes": row["notes"],
+            "tags": ops.effective_tags(store, nid),
+            "fields": sorted(
+                (d.name, d.kind.value, vals.get(d.id))
+                for d in ops.node_fields(store, nid)
+            ),
+        }
+
+    def filter_sub(nid: int) -> list[tuple[int, dict]]:
+        st = node_state(nid)
+        if st is True:
+            return []
+        kept_kids: list[tuple[int, dict]] = []
+        for c in store.index.children(nid):
+            for depth, info in filter_sub(c):
+                kept_kids.append((depth + 1, info))
+        if st is False or kept_kids:
+            return [(0, snap_node(nid)), *kept_kids]
+        return []
+
+    out: list[tuple[int, dict]] = []
+    for c in store.index.children(source_id):
+        out.extend(filter_sub(c))
+    return out
+
+
+def _actual_subtree_details(store: Store, root_id: int) -> list[tuple[int, dict]]:
+    out: list[tuple[int, dict]] = []
+
+    def walk(nid: int, depth: int) -> None:
+        for c in store.index.children(nid):
+            row = store.get("node", c)
+            assert row is not None
+            vals = ops.node_values(store, c)
+            out.append((depth, {
+                "name": row["name"],
+                "type_id": row["type_id"],
+                "notes": row["notes"],
+                "tags": ops.effective_tags(store, c),
+                "fields": sorted(
+                    (d.name, d.kind.value, vals.get(d.id))
+                    for d in ops.node_fields(store, c)
+                ),
+            }))
+            walk(c, depth + 1)
+
+    walk(root_id, 0)
+    return out
+
+
+@pytest.mark.parametrize("seed", fuzz_seeds(range(30)))
+def test_fuzz_carry_uncompleted(seed):
+    rnd = random.Random(seed)
+    store = Store.memory()
+
+    # Diverse type hierarchy with different checkbox/boolean/other fields
+    task_t = ops.create_type(store, "Task")
+    t_comp = ops.add_field_def(store, "type", task_t, "completed", "checkbox", allow_cancelled=True)
+    sub_t = ops.create_type(store, "SubTask", parent_id=task_t)
+    ops.add_field_def(store, "type", sub_t, "priority", "integer")
+    bool_t = ops.create_type(store, "BoolTask")
+    b_comp = ops.add_field_def(store, "type", bool_t, "Completed", "boolean")
+    other_t = ops.create_type(store, "OtherCB")
+    o_arch = ops.add_field_def(store, "type", other_t, "archived", "checkbox")
+
+    container = ops.create_node(store, "Log") if rnd.random() < 0.7 else None
+    src_type = rnd.choice([1, task_t, sub_t, bool_t, other_t])
+    day0 = ops.create_node(store, "Day 2026-12-01", container, type_id=src_type)
+    if src_type in (task_t, sub_t) and rnd.random() < 0.5:
+        ops.set_field_value(store, day0, t_comp, rnd.choice([True, False, CANCELLED]))
+    if rnd.random() < 0.5:
+        ops.add_manual_tags(store, [day0], ["daily"])
+
+    # Optionally create a second source sibling so multi-id fill_series is fuzzed too
+    src_ids = [day0]
+    if rnd.random() < 0.4:
+        day1 = ops.create_node(store, "Day 2026-12-02", container, type_id=src_type)
+        src_ids.append(day1)
+    source = src_ids[-1]
+
+    # Populate random multi-level subtree under `source`
+    created_desc: list[int] = []
+    parents = [source]
+    n_nodes = rnd.randint(0, 45)
+    for i in range(n_nodes):
+        par = rnd.choice(parents)
+        kind_choice = rnd.choice(["plain", "task", "sub", "bool", "other", "adhoc_cb", "adhoc_bool", "adhoc_str"])
+        tid = {"task": task_t, "sub": sub_t, "bool": bool_t, "other": other_t}.get(kind_choice, 1)
+        notes = rnd.choice(["", f"note {i}", f"line1 #t{i % 3}\nline2"])
+        name = f"N{i}" + (f" #k{i % 4}" if rnd.random() < 0.3 else "")
+        nid = ops.create_node(store, name, par, type_id=tid, notes=notes)
+        created_desc.append(nid)
+        if rnd.random() < 0.65:
+            parents.append(nid)
+        if rnd.random() < 0.4:
+            ops.add_manual_tags(store, [nid], [f"m{i % 3}"])
+        if rnd.random() < 0.3:
+            ef = ops.add_field_def(store, "node", nid, f"extra_{i % 2}", "integer")
+            ops.set_field_value(store, nid, ef, rnd.randint(-10, 99))
+
+        if kind_choice in ("task", "sub"):
+            st = rnd.choice([None, False, True, CANCELLED])
+            if st is not None:
+                ops.set_field_value(store, nid, t_comp, st)
+        elif kind_choice == "bool":
+            st = rnd.choice([None, False, True])
+            if st is not None:
+                ops.set_field_value(store, nid, b_comp, st)
+        elif kind_choice == "other":
+            ops.set_field_value(store, nid, o_arch, rnd.choice([True, False]))
+        elif kind_choice == "adhoc_cb":
+            d = ops.add_field_def(store, "node", nid, rnd.choice(["completed", "COMPLETED"]), "checkbox", allow_cancelled=True)
+            st = rnd.choice([None, False, True, CANCELLED])
+            if st is not None:
+                ops.set_field_value(store, nid, d, st)
+        elif kind_choice == "adhoc_bool":
+            d = ops.add_field_def(store, "node", nid, "Completed", "boolean")
+            st = rnd.choice([None, False, True])
+            if st is not None:
+                ops.set_field_value(store, nid, d, st)
+        elif kind_choice == "adhoc_str":
+            d = ops.add_field_def(store, "node", nid, "completed", "string")
+            ops.set_field_value(store, nid, d, rnd.choice(["true", "no", ""]))
+
+    # Trash a few random descendants (trashed nodes must never carry over)
+    if created_desc and rnd.random() < 0.5:
+        victims = [v for v in rnd.sample(created_desc, min(len(created_desc), rnd.randint(1, 3)))
+                   if store.index.is_live(v)]
+        if victims:
+            ops.trash_nodes(store, victims)
+
+    expected = _oracle_carry_tree(store, source)
+    preview = ops.carry_uncompleted_preview(store, source)
+    assert [(d, name) for _, d, name in preview] == [(d, info["name"]) for d, info in expected], f"seed={seed}"
+
+    src_before = _actual_subtree_details(store, source)
+    before = dump(store), index_snapshot(store)
+    count = rnd.randint(1, 4)
+    new_names = [f"Day 2026-12-{10 + k:02d}" for k in range(count)]
+
+    created = ops.fill_series(store, src_ids, new_names, carry_uncompleted=True)
+
+    # Structural integrity
+    issues = [x for x in check(store) if x.kind not in ("missing_required", "broken_wikilink")]
+    assert not issues, f"seed={seed}: {issues}"
+    fresh = NodeIndex(store.conn)
+    assert {i: (e.parent_id, e.position, e.name, e.type_id, e.deleted_at)
+            for i, e in fresh.entries.items()} == index_snapshot(store), f"seed={seed}"
+
+    # Earlier series nodes empty; last series node has exact oracle subtree
+    for earlier in created[:-1]:
+        assert store.index.children(earlier) == [], f"seed={seed}: earlier node got children"
+    dest = created[-1]
+    assert _actual_subtree_details(store, dest) == expected, f"seed={seed}"
+    assert store.get("node", dest)["expanded"] == (1 if expected else 0), f"seed={seed}"
+    # Source node untouched
+    assert _actual_subtree_details(store, source) == src_before, f"seed={seed}: source mutated"
+
+    # Undo & redo roundtrip
+    after = dump(store), index_snapshot(store)
+    assert store.undo() is not None
+    assert (dump(store), index_snapshot(store)) == before, f"seed={seed}: undo diverged"
+    assert store.redo() is not None
+    assert (dump(store), index_snapshot(store)) == after, f"seed={seed}: redo diverged"
