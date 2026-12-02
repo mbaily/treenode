@@ -981,6 +981,26 @@ def add_field_def(store: Store, owner_kind: str, owner_id: int, name: str, kind:
         return did
 
 
+def add_bidirectional_node_link(store: Store, source: int, target: int, name: str) -> tuple[int, int]:
+    """Create reciprocal node links in one edit, appending `_back` to the return field."""
+    name = name.strip()
+    with store.action(f"Add bidirectional link {name!r}") as tx:
+        source, target = store.resolve_node_ids([source, target])
+        if source == target:
+            raise ValidationError("choose two different nodes to link")
+        _require_all_live(tx, [source, target])
+        with tx.suppress_sync():
+            source_def = add_field_def(store, "node", source, name, Kind.NODE_LINK)
+            target_def = add_field_def(store, "node", target, f"{name}_back", Kind.NODE_LINK)
+            set_field_value(store, source, source_def, target)
+            set_field_value(store, target, target_def, source)
+        tx.emit_sync("field_def.add_link_pair", {
+            "src_node_id": source, "dst_node_id": target, "name": name,
+            "src_temp_id": source_def, "dst_temp_id": target_def,
+        })
+        return source_def, target_def
+
+
 def _add_field_def(tx: Tx, owner_kind: str, owner_id: int, name: str, kind: Kind | str,
                    default_currency: str, opts: dict) -> int:
     name = name.strip()

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Input, Label, Static
+from textual.widgets import Checkbox, Input, Label, Static
 
 from treenode.ui.base import BaseScreen
 
@@ -35,11 +35,13 @@ class NodeLinkScreen(BaseScreen):
     NodeLinkScreen #link-field-name:focus { border: none; background: $accent 30%; }
     NodeLinkScreen #link-direction { height: auto; }
     NodeLinkScreen #link-direction:focus { background: $accent 45%; }
+    NodeLinkScreen #link-bidirectional { margin-top: 1; }
     NodeLinkScreen #link-hint { color: $text-muted; margin-top: 1; }
     """
     BINDINGS = [
         Binding("s", "swap", show=False),
         Binding("f2", "toggle_paths", show=False),
+        Binding("f3", "toggle_bidirectional", show=False),
         Binding("enter", "accept", show=False, priority=True),
         Binding("escape", "cancel", show=False),
     ]
@@ -64,6 +66,7 @@ class NodeLinkScreen(BaseScreen):
                 with Horizontal(classes="link-row"):
                     yield Label("Link to", classes="link-label")
                     yield Static(id="link-target", classes="link-value", markup=False)
+            yield Checkbox("Bidirectional", id="link-bidirectional", compact=True)
             yield Static(id="link-hint")
 
     def on_mount(self) -> None:
@@ -81,7 +84,7 @@ class NodeLinkScreen(BaseScreen):
         self.query_one("#link-source", Static).update(source)
         self.query_one("#link-target", Static).update(target)
         self.query_one("#link-hint", Static).update(
-            f"Tab change focus · s swap nodes · {path_hint} · Enter add · Esc cancel"
+            f"Tab change focus · s swap nodes · {path_hint} · F3 bidirectional · Enter add · Esc cancel"
         )
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
@@ -97,6 +100,9 @@ class NodeLinkScreen(BaseScreen):
         self.show_paths = not self.show_paths
         self.show_direction()
 
+    def action_toggle_bidirectional(self) -> None:
+        self.query_one("#link-bidirectional", Checkbox).toggle()
+
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "link-field-name":
             self.flash("")
@@ -108,7 +114,8 @@ class NodeLinkScreen(BaseScreen):
             self.flash("Enter a link field name.", error=True)
             field.focus()
             return
-        self.dismiss((name, self.source.node_id, self.target.node_id))
+        bidirectional = self.query_one("#link-bidirectional", Checkbox).value
+        self.dismiss((name, self.source.node_id, self.target.node_id, bidirectional))
 
     def action_cancel(self) -> None:
         self.dismiss(None)

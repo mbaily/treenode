@@ -248,6 +248,10 @@ otherwise. Selected rows are marked in the tree, and the status bar shows
 | `:select QUERY` | Add the nodes matching a query to the selection. |
 | `:select! QUERY` | Replace the selection with the nodes matching a query. |
 
+On **Add node link**, press `F3` or check **Bidirectional** to create a return
+link on the target. For example, `Related` on the source points to the target,
+and `Related_back` on the target points to the source. One `u` undoes both links.
+
 The selection also lasts across screens. You can select nodes from search
 results, the Tags browser or saved searches, then come back to the tree and act
 on them.

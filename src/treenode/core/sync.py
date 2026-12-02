@@ -857,6 +857,18 @@ def _apply_one(
             _rec("field_def", p.get("temp_id"), did)
         return _res(id=did)
 
+    if op_type == "field_def.add_link_pair":
+        source = mapper.resolve("node", p.get("src_node_id"))
+        target = mapper.resolve("node", p.get("dst_node_id"))
+        if source is None or target is None:
+            raise ValidationError("two nodes are required for a bidirectional link")
+        name = str(p.get("name") or "")
+        with _action(f"Add bidirectional link {name!r}"):
+            source_def, target_def = ops.add_bidirectional_node_link(store, source, target, name)
+            _rec("field_def", p.get("src_temp_id"), source_def)
+            _rec("field_def", p.get("dst_temp_id"), target_def)
+        return _res()
+
     if op_type == "field_def.update":
         did = mapper.resolve("field_def", p.get("def_id"))
         assert did is not None

@@ -160,6 +160,47 @@ def test_lww_tie_breaking_is_deterministic(tmp_path, push_order):
 # Offline Temp ID Remapping & Idempotency
 # =============================================================================
 
+def test_bidirectional_link_sync_is_atomic_and_remaps_both_fields(store):
+    replica = Store.memory()
+    replica.set_remote("https://example.test/work", client_id="replica")
+
+    def pending_ops():
+        return [
+            _op(row["op_id"], row["op_type"], json.loads(row["payload_json"]), row["ts"])
+            for row in replica.read("SELECT * FROM sync_outbox ORDER BY seq")
+        ]
+
+    try:
+        source = ops.create_node(replica, "Source")
+        target = ops.create_node(replica, "Target")
+        source_def, target_def = ops.add_bidirectional_node_link(replica, source, target, "Related")
+        batch = pending_ops()
+        assert [item["type"] for item in batch] == ["node.create", "node.create", "field_def.add_link_pair"]
+
+        result = S.apply_sync_ops(store, "replica", batch)
+        assert all(item["status"] == "applied" for item in result["results"])
+        node_map = result["id_map"]["node"]
+        field_map = result["id_map"]["field_def"]
+        server_source, server_target = node_map[str(source)], node_map[str(target)]
+        assert [field.name for field in ops.node_fields(store, server_source)] == ["Related"]
+        assert [field.name for field in ops.node_fields(store, server_target)] == ["Related_back"]
+        assert ops.node_values(store, server_source) == {field_map[str(source_def)]: server_target}
+        assert ops.node_values(store, server_target) == {field_map[str(target_def)]: server_source}
+        retry = S.apply_sync_ops(store, "replica", batch[-1:])
+        assert retry["results"][0]["duplicate"]
+        assert retry["id_map"]["field_def"] == field_map
+
+        conflict = ops.add_field_def(store, "node", server_target, "Reserved_back", "text")
+        ops.add_bidirectional_node_link(replica, source, target, "reserved")
+        result = S.apply_sync_ops(store, "replica", pending_ops()[-1:])
+        assert result["results"][0]["status"] == "error"
+        assert "already exists" in result["results"][0]["error"]
+        assert [field.name for field in ops.node_fields(store, server_source)] == ["Related"]
+        assert store.get("field_def", conflict)["kind"] == "text"
+    finally:
+        replica.close()
+
+
 def test_temp_id_remapping_across_entities_and_multi_batch(tmp_path):
     p = tmp_path / "remap.db"
     s = Store.open(p)

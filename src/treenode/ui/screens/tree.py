@@ -1337,7 +1337,12 @@ class TreeScreen(BaseScreen):
         ))
         if result is None:
             return
-        name, source, target = result
+        name, source, target, bidirectional = result
+
+        if bidirectional:
+            ops.add_bidirectional_node_link(self.store, source, target, name)
+            self.after_change(message=f"added bidirectional link field {name!r}")
+            return
 
         with self.store.action(f"Add node link {name!r}"):
             source, target = self.store.resolve_node_ids([source, target])

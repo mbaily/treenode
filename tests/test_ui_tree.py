@@ -204,6 +204,40 @@ def test_add_node_link_between_selected_nodes(store):
     run_ui(store, s)
 
 
+def test_add_bidirectional_node_link_from_tree(store):
+    source = ops.create_node(store, "Source")
+    target = ops.create_node(store, "Target")
+
+    async def s(ui):
+        await ui.press("space", "space", "g", "L")
+        checkbox = ui.screen.query_one("#link-bidirectional")
+        assert not checkbox.value
+        await ui.type("Related")
+        await ui.press("f3")
+        assert checkbox.value
+        assert ui.screen.query_one("#link-field-name").has_focus
+        await ui.press("tab", "s", "tab", "space")
+        assert checkbox.has_focus and not checkbox.value
+        await ui.press("space", "enter")
+        assert ui.screen_name == "TreeScreen"
+
+        source_link, = ops.node_fields(store, source)
+        target_link, = ops.node_fields(store, target)
+        assert source_link.name == "Related_back"
+        assert target_link.name == "Related"
+        assert source_link.kind.value == target_link.kind.value == "node_link"
+        assert ops.node_values(store, source) == {source_link.id: target}
+        assert ops.node_values(store, target) == {target_link.id: source}
+
+        await ui.press("u")
+        assert ops.node_fields(store, source) == ops.node_fields(store, target) == []
+        await ui.press("ctrl+r")
+        assert ops.node_values(store, source) == {source_link.id: target}
+        assert ops.node_values(store, target) == {target_link.id: source}
+
+    run_ui(store, s)
+
+
 def test_add_node_link_requires_two_selected_nodes_and_can_cancel(store):
     nodes = [ops.create_node(store, name) for name in ("A", "B", "C")]
 
