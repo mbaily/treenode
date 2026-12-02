@@ -21,7 +21,16 @@ import {
 import { fuzzyScore, fuzzySearchNodes } from './fuzzy';
 import { extractMarkdownOutline, renderMarkdown } from './markdown';
 import * as ops from './ops';
-import { combineQueryClause, combineTagQuery, runGroupedQuery, runQuery } from './query';
+import {
+  combineQueryClause,
+  combineTagQuery,
+  extractSearchTerms,
+  matchSnippet,
+  parseQuery,
+  runGroupedQuery,
+  runQuery,
+  splitHighlightParts,
+} from './query';
 import { rollups } from './rollup';
 import { allTags, normalizeTag, normalizeTagPattern, parseTags, tagMatches } from './tags';
 import { effectiveTypeFields } from './typesys';
@@ -490,5 +499,23 @@ describe('Python-vs-JS Cross-Engine Parity', () => {
     expect(outline.links.some((l) => l.kind === 'url' && l.href === 'https://example.com')).toBe(true);
     expect(outline.links.some((l) => l.kind === 'wiki' && l.status === 'ambiguous')).toBe(true);
     expect(outline.links.some((l) => l.kind === 'wiki' && l.status === 'broken')).toBe(true);
+
+    // Full-text `text:` query + highlighted snippets
+    const ftA = ops.createNode(ctx, 'OAuth Config', root, null, 1, 'Setup.\nRotate the refresh token often.');
+    const ftB = ops.createNode(ctx, 'Mobile Client', root, null, 1, 'Plain notes');
+    const sumDef = ops.addFieldDef(ctx, 'node', ftB, 'summary', 'string');
+    ops.setFieldValue(ctx, ftB, sumDef, 'Uses OAuth PKCE flow');
+    expect(runQuery(tables, 'text:oauth', { index: localIdx })).toEqual([ftA, ftB]);
+    expect(runQuery(tables, 'text:refresh', { index: localIdx })).toEqual([ftA]);
+    expect(runQuery(tables, 'text:pkce', { index: localIdx })).toEqual([ftB]);
+
+    const tTerms = extractSearchTerms(parseQuery('text:refresh'));
+    const snA = matchSnippet(tables, ftA, tTerms);
+    expect(snA?.source).toBe('notes');
+    expect(snA && snA.text.slice(snA.spans[0][0], snA.spans[0][1]).toLowerCase()).toBe('refresh');
+    const fTerms = extractSearchTerms(parseQuery('text:pkce'));
+    const snB = matchSnippet(tables, ftB, fTerms);
+    expect(snB?.source).toBe('summary');
+    expect(splitHighlightParts(snB!.text, snB!.spans).some((p) => p.hit && p.text === 'PKCE')).toBe(true);
   });
 });

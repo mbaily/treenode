@@ -364,3 +364,57 @@ def test_heading_picker_and_toc_click(store):
         assert ui.screen.toc.cursor == 5          # TOC follows the scroll position
 
     run_ui(store, s)
+
+
+def test_markdown_in_note_search_and_grep_jump(store):
+    body = "\n\n".join(
+        f"## Chapter {i}\n\nParagraph about {'OAuth refresh token' if i in (2, 10, 18) else 'something else'}."
+        for i in range(22)
+    )
+    ops.create_node(store, "Auth Guide", notes=body)
+    ops.create_node(store, "Unrelated", notes="nothing here")
+
+    async def s(ui):
+        # 1. Open Markdown reader and search with / + n / N + Esc clears search first
+        await ui.goto("Auth Guide")
+        await ui.press("v")
+        assert ui.screen_name == "MarkdownScreen"
+        viewer = ui.screen.viewer
+
+        await ui.press("slash")
+        await ui.enter_text("refresh token")
+        assert viewer.search_query == "refresh token"
+        assert len(viewer.search_matches) == 3
+        assert viewer.match_index == 0
+        assert "match 1/3" in ui.status
+
+        await ui.press("n")
+        assert viewer.match_index == 1
+        assert "match 2/3" in ui.status
+        line1 = viewer.search_matches[1][0]
+        assert viewer.scroll_y <= line1 <= viewer.scroll_y + viewer.page_height
+
+        await ui.press("n", "n")  # wraps around from 3 -> 1
+        assert viewer.match_index == 0
+        await ui.press("N")       # wraps backwards 1 -> 3
+        assert viewer.match_index == 2
+
+        # First Esc clears search highlight without leaving MarkdownScreen; second Esc closes it
+        await ui.press("escape")
+        assert ui.screen_name == "MarkdownScreen"
+        assert viewer.search_query == "" and viewer.search_matches == []
+        await ui.press("escape")
+        assert ui.screen_name == "TreeScreen"
+
+        # 2. g / full-text grep -> SearchResultsScreen with snippet -> v jumps into MarkdownScreen highlighted
+        await ui.press("g", "slash")
+        await ui.enter_text("refresh token")
+        assert ui.screen_name == "SearchResultsScreen"
+        # Node row + highlighted snippet row
+        assert len(ui.screen.items) == 2
+        await ui.press("v")
+        assert ui.screen_name == "MarkdownScreen"
+        assert ui.screen.viewer.search_query == "refresh"
+        assert len(ui.screen.viewer.search_matches) == 3
+
+    run_ui(store, s)

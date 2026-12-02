@@ -13,8 +13,12 @@ from treenode.core.check import Issue
 from treenode.core.query import (
     QUERY_HELP_LINES,
     QueryError,
+    SearchTerm,
     combine_tag_query,
+    extract_search_terms,
+    find_highlight_spans,
     group_results,
+    match_snippet,
     parse_query,
     run_query,
     strip_query_prefix,
@@ -591,18 +595,34 @@ class SavedSearchesScreen(ListScreen):
 
 # ---- search results -------------------------------------------------------------------------
 
+def _highlighted_text(text: str, spans: list[tuple[int, int]] | tuple[tuple[int, int], ...],
+                      base_style: str = "", hit_style: str = "bold black on yellow") -> Text:
+    t = Text()
+    pos = 0
+    for s, e in spans:
+        if s > pos:
+            t.append(text[pos:s], style=base_style)
+        if e > s:
+            t.append(text[s:e], style=hit_style)
+        pos = e
+    if pos < len(text):
+        t.append(text[pos:], style=base_style)
+    return t
+
+
 class SearchResultsScreen(ListScreen):
     KEYMAP = LIST_KEYS | {"open": ["enter"], "select_all": ["a"], "toggle_select": ["space"],
-                          "save": ["S"], "details": ["e"], "refine_query": ["f"],
-                          "filter_tree": ["F"], "open_tags": ["T"]}
+                          "save": ["S"], "details": ["e"], "view_notes": ["v"],
+                          "refine_query": ["f"], "filter_tree": ["F"], "open_tags": ["T"]}
     SCREEN_NAME = "results"
-    HELP = "(enter: jump · space: select · a: select all · e: details · f: edit · F: filter tree · T: tags · S: save · q: back)"
+    HELP = "(enter: jump · v: notes · space: select · a: select all · e: details · f: edit · F: filter tree · T: tags · S: save · q: back)"
 
     def __init__(self, query: str, ids: list[int], title: str | None = None):
         super().__init__()
         self.query_text = query
         self.ids = ids
         self._base_title = title
+        self._search_terms: list[SearchTerm] = []
         self.TITLE_TEXT = f"{title or 'Results'}: {query}  — {len(ids)} match(es)"
 
     def empty_text(self) -> str:
@@ -613,6 +633,7 @@ class SearchResultsScreen(ListScreen):
             parsed = parse_query(strip_query_prefix(self.query_text))
         except QueryError:
             parsed = None
+        self._search_terms = extract_search_terms(parsed) if parsed is not None else []
         if parsed is None or parsed.group is None:
             return self._rows(self.ids)
         # group:KEY — a header row (no node) above each group's results
@@ -630,12 +651,19 @@ class SearchResultsScreen(ListScreen):
     def _rows(self, ids: list[int], indent: str = "") -> list[tuple[Any, Text]]:
         idx = self.store.index
         sel = self.tapp.selection
+        terms = self._search_terms
+        name_needles = [tm.needle for tm in terms if tm.scope == "any"]
         out = []
         for nid in ids:
             if nid not in idx:
                 continue
             t = Text.assemble((indent + ("● " if nid in sel else "  "), "bold magenta"))
-            t.append(idx.get(nid).name, style="bold")
+            nname = idx.get(nid).name
+            if name_needles:
+                spans = find_highlight_spans(nname, name_needles)
+                t.append_text(_highlighted_text(nname, spans, base_style="bold"))
+            else:
+                t.append(nname, style="bold")
             if idx.is_live(nid):
                 parent = idx.get(nid).parent_id
                 t.append(f"   {idx.path(parent) if parent is not None else '(top level)'}", style="dim")
@@ -646,6 +674,14 @@ class SearchResultsScreen(ListScreen):
             else:
                 t.append("   (in trash)", style="dim italic")
             out.append((nid, t))
+            if terms:
+                snip = match_snippet(self.store, nid, terms, max_len=110)
+                if snip is not None:
+                    st = Text(indent + "    ", style="dim")
+                    if snip.source != "notes":
+                        st.append(f"{snip.source}: ", style="cyan dim")
+                    st.append_text(_highlighted_text(snip.text, snip.spans, base_style="dim"))
+                    out.append((nid, st))
         return out
 
     def do_open(self) -> None:
@@ -658,6 +694,13 @@ class SearchResultsScreen(ListScreen):
         if nid is not None and self.store.index.is_live(nid):
             from treenode.ui.screens.details import DetailsScreen
             self.app.push_screen(DetailsScreen(nid))
+
+    def do_view_notes(self) -> None:
+        nid = self.current
+        if nid is not None and self.store.index.is_live(nid):
+            from treenode.ui.screens.markdown import MarkdownScreen
+            initial = next((t.needle for t in self._search_terms if t.scope in ("any", "notes")), None)
+            self.app.push_screen(MarkdownScreen(nid, initial_search=initial))
 
     def do_select_all(self) -> None:
         live = [i for i in self.ids if self.store.index.is_live(i)]

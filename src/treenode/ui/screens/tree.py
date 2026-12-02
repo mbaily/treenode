@@ -9,7 +9,7 @@ from treenode.core import check as checkmod
 from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
-from treenode.core.query import QueryError, run_query, strip_query_prefix
+from treenode.core.query import QueryError, build_grep_query, run_query, strip_query_prefix
 from treenode.core.tags import normalize_tag
 from treenode.db.connection import backup
 from treenode.errors import NotFoundError, TreenodeError, ValidationError
@@ -331,6 +331,17 @@ class TreeScreen(BaseScreen):
             PickerScreen("Find node", items, fuzzy=True))
         if nid is not None:
             self.goto(nid)
+
+    async def do_grep(self) -> None:
+        text = await self.ask("Full-text search:")
+        if not text or not text.strip():
+            return
+        q = build_grep_query(text)
+        if not q:
+            return
+        ids = run_query(self.store, q, root=self.tree.root)
+        from treenode.ui.screens.lists import SearchResultsScreen
+        self.app.push_screen(SearchResultsScreen(q, ids, title="Grep"))
 
     async def do_tree_filter(self) -> None:
         src = self.node_source
@@ -1231,6 +1242,12 @@ class TreeScreen(BaseScreen):
         q = strip_query_prefix(query)
         ids = run_query(self.store, q, root=self.tree.root)
         self.app.push_screen(SearchResultsScreen(q, ids, title))
+
+    def cmd_grep(self, args: list[str], rest: str) -> None:
+        q = build_grep_query(rest)
+        if not q:
+            raise ValidationError("usage: grep TEXT")
+        self.show_results(q, title="Grep")
 
     def cmd_filter(self, args: list[str], rest: str) -> None:
         self.apply_tree_filter(rest)

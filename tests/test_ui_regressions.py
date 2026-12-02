@@ -592,3 +592,60 @@ def test_vim_zq_exits_and_spreadsheet_digits_unaffected(store):
 
     run_ui(store, s)
 
+
+def test_full_text_query_snippets_and_grep_command(store):
+    from treenode.core.query import (
+        build_grep_query,
+        extract_search_terms,
+        match_snippet,
+        parse_query,
+        run_query,
+    )
+
+    assert build_grep_query('oauth "refresh token" #auth -draft') == 'text:oauth text:"refresh token" #auth -text:draft'
+    assert build_grep_query("text:already OR notes:foo") == "text:already OR notes:foo"
+
+    a = ops.create_node(store, "OAuth Config", notes="Setup guide.\nRotate the refresh token every 90 days.")
+    b = ops.create_node(store, "Mobile App", notes="No mention in notes.")
+    f_sum = ops.add_field_def(store, "node", b, "summary", "string")
+    ops.set_field_value(store, b, f_sum, "Uses OAuth PKCE flow for sign-in")
+    f_num = ops.add_field_def(store, "node", b, "code", "integer")
+    ops.set_field_value(store, b, f_num, 12345)
+    c = ops.create_node(store, "OAuth Name Only")
+
+    # text: matches name, notes, and string/text fields (not integers)
+    assert set(run_query(store, "text:oauth")) == {a, b, c}
+    assert run_query(store, "text:refresh") == [a]
+    assert run_query(store, "text:pkce") == [b]
+    assert run_query(store, "text:12345") == []
+
+    # Snippets: notes preferred, falls back to string/text field with source label, None for name-only match
+    terms = extract_search_terms(parse_query("text:oauth"))
+    sn_a = match_snippet(store, a, terms)
+    assert sn_a is None  # 'oauth' only in a's name, not notes
+    sn_b = match_snippet(store, b, terms)
+    assert sn_b is not None and sn_b.source == "summary"
+    assert sn_b.text[sn_b.spans[0][0]:sn_b.spans[0][1]].lower() == "oauth"
+
+    terms_r = extract_search_terms(parse_query("text:refresh"))
+    sn_r = match_snippet(store, a, terms_r)
+    assert sn_r is not None and sn_r.source == "notes"
+    assert "refresh" in sn_r.text.lower()
+    assert sn_r.text[sn_r.spans[0][0]:sn_r.spans[0][1]].lower() == "refresh"
+
+    # Long line excerpt windowing with ellipsis
+    long_node = ops.create_node(store, "Long", notes=("x" * 100) + " TARGET_WORD " + ("y" * 100))
+    sn_l = match_snippet(store, long_node, extract_search_terms(parse_query("notes:target_word")), max_len=40)
+    assert sn_l is not None and sn_l.text.startswith("…") and sn_l.text.endswith("…")
+    assert any(sn_l.text[s:e] == "TARGET_WORD" for s, e in sn_l.spans)
+
+    # TUI :grep opens SearchResultsScreen with highlighted snippet
+    async def s(ui):
+        await ui.cmd("grep pkce")
+        assert ui.screen_name == "SearchResultsScreen"
+        assert ui.screen.ids == [b]
+        assert len(ui.screen.items) == 2  # node row + field snippet row
+        await ui.press("q")
+
+    run_ui(store, s)
+

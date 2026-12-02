@@ -30,7 +30,7 @@ export class QueryError extends Error {
 
 export interface TermExpr {
   node: 'term';
-  kind: 'tag' | 'type' | 'name' | 'notes' | 'under' | 'has' | 'defined' | 'cmp' | 'is';
+  kind: 'tag' | 'type' | 'name' | 'notes' | 'text' | 'under' | 'has' | 'defined' | 'cmp' | 'is';
   value: string;
   field?: string;
   op?: string;
@@ -93,7 +93,7 @@ interface LexTok {
 }
 
 const CMP_RE = /^([^:=<>!~"]+?)\s*(<=|>=|!=|=|<|>|~)\s*(.*)$/s;
-const PREFIXES = new Set(['type', 'name', 'notes', 'under', 'has', 'defined', 'is', 'sort', 'group']);
+const PREFIXES = new Set(['type', 'name', 'notes', 'text', 'under', 'has', 'defined', 'is', 'sort', 'group']);
 const REL_PREFIXES = new Set(['parent', 'child', 'ancestor', 'descendant']);
 const IS_FLAGS = new Set(['trashed', 'tagged', 'leaf', 'root', 'bookmarked']);
 const REL_DATE_RE = /^([+-])(\d+)([hdwmy])$/i;
@@ -107,7 +107,7 @@ export const QUERY_HELP_LINES: readonly [string, string][] = [
   ['has:field  defined:field', 'Explicitly set value vs field defined on type/node'],
   ['has:notes  has:children  has:tag', 'Built-in node content/structure/tag presence'],
   ['is:tagged  is:leaf  is:root  is:bookmarked  is:trashed', 'Built-in node state flags'],
-  ['type:Name  name:txt  notes:txt  under:Path', 'Type (with subtypes), name, notes, or subtree'],
+  ['type:Name  name:txt  notes:txt  text:txt  under:Path', 'Type, name, notes, full text (name+notes+fields), or subtree'],
   ['due<=+7d  modified>=today  depth<=2', 'Relative dates (today/yesterday/tomorrow/±Nd/w/m/y/h) & metadata'],
   ['parent:(...)  child:(...)  ancestor:(...)  descendant:(...)', 'Tree-relational subqueries'],
   ['sort:due  sort:-modified', 'Sort results ascending or descending (missing values last)'],
@@ -934,6 +934,28 @@ function evalTerm(ctx: EvalCtx, t: TermExpr, cands: Set<number>): Set<number> {
       }
       return matched;
     }
+    case 'text': {
+      const needle = pyCasefold(t.value);
+      const byId = ctx.nodeById();
+      for (const i of cands) {
+        if (pyCasefold(idx.get(i)!.name).includes(needle)) {
+          matched.add(i);
+        } else {
+          const n = byId.get(i);
+          if (n && n.notes && pyCasefold(n.notes).includes(needle)) matched.add(i);
+        }
+      }
+      if (matched.size < cands.size) {
+        for (const fv of ctx.tables.field_value) {
+          if (!cands.has(fv.node_id) || matched.has(fv.node_id)) continue;
+          const fd = ctx.defById.get(fv.field_def_id);
+          if (fd && (fd.kind === 'string' || fd.kind === 'text') && fv.value_text && pyCasefold(fv.value_text).includes(needle)) {
+            matched.add(fv.node_id);
+          }
+        }
+      }
+      return matched;
+    }
     case 'under': {
       const targets = resolveNodeRef(idx, t.value);
       if (targets.length === 0) {
@@ -1436,4 +1458,198 @@ export function runGroupedQuery(
   const parsed = parseQuery(text);
   if (!parsed.group) return null;
   return groupResults(tables, parsed, runQuery(tables, text, opts), { index: opts?.index });
+}
+
+// ---- full-text highlighted snippets (mirrors core/query.py) -----------------
+
+export interface SearchTerm {
+  /** 'any' (text:), 'notes' (notes:), or 'field:<casefolded_name>' (field~) */
+  scope: string;
+  needle: string;
+}
+
+export interface Snippet {
+  /** 'notes' or field display name */
+  source: string;
+  text: string;
+  spans: [number, number][];
+}
+
+export interface TextPart {
+  text: string;
+  hit: boolean;
+}
+
+export function extractSearchTerms(parsed: ParsedQuery): SearchTerm[] {
+  const out: SearchTerm[] = [];
+  const seen = new Set<string>();
+  const walk = (e: Expr | null): void => {
+    if (!e || e.node === 'not' || e.node === 'rel' || e.node === 'sort') return;
+    if (e.node === 'and' || e.node === 'or') {
+      for (const item of e.items) walk(item);
+      return;
+    }
+    if (e.node === 'term') {
+      const val = e.value;
+      if (!val) return;
+      if (e.kind === 'text') {
+        const key = `any\0${pyCasefold(val)}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({ scope: 'any', needle: val });
+        }
+      } else if (e.kind === 'notes') {
+        const key = `notes\0${pyCasefold(val)}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({ scope: 'notes', needle: val });
+        }
+      } else if (e.kind === 'cmp' && e.op === '~' && e.field) {
+        const scope = `field:${pyCasefold(e.field)}`;
+        const key = `${scope}\0${pyCasefold(val)}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({ scope, needle: val });
+        }
+      }
+    }
+  };
+  walk(parsed.expr);
+  return out;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function findHighlightSpans(text: string, needles: string[]): [number, number][] {
+  const raw: [number, number][] = [];
+  for (const needle of needles) {
+    if (!needle) continue;
+    const rx = new RegExp(escapeRegExp(needle), 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = rx.exec(text)) !== null) {
+      if (m[0].length > 0) raw.push([m.index, m.index + m[0].length]);
+      else rx.lastIndex++;
+    }
+  }
+  if (raw.length === 0) return [];
+  raw.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: [number, number][] = [raw[0]];
+  for (let i = 1; i < raw.length; i++) {
+    const [s, e] = raw[i];
+    const last = merged[merged.length - 1];
+    if (s <= last[1]) last[1] = Math.max(last[1], e);
+    else merged.push([s, e]);
+  }
+  return merged;
+}
+
+export function splitHighlightParts(text: string, spans: [number, number][]): TextPart[] {
+  if (spans.length === 0) return [{ text, hit: false }];
+  const parts: TextPart[] = [];
+  let pos = 0;
+  for (const [s, e] of spans) {
+    if (s > pos) parts.push({ text: text.slice(pos, s), hit: false });
+    if (e > s) parts.push({ text: text.slice(s, e), hit: true });
+    pos = e;
+  }
+  if (pos < text.length) parts.push({ text: text.slice(pos), hit: false });
+  return parts;
+}
+
+function excerptFromText(raw: string, needles: string[], maxLen = 120): { text: string; spans: [number, number][] } | null {
+  const foldedNeedles = needles.filter(Boolean).map((n) => pyCasefold(n));
+  if (foldedNeedles.length === 0) return null;
+  const rawFold = pyCasefold(raw);
+  if (!foldedNeedles.some((fn) => rawFold.includes(fn))) return null;
+
+  let chosen: string | null = null;
+  for (const line of raw.split(/\r?\n/)) {
+    const stripped = line.replace(/\s+/g, ' ').trim();
+    if (!stripped) continue;
+    const lf = pyCasefold(stripped);
+    if (foldedNeedles.some((fn) => lf.includes(fn))) {
+      chosen = stripped;
+      break;
+    }
+  }
+  if (chosen === null) chosen = raw.replace(/\s+/g, ' ').trim();
+
+  const spans = findHighlightSpans(chosen, needles);
+  if (chosen.length <= maxLen) return { text: chosen, spans };
+
+  const firstStart = spans.length > 0 ? spans[0][0] : 0;
+  let winStart = Math.max(0, firstStart - Math.floor(maxLen / 3));
+  let winEnd = Math.min(chosen.length, winStart + maxLen);
+  if (winEnd - winStart < maxLen) winStart = Math.max(0, winEnd - maxLen);
+
+  if (winStart > 0) {
+    const sp = chosen.indexOf(' ', winStart);
+    if (sp !== -1 && sp < Math.min(chosen.length, winStart + 12) && sp < firstStart) {
+      winStart = sp + 1;
+    }
+  }
+  if (winEnd < chosen.length) {
+    const lo = Math.max(winStart, winEnd - 12);
+    const sp = chosen.lastIndexOf(' ', winEnd);
+    const lastMatchEnd = spans.length > 0 ? spans[0][1] : winStart;
+    if (sp !== -1 && sp >= lo && sp >= lastMatchEnd) {
+      winEnd = sp;
+    }
+  }
+
+  const lead = winStart > 0 ? '…' : '';
+  const tail = winEnd < chosen.length ? '…' : '';
+  const clipped = lead + chosen.slice(winStart, winEnd).trim() + tail;
+  return { text: clipped, spans: findHighlightSpans(clipped, needles) };
+}
+
+export function matchSnippet(
+  tables: DbTables,
+  nodeId: number,
+  terms: SearchTerm[],
+  maxLen = 120,
+): Snippet | null {
+  if (terms.length === 0) return null;
+  const noteNeedles = terms.filter((t) => t.scope === 'any' || t.scope === 'notes').map((t) => t.needle);
+  if (noteNeedles.length > 0) {
+    const row = tables.node.find((n) => n.id === nodeId);
+    if (row && row.notes) {
+      const ex = excerptFromText(row.notes, noteNeedles, maxLen);
+      if (ex) return { source: 'notes', text: ex.text, spans: ex.spans };
+    }
+  }
+
+  const anyNeedles = terms.filter((t) => t.scope === 'any').map((t) => t.needle);
+  const fieldNeedles = new Map<string, string[]>();
+  for (const t of terms) {
+    if (t.scope.startsWith('field:')) {
+      const k = t.scope.slice(6);
+      const arr = fieldNeedles.get(k);
+      if (arr) arr.push(t.needle);
+      else fieldNeedles.set(k, [t.needle]);
+    }
+  }
+
+  if (anyNeedles.length > 0 || fieldNeedles.size > 0) {
+    const defById = new Map(tables.field_def.map((d) => [d.id, d]));
+    const rows = tables.field_value
+      .filter((fv) => fv.node_id === nodeId && Boolean(fv.value_text))
+      .map((fv) => ({ fv, fd: defById.get(fv.field_def_id) }))
+      .filter((x): x is { fv: DbTables['field_value'][number]; fd: DbTables['field_def'][number] } => Boolean(x.fd))
+      .sort((a, b) => a.fd.position - b.fd.position || a.fd.id - b.fd.id);
+    for (const { fv, fd } of rows) {
+      const needles: string[] = [];
+      if ((fd.kind === 'string' || fd.kind === 'text') && anyNeedles.length > 0) {
+        needles.push(...anyNeedles);
+      }
+      const fn = fieldNeedles.get(pyCasefold(fd.name));
+      if (fn) needles.push(...fn);
+      if (needles.length === 0) continue;
+      const ex = excerptFromText(fv.value_text, needles, maxLen);
+      if (ex) return { source: fd.name, text: ex.text, spans: ex.spans };
+    }
+  }
+  return null;
 }

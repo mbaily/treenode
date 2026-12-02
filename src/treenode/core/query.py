@@ -123,7 +123,7 @@ class _Tok:
 
 
 _CMP_RE = re.compile(r"^([^:=<>!~\"]+?)\s*(<=|>=|!=|=|<|>|~)\s*(.*)$", re.S)
-_PREFIXES = frozenset({"type", "name", "notes", "under", "has", "defined", "is", "sort", "group"})
+_PREFIXES = frozenset({"type", "name", "notes", "text", "under", "has", "defined", "is", "sort", "group"})
 _REL_PREFIXES = frozenset({"parent", "child", "ancestor", "descendant"})
 _IS_FLAGS = frozenset({"trashed", "tagged", "leaf", "root", "bookmarked"})
 _REL_DATE_RE = re.compile(r"^([+-])(\d+)([hdwmy])$", re.I)
@@ -137,7 +137,7 @@ QUERY_HELP_LINES: tuple[tuple[str, str], ...] = (
     ("has:field  defined:field", "Explicitly set value vs field defined on type/node"),
     ("has:notes  has:children  has:tag", "Built-in node content/structure/tag presence"),
     ("is:tagged  is:leaf  is:root  is:bookmarked  is:trashed", "Built-in node state flags"),
-    ("type:Name  name:txt  notes:txt  under:Path", "Type (with subtypes), name, notes, or subtree"),
+    ("type:Name  name:txt  notes:txt  text:txt  under:Path", "Type, name, notes, full text (name+notes+fields), or subtree"),
     ("due<=+7d  modified>=today  depth<=2", "Relative dates (today/yesterday/tomorrow/±Nd/w/m/y/h) & metadata"),
     ("parent:(...)  child:(...)  ancestor:(...)  descendant:(...)", "Tree-relational subqueries"),
     ("sort:due  sort:-modified", "Sort results ascending or descending (missing values last)"),
@@ -797,6 +797,28 @@ def _eval_term(ctx: _EvalCtx, t: Term, cands: set[int]) -> set[int]:
         needle = t.value.casefold()
         meta = ctx.node_meta()
         return {i for i in cands if i in meta and meta[i]["notes"] and needle in meta[i]["notes"].casefold()}
+    if t.kind == "text":
+        needle = t.value.casefold()
+        idx = ctx.idx
+        meta = ctx.node_meta()
+        out: set[int] = set()
+        for i in cands:
+            if needle in idx.get(i).name.casefold():
+                out.add(i)
+            elif i in meta and meta[i]["notes"] and needle in meta[i]["notes"].casefold():
+                out.add(i)
+        rem = cands - out
+        if rem:
+            for r in ctx.store.read(
+                "SELECT fv.node_id, fv.value_text FROM field_value fv "
+                "JOIN field_def fd ON fd.id = fv.field_def_id "
+                "WHERE fd.kind IN ('string', 'text')"
+            ):
+                nid = r["node_id"]
+                if nid in rem and r["value_text"] and needle in r["value_text"].casefold():
+                    out.add(nid)
+                    rem.discard(nid)
+        return out
     if t.kind == "under":
         targets = resolve_node_ref(ctx.store, t.value)
         if not targets:
@@ -1247,3 +1269,228 @@ def run_grouped_query(
     if parsed.group is None:
         return None
     return group_results(store, parsed, run_query(store, text, root, now=now))
+
+
+# ---- full-text grep & highlighted snippets ----------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SearchTerm:
+    """A positive full-text / note / field-contains term extracted from a query."""
+    scope: str   # "any" (text:), "notes" (notes:), or "field:<casefolded_name>" (field~)
+    needle: str
+
+
+@dataclass(frozen=True, slots=True)
+class Snippet:
+    """Highlighted excerpt from a node's notes or a string/text field."""
+    source: str                      # "notes" or field display name
+    text: str                        # single-line excerpt (may have leading/trailing '…')
+    spans: tuple[tuple[int, int], ...]
+
+
+def extract_search_terms(parsed: ParsedQuery) -> list[SearchTerm]:
+    """Positive text:/notes:/field~ terms from a parsed query (skips NOT and
+    relational subqueries). Empty if the query has no note/full-text terms."""
+    out: list[SearchTerm] = []
+    seen: set[tuple[str, str]] = set()
+
+    def walk(e: Expr | None) -> None:
+        if e is None or isinstance(e, (NotExpr, RelExpr, _SortMarker)):
+            return
+        if isinstance(e, (AndExpr, OrExpr)):
+            for item in e.items:
+                walk(item)
+            return
+        if isinstance(e, Term):
+            val = e.value
+            if not val:
+                return
+            if e.kind == "text":
+                key = ("any", val.casefold())
+                if key not in seen:
+                    seen.add(key)
+                    out.append(SearchTerm("any", val))
+            elif e.kind == "notes":
+                key = ("notes", val.casefold())
+                if key not in seen:
+                    seen.add(key)
+                    out.append(SearchTerm("notes", val))
+            elif e.kind == "cmp" and e.op == "~" and e.field:
+                scope = "field:" + e.field.casefold()
+                key = (scope, val.casefold())
+                if key not in seen:
+                    seen.add(key)
+                    out.append(SearchTerm(scope, val))
+
+    walk(parsed.expr)
+    return out
+
+
+def find_highlight_spans(text: str, needles: list[str]) -> list[tuple[int, int]]:
+    """Sorted, merged, non-overlapping case-insensitive match spans in `text`."""
+    raw: list[tuple[int, int]] = []
+    for needle in needles:
+        if not needle:
+            continue
+        for m in re.finditer(re.escape(needle), text, re.IGNORECASE):
+            if m.end() > m.start():
+                raw.append((m.start(), m.end()))
+    if not raw:
+        return []
+    raw.sort()
+    merged: list[tuple[int, int]] = [raw[0]]
+    for s, e in raw[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _excerpt_from_text(raw: str, needles: list[str], max_len: int = 120) -> tuple[str, tuple[tuple[int, int], ...]] | None:
+    """Return `(excerpt, spans)` if `raw` matches any needle, else None."""
+    folded_needles = [n.casefold() for n in needles if n]
+    if not folded_needles:
+        return None
+    raw_fold = raw.casefold()
+    if not any(fn in raw_fold for fn in folded_needles):
+        return None
+
+    # Prefer the first matching line (clean Markdown context without merging unrelated blocks)
+    chosen: str | None = None
+    for line in raw.splitlines():
+        stripped = re.sub(r"\s+", " ", line).strip()
+        if not stripped:
+            continue
+        lf = stripped.casefold()
+        if any(fn in lf for fn in folded_needles):
+            chosen = stripped
+            break
+    if chosen is None:
+        chosen = re.sub(r"\s+", " ", raw).strip()
+
+    spans = find_highlight_spans(chosen, needles)
+    if len(chosen) <= max_len:
+        return chosen, tuple(spans)
+
+    first_start = spans[0][0] if spans else 0
+    win_start = max(0, first_start - max_len // 3)
+    win_end = min(len(chosen), win_start + max_len)
+    if win_end - win_start < max_len:
+        win_start = max(0, win_end - max_len)
+
+    # Nudge edges slightly to word boundaries when clean
+    if win_start > 0:
+        sp = chosen.find(" ", win_start, min(len(chosen), win_start + 12))
+        if sp != -1 and sp < first_start:
+            win_start = sp + 1
+    if win_end < len(chosen):
+        sp = chosen.rfind(" ", max(win_start, win_end - 12), win_end)
+        last_match_end = spans[0][1] if spans else win_start
+        if sp != -1 and sp >= last_match_end:
+            win_end = sp
+
+    lead = "…" if win_start > 0 else ""
+    tail = "…" if win_end < len(chosen) else ""
+    clipped = lead + chosen[win_start:win_end].strip() + tail
+    return clipped, tuple(find_highlight_spans(clipped, needles))
+
+
+def match_snippet(
+    store: Store,
+    node_id: int,
+    terms: list[SearchTerm],
+    *,
+    max_len: int = 120,
+) -> Snippet | None:
+    """Best highlighted snippet for `node_id` from notes or string/text fields."""
+    if not terms:
+        return None
+    note_needles = [t.needle for t in terms if t.scope in ("any", "notes")]
+    if note_needles:
+        row = store.get("node", node_id)
+        if row and row["notes"]:
+            ex = _excerpt_from_text(row["notes"], note_needles, max_len=max_len)
+            if ex is not None:
+                return Snippet("notes", ex[0], ex[1])
+
+    any_needles = [t.needle for t in terms if t.scope == "any"]
+    field_needles: dict[str, list[str]] = {}
+    for t in terms:
+        if t.scope.startswith("field:"):
+            field_needles.setdefault(t.scope[6:], []).append(t.needle)
+
+    if any_needles or field_needles:
+        rows = store.read(
+            "SELECT fd.name, fd.kind, fv.value_text FROM field_value fv "
+            "JOIN field_def fd ON fd.id = fv.field_def_id "
+            "WHERE fv.node_id = ? ORDER BY fd.position, fd.id",
+            (node_id,),
+        )
+        for r in rows:
+            val = r["value_text"]
+            if not val:
+                continue
+            needles: list[str] = []
+            if r["kind"] in ("string", "text") and any_needles:
+                needles.extend(any_needles)
+            fn = field_needles.get(r["name"].casefold())
+            if fn:
+                needles.extend(fn)
+            if not needles:
+                continue
+            ex = _excerpt_from_text(val, needles, max_len=max_len)
+            if ex is not None:
+                return Snippet(r["name"], ex[0], ex[1])
+    return None
+
+
+def _quote_query_val(v: str) -> str:
+    if not v or any(c.isspace() or c in '()"' for c in v):
+        escaped = v.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return v
+
+
+def build_grep_query(raw: str) -> str:
+    """Turn free-form full-text input (e.g. `oauth "refresh token" #work`) into
+    a valid query DSL string where bare words become `text:` terms."""
+    cleaned = strip_query_prefix(raw)
+    if not cleaned:
+        return ""
+    tokens = _lex(cleaned)
+    out: list[str] = []
+    for tok in tokens:
+        if tok.kind == "LPAREN":
+            out.append("(")
+            continue
+        if tok.kind == "RPAREN":
+            out.append(")")
+            continue
+        v = tok.value
+        if not tok.leading_quoted:
+            if v in ("OR", "AND", "NOT", "-"):
+                out.append(v)
+                continue
+            neg = v.startswith("-") and len(v) > 1
+            body = v[1:] if neg else v
+            if body.startswith("#") and len(body) > 1:
+                out.append(v)
+                continue
+            if ":" in body:
+                p, rest = body.split(":", 1)
+                pl = p.lower()
+                if pl in _PREFIXES or pl in _REL_PREFIXES:
+                    prefix = ("-" if neg else "") + p + ":"
+                    out.append(prefix + (_quote_query_val(rest) if rest else ""))
+                    continue
+            if _CMP_RE.match(body):
+                out.append(v)
+                continue
+            if neg:
+                out.append("-text:" + _quote_query_val(body))
+                continue
+        out.append("text:" + _quote_query_val(v))
+    return " ".join(out)

@@ -9,6 +9,7 @@ took over 3 seconds to open.) Links stay clickable: each link's style
 carries an `@click` action that calls `MarkdownScreen.action_click_link`.
 """
 
+import re
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -35,6 +36,11 @@ from treenode.ui.screens.picker import PickerScreen, PickItem
 from treenode.ui.widgets import RowList
 
 MARKDOWN_KEYS: dict[str, list[str]] = LIST_KEYS | {
+    "back": ["q"],
+    "escape": ["escape"],
+    "search_forward": ["/"],
+    "search_next": ["n"],
+    "search_prev": ["N"],
     "help": ["f1", "?"],
     "edit": ["E", "e"],
     "toggle_toc": ["t"],
@@ -47,6 +53,47 @@ MARKDOWN_KEYS: dict[str, list[str]] = LIST_KEYS | {
     "undo": ["u"],
     "redo": ["ctrl+r"],
 }
+
+_MATCH_STYLE = Style(color="yellow", bgcolor="#3a2f00", bold=True)
+_ACTIVE_MATCH_STYLE = Style(color="black", bgcolor="yellow", bold=True)
+
+
+def _overlay_highlights(
+    segs: list[Segment],
+    spans: list[tuple[int, int, bool]],
+) -> list[Segment]:
+    """Overlay match highlights onto Rich Segments without losing link metadata."""
+    if not spans:
+        return segs
+    out: list[Segment] = []
+    pos = 0
+    for seg in segs:
+        text = seg.text
+        n = len(text)
+        seg_end = pos + n
+        if n == 0 or not any(s < seg_end and e > pos for s, e, _ in spans):
+            out.append(seg)
+            pos = seg_end
+            continue
+        cur = pos
+        for s, e, active in spans:
+            if e <= cur:
+                continue
+            if s >= seg_end:
+                break
+            lo = max(cur, s)
+            hi = min(seg_end, e)
+            if lo > cur:
+                out.append(Segment(text[cur - pos:lo - pos], seg.style, seg.control))
+            if hi > lo:
+                hl = _ACTIVE_MATCH_STYLE if active else _MATCH_STYLE
+                st = (seg.style + hl) if seg.style is not None else hl
+                out.append(Segment(text[lo - pos:hi - pos], st, seg.control))
+            cur = hi
+        if cur < seg_end:
+            out.append(Segment(text[cur - pos:], seg.style, seg.control))
+        pos = seg_end
+    return out
 
 EMPTY_NOTES_MD = "*No notes yet — press `E` to edit in `$EDITOR`.*"
 EMPTY_FIELD_MD = "*Empty — press `E` to edit in `$EDITOR`.*"
@@ -161,6 +208,10 @@ class MarkdownDoc(ScrollView, can_focus=True):
         self.links: list[str] = []
         self._width = 0
         self.on_scrolled = None
+        self.search_query: str = ""
+        self.search_matches: list[tuple[int, int, int]] = []
+        self.match_index: int = -1
+        self._line_matches: dict[int, list[tuple[int, int, int]]] = {}
 
     def update(self, source: str) -> None:
         self.source = source
@@ -175,7 +226,58 @@ class MarkdownDoc(ScrollView, can_focus=True):
         self.lines, self.headings, self.links = render_markdown(
             self.app.console, self.source, max(10, width - PAD - 1))
         self.virtual_size = Size(width, len(self.lines))
+        self._recompute_matches()
         self.refresh()
+
+    def _recompute_matches(self) -> None:
+        self.search_matches = []
+        self._line_matches = {}
+        q = self.search_query
+        if not q:
+            self.match_index = -1
+            return
+        rx = re.compile(re.escape(q), re.IGNORECASE)
+        for line_idx, segs in enumerate(self.lines):
+            plain = "".join(s.text for s in segs)
+            if not plain:
+                continue
+            for m in rx.finditer(plain):
+                if m.end() > m.start():
+                    gidx = len(self.search_matches)
+                    self.search_matches.append((line_idx, m.start(), m.end()))
+                    self._line_matches.setdefault(line_idx, []).append((m.start(), m.end(), gidx))
+        if not self.search_matches:
+            self.match_index = -1
+        elif self.match_index >= len(self.search_matches):
+            self.match_index = 0
+
+    def _scroll_to_line(self, line: int) -> None:
+        max_y = max(0, len(self.lines) - self.page_height)
+        target = max(0, min(line - self.page_height // 3, max_y))
+        self.scroll_to(y=target, animate=False, immediate=True)
+
+    def set_search(self, query: str, *, jump: bool = True) -> int:
+        self.search_query = query
+        self.match_index = -1
+        self._recompute_matches()
+        if jump and self.search_matches:
+            cur_y = round(self.scroll_offset.y)
+            idx = next((i for i, (ln, _, _) in enumerate(self.search_matches) if ln >= cur_y), 0)
+            self.match_index = idx
+            self._scroll_to_line(self.search_matches[idx][0])
+        self.refresh()
+        return len(self.search_matches)
+
+    def step_match(self, delta: int) -> tuple[int, int] | None:
+        if not self.search_matches:
+            return None
+        if self.match_index < 0:
+            self.match_index = 0 if delta >= 0 else len(self.search_matches) - 1
+        else:
+            self.match_index = (self.match_index + delta) % len(self.search_matches)
+        self._scroll_to_line(self.search_matches[self.match_index][0])
+        self.refresh()
+        return self.match_index + 1, len(self.search_matches)
 
     def on_resize(self, event: events.Resize) -> None:
         self._render_doc()
@@ -204,7 +306,11 @@ class MarkdownDoc(ScrollView, can_focus=True):
         idx = y + round(self.scroll_offset.y)
         if not 0 <= idx < len(self.lines):
             return Strip.blank(width, base)
-        segs = [Segment(" " * PAD), *self.lines[idx]]
+        body = self.lines[idx]
+        hits = self._line_matches.get(idx)
+        if hits:
+            body = _overlay_highlights(body, [(s, e, gidx == self.match_index) for s, e, gidx in hits])
+        segs = [Segment(" " * PAD), *body]
         return Strip(Segment.apply_style(segs, base)).crop_extend(0, width, base)
 
 
@@ -223,10 +329,11 @@ class MarkdownScreen(BaseScreen):
     MarkdownScreen #toc.-visible { display: block; }
     """
 
-    def __init__(self, node_id: int, *, field_def_id: int | None = None):
+    def __init__(self, node_id: int, *, field_def_id: int | None = None, initial_search: str | None = None):
         super().__init__()
         self.node_id = node_id
         self.field_def_id = field_def_id
+        self._initial_search = initial_search or ""
         self._raw_markdown: str = ""
         self._wiki_links: list[ResolvedLink] = []
         self._history: list[tuple[int, int | None]] = [(node_id, field_def_id)]
@@ -247,7 +354,7 @@ class MarkdownScreen(BaseScreen):
         node = store.get("node", self.node_id)
         if node is None:
             return None
-        hint = "(E: edit · f: links · b: backlinks · t: toc · T: headings · ?: help · q: back)"
+        hint = "(/: find · n/N: next/prev · E: edit · f: links · b: backlinks · t: toc · q: back)"
         if self.field_def_id is None:
             return f"Markdown — {node['name']}   {hint}", node["notes"]
         defs = {d.id: d for d in ops.node_fields(store, self.node_id)}
@@ -302,6 +409,76 @@ class MarkdownScreen(BaseScreen):
         self.viewer.on_scrolled = self._sync_toc_cursor
         self.toc.on_row_clicked = self._on_toc_click
         self.focus_main()
+        if self._initial_search:
+            q = self._initial_search
+            self._initial_search = ""
+            self.call_after_refresh(self._apply_initial_search, q)
+
+    def _apply_initial_search(self, query: str) -> None:
+        self.viewer._render_doc()
+        count = self.viewer.set_search(query)
+        if count:
+            self.flash(f"match {self.viewer.match_index + 1}/{count}: {query}")
+        else:
+            self.flash(f"no match: {query}", error=True)
+
+    def do_escape(self) -> None:
+        if self.viewer.search_query:
+            self.viewer.set_search("")
+            self.flash("")
+            return
+        self.dismiss(None)
+
+    async def do_search_forward(self) -> None:
+        prev_q = self.viewer.search_query
+        prev_y = round(self.viewer.scroll_offset.y)
+
+        def on_change(text: str) -> None:
+            if not text:
+                self.viewer.set_search("", jump=False)
+                self.status.set("")
+                return
+            count = self.viewer.set_search(text)
+            if count:
+                self.flash(f"match {self.viewer.match_index + 1}/{count}: {text}")
+            else:
+                self.flash(f"no match: {text}", error=True)
+
+        text = await self.ask("/", prev_q, on_change=on_change)
+        if text is None:
+            self.viewer.set_search(prev_q, jump=False)
+            self.viewer.scroll_to(y=prev_y, animate=False, immediate=True)
+            self.status.set("")
+            return
+        if not text:
+            self.viewer.set_search("")
+            self.status.set("")
+            return
+        count = self.viewer.set_search(text)
+        if count:
+            self.flash(f"match {self.viewer.match_index + 1}/{count}: {text}")
+        else:
+            self.flash(f"no match: {text}", error=True)
+
+    def do_search_next(self) -> None:
+        if not self.viewer.search_query:
+            self.flash("no active search (press /)", error=True)
+            return
+        res = self.viewer.step_match(self.take_count())
+        if res is None:
+            self.flash(f"no match: {self.viewer.search_query}", error=True)
+        else:
+            self.flash(f"match {res[0]}/{res[1]}: {self.viewer.search_query}")
+
+    def do_search_prev(self) -> None:
+        if not self.viewer.search_query:
+            self.flash("no active search (press /)", error=True)
+            return
+        res = self.viewer.step_match(-self.take_count())
+        if res is None:
+            self.flash(f"no match: {self.viewer.search_query}", error=True)
+        else:
+            self.flash(f"match {res[0]}/{res[1]}: {self.viewer.search_query}")
 
     def on_screen_resume(self) -> None:
         self.focus_main()

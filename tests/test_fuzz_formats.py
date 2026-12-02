@@ -42,7 +42,7 @@ NOTE_LINES = [
 ]
 QUERY_ATOMS = [
     "alpha", "Beta", "#x", "#a/*", "#*", "#*a*", "#a?b", "type:Task", "type:Node", "name:al",
-    "notes:plain", 'under:"alpha"', "has:notes", "has:children", "has:tags", "has:score",
+    "notes:plain", "text:plain", 'text:"a b"', 'under:"alpha"', "has:notes", "has:children", "has:tags", "has:score",
     "defined:score", "is:trashed", "is:tagged", "is:leaf", "is:root", "is:bookmarked",
     "score>1", "score<=3", "score=2", "score!=2", "when>today", "when<-3d", "when>=+1w",
     "created>-1d", "modified<today", "depth>1", "depth=0", "done=true", "done=false",

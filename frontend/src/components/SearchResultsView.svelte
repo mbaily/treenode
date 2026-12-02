@@ -7,7 +7,19 @@
    */
   import { onDestroy, onMount, tick } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
-  import { groupResults, parseQuery, runQuery, stripQueryPrefix, type ResultGroup } from '../lib/domain/query';
+  import {
+    extractSearchTerms,
+    findHighlightSpans,
+    groupResults,
+    matchSnippet,
+    parseQuery,
+    runQuery,
+    splitHighlightParts,
+    stripQueryPrefix,
+    type ResultGroup,
+    type SearchTerm,
+    type TextPart,
+  } from '../lib/domain/query';
   import Icons from './Icons.svelte';
 
   interface Props {
@@ -32,34 +44,58 @@
     return ctrl.tables.saved_search.find((s) => s.id === sid) ?? null;
   });
   let q = $derived(stripQueryPrefix(saved ? saved.query : query));
-  type Result = { ids: number[]; groups: ResultGroup[] | null; error: string | null };
+  type Result = { ids: number[]; groups: ResultGroup[] | null; terms: SearchTerm[]; error: string | null };
   let result = $derived.by((): Result => {
     void ctrl.rev;
-    if (searchId !== null && !saved) return { ids: [], groups: null, error: 'This saved search no longer exists.' };
-    if (!q) return { ids: [], groups: null, error: 'No query.' };
+    if (searchId !== null && !saved) return { ids: [], groups: null, terms: [], error: 'This saved search no longer exists.' };
+    if (!q) return { ids: [], groups: null, terms: [], error: 'No query.' };
     try {
       const parsed = parseQuery(q);
+      const terms = extractSearchTerms(parsed);
       const ids = runQuery(ctrl.tables, q, { index: ctrl.index }).filter((i) => ctrl.index.isLive(i));
       const groups = parsed.group ? groupResults(ctrl.tables, parsed, ids, { index: ctrl.index }) : null;
       // group:tag can list a node in several groups: step through it once, in group order
       const order = groups ? [...new Set(groups.flatMap((g) => g.ids))] : ids;
-      return { ids: order, groups, error: null };
+      return { ids: order, groups, terms, error: null };
     } catch (err) {
-      return { ids: [], groups: null, error: (err as Error).message };
+      return { ids: [], groups: null, terms: [], error: (err as Error).message };
     }
   });
-  type Row = { id: number; name: string; parent: string; hasNotes: boolean; first: boolean };
+  type Row = {
+    id: number;
+    name: string;
+    nameParts: TextPart[];
+    parent: string;
+    hasNotes: boolean;
+    first: boolean;
+    snippet: { source: string; parts: TextPart[] } | null;
+  };
   /** Sections to show: one per group, or a single unlabelled one. */
   let sections = $derived.by(() => {
     void ctrl.rev;
     const withNotes = new Set(ctrl.tables.node.filter((n) => n.notes && n.notes.trim() !== '').map((n) => n.id));
+    const terms = result.terms;
+    const nameNeedles = terms.filter((t) => t.scope === 'any').map((t) => t.needle);
     const seen = new Set<number>();
     const row = (id: number): Row => {
       const first = !seen.has(id);
       seen.add(id);
       const e = ctrl.index.get(id)!;
       const parent = e.parent_id !== null && ctrl.index.isLive(e.parent_id) ? ctrl.index.path(e.parent_id, ' / ') : '';
-      return { id, name: e.name, parent, hasNotes: withNotes.has(id), first };
+      const nameParts =
+        nameNeedles.length > 0
+          ? splitHighlightParts(e.name, findHighlightSpans(e.name, nameNeedles))
+          : [{ text: e.name, hit: false }];
+      const snip = terms.length > 0 ? matchSnippet(ctrl.tables, id, terms, 140) : null;
+      return {
+        id,
+        name: e.name,
+        nameParts,
+        parent,
+        hasNotes: withNotes.has(id),
+        first,
+        snippet: snip ? { source: snip.source, parts: splitHighlightParts(snip.text, snip.spans) } : null,
+      };
     };
     const groups = result.groups ?? [{ label: '', keys: [], ids: result.ids }];
     return groups.map((g) => ({ label: g.label, rows: g.ids.map(row) }));
@@ -185,7 +221,7 @@
                 href="node/{r.id}"
                 class="link link-hover font-medium"
                 onclick={(e) => { if (plain(e)) onOpenNode(r.id); }}
-              >{r.name}</a>
+              >{#each r.nameParts as p, pi (pi)}{#if p.hit}<mark class="bg-warning/30 text-warning rounded-sm px-0.5">{p.text}</mark>{:else}{p.text}{/if}{/each}</a>
               <a
                 href="node/{r.id}/edit"
                 class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 align-top mx-1 {r.hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
@@ -194,6 +230,11 @@
                 onclick={(e) => { if (plain(e)) openNotes(r.id); }}
               ><Icons name="notes" /></a>
               {#if r.parent}<span class="text-xs opacity-50" data-result-parent>{r.parent}</span>{/if}
+              {#if r.snippet}
+                <div class="text-xs opacity-70 pl-1 mt-0.5 break-words" data-result-snippet>
+                  {#if r.snippet.source !== 'notes'}<span class="text-info/80 font-mono mr-1">{r.snippet.source}:</span>{/if}{#each r.snippet.parts as p, pi (pi)}{#if p.hit}<mark class="bg-warning/30 text-warning rounded-sm px-0.5">{p.text}</mark>{:else}{p.text}{/if}{/each}
+                </div>
+              {/if}
             </li>
           {/each}
         </ul>

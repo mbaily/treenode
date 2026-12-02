@@ -67,6 +67,7 @@ const QUERY_PREFIXES: readonly [string, string][] = [
   ['is:', 'state flag (leaf, root, tagged…)'],
   ['name:', 'match node name'],
   ['notes:', 'match node notes'],
+  ['text:', 'full-text search (name, notes & text fields)'],
   ['sort:', 'sort results (prefix - for desc)'],
   ['group:', 'group results (tagset, tag, type, parent, field)'],
   ['parent:(', 'parent matches subquery'],

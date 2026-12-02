@@ -26,6 +26,7 @@ Keys for this screen (tree)  —  numeric count prefixes supported (e.g. 5j, 10G
   n                     next match
   N                     previous match
   ctrl+p                fuzzy find by path
+  g /                   full-text search (names, notes & text fields)
   f                     live hierarchical tree filter (v2 query)
   :                     command palette
   o                     add sibling below
@@ -99,6 +100,7 @@ Commands (press : )
   :bookmark NAME                              bookmark cursor node with a name
   :searches                                   saved searches
   :search QUERY | save NAME QUERY             run a query / save it
+  :grep TEXT [QUERY]                          full-text search across names, notes & text fields
   :filter [QUERY]                             live hierarchical tree filter (blank clears)
   :unfilter                                   clear active tree filter
   :select QUERY                               add query matches to selection

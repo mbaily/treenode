@@ -4,7 +4,19 @@
   import { DbController, type OpenNotesOpts } from '../lib/controller.svelte';
   import { setDebugController } from '../lib/debug';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
-  import { QUERY_HELP_LINES, QueryError, runQuery, stripQueryPrefix } from '../lib/domain/query';
+  import {
+    extractSearchTerms,
+    findHighlightSpans,
+    matchSnippet,
+    parseQuery,
+    QUERY_HELP_LINES,
+    QueryError,
+    runQuery,
+    splitHighlightParts,
+    stripQueryPrefix,
+    type SearchTerm,
+    type TextPart,
+  } from '../lib/domain/query';
   import {
     applyQuerySuggestion,
     getQuerySuggestions,
@@ -444,11 +456,19 @@
       : [],
   );
 
+  type DropdownHit = {
+    id: number;
+    name: string;
+    nameParts: TextPart[];
+    path: string;
+    snippet: { source: string; parts: TextPart[] } | null;
+  };
+
   let searchResults = $derived.by(() => {
     if (!ctrl || !searchOpen) {
       return {
         ids: [] as number[],
-        hits: [] as { id: number; name: string; path: string }[],
+        hits: [] as DropdownHit[],
         total: 0,
         error: null as string | null,
         isQuery: false,
@@ -457,14 +477,18 @@
     }
     const q = searchQuery.trim();
     if (!q || q === '?') {
-      return { ids: [], hits: [], total: 0, error: null, isQuery: false, queryBody: '' };
+      return { ids: [], hits: [] as DropdownHit[], total: 0, error: null, isQuery: false, queryBody: '' };
     }
     const idx = ctrl.index;
     let error: string | null = null;
     let ids: number[] = [];
+    let terms: SearchTerm[] = [];
     if (q.startsWith('?')) {
       try {
-        ids = runQuery(ctrl.tables, q.slice(1), { index: idx });
+        const body = q.slice(1);
+        const parsed = parseQuery(body);
+        terms = extractSearchTerms(parsed);
+        ids = runQuery(ctrl.tables, body, { index: idx });
       } catch (e) {
         error = e instanceof QueryError ? e.message : (e as Error).message;
       }
@@ -472,9 +496,24 @@
       ids = fuzzySearchNodes(idx, q);
     }
     const queryBody = q.startsWith('?') ? q.slice(1).trim() : '';
+    const nameNeedles = terms.filter((t) => t.scope === 'any').map((t) => t.needle);
     return {
       ids,
-      hits: ids.slice(0, MAX_RESULTS).map((i) => ({ id: i, name: idx.get(i)!.name, path: idx.path(i) })),
+      hits: ids.slice(0, MAX_RESULTS).map((i): DropdownHit => {
+        const name = idx.get(i)!.name;
+        const nameParts =
+          nameNeedles.length > 0
+            ? splitHighlightParts(name, findHighlightSpans(name, nameNeedles))
+            : [{ text: name, hit: false }];
+        const snip = terms.length > 0 ? matchSnippet(ctrl!.tables, i, terms, 100) : null;
+        return {
+          id: i,
+          name,
+          nameParts,
+          path: idx.path(i),
+          snippet: snip ? { source: snip.source, parts: splitHighlightParts(snip.text, snip.spans) } : null,
+        };
+      }),
       total: ids.length,
       error,
       isQuery: q.startsWith('?') && Boolean(queryBody),
@@ -1069,8 +1108,13 @@
                     goNode(h.id, true);
                   }}
                 >
-                  <span>{h.name}</span>
+                  <span>{#each h.nameParts as p, pi (pi)}{#if p.hit}<mark class="bg-warning/30 text-warning rounded-sm px-0.5">{p.text}</mark>{:else}{p.text}{/if}{/each}</span>
                   <span class="opacity-50 text-xs">{h.path}</span>
+                  {#if h.snippet}
+                    <span class="col-span-full text-xs opacity-70 truncate" data-search-snippet>
+                      {#if h.snippet.source !== 'notes'}<span class="text-info/80 font-mono mr-1">{h.snippet.source}:</span>{/if}{#each h.snippet.parts as p, pi (pi)}{#if p.hit}<mark class="bg-warning/30 text-warning rounded-sm px-0.5">{p.text}</mark>{:else}{p.text}{/if}{/each}
+                    </span>
+                  {/if}
                 </a>
               </li>
             {:else}
