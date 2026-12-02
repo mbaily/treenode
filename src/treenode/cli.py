@@ -25,6 +25,7 @@ from treenode.core.remote_sync import (
     clone_remote,
     default_local_filename,
     load_auth,
+    load_ca_cert,
     normalize_remote_url,
     remotes_path,
     save_auth,
@@ -79,6 +80,8 @@ def _parse_clone(argv: list[str]) -> argparse.Namespace:
                    help="local .db file path (default: derived from URL)")
     p.add_argument("--user", "-u", default=None, help="HTTP Basic Auth username")
     p.add_argument("--password", "-p", default=None, help="HTTP Basic Auth password")
+    p.add_argument("--ca-cert", default=None, metavar="PATH",
+                   help="custom CA certificate (.crt/.pem) for HTTPS verification")
     p.add_argument("--no-save-auth", action="store_true",
                    help="do not save credentials to ~/.config/treenode/remotes.json")
     ns = p.parse_args(argv)
@@ -95,6 +98,8 @@ def _parse_sync(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--full", action="store_true", help="force a full snapshot pull from server")
     p.add_argument("--user", "-u", default=None, help="HTTP Basic Auth username")
     p.add_argument("--password", "-p", default=None, help="HTTP Basic Auth password")
+    p.add_argument("--ca-cert", default=None, metavar="PATH",
+                   help="custom CA certificate (.crt/.pem) for HTTPS verification")
     ns = p.parse_args(argv)
     ns.subcommand = "sync"
     return ns
@@ -110,9 +115,11 @@ def _parse_remote(argv: list[str]) -> argparse.Namespace:
     sub.add_parser("status", help="show remote sync status (default)")
     su = sub.add_parser("set-url", help="set or update the remote URL")
     su.add_argument("url", help="remote database URL")
-    au = sub.add_parser("auth", help="save HTTP Basic Auth credentials (0600)")
+    au = sub.add_parser("auth", help="save HTTP Basic Auth credentials and/or CA cert (0600)")
     au.add_argument("--user", "-u", default=None, help="username")
     au.add_argument("--password", "-p", default=None, help="password")
+    au.add_argument("--ca-cert", default=None, metavar="PATH",
+                    help="custom CA certificate (.crt/.pem) for HTTPS verification")
     au.add_argument("--url", default=None, help="remote URL override")
     sub.add_parser("unlink", help="disconnect from remote (keep local data as standalone DB)")
     ns = p.parse_args(argv)
@@ -255,11 +262,13 @@ def _prompt_credentials(url: str, username: str | None = None) -> tuple[str, str
 
 
 def _run_clone(args: argparse.Namespace) -> int:
+    config = load_config()
     try:
         clean_url, emb_u, emb_p = normalize_remote_url(args.url)
         dest = args.dest if args.dest is not None else Path(default_local_filename(clean_url))
         user = args.user if args.user is not None else emb_u
         pwd = args.password if args.password is not None else emb_p
+        ca_cert = args.ca_cert or config.data.get("sync", {}).get("ca_cert")
         if user is not None and pwd is None and sys.stdin.isatty():
             pwd = getpass.getpass(f"Password for {user}@{clean_url}: ")
         try:
@@ -268,6 +277,7 @@ def _run_clone(args: argparse.Namespace) -> int:
                 dest,
                 username=user,
                 password=pwd,
+                ca_cert=ca_cert,
                 save_credentials=not args.no_save_auth,
             )
         except SyncAuthError:
@@ -278,6 +288,7 @@ def _run_clone(args: argparse.Namespace) -> int:
                     dest,
                     username=user,
                     password=pwd,
+                    ca_cert=ca_cert,
                     save_credentials=not args.no_save_auth,
                 )
             else:
@@ -305,15 +316,20 @@ def _run_sync(args: argparse.Namespace) -> int:
                 return 1
             user = args.user
             pwd = args.password
+            ca_cert = args.ca_cert or config.data.get("sync", {}).get("ca_cert")
             if user is not None and pwd is None and sys.stdin.isatty():
                 pwd = getpass.getpass(f"Password for {user}@{info['url']}: ")
             try:
-                res = sync_once(store, username=user, password=pwd, force_full=args.full)
+                res = sync_once(
+                    store, username=user, password=pwd, ca_cert=ca_cert, force_full=args.full
+                )
             except SyncAuthError:
                 if user is None and sys.stdin.isatty():
                     user, pwd = _prompt_credentials(info["url"])
-                    res = sync_once(store, username=user, password=pwd, force_full=args.full)
-                    save_auth(info["url"], user, pwd)
+                    res = sync_once(
+                        store, username=user, password=pwd, ca_cert=ca_cert, force_full=args.full
+                    )
+                    save_auth(info["url"], user, pwd, ca_cert=args.ca_cert)
                 else:
                     raise
         finally:
@@ -349,6 +365,7 @@ def _run_remote(args: argparse.Namespace) -> int:
                     print(f"{args.db}: standalone local database (no remote configured)")
                     return 0
                 has_auth = load_auth(info["url"]) is not None
+                ca = load_ca_cert(info["url"])
                 print(f"remote:      {info['url']}")
                 print(f"client_id:   {info['client_id']}")
                 print(f"seq:         {info['seq']}")
@@ -357,6 +374,8 @@ def _run_remote(args: argparse.Namespace) -> int:
                 print(f"conflicts:   {info['conflicts']}")
                 print(f"readonly:    {'yes' if info['readonly'] else 'no'}")
                 print(f"auth:        {'configured' if has_auth else 'none'} ({remotes_path()})")
+                if ca:
+                    print(f"ca_cert:     {ca}")
                 return 0
             if action == "set-url":
                 clean, emb_u, emb_p = normalize_remote_url(args.url)
@@ -374,10 +393,13 @@ def _run_remote(args: argparse.Namespace) -> int:
                 clean, emb_u, emb_p = normalize_remote_url(target_url)
                 user = args.user if args.user is not None else emb_u
                 pwd = args.password if args.password is not None else emb_p
-                if user is None or pwd is None:
+                ca_cert = args.ca_cert
+                if ca_cert is None and (user is None or pwd is None):
                     user, pwd = _prompt_credentials(clean, user)
-                p = save_auth(clean, user, pwd)
-                print(f"saved credentials for {clean} in {p} (0600)")
+                elif user is not None and pwd is None:
+                    user, pwd = _prompt_credentials(clean, user)
+                p = save_auth(clean, user, pwd, ca_cert=ca_cert)
+                print(f"saved remote settings for {clean} in {p} (0600)")
                 return 0
             if action == "unlink":
                 store.clear_remote()

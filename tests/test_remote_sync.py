@@ -22,12 +22,15 @@ from treenode.core import typesys as T
 from treenode.core import versioning as V
 from treenode.core.remote_sync import (
     SyncAuthError,
+    SyncError,
     SyncOfflineError,
     SyncServerError,
     Transport,
+    build_ssl_context,
     clone_remote,
     default_local_filename,
     load_auth,
+    load_ca_cert,
     normalize_remote_url,
     save_auth,
     sync_once,
@@ -166,6 +169,21 @@ def test_credentials_store_and_url_normalization(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv("TREENODE_SYNC_USER", "envuser")
     monkeypatch.setenv("TREENODE_SYNC_PASSWORD", "envpass")
     assert load_auth(clean, path=rf) == ("envuser", "envpass")
+
+    # CA cert storage, lookup, and SSL context (clears VERIFY_X509_STRICT, keeps verification)
+    monkeypatch.delenv("TREENODE_SYNC_CA_CERT", raising=False)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    fake_ca = tmp_path / "ca.crt"
+    fake_ca.write_text("not-a-cert", encoding="utf-8")
+    save_auth(clean, ca_cert=fake_ca, path=rf)
+    assert load_ca_cert(clean, path=rf) == str(fake_ca.resolve())
+    # Preserves previously saved credentials when only ca_cert is updated
+    monkeypatch.delenv("TREENODE_SYNC_USER", raising=False)
+    assert load_auth(clean, path=rf) == ("alice", "s3cr3t")
+    with pytest.raises(SyncError, match="CA certificate file not found"):
+        build_ssl_context(tmp_path / "missing.crt")
+    with pytest.raises(SyncError, match="could not load CA certificate"):
+        build_ssl_context(fake_ca)
 
 
 # ---------------------------------------------------------------------------

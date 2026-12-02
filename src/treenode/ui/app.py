@@ -69,6 +69,7 @@ class TreenodeApp(App[None]):
         sync_cfg = config.data.get("sync") or {}
         self.auto_sync: bool = bool(sync_cfg.get("auto", True))
         self.sync_interval: float = max(1.0, float(sync_cfg.get("interval", 5) or 5))
+        self.sync_ca_cert: str | None = sync_cfg.get("ca_cert") or None
         self.sync_state: str = "synced" if store.is_replica else ""
         self.sync_error: str | None = None
         self._sync_lock = threading.Lock()
@@ -156,7 +157,12 @@ class TreenodeApp(App[None]):
             self.sync_state = "syncing"
             self._refresh_status_bar()
             try:
-                res = sync_once(self.store, force_full=force_full, transport=self.sync_transport)
+                res = sync_once(
+                    self.store,
+                    ca_cert=self.sync_ca_cert,
+                    force_full=force_full,
+                    transport=self.sync_transport,
+                )
                 self._on_sync_finished(res, None, manual)
             except Exception as e:
                 self._on_sync_finished(None, e, manual)
@@ -173,6 +179,7 @@ class TreenodeApp(App[None]):
         db_path = self.store.path
         undo_depth = self.store.undo_depth
         transport = self.sync_transport
+        ca_cert = self.sync_ca_cert
 
         def _worker() -> None:
             res: SyncResult | None = None
@@ -180,7 +187,7 @@ class TreenodeApp(App[None]):
             wstore: Store | None = None
             try:
                 wstore = Store.open(db_path, readonly=False, undo_depth=undo_depth)
-                res = sync_once(wstore, force_full=force_full, transport=transport)
+                res = sync_once(wstore, ca_cert=ca_cert, force_full=force_full, transport=transport)
             except Exception as e:
                 err = e
             finally:

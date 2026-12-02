@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sqlite3
+import ssl
 import tempfile
 import urllib.error
 import urllib.parse
@@ -157,25 +158,21 @@ def _read_remotes_file(path: Path) -> dict[str, dict[str, str]]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            return {
-                str(k): v for k, v in data.items()
-                if isinstance(v, dict) and isinstance(v.get("username"), str) and isinstance(v.get("password"), str)
-            }
+            out: dict[str, dict[str, str]] = {}
+            for k, v in data.items():
+                if not isinstance(v, dict):
+                    continue
+                clean_v = {str(ek): str(ev) for ek, ev in v.items() if isinstance(ev, str)}
+                if clean_v:
+                    out[str(k)] = clean_v
+            return out
     except (ValueError, OSError):
         pass
     return {}
 
 
-def load_auth(url: str, *, path: Path | None = None) -> tuple[str, str] | None:
-    """Look up Basic Auth credentials for `url`:
-    1. `TREENODE_SYNC_USER` (+ `TREENODE_SYNC_PASSWORD`) env vars;
-    2. `~/.config/treenode/remotes.json` (longest matching URL prefix / origin)."""
-    env_user = os.environ.get("TREENODE_SYNC_USER")
-    if env_user is not None and env_user != "":
-        return env_user, os.environ.get("TREENODE_SYNC_PASSWORD", "")
-    clean, emb_u, emb_p = normalize_remote_url(url)
-    if emb_u is not None:
-        return emb_u, emb_p or ""
+def _match_remote_entry(url: str, *, path: Path | None = None) -> dict[str, str] | None:
+    clean, _, _ = normalize_remote_url(url)
     p = path or remotes_path()
     entries = _read_remotes_file(p)
     if not entries:
@@ -189,26 +186,65 @@ def load_auth(url: str, *, path: Path | None = None) -> tuple[str, str] | None:
             if len(k) > len(best_key):
                 best_key = k
                 best_val = val
-    if best_val is not None:
+    return best_val
+
+
+def load_auth(url: str, *, path: Path | None = None) -> tuple[str, str] | None:
+    """Look up Basic Auth credentials for `url`:
+    1. `TREENODE_SYNC_USER` (+ `TREENODE_SYNC_PASSWORD`) env vars;
+    2. `~/.config/treenode/remotes.json` (longest matching URL prefix / origin)."""
+    env_user = os.environ.get("TREENODE_SYNC_USER")
+    if env_user is not None and env_user != "":
+        return env_user, os.environ.get("TREENODE_SYNC_PASSWORD", "")
+    _, emb_u, emb_p = normalize_remote_url(url)
+    if emb_u is not None:
+        return emb_u, emb_p or ""
+    best_val = _match_remote_entry(url, path=path)
+    if best_val is not None and "username" in best_val and "password" in best_val:
         return best_val["username"], best_val["password"]
+    return None
+
+
+def load_ca_cert(url: str, *, path: Path | None = None) -> str | None:
+    """Look up a custom CA certificate bundle path for `url`:
+    1. `TREENODE_SYNC_CA_CERT` env var;
+    2. `~/.config/treenode/remotes.json` entry's `ca_cert`;
+    3. `SSL_CERT_FILE` env var."""
+    env_ca = os.environ.get("TREENODE_SYNC_CA_CERT", "").strip()
+    if env_ca:
+        return env_ca
+    entry = _match_remote_entry(url, path=path)
+    if entry and entry.get("ca_cert"):
+        return entry["ca_cert"]
+    ssl_env = os.environ.get("SSL_CERT_FILE", "").strip()
+    if ssl_env:
+        return ssl_env
     return None
 
 
 def save_auth(
     url: str,
-    username: str,
-    password: str,
+    username: str | None = None,
+    password: str | None = None,
     *,
+    ca_cert: str | Path | None = None,
     path: Path | None = None,
     by_origin: bool = True,
 ) -> Path:
-    """Persist Basic Auth credentials to `remotes.json` with strict `0600` permissions."""
+    """Persist Basic Auth credentials and/or custom `ca_cert` path to `remotes.json`
+    with strict `0600` permissions."""
     clean, _, _ = normalize_remote_url(url)
     key = url_origin(clean) if by_origin else clean
     p = path or remotes_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     entries = _read_remotes_file(p)
-    entries[key] = {"username": username, "password": password}
+    cur = dict(entries.get(key, {}))
+    if username is not None:
+        cur["username"] = username
+        cur["password"] = password or ""
+    if ca_cert is not None and str(ca_cert).strip():
+        cur["ca_cert"] = str(Path(ca_cert).expanduser().resolve())
+    entries[key] = cur
     raw = json.dumps(entries, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".remotes-", suffix=".tmp", dir=str(p.parent))
     try:
@@ -226,9 +262,62 @@ def save_auth(
     return p
 
 
+def build_ssl_context(ca_cert: str | Path | None) -> ssl.SSLContext | None:
+    """Build a verifying TLS context for a custom/homelab CA certificate.
+    Clears `VERIFY_X509_STRICT` (Python 3.13+ default) so self-signed root CAs
+    without an explicit `keyUsage` extension verify cleanly while keeping full
+    certificate chain and hostname verification enabled."""
+    if ca_cert is None or not str(ca_cert).strip():
+        return None
+    p = Path(ca_cert).expanduser()
+    if not p.is_file():
+        raise SyncError(f"CA certificate file not found: {p}")
+    try:
+        ctx = ssl.create_default_context(cafile=str(p))
+    except (ssl.SSLError, OSError) as e:
+        raise SyncError(f"could not load CA certificate {p}: {e}") from e
+    strict_flag = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict_flag:
+        ctx.verify_flags &= ~strict_flag
+    return ctx
+
+
 # =============================================================================
 # HTTP transport
 # =============================================================================
+
+def _make_urllib_transport(ca_cert: str | Path | None = None) -> Transport:
+    ctx = build_ssl_context(ca_cert)
+
+    def _run(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> tuple[int, bytes]:
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                return int(resp.status), resp.read()
+        except urllib.error.HTTPError as e:
+            try:
+                data = e.read()
+            except OSError:
+                data = b""
+            return int(e.code), data
+        except ssl.SSLError as e:
+            raise SyncError(f"TLS error: {e}") from e
+        except urllib.error.URLError as e:
+            reason = getattr(e, "reason", e)
+            if isinstance(reason, ssl.SSLError):
+                raise SyncError(f"TLS error: {reason}") from e
+            raise SyncOfflineError(f"offline: {reason}") from e
+        except (TimeoutError, OSError) as e:
+            raise SyncOfflineError(f"offline: {e}") from e
+
+    return _run
+
 
 def urllib_transport(
     method: str,
@@ -237,19 +326,7 @@ def urllib_transport(
     body: bytes | None,
     timeout: float,
 ) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status), resp.read()
-    except urllib.error.HTTPError as e:
-        try:
-            data = e.read()
-        except OSError:
-            data = b""
-        return int(e.code), data
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        reason = getattr(e, "reason", e)
-        raise SyncOfflineError(f"offline: {reason}") from e
+    return _make_urllib_transport(None)(method, url, headers, body, timeout)
 
 
 def _http_json(
@@ -257,6 +334,7 @@ def _http_json(
     url: str,
     *,
     auth: tuple[str, str] | None = None,
+    ca_cert: str | Path | None = None,
     body_obj: dict[str, Any] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     transport: Transport | None = None,
@@ -274,7 +352,7 @@ def _http_json(
         token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode("utf-8")).decode("ascii")
         headers["Authorization"] = f"Basic {token}"
 
-    fn = transport or urllib_transport
+    fn = transport or _make_urllib_transport(ca_cert)
     status, raw = fn(method, url, headers, body, timeout)
 
     parsed: dict[str, Any] | None = None
@@ -899,6 +977,7 @@ def clone_remote(
     *,
     username: str | None = None,
     password: str | None = None,
+    ca_cert: str | Path | None = None,
     save_credentials: bool = True,
     remotes_file: Path | None = None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -921,9 +1000,11 @@ def clone_remote(
     else:
         auth = load_auth(clean_url, path=remotes_file)
 
+    eff_ca = ca_cert or load_ca_cert(clean_url, path=remotes_file)
+
     snap = _http_json(
         "GET", f"{clean_url}/api/sync/full",
-        auth=auth, timeout=timeout, transport=transport,
+        auth=auth, ca_cert=eff_ca, timeout=timeout, transport=transport,
     )
     if not snap.get("full") or "tables" not in snap:
         raise SyncServerError("server did not return a valid full snapshot")
@@ -955,8 +1036,14 @@ def clone_remote(
     else:
         store.close()
 
-    if save_credentials and explicit_auth and auth is not None:
-        save_auth(clean_url, auth[0], auth[1], path=remotes_file)
+    if save_credentials and ((explicit_auth and auth is not None) or ca_cert is not None):
+        save_auth(
+            clean_url,
+            auth[0] if (explicit_auth and auth is not None) else None,
+            auth[1] if (explicit_auth and auth is not None) else None,
+            ca_cert=ca_cert,
+            path=remotes_file,
+        )
 
     return SyncResult(
         pushed=0,
@@ -974,6 +1061,7 @@ def sync_once(
     *,
     username: str | None = None,
     password: str | None = None,
+    ca_cert: str | Path | None = None,
     remotes_file: Path | None = None,
     force_full: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
@@ -999,6 +1087,7 @@ def sync_once(
         auth = (username, password or "")
     else:
         auth = load_auth(remote_url, path=remotes_file)
+    eff_ca = ca_cert or load_ca_cert(remote_url, path=remotes_file)
 
     result = SyncResult(seq=info["seq"], readonly=info["readonly"])
 
@@ -1026,6 +1115,7 @@ def sync_once(
             "POST",
             f"{remote_url}/api/sync/push",
             auth=auth,
+            ca_cert=eff_ca,
             body_obj={
                 "client_id": client_id,
                 "ops": batch,
@@ -1115,7 +1205,7 @@ def sync_once(
         qs = urllib.parse.urlencode({"since": cur_seq, "file_uuid": cur_uuid})
         pull_url = f"{remote_url}/api/sync/pull?{qs}"
 
-    pull = _http_json("GET", pull_url, auth=auth, timeout=timeout, transport=transport)
+    pull = _http_json("GET", pull_url, auth=auth, ca_cert=eff_ca, timeout=timeout, transport=transport)
 
     # Apply pulled state only if outbox is empty (avoid overwriting concurrent local edits)
     store.conn.execute("BEGIN IMMEDIATE")
