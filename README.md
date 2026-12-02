@@ -20,6 +20,37 @@ time** — as can several terminals and browsers. Each sees the others' edits
 within a second or two, and undo only undoes your own actions (it is refused,
 with a message, if someone else has changed the same thing since).
 
+## Linux client with a private TLS server
+
+For a fresh checkout on a laptop with SSH access to `nucbox3`, install Git,
+OpenSSH, and [uv](https://docs.astral.sh/uv/getting-started/installation/) first.
+Clone the code and copy the public root CA to a location outside the checkout.
+
+```bash
+git clone mbaily@nucbox3:/encrypted/other_git/treenode_tui
+cd treenode_tui
+ca="$HOME/.config/treenode/nucbox3-root-ca.crt"
+mkdir -p "$(dirname "$ca")"
+scp mbaily@nucbox3:/etc/ssl/nucbox3/nucbox3-ca/nucbox3.crt "$ca"
+uv run --locked treenode clone --ca-cert "$ca" \
+  https://your-server.example.com:9443/treenode_web/
+```
+
+Choose a database from the list. Treenode creates a local file such as
+`my_lists.db` and opens it. If the destination file already exists, the command
+reports its path and exits. The clone prompts for your web login if credentials
+are needed and saves the CA path for future syncs. The root CA can verify
+renewed Caddy certificates issued by that same CA.
+
+To reopen a replica, pass its SQLite filename.
+
+```bash
+uv run --locked treenode my_lists.db
+```
+
+Passing a specific database URL to `treenode clone` also works for scripts that
+clone a database and exit.
+
 ## Features
 
 - Arbitrary tree with ordered siblings, folding, hoisting, bookmarks, jump list

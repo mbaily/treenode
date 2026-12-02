@@ -15,15 +15,17 @@ import argparse
 import getpass
 import sqlite3
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from treenode import __version__
-from treenode.config import load_config
+from treenode.config import Config, load_config
 from treenode.core.remote_sync import (
     SyncAuthError,
     SyncError,
     clone_remote,
     default_local_filename,
+    list_remote_mounts,
     load_auth,
     load_ca_cert,
     normalize_remote_url,
@@ -73,9 +75,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def _parse_clone(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="treenode clone",
-        description="Clone a remote treenode-web database into a local synced SQLite replica.",
+        description="Clone a remote database, or choose and open a database from a server URL.",
     )
-    p.add_argument("url", help="remote database URL (e.g. https://host/treenode_web/my_lists)")
+    p.add_argument("url", help="server URL or a database URL (e.g. https://host/treenode_web/my_lists)")
     p.add_argument("dest", nargs="?", default=None, type=Path,
                    help="local .db file path (default: derived from URL)")
     p.add_argument("--user", "-u", default=None, help="HTTP Basic Auth username")
@@ -265,40 +267,59 @@ def _run_clone(args: argparse.Namespace) -> int:
     config = load_config()
     try:
         clean_url, emb_u, emb_p = normalize_remote_url(args.url)
-        dest = args.dest if args.dest is not None else Path(default_local_filename(clean_url))
+        dest = args.dest.expanduser() if args.dest is not None else None
+        if dest is not None and (dest.exists() or dest.is_symlink()):
+            raise ValidationError(f"destination already exists: {dest}")
         user = args.user if args.user is not None else emb_u
         pwd = args.password if args.password is not None else emb_p
-        ca_cert = args.ca_cert or config.data.get("sync", {}).get("ca_cert")
-        if user is not None and pwd is None and sys.stdin.isatty():
+        ca_cert = args.ca_cert or (config.data.get("sync") or {}).get("ca_cert")
+        interactive = sys.stdin.isatty()
+        if user is not None and pwd is None and interactive:
             pwd = getpass.getpass(f"Password for {user}@{clean_url}: ")
-        try:
-            res = clone_remote(
-                clean_url,
-                dest,
-                username=user,
-                password=pwd,
-                ca_cert=ca_cert,
-                save_credentials=not args.no_save_auth,
-            )
-        except SyncAuthError:
-            if user is None and sys.stdin.isatty():
+
+        def authenticated[T](operation: Callable[[], T]) -> T:
+            nonlocal user, pwd
+            try:
+                return operation()
+            except SyncAuthError:
+                if user is not None or not interactive:
+                    raise
                 user, pwd = _prompt_credentials(clean_url)
-                res = clone_remote(
-                    clean_url,
-                    dest,
-                    username=user,
-                    password=pwd,
-                    ca_cert=ca_cert,
-                    save_credentials=not args.no_save_auth,
-                )
-            else:
-                raise
+                return operation()
+
+        mounts = None
+        if interactive:
+            mounts = authenticated(
+                lambda: list_remote_mounts(clean_url, username=user, password=pwd, ca_cert=ca_cert)
+            )
+        if mounts is not None:
+            if not mounts:
+                raise ValidationError("no available databases on the remote server")
+            from treenode.ui.screens.remote_picker import RemotePicker
+
+            name = RemotePicker(mounts).run()
+            if name is None:
+                return 0
+            clean_url = f"{clean_url}/{name}"
+
+        if dest is None:
+            dest = Path(default_local_filename(clean_url))
+        res = authenticated(lambda: clone_remote(
+            clean_url, dest, username=user, password=pwd, ca_cert=ca_cert,
+            save_credentials=not args.no_save_auth,
+        ))
     except (sqlite3.DatabaseError, TreenodeError, OSError, EOFError, KeyboardInterrupt) as e:
         print(f"treenode clone: {e}", file=sys.stderr)
         return 1
 
     ro = " [read-only]" if res.readonly else ""
     print(f"cloned {clean_url} -> {dest} (seq {res.seq}{ro})")
+    if mounts is not None:
+        auth = (user, pwd or "") if user is not None else None
+        return _open_tui(
+            dest, config, readonly=res.readonly, backup_existing=False,
+            sync_auth=auth, sync_ca_cert=ca_cert,
+        )
     return 0
 
 
@@ -429,17 +450,29 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config()
     if args.no_auto_sync:
         config.data["sync"]["auto"] = False
-    if args.readonly and not args.path.exists():
-        print(f"treenode: {args.path}: no such file", file=sys.stderr)
+    return _open_tui(args.path, config, readonly=args.readonly)
+
+
+def _open_tui(
+    path: Path,
+    config: Config,
+    *,
+    readonly: bool = False,
+    backup_existing: bool = True,
+    sync_auth: tuple[str, str] | None = None,
+    sync_ca_cert: str | None = None,
+) -> int:
+    if readonly and not path.exists():
+        print(f"treenode: {path}: no such file", file=sys.stderr)
         return 1
     try:
-        existed = args.path.exists()
+        existed = path.exists()
         # open first: this takes the single-writer lock (or fails cleanly)
-        store = Store.open(args.path, readonly=args.readonly, undo_depth=config["undo_depth"])
-        if existed and not args.readonly and config["backup"]["enabled"]:
-            backup(args.path, config["backup"]["keep"], store.conn)
+        store = Store.open(path, readonly=readonly, undo_depth=config["undo_depth"])
+        if backup_existing and existed and not readonly and config["backup"]["enabled"]:
+            backup(path, config["backup"]["keep"], store.conn)
     except sqlite3.DatabaseError as e:
-        print(f"treenode: {args.path}: {e}", file=sys.stderr)
+        print(f"treenode: {path}: {e}", file=sys.stderr)
         return 1
     except (TreenodeError, OSError) as e:
         print(f"treenode: {e}", file=sys.stderr)
@@ -448,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
     from treenode.ui.app import TreenodeApp  # imported late: Textual is slow to import
 
     try:
-        TreenodeApp(store, config).run()
+        TreenodeApp(store, config, sync_auth=sync_auth, sync_ca_cert=sync_ca_cert).run()
     finally:
         store.close()
     return 0

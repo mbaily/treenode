@@ -54,7 +54,9 @@ class TreenodeApp(App[None]):
     def __init__(self, store: Store, config: Config, *,
                  editor_hook: Callable[[str], str | None] | None = None,
                  raise_errors: bool = False,
-                 sync_transport: Transport | None = None):
+                 sync_transport: Transport | None = None,
+                 sync_auth: tuple[str, str] | None = None,
+                 sync_ca_cert: str | None = None):
         super().__init__()
         self.store = store
         self.config = config
@@ -66,10 +68,11 @@ class TreenodeApp(App[None]):
         self.editor_hook = editor_hook
         self.raise_errors = raise_errors
         self.sync_transport = sync_transport
+        self.sync_auth = sync_auth
         sync_cfg = config.data.get("sync") or {}
         self.auto_sync: bool = bool(sync_cfg.get("auto", True))
         self.sync_interval: float = max(1.0, float(sync_cfg.get("interval", 5) or 5))
-        self.sync_ca_cert: str | None = sync_cfg.get("ca_cert") or None
+        self.sync_ca_cert: str | None = sync_ca_cert or sync_cfg.get("ca_cert") or None
         self.sync_state: str = "synced" if store.is_replica else ""
         self.sync_error: str | None = None
         self._sync_lock = threading.Lock()
@@ -164,11 +167,14 @@ class TreenodeApp(App[None]):
             self.sync_state = "syncing"
             self._refresh_status_bar()
 
+        username, password = self.sync_auth or (None, None)
         if db_path is None:
             # In-memory store (tests): run directly on current thread
             try:
                 res = sync_once(
                     self.store,
+                    username=username,
+                    password=password,
                     ca_cert=self.sync_ca_cert,
                     force_full=force_full,
                     transport=self.sync_transport,
@@ -188,7 +194,10 @@ class TreenodeApp(App[None]):
             wstore: Store | None = None
             try:
                 wstore = Store.open(db_path, readonly=False, undo_depth=undo_depth)
-                res = sync_once(wstore, ca_cert=ca_cert, force_full=force_full, transport=transport)
+                res = sync_once(
+                    wstore, username=username, password=password, ca_cert=ca_cert,
+                    force_full=force_full, transport=transport,
+                )
             except Exception as e:
                 err = e
             finally:

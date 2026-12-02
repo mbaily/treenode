@@ -477,6 +477,96 @@ def test_cli_parse_and_remote_commands(tmp_path: Path, monkeypatch: pytest.Monke
     assert "unlinked" in capsys.readouterr().out
 
 
+def test_cli_clone_from_server_picker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from treenode.core import remote_sync
+    from treenode.ui.app import TreenodeApp
+    from treenode.ui.screens.remote_picker import RemotePicker
+    from treenode.web.server import Registry, Server
+
+    prefix = "/treenode_web"
+    url = f"https://example.test{prefix}"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("TREENODE_SYNC_USER", raising=False)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli, "_prompt_credentials", lambda _: ("user", "password"))
+
+    registry = Registry()
+    registry.add(tmp_path / "server-work.db", "work", create=True)
+    registry.add(tmp_path / "server-home.db", "home", create=True)
+    client = TestClient(Server(registry))
+    requests: list[str] = []
+    opened: list[str] = []
+
+    def transport(method, request_url, headers, body, timeout):
+        path = request_url.removeprefix(url)
+        requests.append(path)
+        if headers.get("Authorization") != "Basic dXNlcjpwYXNzd29yZA==":
+            return 401, b""
+        response = client.request(
+            method, path, content=body, headers={**headers, "x-forwarded-prefix": prefix},
+        )
+        return response.status_code, response.content
+
+    def make_transport(ca_cert):
+        assert ca_cert == "private-ca.crt"
+        return transport
+
+    def choose(picker):
+        assert [mount.name for mount in picker.mounts] == ["work", "home"]
+        return "home"
+
+    def open_replica(app):
+        assert app.sync_auth == ("user", "password")
+        assert app.sync_ca_cert == "private-ca.crt"
+        assert app.store.remote_info()["url"] == f"{url}/home"
+        opened.append(app.store.path.name)
+
+    monkeypatch.setattr(remote_sync, "_make_urllib_transport", make_transport)
+    monkeypatch.setattr(RemotePicker, "run", choose)
+    monkeypatch.setattr(TreenodeApp, "run", open_replica)
+    args = ["clone", url + "/", "--ca-cert", "private-ca.crt", "--no-save-auth"]
+    try:
+        assert cli.main(args) == 0
+        assert opened == ["home.db"]
+        assert requests == ["/api/mounts", "/api/mounts", "/home/api/sync/full"]
+        assert not remote_sync.remotes_path().exists()
+
+        # Even an empty destination must be left alone.
+        Path("home.db").unlink()
+        Path("home.db").touch()
+        requests.clear()
+        assert cli.main(args) == 1
+        assert "destination already exists: home.db" in capsys.readouterr().err
+        assert Path("home.db").stat().st_size == 0
+        assert requests == ["/api/mounts", "/api/mounts"]
+        assert opened == ["home.db"]
+
+        # A specific database URL still clones and exits.
+        assert cli.main(["clone", f"{url}/work", "--ca-cert", "private-ca.crt"]) == 0
+        assert Path("work.db").exists()
+        assert opened == ["home.db"]
+    finally:
+        client.close()
+        registry.close_all()
+
+
+def test_remote_picker_keyboard() -> None:
+    import asyncio
+
+    from treenode.core.remote_sync import RemoteMount
+    from treenode.ui.screens.remote_picker import RemotePicker
+
+    async def choose(keys: list[str], expected: str | None) -> None:
+        app = RemotePicker([RemoteMount("work", False), RemoteMount("home", True)])
+        async with app.run_test() as pilot:
+            await pilot.press(*keys)
+        assert app.return_value == expected
+
+    asyncio.run(choose(["down", "enter"], "home"))
+    asyncio.run(choose(["escape"], None))
+
+
 # ---------------------------------------------------------------------------
 # 8. TUI integration: status badge, `:sync`, `g y`, `:sync auto off`, `:conflicts`
 # ---------------------------------------------------------------------------

@@ -87,6 +87,10 @@ class SyncServerError(SyncError):
     """Remote server returned an unexpected error (400/404/500/503)."""
 
 
+class SyncNotFoundError(SyncServerError):
+    """Remote endpoint returned HTTP 404."""
+
+
 # (method, url, headers, body, timeout) -> (status_code, response_bytes)
 Transport = Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, bytes]]
 
@@ -102,6 +106,12 @@ class SyncResult:
     changed: bool = False
     pending: int = 0
     readonly: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteMount:
+    name: str
+    readonly: bool
 
 
 # =============================================================================
@@ -373,7 +383,8 @@ def _http_json(
         raise SyncAuthError(f"access forbidden (HTTP 403){': ' + err if err else ''}")
     if status in (404, 503):
         err = (parsed or {}).get("error") or "database not found or unmounted"
-        raise SyncServerError(f"{err} (HTTP {status})")
+        error = SyncNotFoundError if status == 404 else SyncServerError
+        raise error(f"{err} (HTTP {status})")
     if status >= 400:
         err = (parsed or {}).get("error") or raw.decode("utf-8", errors="replace")[:200]
         raise SyncServerError(f"sync request failed (HTTP {status}): {err}")
@@ -971,6 +982,41 @@ def _apply_changes_tx(
 # Public API: clone_remote & sync_once
 # =============================================================================
 
+def list_remote_mounts(
+    url: str,
+    *,
+    username: str | None = None,
+    password: str | None = None,
+    ca_cert: str | Path | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    transport: Transport | None = None,
+) -> list[RemoteMount] | None:
+    """Return available mounts, or None when the URL has no mount-list endpoint."""
+    clean_url, embedded_user, embedded_password = normalize_remote_url(url)
+    if username is None:
+        username, password = embedded_user, embedded_password
+    auth = (username, password or "") if username is not None else load_auth(clean_url)
+    try:
+        payload = _http_json(
+            "GET", f"{clean_url}/api/mounts", auth=auth,
+            ca_cert=ca_cert or load_ca_cert(clean_url), timeout=timeout, transport=transport,
+        )
+    except SyncNotFoundError:
+        return None
+
+    items = payload.get("mounts")
+    if not isinstance(items, list):
+        raise SyncServerError("server did not return a valid database list")
+    mounts = []
+    for item in items:
+        if not isinstance(item, dict) or "error" in item:
+            continue
+        name = item.get("name")
+        if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+            mounts.append(RemoteMount(name, bool(item.get("readonly"))))
+    return mounts
+
+
 def clone_remote(
     url: str,
     local_path: str | Path,
@@ -986,7 +1032,7 @@ def clone_remote(
     """Clone a remote `treenode-web` database into a new local SQLite replica."""
     clean_url, emb_u, emb_p = normalize_remote_url(url)
     dest = Path(local_path).expanduser()
-    if dest.exists() and dest.stat().st_size > 0:
+    if dest.exists() or dest.is_symlink():
         raise ValidationError(f"destination already exists: {dest}")
 
     auth: tuple[str, str] | None = None
@@ -1010,31 +1056,28 @@ def clone_remote(
         raise SyncServerError("server did not return a valid full snapshot")
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    store = Store.open(dest, readonly=False)
     try:
-        store.conn.execute("BEGIN IMMEDIATE")
+        dest.touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        raise ValidationError(f"destination already exists: {dest}") from None
+    try:
+        store = Store.open(dest, readonly=False)
         try:
+            # Closing the store rolls back any uncommitted snapshot writes.
+            store.conn.execute("BEGIN IMMEDIATE")
             store._meta_set("remote_url", clean_url)
             store._meta_set("remote_client_id", str(uuid.uuid4()))
             store._meta_set("remote_next_temp_id", "-1")
             _apply_full_snapshot_tx(store, snap, preserve_expanded=False)
             store.conn.execute("COMMIT")
-            store._is_replica = True
-            store.index.rebuild()
-            store.version += 1
-        except BaseException:
-            store.conn.execute("ROLLBACK")
-            raise
+        finally:
+            store.close()
     except BaseException:
-        store.close()
         try:
-            if dest.exists():
-                dest.unlink()
+            dest.unlink(missing_ok=True)
         except OSError:
             pass
         raise
-    else:
-        store.close()
 
     if save_credentials and ((explicit_auth and auth is not None) or ca_cert is not None):
         save_auth(
