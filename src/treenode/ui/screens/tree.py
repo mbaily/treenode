@@ -1623,6 +1623,8 @@ class TreeScreen(BaseScreen):
             raise ValidationError(
                 "usage: import [FMT] PATH [--child|--below|--above|--top] [--merge] [--merge-key FIELD]"
             )
+        if not path.strip():
+            raise ValidationError("import path cannot be empty")
 
         placement = where or "child"
         anchor = None if placement == "top" else (self.cursor if self.cursor is not None else self.tree.root)
@@ -1651,14 +1653,23 @@ class TreeScreen(BaseScreen):
     def cmd_export(self, args: list[str], rest: str) -> None:
         from pathlib import Path
 
-        sub = "--subtree" in args
-        args = [a for a in args if a != "--subtree"]
-        if len(args) == 1:
-            fmt, path = None, args[0]
-        elif len(args) == 2 and args[0] in FORMATS:
-            fmt, path = args
+        sub = False
+        pos_args: list[str] = []
+        for a in args:
+            if a == "--subtree":
+                sub = True
+            elif a.startswith("--"):
+                raise ValidationError(f"unknown option: {a}")
+            else:
+                pos_args.append(a)
+        if len(pos_args) == 1:
+            fmt, path = None, pos_args[0]
+        elif len(pos_args) == 2 and pos_args[0] in FORMATS:
+            fmt, path = pos_args
         else:
             raise ValidationError("usage: export [FMT] PATH [--subtree]")
+        if not path.strip():
+            raise ValidationError("export path cannot be empty")
         if sub:
             roots = self.targets()
             if not roots:

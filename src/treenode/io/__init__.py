@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import sys
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -173,9 +176,59 @@ def import_text(
         return new_ids
 
 
+def _process_umask() -> int:
+    """Return the process umask without mutating it (Linux /proc, else 0o022)."""
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+            if line.startswith("Umask:"):
+                return int(line.split(":", 1)[1].strip(), 8)
+    except (OSError, ValueError):
+        pass
+    return 0o022
+
+
+def write_text_atomic(path: str | Path, text: str) -> None:
+    """Write UTF-8 text atomically via a sibling temp file + fsync + os.replace.
+
+    Follows symlinks so symlinked export destinations stay symlinks, and falls
+    back to direct writes for special files (e.g. `/dev/null`, FIFOs). On any
+    failure, cleans up the temporary file and leaves any existing target intact.
+    """
+    dest = Path(path)
+    target = Path(os.path.realpath(dest)) if dest.is_symlink() else dest
+    try:
+        st = target.stat()
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        target.write_text(text, encoding="utf-8")
+        return
+
+    existing_mode = stat.S_IMODE(st.st_mode) if st is not None else None
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        mode = existing_mode if existing_mode is not None else (0o666 & ~_process_umask())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def export_file(store: Store, fmt: str | None, path: str | Path,
                 roots: list[int] | None = None) -> None:
-    Path(path).write_text(export_text(store, fmt or guess_format(path), roots), encoding="utf-8")
+    resolved_fmt = fmt or guess_format(path)
+    payload = export_text(store, resolved_fmt, roots)
+    write_text_atomic(path, payload)
 
 
 def import_file(
@@ -191,10 +244,14 @@ def import_file(
     merge_key: str | None = None,
     stats: dict[str, int] | None = None,
 ) -> list[int]:
-    data = Path(path).read_text(encoding="utf-8-sig")
+    resolved_fmt = fmt or guess_format(path)
+    try:
+        data = Path(path).read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ValidationError(f"file is not valid UTF-8: {path}") from e
     return import_text(
         store,
-        fmt or guess_format(path),
+        resolved_fmt,
         data,
         parent_id,
         position=position,

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 import sqlite3
 import sys
 from collections.abc import Callable
@@ -36,7 +37,14 @@ from treenode.core.remote_sync import (
 from treenode.core.store import Store
 from treenode.db.connection import backup
 from treenode.errors import TreenodeError, ValidationError
-from treenode.io import FORMATS, export_text, guess_format, import_text, resolve_target
+from treenode.io import (
+    FORMATS,
+    export_text,
+    guess_format,
+    import_text,
+    resolve_target,
+    write_text_atomic,
+)
 
 
 def _fmt_choices() -> list[str]:
@@ -190,9 +198,21 @@ def _run_export(args: argparse.Namespace) -> int:
         finally:
             store.close()
         if out == "-":
-            sys.stdout.write(payload)
+            try:
+                sys.stdout.write(payload)
+                sys.stdout.flush()
+            except BrokenPipeError:
+                try:
+                    devnull = os.open(os.devnull, os.O_WRONLY)
+                    try:
+                        os.dup2(devnull, sys.stdout.fileno())
+                    finally:
+                        os.close(devnull)
+                except (OSError, ValueError):
+                    pass
+                return 0
         else:
-            Path(out).expanduser().write_text(payload, encoding="utf-8")
+            write_text_atomic(Path(out).expanduser(), payload)
     except (sqlite3.DatabaseError, TreenodeError, OSError) as e:
         print(f"treenode export: {e}", file=sys.stderr)
         return 1
@@ -215,9 +235,15 @@ def _run_import(args: argparse.Namespace) -> int:
     try:
         fmt = args.fmt or ("json" if inp == "-" else guess_format(inp))
         if inp == "-":
-            data = sys.stdin.read()
+            try:
+                data = sys.stdin.read()
+            except UnicodeDecodeError as e:
+                raise ValidationError("stdin is not valid UTF-8") from e
         else:
-            data = Path(inp).expanduser().read_text(encoding="utf-8-sig")
+            try:
+                data = Path(inp).expanduser().read_text(encoding="utf-8-sig")
+            except UnicodeDecodeError as e:
+                raise ValidationError(f"file is not valid UTF-8: {inp}") from e
 
         existed = args.db.exists()
         store = Store.open(args.db, readonly=False, undo_depth=config["undo_depth"])
