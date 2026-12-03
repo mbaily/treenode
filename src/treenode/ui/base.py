@@ -11,6 +11,7 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.suggester import Suggester
 from textual.widgets import Input, Label, Static
@@ -407,7 +408,10 @@ class BaseScreen(Screen[Any]):
         finally:
             if self._confirm_future is fut:
                 self._confirm_future = None
-            self.status.set("")
+            try:
+                self.status.set("")
+            except NoMatches:
+                pass
 
     # ---- common list actions -------------------------------------------------------
 

@@ -21,6 +21,7 @@ import { exportSubtreeText } from '../../src/lib/domain/ops';
 import { seriesNames, seriesUpToToday } from '../../src/lib/domain/series';
 import { render as renderSubtreeDoc } from '../../src/lib/domain/subtreedoc';
 import { idbFaults } from '../../src/lib/idb';
+import { exportTablesToJson, importJsonToTables } from '../../src/lib/json_io';
 import { diffTables, verifyStorage } from '../../src/lib/storage_verify';
 import type { DbTables } from '../../src/lib/types';
 
@@ -284,6 +285,20 @@ export default async function ({ h, arg, log }: Ctx) {
   }
   action = 'final';
   await checkSynced();
+  // Verify offline cache JSON full-fidelity export matches server /api/export/json byte-for-byte
+  const srvJsonResp = await fetch(`${c().engine.apiBase}/api/export/json`, { headers: { Accept: 'application/json' } });
+  if (!srvJsonResp.ok) fail('server /api/export/json failed', [String(srvJsonResp.status)]);
+  const srvJson = await srvJsonResp.text();
+  const cliJson = exportTablesToJson(c().tables);
+  if (cliJson !== srvJson) {
+    fail('offline cache JSON export differs from server /api/export/json', [
+      `client (${cliJson.length}B): ${cliJson.slice(0, 400)}`,
+      `server (${srvJson.length}B): ${srvJson.slice(0, 400)}`,
+    ]);
+  }
+  // Verify browser re-import of the JSON export succeeds cleanly
+  const reimp = importJsonToTables(cliJson);
+  exportTablesToJson(reimp.tables);
   log(`fuzz seed ${seed}: ${steps} steps ok`, JSON.stringify(counts));
   return { seed, steps, counts, nodes: liveIds().length };
 }

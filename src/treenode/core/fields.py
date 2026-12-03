@@ -333,9 +333,13 @@ def validate(defn: FieldDef, value: Any) -> None:
 
 def check_options(kind: Kind, opts: dict, *, default_currency: str = "AUD") -> None:
     """Validate the option values of a field def before storing them."""
+    if opts.get("default_value") is not None and not isinstance(opts["default_value"], str):
+        raise ValidationError(f"invalid default_value: {opts['default_value']!r}")
     bounds: dict[str, Any] = {}
     for key in ("min_value", "max_value"):
         if opts.get(key) is not None:
+            if not isinstance(opts[key], str):
+                raise ValidationError(f"invalid {key}: {opts[key]!r}")
             try:
                 bounds[key] = _bound(kind, opts[key])
             except (ValueError, InvalidOperation) as e:
@@ -343,11 +347,13 @@ def check_options(kind: Kind, opts: dict, *, default_currency: str = "AUD") -> N
     if "min_value" in bounds and "max_value" in bounds and bounds["min_value"] > bounds["max_value"]:
         raise ValidationError("min_value cannot exceed max_value")
     if opts.get("regex") is not None:
+        if not isinstance(opts["regex"], str):
+            raise ValidationError(f"invalid regex: {opts['regex']!r}")
         try:
             re.compile(opts["regex"])
         except re.error as e:
             raise ValidationError(f"invalid regex: {e}") from e
-    if opts.get("rollup") is not None and opts["rollup"] not in ROLLUPS:
+    if opts.get("rollup") is not None and (not isinstance(opts["rollup"], str) or opts["rollup"] not in ROLLUPS):
         raise ValidationError(f"invalid rollup: {opts['rollup']!r}")
     if opts.get("rollup") not in (None, "none", "count") and kind not in NUMERIC_KINDS:
         raise ValidationError(f"rollup {opts['rollup']} needs a numeric field")

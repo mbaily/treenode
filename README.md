@@ -51,6 +51,39 @@ uv run --locked treenode my_lists.db
 Passing a specific database URL to `treenode clone` also works for scripts that
 clone a database and exit.
 
+## Windows 11 client with a private TLS server
+
+In PowerShell, install Git and uv if needed. Open a new PowerShell tab afterward.
+
+```powershell
+winget install --id Git.Git -e
+winget install --id astral-sh.uv -e
+```
+
+If `Get-Command ssh, scp` reports either command missing, install the
+[Windows OpenSSH Client](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse)
+from an administrator PowerShell window with
+`Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0`.
+
+Clone the repository and copy the private root CA over SSH. Use the SSH
+hostname or alias you normally use to reach `nucbox3`.
+
+```powershell
+git clone mbaily@nucbox3:/encrypted/other_git/treenode_tui
+Set-Location treenode_tui
+
+$configDir = Join-Path $HOME '.config\treenode'
+New-Item -ItemType Directory -Force -Path $configDir | Out-Null
+$ca = Join-Path $configDir 'nucbox3-root-ca.crt'
+scp mbaily@nucbox3:/etc/ssl/nucbox3/nucbox3-ca/nucbox3.crt "$ca"
+
+uv run --locked --no-dev treenode clone --ca-cert "$ca" https://your-server.example.com:9443/treenode_web/
+```
+
+uv installs Python 3.14 if needed. Enter your web login and select a database
+to clone and open it. To reopen the replica later, run
+`uv run --locked --no-dev treenode my_lists.db` from the checkout.
+
 ## Features
 
 - Arbitrary tree with ordered siblings, folding, hoisting, bookmarks, jump list

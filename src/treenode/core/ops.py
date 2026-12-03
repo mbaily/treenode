@@ -127,7 +127,8 @@ def create_node(store: Store, name: str, parent_id: int | None = None,
 
 
 def _create_node(tx: Tx, name: str, parent_id: int | None, position: int | None,
-                 type_id: int | None, notes: str = "") -> int:
+                 type_id: int | None, notes: str = "", *,
+                 apply_defaults: bool = True) -> int:
     _check_name(name)
     if parent_id is not None:
         _require_live(tx, parent_id)
@@ -139,7 +140,7 @@ def _create_node(tx: Tx, name: str, parent_id: int | None, position: int | None,
         "notes": notes, "created_at": tx.now, "modified_at": tx.now,
     })
     _attach(tx, "node", nid, parent_id, position)
-    _reconcile_fields(tx, nid)
+    _reconcile_fields(tx, nid, defaults_for=None if apply_defaults else frozenset())
     _recompute_parsed_tags(tx, nid)
     return nid
 

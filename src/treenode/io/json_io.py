@@ -52,6 +52,24 @@ def _opts(d: F.FieldDef) -> dict[str, Any]:
     return out
 
 
+def _override_opts(
+    d: F.FieldDef,
+    base: F.FieldDef | None,
+    parent_eff: F.FieldDef | None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in F.OPTION_KEYS:
+        v = getattr(d, k)
+        diff_base = base is not None and v != getattr(base, k)
+        diff_parent = parent_eff is not None and v != getattr(parent_eff, k)
+        if k in ("required", "allow_cancelled"):
+            if v or diff_base or diff_parent:
+                out[k] = bool(v)
+        elif v is not None or diff_base or diff_parent:
+            out[k] = v
+    return out
+
+
 def _needed_type_ids(store: Store, snap: Snapshot, exported: set[int]) -> set[int]:
     """Closure of type IDs used by `exported` nodes (ancestors + child_type refs)."""
     all_by_id = {t.id: t for t in T.all_types(store)}
@@ -104,6 +122,21 @@ def export(store: Store, roots: list[int] | None = None) -> str:
     is_subtree = roots is not None
     needed = _needed_type_ids(store, snap, exported) if is_subtree else None
 
+    all_type_defs = {
+        r["id"]: F.FieldDef.from_row(r)
+        for r in store.read("SELECT * FROM field_def WHERE owner_kind = 'type'")
+    }
+    parent_eff_cache: dict[int, dict[int, F.FieldDef]] = {}
+
+    def _parent_eff(parent_id: int | None) -> dict[int, F.FieldDef]:
+        if parent_id is None:
+            return {}
+        if parent_id not in parent_eff_cache:
+            parent_eff_cache[parent_id] = {
+                d.id: d for d in T.effective_type_fields(store, parent_id)
+            }
+        return parent_eff_cache[parent_id]
+
     types = []
     stack = list(reversed(T.child_types(store, None)))
     while stack:  # pre-order so parents precede children
@@ -114,6 +147,7 @@ def export(store: Store, roots: list[int] | None = None) -> str:
         if needed is not None and t.id not in needed:
             continue
         own = T.own_field_defs(store, "type", t.id)
+        peff = _parent_eff(t.parent_id) if any(d.overrides_def_id for d in own) else {}
         types.append({
             "name": t.name,
             "parent": T.get_type(store, t.parent_id).name if t.parent_id else None,
@@ -122,7 +156,11 @@ def export(store: Store, roots: list[int] | None = None) -> str:
             "default_tags": T.own_default_tags(store, t.id),
             "fields": [{"name": d.name, "kind": d.kind.value, **_opts(d)}
                        for d in own if d.overrides_def_id is None],
-            "overrides": [{"field": d.name, **_opts(d)} for d in own if d.overrides_def_id],
+            "overrides": [
+                {"field": d.name, **ov}
+                for d in own if d.overrides_def_id
+                if (ov := _override_opts(d, all_type_defs.get(d.overrides_def_id), peff.get(d.overrides_def_id)))
+            ],
         })
 
     doc: dict[str, Any] = {
@@ -151,6 +189,27 @@ def export(store: Store, roots: list[int] | None = None) -> str:
                 for v in voice_rows
             ]
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+
+def _check_opts(raw: dict[str, Any]) -> dict[str, Any]:
+    opts: dict[str, Any] = {}
+    for k in F.OPTION_KEYS:
+        if k not in raw:
+            continue
+        v = raw[k]
+        if k in ("required", "allow_cancelled"):
+            if not isinstance(v, bool):
+                raise ValidationError(f"field option '{k}' must be a boolean")
+            opts[k] = v
+        elif k == "enum_values":
+            if v is not None and (not isinstance(v, list) or not all(isinstance(x, str) for x in v)):
+                raise ValidationError("field option 'enum_values' must be a list of strings or null")
+            opts[k] = v
+        else:
+            if v is not None and not isinstance(v, str):
+                raise ValidationError(f"field option '{k}' must be a string or null")
+            opts[k] = v
+    return opts
 
 
 def _check_opt_str(val: Any, label: str) -> str | None:
@@ -219,11 +278,13 @@ def import_(
         raw = json.loads(text)
     except json.JSONDecodeError as e:
         raise ValidationError(f"invalid JSON: {e}") from e
+    is_envelope = isinstance(raw, dict) and "format" in raw
     doc = _normalize_doc(raw)
     try:
         return import_doc(
             tx, doc, parent_id,
             position=position, merge=merge, merge_key=merge_key, stats=stats,
+            explicit_fields=is_envelope,
         )
     except TreenodeError:
         raise
@@ -333,6 +394,7 @@ def import_doc(
     merge: bool = False,
     merge_key: str | None = None,
     stats: dict[str, int] | None = None,
+    explicit_fields: bool = False,
 ) -> list[int]:
     store = tx.store
     if merge_key is not None:
@@ -367,7 +429,7 @@ def import_doc(
         for f in _check_opt_list(t.get("fields"), "type 'fields'"):
             if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not isinstance(f.get("kind"), str):
                 raise ValidationError("type field entries must have string 'name' and 'kind'")
-            opts = {k: f[k] for k in F.OPTION_KEYS if k in f}
+            opts = _check_opts(f)
             ops._add_field_def(tx, "type", tid, f["name"], f["kind"], ops.DEFAULT_CURRENCY, opts)
         created_types.append(t | {"id": tid})
     for t in created_types:
@@ -383,8 +445,7 @@ def import_doc(
                 raise ValidationError("type override entries must have string 'field'")
             base = eff.get(o["field"].casefold())
             if base is not None and base.owner_id != t["id"]:
-                ops.set_field_override(store, t["id"], base.id,
-                                       **{k: o[k] for k in F.OPTION_KEYS if k in o})
+                ops.set_field_override(store, t["id"], base.id, **_check_opts(o))
 
     # ---- nodes --------------------------------------------------------------
     ref_map: dict[Any, int] = {}
@@ -423,19 +484,22 @@ def import_doc(
             else:
                 taken = set(defs)
                 new_name = fname if fname.casefold() not in taken else ops._unique_adhoc_name(fname, taken)
-                opts = {k: f[k] for k in F.OPTION_KEYS if k in f} if f.get("adhoc") else {}
+                opts = _check_opts(f) if f.get("adhoc") else {}
                 d = ops._get_def(tx, ops._add_field_def(tx, "node", nid, new_name, src_kind,
                                                         ops.DEFAULT_CURRENCY, opts))
         if src_kind is F.Kind.NODE_LINK:
             links.append((nid, d, raw_text))
             return
         value = F.parse(src_kind, raw_text)
-        conv = ops._try_convert(value, src_kind, d, ops.DEFAULT_CURRENCY)
-        if conv is None:
-            d = ops._get_def(tx, ops._add_field_def(
-                tx, "node", nid, ops._unique_adhoc_name(fname, set(defs)), src_kind,
-                ops.DEFAULT_CURRENCY, {}))
+        if explicit_fields and src_kind is d.kind:
             conv = value
+        else:
+            conv = ops._try_convert(value, src_kind, d, ops.DEFAULT_CURRENCY)
+            if conv is None:
+                d = ops._get_def(tx, ops._add_field_def(
+                    tx, "node", nid, ops._unique_adhoc_name(fname, set(defs)), src_kind,
+                    ops.DEFAULT_CURRENCY, {}))
+                conv = value
         ops._write_value(tx, nid, d, conv)
 
     type_cache: dict[str, int] = {}
@@ -513,7 +577,8 @@ def import_doc(
             return nid, False
 
         tid = resolve_explicit_type(type_name)
-        nid = ops._create_node(tx, name, parent, pos, tid, notes or "")
+        apply_defaults = not (explicit_fields and isinstance(n.get("fields"), list))
+        nid = ops._create_node(tx, name, parent, pos, tid, notes or "", apply_defaults=apply_defaults)
         upd = {}
         for k in ("created_at", "modified_at"):
             ts = _check_opt_str(n.get(k), f"node '{k}'")

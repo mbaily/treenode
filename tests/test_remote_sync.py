@@ -8,6 +8,7 @@ import os
 import random
 import sqlite3
 import stat
+from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any
 
@@ -461,6 +462,134 @@ def test_undo_after_lost_push_reply_and_restart(tmp_path: Path) -> None:
             assert server.index.children(None) == [original_node]
             assert replica.outbox_count() == replica.conflict_count() == 0
             assert canonical_tables(replica) == canonical_tables(server)
+
+
+def _sync_in_child_process(path: Path, pipe: Connection) -> None:
+    """Send transport requests to the parent and wait for the response."""
+    from contextlib import closing
+
+    def transport(method, url, headers, body, timeout):
+        pipe.send((method, url, headers, body, timeout))
+        return pipe.recv()
+
+    with pipe, closing(Store.open(path)) as replica:
+        sync_once(replica, transport=transport, remotes_file=path.with_suffix(".remotes.json"))
+
+
+@pytest.mark.parametrize("seed", fuzz_seeds([0, 7, 19]))
+def test_replica_restart_after_lost_push_fuzz(tmp_path: Path, seed: int) -> None:
+    from contextlib import closing
+    from multiprocessing import get_context
+
+    rng = random.Random(seed)
+    action = rng.choice(("retry", "undo", "undo_redo", "rename", "trash", "add_child"))
+    drop_retry = rng.choice((False, True))
+    concurrent_edit = rng.choice((False, True))
+    extra_roots = rng.randrange(4)
+    child_count = rng.randrange(3)
+    scenario = (
+        f"seed={seed} action={action} drop_retry={drop_retry} "
+        f"concurrent_edit={concurrent_edit} extra_roots={extra_roots} children={child_count}"
+    )
+    url = "https://restart.invalid"
+    path = tmp_path / "replica.db"
+    remotes = tmp_path / "replica.remotes.json"
+    context = get_context("spawn")
+
+    with closing(Store.open(tmp_path / "server.db")) as server:
+        sentinel = ops.create_node(server, "Keep")
+        drop_reply = [False]
+        transport = make_web_transport(server, drop_after_post=drop_reply)
+        clone_remote(url, path, remotes_file=remotes, transport=transport)
+        with closing(Store.open(path)) as replica:
+            ops.set_notes(replica, sentinel, "Queued before the crash")
+            parents = [None, sentinel]
+            for i in range(extra_roots):
+                parents.append(ops.create_node(replica, f"Extra {i}"))
+            with replica.action("Create target subtree"):
+                target = ops.create_node(replica, "Target", parent_id=rng.choice(parents))
+                children = [
+                    ops.create_node(replica, f"Child {i}", parent_id=target)
+                    for i in range(child_count)
+                ]
+            original_ids = [r["op_id"] for r in replica.read("SELECT op_id FROM sync_outbox ORDER BY seq")]
+
+        parent_pipe, child_pipe = context.Pipe()
+        with parent_pipe, child_pipe:
+            process = context.Process(target=_sync_in_child_process, args=(path, child_pipe))
+            process.start()
+            child_pipe.close()
+            try:
+                assert parent_pipe.poll(20), f"{scenario}: no push from the client process"
+                request = parent_pipe.recv()
+                assert request[:2] == ("POST", f"{url}/api/sync/push"), scenario
+                status, raw = transport(*request)
+                reply = json.loads(raw)
+                assert status == 200 and reply["ok"], (scenario, reply)
+                assert [r["op_id"] for r in reply["results"]] == original_ids, scenario
+                assert all(r["status"] == "applied" for r in reply["results"]), (scenario, reply)
+                id_map = reply["id_map"]["node"]
+                server_target = id_map[str(target)]
+                server_children = [id_map[str(i)] for i in children]
+                assert process.is_alive(), scenario
+            finally:
+                # The server has committed. The client is still waiting for the
+                # reply, so killing it leaves the local push unacknowledged.
+                if process.is_alive():
+                    process.kill()
+                process.join(20)
+                assert process.exitcode not in (None, 0), scenario
+                process.close()
+
+        if concurrent_edit:
+            ops.set_notes(server, sentinel, "Edited on the server after the crash")
+
+        with closing(Store.open(path)) as replica:
+            outstanding = replica.read("SELECT op_id, attempted FROM sync_outbox ORDER BY seq")
+            assert [r["op_id"] for r in outstanding] == original_ids, scenario
+            assert all(r["attempted"] for r in outstanding), scenario
+            assert replica.index.is_live(target), scenario
+            if action in ("undo", "undo_redo"):
+                assert replica.undo() == "Create target subtree", scenario
+                if action == "undo_redo":
+                    assert replica.redo() == "Create target subtree", scenario
+            elif action == "rename":
+                ops.rename_node(replica, target, "Renamed")
+            elif action == "trash":
+                ops.trash_nodes(replica, [target])
+            elif action == "add_child":
+                ops.create_node(replica, "After restart", parent_id=target, notes=f"See [[#{target}]]")
+
+            if drop_retry:
+                drop_reply[0] = True
+                with pytest.raises(SyncOfflineError):
+                    sync_once(replica, transport=transport, remotes_file=remotes)
+                assert replica.outbox_count() >= len(original_ids), scenario
+            result = sync_once(replica, transport=transport, remotes_file=remotes)
+            assert not result.conflicts, (scenario, result.conflicts)
+            assert replica.outbox_count() == replica.conflict_count() == 0, scenario
+            assert canonical_tables(replica) == canonical_tables(server), scenario
+            assert checkmod.check(replica) == checkmod.check(server) == [], scenario
+            assert server.get("node", sentinel)["notes"] == (
+                "Edited on the server after the crash" if concurrent_edit else "Queued before the crash"
+            ), scenario
+
+            if action == "undo":
+                assert server.get("node", server_target) is None, scenario
+                assert all(server.get("node", i) is None for i in server_children), scenario
+            else:
+                expected_name = "Renamed" if action == "rename" else "Target"
+                assert server.get("node", server_target)["name"] == expected_name, scenario
+                assert server.index.is_live(server_target) == (action != "trash"), scenario
+                rows = server.read("SELECT id FROM node WHERE name IN ('Target', 'Renamed')")
+                assert [r["id"] for r in rows] == [server_target], scenario
+                if action != "trash":
+                    expected_children = list(server_children)
+                    if action == "add_child":
+                        child, = server.read("SELECT id, notes FROM node WHERE name = 'After restart'")
+                        assert child["notes"] == f"See [[#{server_target}]]", scenario
+                        expected_children.append(child["id"])
+                    assert server.index.children(server_target) == expected_children, scenario
 
 
 # ---------------------------------------------------------------------------

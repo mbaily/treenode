@@ -211,8 +211,7 @@ export function parseFieldValue(
       if (!INT_RE.test(cleaned)) throw new Error(`not a valid integer: ${JSON.stringify(text)}`);
       const n = Number(cleaned);
       if (!Number.isSafeInteger(n)) {
-        // Fallback to string/Decimal if huge, else integer
-        return Number(cleaned);
+        return BigInt(cleaned);
       }
       return n;
     }
@@ -275,6 +274,9 @@ export function toStorage(
     case 'url':
       return [String(value), null, null];
     case 'integer': {
+      if (typeof value === 'bigint') {
+        return [value.toString(), Number(value), null];
+      }
       const n = Number(value);
       return [String(Math.trunc(n)), n, null];
     }

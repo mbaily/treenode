@@ -1,8 +1,24 @@
 /**
- * JSON export & import for standalone browser-only IndexedDB databases,
- * compatible with `src/treenode/io/json_io.py` (`format: "treenode", version: 1`).
+ * Full-fidelity JSON export & import for offline cached and standalone
+ * browser-only IndexedDB databases, matching `src/treenode/io/json_io.py`
+ * (`format: "treenode", version: 1`).
  */
 
+import {
+  ALL_KINDS,
+  checkFieldOptions,
+  fieldDefFromRow,
+  OPTION_KEYS,
+  parseFieldValue,
+  TAG_PARSED_KINDS,
+  toStorage,
+  validateFieldValue,
+  type ParsedFieldDef,
+} from './domain/fields';
+import { pyCasefold, pyCmp, pyStrip } from './domain/pystr';
+import { Sheet } from './domain/sheet';
+import { normalizeTag, parseTags } from './domain/tags';
+import { effectiveTypeFields, ownFieldDefs } from './domain/typesys';
 import { NodeIndex } from './index';
 import { monotonicUtcNow } from './lww';
 import {
@@ -22,32 +38,215 @@ export interface TreenodeJsonDoc {
   types: Record<string, unknown>[];
   nodes: Record<string, unknown>[];
   bookmarks: Record<string, unknown>[];
-  saved_searches: Record<string, unknown>[];
+  saved_searches?: Record<string, unknown>[];
   voice_readouts?: Record<string, unknown>[];
 }
 
-export function exportTablesToJson(tables: DbTables): string {
+const VALID_KINDS = new Set<string>(ALL_KINDS);
+const ISO_UTC_DT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function optEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((x, i) => x === b[i]);
+  }
+  return false;
+}
+
+function optsOf(d: ParsedFieldDef): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of OPTION_KEYS) {
+    const v = d[k];
+    if (k === 'required' || k === 'allow_cancelled') {
+      if (v) out[k] = true;
+    } else if (v !== null && v !== undefined) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function overrideOptsOf(
+  d: ParsedFieldDef,
+  base: ParsedFieldDef | undefined,
+  parentEff: ParsedFieldDef | undefined,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of OPTION_KEYS) {
+    const v = d[k];
+    const diffBase = base !== undefined && !optEqual(v, base[k]);
+    const diffParent = parentEff !== undefined && !optEqual(v, parentEff[k]);
+    if (k === 'required' || k === 'allow_cancelled') {
+      if (v || diffBase || diffParent) out[k] = Boolean(v);
+    } else if ((v !== null && v !== undefined) || diffBase || diffParent) {
+      out[k] = v ?? null;
+    }
+  }
+  return out;
+}
+
+function pythonFloatRepr(n: number): string {
+  if (Object.is(n, -0)) return '-0.0';
+  if (n === 0) return '0.0';
+  const abs = Math.abs(n);
+  if (abs < 1e-4 || abs >= 1e16) {
+    const exp = n.toExponential();
+    // Python always uses at least 2 digits in exponents (e-05, e+16)
+    return exp.replace(/e([+-])(\d)$/, 'e$10$2');
+  }
+  const s = String(n);
+  if (!s.includes('.') && !s.includes('e') && !s.includes('E')) {
+    return `${s}.0`;
+  }
+  return s;
+}
+
+function uniqueAdhocName(base: string, taken: Set<string>): string {
+  let n = 1;
+  while (true) {
+    const cand = n === 1 ? `${base} (old)` : `${base} (old ${n})`;
+    if (!taken.has(pyCasefold(cand))) return cand;
+    n += 1;
+  }
+}
+
+function neededTypeIds(
+  tables: DbTables,
+  nodeById: Map<number, NodeRow>,
+  exported: Set<number>,
+): Set<number> {
+  const allById = new Map<number, TypeRow>(tables.type.map((t) => [t.id, t]));
+  const needed = new Set<number>();
+  const stack: number[] = [];
+  for (const nid of exported) {
+    const row = nodeById.get(nid);
+    if (row) stack.push(row.type_id);
+  }
+  while (stack.length > 0) {
+    const tid = stack.pop()!;
+    if (needed.has(tid)) continue;
+    const t = allById.get(tid);
+    if (!t) continue;
+    needed.add(tid);
+    if (t.parent_id !== null) stack.push(t.parent_id);
+    if (t.child_type_id !== null) stack.push(t.child_type_id);
+  }
+  return needed;
+}
+
+export function exportTablesToJson(tables: DbTables, roots?: number[] | null): string {
   const index = new NodeIndex(tables.node);
   const typeById = new Map<number, TypeRow>(tables.type.map((t) => [t.id, t]));
   const nodeById = new Map<number, NodeRow>(tables.node.map((n) => [n.id, n]));
 
-  const optsOf = (d: FieldDefRow): Record<string, unknown> => {
-    const out: Record<string, unknown> = {};
-    if (d.required) out.required = true;
-    if (d.allow_cancelled) out.allow_cancelled = true;
-    if (d.default_value !== null) out.default_value = d.default_value;
-    if (d.min_value !== null) out.min_value = d.min_value;
-    if (d.max_value !== null) out.max_value = d.max_value;
-    if (d.regex !== null) out.regex = d.regex;
-    if (d.enum_values !== null) {
-      try {
-        out.enum_values = JSON.parse(d.enum_values);
-      } catch {
-        // ignore
+  const isSubtree = roots !== undefined && roots !== null;
+  const rootIds = isSubtree ? index.topmost(roots) : index.roots();
+
+  const valsByNodeDef = new Map<number, Map<number, FieldValueRow>>();
+  for (const v of tables.field_value) {
+    let m = valsByNodeDef.get(v.node_id);
+    if (!m) {
+      m = new Map<number, FieldValueRow>();
+      valsByNodeDef.set(v.node_id, m);
+    }
+    m.set(v.field_def_id, v);
+  }
+
+  const manualTagsByNode = new Map<number, string[]>();
+  for (const r of tables.node_tag) {
+    if (r.source === 'manual') {
+      let arr = manualTagsByNode.get(r.node_id);
+      if (!arr) {
+        arr = [];
+        manualTagsByNode.set(r.node_id, arr);
+      }
+      arr.push(r.tag);
+    }
+  }
+
+  const typeFieldsCache = new Map<number, ParsedFieldDef[]>();
+  const getEffTypeFields = (tid: number): ParsedFieldDef[] => {
+    let f = typeFieldsCache.get(tid);
+    if (!f) {
+      f = effectiveTypeFields(tables, tid);
+      typeFieldsCache.set(tid, f);
+    }
+    return f;
+  };
+
+  const adhocByNode = new Map<number, ParsedFieldDef[]>();
+  for (const r of tables.field_def) {
+    if (r.owner_kind === 'node') {
+      let arr = adhocByNode.get(r.owner_id);
+      if (!arr) {
+        arr = [];
+        adhocByNode.set(r.owner_id, arr);
+      }
+      arr.push(fieldDefFromRow(r));
+    }
+  }
+  for (const arr of adhocByNode.values()) {
+    arr.sort((a, b) => a.position - b.position || a.id - b.id);
+  }
+
+  const exportedIds = new Set<number>();
+  const packNode = (nid: number): Record<string, unknown> => {
+    exportedIds.add(nid);
+    const row = nodeById.get(nid)!;
+    const valMap = valsByNodeDef.get(nid);
+    const orderedDefs = [...getEffTypeFields(row.type_id), ...(adhocByNode.get(nid) ?? [])];
+    const fields: Record<string, unknown>[] = [];
+    if (valMap) {
+      for (const d of orderedDefs) {
+        const fv = valMap.get(d.id);
+        if (!fv) continue;
+        const val =
+          d.kind === 'currency' && fv.currency_code
+            ? `${fv.value_text} ${fv.currency_code}`
+            : fv.value_text;
+        const f: Record<string, unknown> = { name: d.name, kind: d.kind, value: val };
+        if (d.is_adhoc) {
+          f.adhoc = true;
+          Object.assign(f, optsOf(d));
+        }
+        fields.push(f);
       }
     }
-    if (d.rollup !== null) out.rollup = d.rollup;
-    return out;
+    const tags = (manualTagsByNode.get(nid) ?? []).slice().sort(pyCmp);
+    return {
+      ref: nid,
+      name: row.name,
+      type: typeById.get(row.type_id)?.name ?? 'Node',
+      notes: row.notes,
+      tags,
+      expanded: Boolean(row.expanded),
+      created_at: row.created_at,
+      modified_at: row.modified_at,
+      fields,
+      children: index.children(nid).map(packNode),
+    };
+  };
+
+  const nodesOut = rootIds.map(packNode);
+  const needed = isSubtree ? neededTypeIds(tables, nodeById, exportedIds) : null;
+
+  const allTypeDefsById = new Map<number, ParsedFieldDef>();
+  for (const r of tables.field_def) {
+    if (r.owner_kind === 'type') allTypeDefsById.set(r.id, fieldDefFromRow(r));
+  }
+  const parentEffCache = new Map<number, Map<number, ParsedFieldDef>>();
+  const getParentEff = (parentId: number | null): Map<number, ParsedFieldDef> => {
+    if (parentId === null) return new Map();
+    let m = parentEffCache.get(parentId);
+    if (!m) {
+      m = new Map(effectiveTypeFields(tables, parentId).map((d) => [d.id, d]));
+      parentEffCache.set(parentId, m);
+    }
+    return m;
   };
 
   // Pre-order types
@@ -62,13 +261,14 @@ export function exportTablesToJson(tables: DbTables): string {
     const t = tStack.pop()!;
     tStack.push(...childTypesOf(t.id).reverse());
     if (t.builtin) continue;
-    const own = tables.field_def
-      .filter((d) => d.owner_kind === 'type' && d.owner_id === t.id)
-      .sort((a, b) => a.position - b.position || a.id - b.id);
+    if (needed !== null && !needed.has(t.id)) continue;
+    const own = ownFieldDefs(tables, 'type', t.id);
+    const hasOverrides = own.some((d) => d.overrides_def_id !== null);
+    const peff = hasOverrides ? getParentEff(t.parent_id) : new Map<number, ParsedFieldDef>();
     const defaultTags = tables.type_default_tag
       .filter((r) => r.type_id === t.id)
       .map((r) => r.tag)
-      .sort();
+      .sort(pyCmp);
     types.push({
       name: t.name,
       parent: t.parent_id ? typeById.get(t.parent_id)?.name ?? null : null,
@@ -81,105 +281,197 @@ export function exportTablesToJson(tables: DbTables): string {
         .map((d) => ({ name: d.name, kind: d.kind, ...optsOf(d) })),
       overrides: own
         .filter((d) => d.overrides_def_id !== null)
-        .map((d) => ({ field: d.name, ...optsOf(d) })),
+        .map((d) => ({
+          field: d.name,
+          ...overrideOptsOf(
+            d,
+            allTypeDefsById.get(d.overrides_def_id!),
+            peff.get(d.overrides_def_id!),
+          ),
+        }))
+        .filter((ov) => Object.keys(ov).length > 1),
     });
   }
-
-  const defById = new Map<number, FieldDefRow>(tables.field_def.map((d) => [d.id, d]));
-  const valsByNode = new Map<number, FieldValueRow[]>();
-  for (const v of tables.field_value) {
-    const arr = valsByNode.get(v.node_id) ?? [];
-    arr.push(v);
-    valsByNode.set(v.node_id, arr);
-  }
-  const manualTagsByNode = new Map<number, string[]>();
-  for (const r of tables.node_tag) {
-    if (r.source === 'manual') {
-      const arr = manualTagsByNode.get(r.node_id) ?? [];
-      arr.push(r.tag);
-      manualTagsByNode.set(r.node_id, arr);
-    }
-  }
-
-  const exportedIds = new Set<number>();
-  const packNode = (nid: number): Record<string, unknown> => {
-    exportedIds.add(nid);
-    const row = nodeById.get(nid)!;
-    const fvs = valsByNode.get(nid) ?? [];
-    const fields: Record<string, unknown>[] = [];
-    for (const fv of fvs) {
-      const d = defById.get(fv.field_def_id);
-      if (!d) continue;
-      const val =
-        d.kind === 'currency' && fv.currency_code
-          ? `${fv.value_text} ${fv.currency_code}`
-          : fv.value_text;
-      const f: Record<string, unknown> = { name: d.name, kind: d.kind, value: val };
-      if (d.owner_kind === 'node') {
-        f.adhoc = true;
-        Object.assign(f, optsOf(d));
-      }
-      fields.push(f);
-    }
-    return {
-      ref: nid,
-      name: row.name,
-      type: typeById.get(row.type_id)?.name ?? 'Node',
-      notes: row.notes,
-      tags: (manualTagsByNode.get(nid) ?? []).slice().sort(),
-      expanded: Boolean(row.expanded),
-      created_at: row.created_at,
-      modified_at: row.modified_at,
-      fields,
-      children: index.children(nid).map(packNode),
-    };
-  };
 
   const doc: TreenodeJsonDoc = {
     format: 'treenode',
     version: 1,
     types,
-    nodes: index.roots().map(packNode),
+    nodes: nodesOut,
     bookmarks: tables.bookmark
       .slice()
       .sort((a, b) => a.position - b.position || a.id - b.id)
       .filter((b) => exportedIds.has(b.node_id))
       .map((b) => ({ letter: b.letter, name: b.name, node: b.node_id })),
-    saved_searches: tables.saved_search
+  };
+  if (!isSubtree) {
+    doc.saved_searches = tables.saved_search
       .slice()
       .sort((a, b) => a.position - b.position || a.id - b.id)
-      .map((s) => ({ name: s.name, query: s.query, ...(s.pinned ? { pinned: true } : {}) })),
-    ...((tables.voice_readout ?? []).length > 0
-      ? {
-          voice_readouts: (tables.voice_readout ?? [])
-            .slice()
-            .sort((a, b) => a.position - b.position || a.id - b.id)
-            .map((v) => ({
-              name: v.name,
-              query: v.query,
-              max_words: v.max_words,
-              ...(v.skip_tags ? { skip_tags: true } : {}),
-              ...(v.pinned ? { pinned: true } : {}),
-            })),
-        }
-      : {}),
-  };
+      .map((s) => ({ name: s.name, query: s.query, ...(s.pinned ? { pinned: true } : {}) }));
+    const vr = tables.voice_readout ?? [];
+    if (vr.length > 0) {
+      doc.voice_readouts = vr
+        .slice()
+        .sort((a, b) => a.position - b.position || a.id - b.id)
+        .map((v) => ({
+          name: v.name,
+          query: v.query,
+          max_words: v.max_words,
+          ...(v.skip_tags ? { skip_tags: true } : {}),
+          ...(v.pinned ? { pinned: true } : {}),
+        }));
+    }
+  }
   return JSON.stringify(doc, null, 2) + '\n';
+}
+
+function checkOptStr(val: unknown, label: string): string | null {
+  if (val === undefined || val === null) return null;
+  if (typeof val !== 'string') throw new Error(`${label} must be a string`);
+  return val;
+}
+
+function checkStrList(val: unknown, label: string): string[] {
+  if (val === undefined || val === null) return [];
+  if (!Array.isArray(val) || !val.every((x) => typeof x === 'string')) {
+    throw new Error(`${label} must be a list of strings`);
+  }
+  return val as string[];
+}
+
+function checkOptList(val: unknown, label: string): unknown[] {
+  if (val === undefined || val === null) return [];
+  if (!Array.isArray(val)) throw new Error(`${label} must be a list`);
+  return val;
+}
+
+function extractFieldOpts(raw: Record<string, unknown>, base?: FieldDefRow): {
+  required: number;
+  default_value: string | null;
+  min_value: string | null;
+  max_value: string | null;
+  regex: string | null;
+  enum_values: string | null;
+  rollup: string | null;
+  allow_cancelled: number;
+  parsedOpts: Record<string, unknown>;
+} {
+  const parsed: Record<string, unknown> = base
+    ? {
+        required: Boolean(base.required),
+        default_value: base.default_value,
+        min_value: base.min_value,
+        max_value: base.max_value,
+        regex: base.regex,
+        enum_values: base.enum_values ? JSON.parse(base.enum_values) : null,
+        rollup: base.rollup,
+        allow_cancelled: Boolean(base.allow_cancelled),
+      }
+    : {
+        required: false,
+        default_value: null,
+        min_value: null,
+        max_value: null,
+        regex: null,
+        enum_values: null,
+        rollup: null,
+        allow_cancelled: false,
+      };
+
+  for (const k of OPTION_KEYS) {
+    if (!(k in raw)) continue;
+    const v = raw[k];
+    if (k === 'required' || k === 'allow_cancelled') {
+      parsed[k] = Boolean(v);
+    } else if (k === 'enum_values') {
+      if (v === null) {
+        parsed[k] = null;
+      } else if (Array.isArray(v) && v.every((x) => typeof x === 'string')) {
+        parsed[k] = v;
+      } else {
+        throw new Error('enum_values must be a list of strings');
+      }
+    } else {
+      if (v === null) {
+        parsed[k] = null;
+      } else if (typeof v === 'string') {
+        parsed[k] = v;
+      } else {
+        throw new Error(`${k} must be a string or null`);
+      }
+    }
+  }
+
+  return {
+    required: parsed.required ? 1 : 0,
+    default_value: parsed.default_value as string | null,
+    min_value: parsed.min_value as string | null,
+    max_value: parsed.max_value as string | null,
+    regex: parsed.regex as string | null,
+    enum_values: parsed.enum_values !== null ? JSON.stringify(parsed.enum_values) : null,
+    rollup: parsed.rollup as string | null,
+    allow_cancelled: parsed.allow_cancelled ? 1 : 0,
+    parsedOpts: parsed,
+  };
+}
+
+function validateAndCanonicalizeDefOptions(
+  kind: FieldKind,
+  opts: ReturnType<typeof extractFieldOpts>,
+): void {
+  checkFieldOptions(kind, opts.parsedOpts);
+  if (opts.default_value !== null) {
+    const val = parseFieldValue(kind, opts.default_value);
+    const probe: ParsedFieldDef = {
+      id: 0,
+      owner_kind: 'type',
+      owner_id: 0,
+      name: 'default',
+      kind,
+      position: 0,
+      required: false,
+      default_value: null,
+      min_value: opts.min_value,
+      max_value: opts.max_value,
+      regex: opts.regex,
+      enum_values: opts.parsedOpts.enum_values as string[] | null,
+      rollup: opts.rollup,
+      overrides_def_id: null,
+      allow_cancelled: Boolean(opts.allow_cancelled),
+      is_adhoc: false,
+    };
+    validateFieldValue(probe, val);
+  }
 }
 
 /** Import a treenode JSON export string into a fresh DbTables + nextId. */
 export function importJsonToTables(text: string): { tables: DbTables; nextId: number } {
-  let doc: Record<string, unknown>;
+  const cleaned = text.startsWith('\ufeff') ? text.slice(1) : text;
+  let parsed: unknown;
   try {
-    doc = JSON.parse(text) as Record<string, unknown>;
+    parsed = JSON.parse(cleaned);
   } catch (e) {
     throw new Error(`Invalid JSON: ${(e as Error).message}`);
   }
-  if (!doc || typeof doc !== 'object' || doc.format !== 'treenode') {
+  if (!isPlainObject(parsed) || parsed.format !== 'treenode') {
     throw new Error('Not a treenode JSON export');
   }
-  if (typeof doc.version === 'number' && doc.version > 1) {
-    throw new Error('JSON export is from a newer version');
+  const doc = parsed;
+  if ('version' in doc) {
+    const ver = doc.version;
+    if (typeof ver !== 'number' || !Number.isInteger(ver) || ver < 0) {
+      throw new Error('Invalid JSON export version');
+    }
+    if (ver > 1) {
+      throw new Error('JSON export is from a newer version');
+    }
+  }
+
+  for (const key of ['types', 'nodes', 'bookmarks', 'saved_searches', 'voice_readouts'] as const) {
+    if (key in doc && doc[key] !== null && doc[key] !== undefined && !Array.isArray(doc[key])) {
+      throw new Error(`JSON export '${key}' must be a list`);
+    }
   }
 
   const tables = emptyTables();
@@ -187,101 +479,213 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
   const alloc = () => nextId++;
   const now = monotonicUtcNow();
 
-  const typeByName = new Map<string, TypeRow>([['node', tables.type[0]]]);
-  const rawTypes = Array.isArray(doc.types) ? (doc.types as Record<string, unknown>[]) : [];
+  const typeByName = new Map<string, TypeRow>([[pyCasefold('Node'), tables.type[0]]]);
+  const rawTypes = checkOptList(doc.types, "'types'");
   const createdTypes: { raw: Record<string, unknown>; row: TypeRow }[] = [];
 
-  for (const t of rawTypes) {
-    const name = String(t.name ?? '').trim();
-    if (!name || typeByName.has(name.toLowerCase())) continue;
-    const parentName = typeof t.parent === 'string' ? t.parent.toLowerCase() : 'node';
-    const parentId = typeByName.get(parentName)?.id ?? ROOT_TYPE_ID;
+  for (const item of rawTypes) {
+    if (!isPlainObject(item) || typeof item.name !== 'string') {
+      throw new Error("type entries must be objects with a string 'name'");
+    }
+    const name = pyStrip(item.name);
+    if (!name) {
+      throw new Error(`invalid type name: ${JSON.stringify(item.name)}`);
+    }
+    const key = pyCasefold(name);
+    if (typeByName.has(key)) continue;
+
+    const parentName = checkOptStr(item.parent, "type 'parent'");
+    const parentId =
+      parentName !== null
+        ? typeByName.get(pyCasefold(parentName))?.id ?? ROOT_TYPE_ID
+        : ROOT_TYPE_ID;
+    const icon = checkOptStr(item.icon, "type 'icon'");
+    const color = checkOptStr(item.color, "type 'color'");
     const pos = tables.type.filter((x) => x.parent_id === parentId).length;
     const row: TypeRow = {
       id: alloc(),
       parent_id: parentId,
       position: pos,
       name,
-      icon: typeof t.icon === 'string' ? t.icon : null,
-      color: typeof t.color === 'string' ? t.color : null,
+      icon,
+      color,
       builtin: 0,
       child_type_id: null,
     };
     tables.type.push(row);
-    typeByName.set(name.toLowerCase(), row);
-    if (Array.isArray(t.default_tags)) {
-      for (const tg of t.default_tags) {
-        if (typeof tg === 'string' && tg.trim()) {
-          tables.type_default_tag.push({ type_id: row.id, tag: tg.trim().replace(/^#/, '').toLowerCase() });
-        }
+    typeByName.set(key, row);
+
+    const defTags = checkStrList(item.default_tags, "type 'default_tags'");
+    const seenDefTags = new Set<string>();
+    for (const tg of defTags) {
+      let norm: string;
+      try {
+        norm = normalizeTag(tg);
+      } catch {
+        continue;
+      }
+      if (!seenDefTags.has(norm)) {
+        seenDefTags.add(norm);
+        tables.type_default_tag.push({ type_id: row.id, tag: norm });
       }
     }
-    if (Array.isArray(t.fields)) {
-      let fpos = 0;
-      for (const f of t.fields as Record<string, unknown>[]) {
-        tables.field_def.push({
+
+    const rawFields = checkOptList(item.fields, "type 'fields'");
+    let fpos = 0;
+    for (const fItem of rawFields) {
+      if (!isPlainObject(fItem) || typeof fItem.name !== 'string' || typeof fItem.kind !== 'string') {
+        throw new Error("type field entries must have string 'name' and 'kind'");
+      }
+      const fname = pyStrip(fItem.name);
+      if (!fname) throw new Error('field name cannot be empty');
+      if (!VALID_KINDS.has(fItem.kind)) {
+        throw new Error(`invalid field kind: ${JSON.stringify(fItem.kind)}`);
+      }
+      const fkind = fItem.kind as FieldKind;
+      const opts = extractFieldOpts(fItem);
+      validateAndCanonicalizeDefOptions(fkind, opts);
+      tables.field_def.push({
+        id: alloc(),
+        owner_kind: 'type',
+        owner_id: row.id,
+        name: fname,
+        kind: fkind,
+        position: fpos++,
+        required: opts.required,
+        default_value: opts.default_value,
+        min_value: opts.min_value,
+        max_value: opts.max_value,
+        regex: opts.regex,
+        enum_values: opts.enum_values,
+        rollup: opts.rollup,
+        overrides_def_id: null,
+        allow_cancelled: opts.allow_cancelled,
+      });
+    }
+    createdTypes.push({ raw: item, row });
+  }
+
+  // Wire child_type_id and apply subtype field overrides (in pre-order so ancestors precede subtypes)
+  const defRowById = new Map<number, FieldDefRow>(tables.field_def.map((d) => [d.id, d]));
+  for (const { raw, row } of createdTypes) {
+    const childTypeName = checkOptStr(raw.child_type, "type 'child_type'");
+    if (childTypeName) {
+      const ct = typeByName.get(pyCasefold(childTypeName));
+      if (ct) row.child_type_id = ct.id;
+    }
+
+    const rawOverrides = checkOptList(raw.overrides, "type 'overrides'");
+    if (rawOverrides.length > 0) {
+      const eff = new Map(
+        effectiveTypeFields(tables, row.id).map((d) => [pyCasefold(d.name), d]),
+      );
+      for (const oItem of rawOverrides) {
+        if (!isPlainObject(oItem) || typeof oItem.field !== 'string') {
+          throw new Error("type override entries must have string 'field'");
+        }
+        const baseEff = eff.get(pyCasefold(oItem.field));
+        if (!baseEff || baseEff.owner_id === row.id) continue;
+        const baseRow = defRowById.get(baseEff.id);
+        if (!baseRow) continue;
+        const hasAnyOpt = OPTION_KEYS.some((k) => k in oItem);
+        if (!hasAnyOpt) continue;
+        const opts = extractFieldOpts(oItem, baseRow);
+        validateAndCanonicalizeDefOptions(baseRow.kind, opts);
+        // Remove any prior override for this (row.id, baseRow.id)
+        const existingIdx = tables.field_def.findIndex(
+          (d) =>
+            d.owner_kind === 'type' &&
+            d.owner_id === row.id &&
+            d.overrides_def_id === baseRow.id,
+        );
+        if (existingIdx >= 0) tables.field_def.splice(existingIdx, 1);
+        const ovRow: FieldDefRow = {
           id: alloc(),
           owner_kind: 'type',
           owner_id: row.id,
-          name: String(f.name ?? ''),
-          kind: (String(f.kind ?? 'string') as FieldKind),
-          position: fpos++,
-          required: f.required ? 1 : 0,
-          default_value: f.default_value != null ? String(f.default_value) : null,
-          min_value: f.min_value != null ? String(f.min_value) : null,
-          max_value: f.max_value != null ? String(f.max_value) : null,
-          regex: f.regex != null ? String(f.regex) : null,
-          enum_values: Array.isArray(f.enum_values) ? JSON.stringify(f.enum_values) : null,
-          rollup: f.rollup != null ? String(f.rollup) : null,
-          overrides_def_id: null,
-          allow_cancelled: f.allow_cancelled ? 1 : 0,
-        });
+          name: baseRow.name,
+          kind: baseRow.kind,
+          position: -1,
+          required: opts.required,
+          default_value: opts.default_value,
+          min_value: opts.min_value,
+          max_value: opts.max_value,
+          regex: opts.regex,
+          enum_values: opts.enum_values,
+          rollup: opts.rollup,
+          overrides_def_id: baseRow.id,
+          allow_cancelled: opts.allow_cancelled,
+        };
+        tables.field_def.push(ovRow);
+        defRowById.set(ovRow.id, ovRow);
       }
-    }
-    createdTypes.push({ raw: t, row });
-  }
-
-  // Wire child_type_id
-  for (const { raw, row } of createdTypes) {
-    if (typeof raw.child_type === 'string') {
-      const ct = typeByName.get(raw.child_type.toLowerCase());
-      if (ct) row.child_type_id = ct.id;
     }
   }
 
   const refMap = new Map<unknown, number>();
   const pendingLinks: { nodeId: number; defId: number; ref: string }[] = [];
-
-  const getTypeDefs = (tid: number): FieldDefRow[] => {
-    const chain: number[] = [];
-    let cur: number | null = tid;
-    while (cur !== null) {
-      chain.push(cur);
-      const t = tables.type.find((x) => x.id === cur);
-      cur = t ? t.parent_id : null;
+  const effTypeCache = new Map<number, ParsedFieldDef[]>();
+  const getTypeDefs = (tid: number): ParsedFieldDef[] => {
+    let f = effTypeCache.get(tid);
+    if (!f) {
+      f = effectiveTypeFields(tables, tid);
+      effTypeCache.set(tid, f);
     }
-    chain.reverse();
-    const out: FieldDefRow[] = [];
-    for (const c of chain) {
-      out.push(...tables.field_def.filter((d) => d.owner_kind === 'type' && d.owner_id === c && d.overrides_def_id === null));
-    }
-    return out;
+    return f;
   };
 
-  const importNode = (n: Record<string, unknown>, parentId: number | null, pos: number) => {
-    const typeName = typeof n.type === 'string' ? n.type.toLowerCase() : 'node';
-    const tid = typeByName.get(typeName)?.id ?? ROOT_TYPE_ID;
+  const resolveOrCreateType = (tname: string | null): number => {
+    if (!tname) return ROOT_TYPE_ID;
+    const stripped = pyStrip(tname);
+    if (!stripped) return ROOT_TYPE_ID;
+    const key = pyCasefold(stripped);
+    const existing = typeByName.get(key);
+    if (existing) return existing.id;
+    const pos = tables.type.filter((x) => x.parent_id === ROOT_TYPE_ID).length;
+    const row: TypeRow = {
+      id: alloc(),
+      parent_id: ROOT_TYPE_ID,
+      position: pos,
+      name: stripped,
+      icon: null,
+      color: null,
+      builtin: 0,
+      child_type_id: null,
+    };
+    tables.type.push(row);
+    typeByName.set(key, row);
+    return row.id;
+  };
+
+  const nodeById = new Map<number, NodeRow>();
+
+  const importNode = (item: unknown, parentId: number | null, pos: number) => {
+    if (!isPlainObject(item) || typeof item.name !== 'string') {
+      throw new Error("each node must be an object with a string 'name' field");
+    }
+    const name = item.name;
+    if (!pyStrip(name) || name.includes('\n')) {
+      throw new Error(`invalid node name: ${JSON.stringify(name)}`);
+    }
+    const notes = checkOptStr(item.notes, "node 'notes'") ?? '';
+    const tags = checkStrList(item.tags, "node 'tags'");
+    const children = checkOptList(item.children, "node 'children'");
+    const typeName = checkOptStr(item.type, "node 'type'");
+    const createdAt = checkOptStr(item.created_at, "node 'created_at'") || now;
+    const modifiedAt = checkOptStr(item.modified_at, "node 'modified_at'") || now;
+
+    const tid = resolveOrCreateType(typeName);
     const nid = alloc();
     const row: NodeRow = {
       id: nid,
       parent_id: parentId,
       position: pos,
       type_id: tid,
-      name: String(n.name ?? 'Untitled'),
-      notes: typeof n.notes === 'string' ? n.notes : '',
-      expanded: n.expanded ? 1 : 0,
-      created_at: typeof n.created_at === 'string' ? n.created_at : now,
-      modified_at: typeof n.modified_at === 'string' ? n.modified_at : now,
+      name,
+      notes,
+      expanded: item.expanded ? 1 : 0,
+      created_at: createdAt,
+      modified_at: modifiedAt,
       deleted_at: null,
       deleted_batch: null,
       orig_parent_id: null,
@@ -289,150 +693,255 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
       branch_id: null,
     };
     tables.node.push(row);
-    if ('ref' in n) refMap.set(n.ref, nid);
+    nodeById.set(nid, row);
 
-    if (Array.isArray(n.tags)) {
-      for (const tg of n.tags) {
-        if (typeof tg === 'string' && tg.trim()) {
-          tables.node_tag.push({
-            node_id: nid,
-            tag: tg.trim().replace(/^#/, '').toLowerCase(),
-            source: 'manual',
-          });
-        }
+    if ('ref' in item && item.ref !== null && item.ref !== undefined) {
+      const ref = item.ref;
+      if (typeof ref === 'boolean' || (typeof ref !== 'string' && typeof ref !== 'number')) {
+        throw new Error("node 'ref' must be a string or integer");
+      }
+      refMap.set(ref, nid);
+    }
+
+    const seenManual = new Set<string>();
+    for (const tg of tags) {
+      let norm: string;
+      try {
+        norm = normalizeTag(tg);
+      } catch {
+        continue;
+      }
+      if (!seenManual.has(norm)) {
+        seenManual.add(norm);
+        tables.node_tag.push({ node_id: nid, tag: norm, source: 'manual' });
       }
     }
 
     const typeDefs = getTypeDefs(tid);
-    const fields = Array.isArray(n.fields) ? (n.fields as Record<string, unknown>[]) : [];
+    const takenNames = new Set(typeDefs.map((d) => pyCasefold(d.name)));
+    const parsedTagTexts: string[] = [name, notes];
+
+    const rawFields = checkOptList(item.fields, "node 'fields'");
     let adhocPos = 0;
-    for (const f of fields) {
-      const fname = String(f.name ?? '').trim();
-      if (!fname) continue;
-      const fkind = String(f.kind ?? 'string') as FieldKind;
-      let def = !f.adhoc
-        ? typeDefs.find((d) => d.name.toLowerCase() === fname.toLowerCase())
+    const writtenDefs = new Set<number>();
+
+    for (const fItem of rawFields) {
+      if (!isPlainObject(fItem) || typeof fItem.name !== 'string' || !pyStrip(fItem.name)) {
+        throw new Error("field list entries must be objects with a non-empty string 'name'");
+      }
+      const fname = fItem.name;
+      if (fItem.value === undefined || fItem.value === null) continue;
+      if (typeof fItem.kind !== 'string' || !VALID_KINDS.has(fItem.kind)) {
+        throw new Error(`invalid field kind: ${JSON.stringify(fItem.kind)}`);
+      }
+      const fkind = fItem.kind as FieldKind;
+
+      let def: ParsedFieldDef | undefined = !fItem.adhoc
+        ? typeDefs.find((d) => pyCasefold(d.name) === pyCasefold(fname))
         : undefined;
-      if (!def) {
-        def = {
+
+      if (!def || (fkind === 'node_link') !== (def.kind === 'node_link')) {
+        const adhocName = takenNames.has(pyCasefold(fname))
+          ? uniqueAdhocName(fname, takenNames)
+          : fname;
+        takenNames.add(pyCasefold(adhocName));
+        const opts = fItem.adhoc ? extractFieldOpts(fItem) : extractFieldOpts({});
+        validateAndCanonicalizeDefOptions(fkind, opts);
+        const adhocRow: FieldDefRow = {
           id: alloc(),
           owner_kind: 'node',
           owner_id: nid,
-          name: fname,
+          name: adhocName,
           kind: fkind,
           position: adhocPos++,
-          required: f.required ? 1 : 0,
-          default_value: f.default_value != null ? String(f.default_value) : null,
-          min_value: f.min_value != null ? String(f.min_value) : null,
-          max_value: f.max_value != null ? String(f.max_value) : null,
-          regex: f.regex != null ? String(f.regex) : null,
-          enum_values: Array.isArray(f.enum_values) ? JSON.stringify(f.enum_values) : null,
-          rollup: f.rollup != null ? String(f.rollup) : null,
+          required: opts.required,
+          default_value: opts.default_value,
+          min_value: opts.min_value,
+          max_value: opts.max_value,
+          regex: opts.regex,
+          enum_values: opts.enum_values,
+          rollup: opts.rollup,
           overrides_def_id: null,
-          allow_cancelled: f.allow_cancelled ? 1 : 0,
+          allow_cancelled: opts.allow_cancelled,
         };
-        tables.field_def.push(def);
+        tables.field_def.push(adhocRow);
+        def = fieldDefFromRow(adhocRow);
       }
-      const rawVal = String(f.value ?? '');
+
+      const rawVal =
+        typeof fItem.value === 'string'
+          ? fItem.value
+          : typeof fItem.value === 'boolean'
+            ? fItem.value
+              ? 'true'
+              : 'false'
+            : typeof fItem.value === 'number'
+              ? String(fItem.value)
+              : JSON.stringify(fItem.value);
+
       if (fkind === 'node_link') {
         pendingLinks.push({ nodeId: nid, defId: def.id, ref: rawVal });
-      } else if (fkind === 'currency') {
-        const parts = rawVal.trim().split(/\s+/);
-        const amt = parts[0] ?? '0';
-        const code = parts[1] ?? 'AUD';
-        const num = Number(amt);
-        tables.field_value.push({
-          node_id: nid,
-          field_def_id: def.id,
-          value_text: amt,
-          value_num: Number.isFinite(num) ? num : null,
-          currency_code: code.toUpperCase(),
-        });
+        continue;
+      }
+
+      let val: unknown;
+      if (fkind === 'spreadsheet') {
+        val = Sheet.loads(rawVal).dumps();
       } else {
-        let num: number | null = null;
-        if (fkind === 'integer' || fkind === 'float') {
-          const parsed = Number(rawVal);
-          num = Number.isFinite(parsed) ? parsed : null;
-        } else if (fkind === 'boolean' || fkind === 'checkbox') {
-          num = rawVal === 'cancelled' ? 2 : rawVal === 'true' ? 1 : 0;
+        val = parseFieldValue(fkind, rawVal);
+      }
+      if (fkind !== def.kind) {
+        validateFieldValue(def, val);
+      }
+
+      let [vText, vNum, vCode] = toStorage(def.kind, val);
+      if (def.kind === 'float') {
+        vText = pythonFloatRepr(Number(val));
+      } else if (def.kind === 'datetime' && ISO_UTC_DT_RE.test(rawVal.trim())) {
+        vText = rawVal.trim();
+      }
+
+      if (writtenDefs.has(def.id)) {
+        const existing = tables.field_value.find(
+          (fv) => fv.node_id === nid && fv.field_def_id === def!.id,
+        );
+        if (existing) {
+          existing.value_text = vText;
+          existing.value_num = vNum;
+          existing.currency_code = vCode;
         }
+      } else {
+        writtenDefs.add(def.id);
         tables.field_value.push({
           node_id: nid,
           field_def_id: def.id,
-          value_text: rawVal,
-          value_num: num,
+          value_text: vText,
+          value_num: vNum,
+          currency_code: vCode,
+        });
+      }
+
+      if (TAG_PARSED_KINDS.has(def.kind)) {
+        parsedTagTexts.push(vText);
+      }
+    }
+
+    // Recompute parsed tags (matches ops._recompute_parsed_tags)
+    const seenParsed = new Set<string>();
+    for (const txt of parsedTagTexts) {
+      for (const tg of parseTags(txt)) {
+        if (!seenParsed.has(tg)) {
+          seenParsed.add(tg);
+          tables.node_tag.push({ node_id: nid, tag: tg, source: 'parsed' });
+        }
+      }
+    }
+
+    children.forEach((c, idx) => importNode(c, nid, idx));
+  };
+
+  const rootNodes = checkOptList(doc.nodes, "'nodes'");
+  rootNodes.forEach((n, idx) => importNode(n, null, idx));
+
+  const writtenLinkPairs = new Set<string>();
+  for (const lk of pendingLinks) {
+    let target = refMap.get(lk.ref);
+    if (target === undefined && /^-?\d+$/.test(lk.ref.trim())) {
+      target = refMap.get(Number(lk.ref.trim()));
+    }
+    if (target !== undefined) {
+      const key = `${lk.nodeId}:${lk.defId}`;
+      if (!writtenLinkPairs.has(key)) {
+        writtenLinkPairs.add(key);
+        tables.field_value.push({
+          node_id: lk.nodeId,
+          field_def_id: lk.defId,
+          value_text: String(target),
+          value_num: target,
           currency_code: null,
         });
       }
     }
-
-    const kids = Array.isArray(n.children) ? (n.children as Record<string, unknown>[]) : [];
-    kids.forEach((c, idx) => importNode(c, nid, idx));
-  };
-
-  const rootNodes = Array.isArray(doc.nodes) ? (doc.nodes as Record<string, unknown>[]) : [];
-  rootNodes.forEach((n, idx) => importNode(n, null, idx));
-
-  for (const lk of pendingLinks) {
-    const target = refMap.get(Number(lk.ref)) ?? refMap.get(lk.ref);
-    if (target !== undefined) {
-      tables.field_value.push({
-        node_id: lk.nodeId,
-        field_def_id: lk.defId,
-        value_text: String(target),
-        value_num: target,
-        currency_code: null,
-      });
-    }
   }
 
-  if (Array.isArray(doc.bookmarks)) {
-    let pos = 0;
-    for (const b of doc.bookmarks as Record<string, unknown>[]) {
-      const target = refMap.get(b.node);
-      if (target === undefined) continue;
-      tables.bookmark.push({
-        id: alloc(),
-        letter: typeof b.letter === 'string' ? b.letter : null,
-        name: String(b.name ?? ''),
-        node_id: target,
-        position: pos++,
-      });
+  const rawBookmarks = checkOptList(doc.bookmarks, "'bookmarks'");
+  const usedLetters = new Set<string>();
+  let bmPos = 0;
+  for (const bItem of rawBookmarks) {
+    if (!isPlainObject(bItem)) throw new Error('bookmark entries must be objects');
+    const bnode = bItem.node;
+    if (typeof bnode === 'boolean' || (typeof bnode !== 'string' && typeof bnode !== 'number')) {
+      continue;
     }
-  }
-
-  if (Array.isArray(doc.saved_searches)) {
-    let pos = 0;
-    for (const s of doc.saved_searches as Record<string, unknown>[]) {
-      if (typeof s.name === 'string' && typeof s.query === 'string') {
-        tables.saved_search.push({
-          id: alloc(),
-          name: s.name,
-          query: s.query,
-          position: pos++,
-          pinned: s.pinned ? 1 : 0,
-        });
+    const target = refMap.get(bnode);
+    if (target === undefined) continue;
+    let letter = checkOptStr(bItem.letter, "bookmark 'letter'");
+    if (letter !== null) {
+      if (letter.length !== 1 || !/^\p{L}$/u.test(letter)) {
+        throw new Error('bookmark letter must be a single letter');
+      }
+      if (usedLetters.has(letter)) {
+        letter = null;
+      } else {
+        usedLetters.add(letter);
       }
     }
+    const bname = checkOptStr(bItem.name, "bookmark 'name'");
+    const label = bname || nodeById.get(target)?.name || '';
+    tables.bookmark.push({
+      id: alloc(),
+      letter,
+      name: label,
+      node_id: target,
+      position: bmPos++,
+    });
   }
 
-  if (Array.isArray(doc.voice_readouts)) {
-    let pos = 0;
-    for (const v of doc.voice_readouts as Record<string, unknown>[]) {
-      if (typeof v.name === 'string' && typeof v.query === 'string') {
-        const rawMw = v.max_words;
-        const mw = typeof rawMw === 'number' && Number.isInteger(rawMw) && rawMw >= 0 ? rawMw : 10;
-        tables.voice_readout.push({
-          id: alloc(),
-          name: v.name.trim(),
-          query: v.query,
-          max_words: mw,
-          position: pos++,
-          skip_tags: v.skip_tags ? 1 : 0,
-          pinned: v.pinned ? 1 : 0,
-        });
-      }
+  const rawSearches = checkOptList(doc.saved_searches, "'saved_searches'");
+  const seenSearchNames = new Set<string>();
+  let ssPos = 0;
+  for (const sItem of rawSearches) {
+    if (!isPlainObject(sItem) || typeof sItem.name !== 'string' || typeof sItem.query !== 'string') {
+      throw new Error("saved_search entries must have string 'name' and 'query'");
     }
+    if (!pyStrip(sItem.name)) throw new Error('search name cannot be empty');
+    if (seenSearchNames.has(sItem.name)) continue;
+    seenSearchNames.add(sItem.name);
+    tables.saved_search.push({
+      id: alloc(),
+      name: sItem.name,
+      query: sItem.query,
+      position: ssPos++,
+      pinned: sItem.pinned ? 1 : 0,
+    });
+  }
+
+  const rawVoice = checkOptList(doc.voice_readouts, "'voice_readouts'");
+  const seenVoiceNames = new Set<string>();
+  let vrPos = 0;
+  for (const vItem of rawVoice) {
+    if (!isPlainObject(vItem) || typeof vItem.name !== 'string' || typeof vItem.query !== 'string') {
+      throw new Error("voice_readout entries must have string 'name' and 'query'");
+    }
+    const cleanName = pyStrip(vItem.name);
+    if (!cleanName) throw new Error('voice readout name cannot be empty');
+    if (!pyStrip(vItem.query)) throw new Error('voice readout query cannot be empty');
+    const rawMw = 'max_words' in vItem ? vItem.max_words : 10;
+    if (typeof rawMw !== 'number' || !Number.isInteger(rawMw) || rawMw < 0) {
+      throw new Error("voice_readout 'max_words' must be a non-negative integer");
+    }
+    const vKey = pyCasefold(cleanName);
+    if (seenVoiceNames.has(vKey)) continue;
+    seenVoiceNames.add(vKey);
+    tables.voice_readout.push({
+      id: alloc(),
+      name: cleanName,
+      query: vItem.query,
+      max_words: rawMw,
+      position: vrPos++,
+      skip_tags: vItem.skip_tags ? 1 : 0,
+      pinned: vItem.pinned ? 1 : 0,
+    });
   }
 
   return { tables, nextId };

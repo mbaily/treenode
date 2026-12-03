@@ -86,7 +86,7 @@
 
     const safeTitle = (ctrl.title || 'treenode').replace(/[^A-Za-z0-9._-]+/g, '_');
     if (exportFmt === 'json') {
-      downloadText(exportTablesToJson(ctrl.tables), `${safeTitle}.json`, 'application/json;charset=utf-8');
+      downloadText(exportTablesToJson(ctrl.tables, roots), `${safeTitle}.json`, 'application/json;charset=utf-8');
     } else if (exportFmt === 'txt') {
       downloadText(ops.exportSubtreeText(ctrl.index, roots), `${safeTitle}.txt`, 'text/plain;charset=utf-8');
     } else if (exportFmt === 'opml') {
