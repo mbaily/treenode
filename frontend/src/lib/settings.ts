@@ -10,10 +10,13 @@ import { noteLocalWrite } from './idb';
 export interface UserSettings {
   /** Tree rows wrap long names instead of truncating them (the tree's wrap button toggles it for the view). */
   wrapByDefault: boolean;
+  /** Drag tree rows to move/reorder them; turn off to select and copy text directly from the tree. */
+  treeDragDrop: boolean;
 }
 
 export const DEFAULT_SETTINGS: UserSettings = {
   wrapByDefault: true,
+  treeDragDrop: true,
 };
 
 const KEY = 'tn:settings';

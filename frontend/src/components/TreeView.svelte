@@ -18,7 +18,9 @@
     safeColor,
     typeOptions,
   } from '../lib/domain/typesys';
-  import type { FieldKind } from '../lib/types';
+  import { evaluateVoiceReadout } from '../lib/domain/voice';
+  import { speakReadout, speechSupported, stopSpeaking } from '../lib/speech';
+  import type { FieldKind, VoiceReadoutRow } from '../lib/types';
   import FillSeriesDialog from './FillSeriesDialog.svelte';
   import Icons from './Icons.svelte';
   import QueryInput from './QueryInput.svelte';
@@ -503,7 +505,9 @@
     await ctrl.run(() => ctrl.client.renameNode(nid, trimmed), ['node.renamed', 'renamed']);
   }
 
-  // ---- Pinned saved searches: shortcut chips above the tree ------------------
+  // ---- Pinned saved searches & voice readouts: shortcut chips above the tree -
+
+  let speakingVoiceId = $state<number | null>(null);
 
   let pinnedSearches = $derived.by(() => {
     const tables = ctrl.tables;
@@ -520,6 +524,59 @@
         return { id: s.id, name: s.name, query: s.query, count };
       });
   });
+
+  let pinnedVoices = $derived.by(() => {
+    const tables = ctrl.tables;
+    return (tables.voice_readout ?? [])
+      .filter((v) => v.pinned)
+      .sort((a, b) => a.position - b.position || a.id - b.id)
+      .map((v) => {
+        let count: number | string = '';
+        try {
+          count = runQuery(tables, v.query, { index: ctrl.index }).filter((i) => ctrl.index.isLive(i)).length;
+        } catch {
+          count = '!';
+        }
+        return { row: v, count };
+      });
+  });
+
+  function togglePinnedVoice(v: VoiceReadoutRow) {
+    if (speakingVoiceId === v.id) {
+      stopSpeaking();
+      speakingVoiceId = null;
+      return;
+    }
+    if (!speechSupported()) {
+      ctrl.showToast('voice.speech_unsupported', 'speech synthesis is not supported in this browser', true);
+      return;
+    }
+    try {
+      const res = evaluateVoiceReadout(ctrl.tables, v, { index: ctrl.index });
+      speakingVoiceId = v.id;
+      speakReadout(
+        res.items.map((it) => it.spoken),
+        res.text,
+        {
+          onStart: () => {
+            speakingVoiceId = v.id;
+          },
+          onEnd: () => {
+            if (speakingVoiceId === v.id) speakingVoiceId = null;
+          },
+          onBlocked: () => {
+            if (speakingVoiceId === v.id) speakingVoiceId = null;
+          },
+          onError: () => {
+            if (speakingVoiceId === v.id) speakingVoiceId = null;
+          },
+        },
+      );
+    } catch (e) {
+      speakingVoiceId = null;
+      ctrl.showToast('query.error', (e as Error).message, true);
+    }
+  }
 
   // ---- Keyboard navigation & the full-screen notes editor --------------------
 
@@ -647,7 +704,7 @@
   }
 
   function handleRowDragStart(e: DragEvent, nid: number) {
-    if (ctrl.readonly || filterState.active || editingNodeId === nid) {
+    if (!ctrl.dragDrop || ctrl.readonly || filterState.active || editingNodeId === nid) {
       e.preventDefault();
       return;
     }
@@ -665,6 +722,7 @@
   }
 
   function handleRowDragOver(e: DragEvent, nid: number) {
+    if (!ctrl.dragDrop) return;
     const ids = dragIds;
     if (!canDropIdsOn(ids, nid)) {
       if (dropTarget?.id === nid) dropTarget = null;
@@ -685,6 +743,7 @@
   }
 
   async function handleRowDrop(e: DragEvent, targetId: number) {
+    if (!ctrl.dragDrop) return;
     e.preventDefault();
     let ids = dragIds;
     if (ids.length === 0 && e.dataTransfer) {
@@ -740,6 +799,10 @@
 
   onDestroy(() => {
     document.removeEventListener('keydown', handleTreeKeydown);
+    if (speakingVoiceId !== null) {
+      stopSpeaking();
+      speakingVoiceId = null;
+    }
   });
 
   // Scroll current node into view ONLY when explicitly navigating back to tree
@@ -782,7 +845,17 @@
     }
     try {
       const ids = runQuery(ctrl.tables, q, { index: ctrl.index, root: hoistInfo?.id ?? null });
-      if (replace) {
+      if (ids.length === 0) {
+        if (replace) {
+          ctrl.replaceSelection([], ['selection.from_query', 'no nodes matched query (selection cleared)']);
+        } else {
+          ctrl.showToast(
+            'selection.from_query',
+            liveSel.length > 0 ? `no nodes matched query (${liveSel.length} still selected)` : 'no nodes matched query',
+            true,
+          );
+        }
+      } else if (replace) {
         ctrl.replaceSelection(ids, ['selection.from_query', `selected ${ids.length} node(s)`]);
       } else {
         ctrl.addToSelection(ids, ['selection.from_query', `selected ${ids.length} node(s)`]);
@@ -838,7 +911,13 @@
   async function handleQuickAdd(e: SubmitEvent) {
     e.preventDefault();
     if (!onlySel) {
-      ctrl.showToast('node.add_child_needs_one', 'select exactly one node to add a child under it', true);
+      ctrl.showToast(
+        'node.add_child_needs_one',
+        liveSel.length > 1
+          ? `${liveSel.length} nodes selected — select just one node to add a child under it`
+          : 'select exactly one node to add a child under it',
+        true,
+      );
       return;
     }
     const parentId = onlySel.id;
@@ -1138,7 +1217,7 @@
 
 
 <div class="flex flex-col gap-2">
-  {#if pinnedSearches.length > 0}
+  {#if pinnedSearches.length > 0 || pinnedVoices.length > 0}
     <div class="flex flex-wrap items-center gap-1" data-pinned-searches>
       {#each pinnedSearches as p (p.id)}
         <a
@@ -1152,6 +1231,17 @@
             onOpenSearch(p.id);
           }}
         ><Icons name="star" />{p.name}<span class="opacity-60">{p.count}</span></a>
+      {/each}
+      {#each pinnedVoices as pv (pv.row.id)}
+        {@const speaking = speakingVoiceId === pv.row.id}
+        <button
+          type="button"
+          class="badge gap-1 cursor-pointer {speaking ? 'badge-error' : 'badge-outline hover:badge-primary'}"
+          title={speaking ? `Stop speaking '${pv.row.name}'` : `Speak voice readout: ${pv.row.query}`}
+          aria-pressed={speaking ? 'true' : 'false'}
+          data-pinned-voice={pv.row.id}
+          onclick={() => togglePinnedVoice(pv.row)}
+        ><Icons name="voice" />{pv.row.name}<span class="opacity-60">{speaking ? 'Stop' : pv.count}</span></button>
       {/each}
     </div>
   {/if}
@@ -1305,7 +1395,10 @@
               if (!q) { ctrl.showToast('query.empty', 'enter a query', true); return; }
               try {
                 const ids = runQuery(ctrl.tables, q, { index: ctrl.index, root: hoistInfo?.id ?? null });
-                ctrl.replaceSelection(ids, ['selection.from_query', `selected ${ids.length} node(s)`]);
+                ctrl.replaceSelection(
+                  ids,
+                  ['selection.from_query', ids.length === 0 ? 'no nodes matched query (selection cleared)' : `selected ${ids.length} node(s)`],
+                );
               } catch (err) {
                 ctrl.showToast('query.error', (err as Error).message, true);
               }
@@ -1779,7 +1872,7 @@
           id="row-{r.id}"
           data-node-id={r.id}
           data-drop-zone={dz ?? undefined}
-          draggable={!ctrl.readonly && !filterState.active && editingNodeId !== r.id}
+          draggable={ctrl.dragDrop && !ctrl.readonly && !filterState.active && editingNodeId !== r.id}
           ondragstart={(e) => handleRowDragStart(e, r.id)}
           ondragover={(e) => handleRowDragOver(e, r.id)}
           ondragleave={(e) => handleRowDragLeave(e, r.id)}
@@ -1864,14 +1957,23 @@
               </form>
             {:else}
               <a
-                class="tn-node-name cursor-pointer hover:underline truncate"
-                href="node/{r.id}"
+                class="tn-node-name {ctrl.dragDrop ? 'cursor-pointer' : 'cursor-text'} hover:underline truncate"
+                href={ctrl.dragDrop ? `node/${r.id}` : undefined}
+                draggable={ctrl.dragDrop ? undefined : false}
                 style={r.color ? `color: ${r.color}` : undefined}
                 onclick={(e) => {
-                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                  if (!ctrl.dragDrop && window.getSelection()?.toString()) {
                     e.preventDefault();
-                    onOpenNode(r.id);
+                    return;
                   }
+                  if (e.metaKey || e.ctrlKey || e.shiftKey) {
+                    if (!ctrl.dragDrop) {
+                      window.open(`node/${r.id}`, '_blank');
+                    }
+                    return;
+                  }
+                  e.preventDefault();
+                  onOpenNode(r.id);
                 }}
               >{#if r.icon}{r.icon} {/if}{r.name}</a>
               <a

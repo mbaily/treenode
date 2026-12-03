@@ -62,6 +62,8 @@ const META_FIELDS: readonly [string, string][] = [
 const QUERY_PREFIXES: readonly [string, string][] = [
   ['type:', 'match type (+ subtypes)'],
   ['under:', 'match descendants of node'],
+  ['children:', 'match direct children of node'],
+  ['path:', 'match exact node path or name'],
   ['has:', 'field/content presence'],
   ['defined:', 'field defined on type/node'],
   ['is:', 'state flag (leaf, root, tagged…)'],
@@ -223,7 +225,7 @@ export function getQuerySuggestions(
       return items.length > 0 ? { replaceStart, replaceEnd: cursor, items } : null;
     }
 
-    if (prefix === 'under') {
+    if (prefix === 'under' || prefix === 'children' || prefix === 'path') {
       const scored: { score: number; hasKids: boolean; path: string; name: string }[] = [];
       let scanned = 0;
       for (const nid of index.walk()) {
@@ -246,7 +248,7 @@ export function getQuerySuggestions(
       );
       const items: QuerySuggestion[] = scored.slice(0, limit).map((s) => ({
         label: s.path,
-        insert: `under:${quoteIfNeeded(s.path)}`,
+        insert: `${prefix}:${quoteIfNeeded(s.path)}`,
         detail: s.hasKids ? 'branch' : 'node',
         kind: 'under',
       }));

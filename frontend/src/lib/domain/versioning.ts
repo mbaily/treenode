@@ -1230,6 +1230,7 @@ const DB_TABLES = [
   'field_value',
   'bookmark',
   'saved_search',
+  'voice_readout',
   'node_snapshot',
   'node_branch',
 ] as const;
@@ -1306,6 +1307,11 @@ export function restoreDbSnapshot(
   }
   // snapshots taken before schema v7 have no saved_search.pinned (the server's column default)
   for (const s of ctx.tables.saved_search) s.pinned ??= 0;
+  // snapshots taken before schema v12/v13 have no voice_readout.skip_tags / pinned
+  for (const v of ctx.tables.voice_readout ?? []) {
+    v.skip_tags ??= 0;
+    v.pinned ??= 0;
+  }
   ctx.index.rebuild(ctx.tables.node);
   return safetyId;
 }

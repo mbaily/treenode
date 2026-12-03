@@ -38,6 +38,7 @@ function makeEmptyDb(): { ctx: ops.OpContext; tables: DbTables; index: NodeIndex
     field_value: [],
     bookmark: [],
     saved_search: [],
+    voice_readout: [],
     node_snapshot: [],
     node_branch: [],
     db_snapshot: [],

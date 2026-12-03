@@ -24,6 +24,7 @@ import * as ops from './ops';
 import {
   combineQueryClause,
   combineTagQuery,
+  expandDateTemplates,
   extractSearchTerms,
   matchSnippet,
   parseQuery,
@@ -34,6 +35,7 @@ import {
 import { rollups } from './rollup';
 import { allTags, normalizeTag, normalizeTagPattern, parseTags, tagMatches } from './tags';
 import { effectiveTypeFields } from './typesys';
+import { cleanNodeNameForSpeech, evaluateVoiceReadout } from './voice';
 import { backlinks, headingSlug, iterWikilinks, resolveWikilink } from './wikilinks';
 
 const REPO_ROOT = resolve(__dirname, '../../../..');
@@ -45,6 +47,9 @@ interface PyFixture {
   fuzzy_scores: [string, string, number | null][];
   fuzzy_queries: Record<string, number[]>;
   queries: Record<string, number[]>;
+  date_templates: Record<string, string>;
+  voice_clean: [string, boolean, string][];
+  voice_eval: { expanded_query: string; text: string; items: { id: number; name: string; spoken: string }[] };
   combine_tag_queries: Record<string, string>;
   grouped_queries: Record<string, { label: string; keys: string[]; ids: number[] }[]>;
   rollups: Record<string, { field: string; func: string; count: number; formatted: string }[]>;
@@ -63,7 +68,7 @@ interface PyFixture {
 const PY_SCRIPT = `
 import json
 from datetime import UTC, datetime
-from treenode.core import fields as F, fuzzy, ops, query, rollup, sync, tagops, tags, typesys as T, wikilinks
+from treenode.core import fields as F, fuzzy, ops, query, rollup, sync, tagops, tags, typesys as T, voice, wikilinks
 from treenode.core.store import Store
 
 s = Store.memory()
@@ -172,6 +177,14 @@ query_cases = [
     "NOT (#active OR #home/*)",
     "untagged or milk",
     'under:"Projects #active"',
+    'children:"Projects #active"',
+    'children:"Missing/Node"',
+    'path:"Projects #active"',
+    'path:"Projects #active/Alpha #urgent"',
+    'parent:(path:"Projects #active")',
+    'due={{YYYY-MM-DD}}',
+    'due={{yesterday:YYYY-MM-DD}}',
+    'due={{+1m:%Y-%m-%d}}',
     "notes:Details",
     "name:celco",
     "due=yesterday",
@@ -244,6 +257,44 @@ out = {
     "fuzzy_scores": [[n, h, fuzzy.fuzzy_score(n, h)] for n, h in fuzzy_score_cases],
     "fuzzy_queries": {q: fuzzy.fuzzy_search_nodes(s.index, q) for q in fuzzy_q},
     "queries": {q: query.run_query(s, q, now=fixed_now) for q in query_cases},
+    "date_templates": {
+        tpl: query.expand_date_templates(tpl, fixed_now)
+        for tpl in [
+            "{{YYYY-MM-DD}}",
+            "{{DD/MM/YYYY}}",
+            "{{dddd, MMMM Do, YYYY}}",
+            "{{YYYY-[W]WW}}",
+            "{{%Y-%m-%d %a %b %-d}}",
+            "{{yesterday:YYYY-MM-DD}}",
+            "{{tomorrow:D MMM YY}}",
+            "{{+7d:YYYY-MM-DD}}",
+            "{{-1m:YYYY-MM}}",
+        ]
+    },
+    "voice_clean": [
+        [txt, skip, voice.clean_node_name_for_speech(txt, skip_tags=skip)]
+        for txt in [
+            "Fix fence #loyolacrt #urgent",
+            "Meet at #smithst and #sydneyrd",
+            "Call #dentist #checklist #password #project #microwave",
+            "Drive #oakave #riverdr #parkpl #westln #marinepde #northtce #oakcres #mtwaverley",
+            "Visit #StKilda with #DrSmith on #GeorgeSt #work/appt #todo2026",
+            "#loyolacrt",
+            "Invoice #42 (#urgent)",
+        ]
+        for skip in (False, True)
+    ],
+    "voice_eval": (
+        lambda vr: {
+            "expanded_query": vr.expanded_query,
+            "text": vr.text,
+            "items": [{"id": it.id, "name": it.name, "spoken": it.spoken} for it in vr.items],
+        }
+    )(voice.evaluate_voice_readout(
+        s,
+        {"id": 1, "name": "Tasks", "query": 'children:"Projects #active" sort:name', "max_words": 2, "position": 0},
+        now=fixed_now,
+    )),
     "combine_tag_queries": {f"{t}|{f}": query.combine_tag_query(t, f) for t, f in combine_cases},
     "grouped_queries": {
         q: [{"label": g.label, "keys": list(g.keys), "ids": list(g.ids)}
@@ -358,6 +409,18 @@ describe('Python-vs-JS Cross-Engine Parity', () => {
     for (const [q, expected] of Object.entries(py.queries)) {
       expect(runQuery(py.tables, q, { index: idx, now: fixedNow }), `query: ${q}`).toEqual(expected);
     }
+    for (const [tpl, expected] of Object.entries(py.date_templates)) {
+      expect(expandDateTemplates(tpl, fixedNow), `date template: ${tpl}`).toBe(expected);
+    }
+    for (const [txt, skip, expected] of py.voice_clean) {
+      expect(cleanNodeNameForSpeech(txt, skip), `voice_clean: ${txt} skip=${skip}`).toBe(expected);
+    }
+    const vr = evaluateVoiceReadout(
+      py.tables,
+      { id: 1, name: 'Tasks', query: 'children:"Projects #active" sort:name', max_words: 2, position: 0 },
+      { index: idx, now: fixedNow },
+    );
+    expect({ expanded_query: vr.expandedQuery, text: vr.text, items: vr.items }).toEqual(py.voice_eval);
     for (const [key, expected] of Object.entries(py.combine_tag_queries)) {
       const [tag, filter] = key.split('|');
       expect(combineTagQuery(tag, filter), `combine: ${key}`).toBe(expected);

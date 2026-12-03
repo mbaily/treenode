@@ -676,6 +676,9 @@ class Store(_Reader):
             elif table == "saved_search":
                 sid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
                 lww_keys.add(f"ss:{sid}")
+            elif table == "voice_readout":
+                vid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
+                lww_keys.add(f"vr:{vid}")
 
         if lww_keys:
             c.executemany(

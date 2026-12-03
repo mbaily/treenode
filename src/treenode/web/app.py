@@ -14,9 +14,11 @@ import json
 import re
 import secrets
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.applications import Starlette
@@ -30,6 +32,7 @@ from starlette.staticfiles import StaticFiles
 from treenode import __version__
 from treenode.core import check as checkmod
 from treenode.core import sync as S
+from treenode.core import voice as V
 from treenode.core.store import Store
 from treenode.db.connection import backup as db_backup
 from treenode.db.schema import SCHEMA_VERSION
@@ -112,6 +115,37 @@ def same_origin(request: Request) -> bool:
     if not origin:
         return True
     return urlsplit(origin).netloc == request.headers.get("host", "")
+
+
+def _parse_tz_now(tz_raw: str | None) -> datetime | None:
+    """Parse an optional `?tz=` query parameter (IANA name like `Australia/Sydney`
+    or fixed offset like `+11:00` / `-0500`) and return the current time in that zone."""
+    if not tz_raw or not tz_raw.strip():
+        return None
+    s = tz_raw.strip()
+    # Unencoded `+11:00` in URL query strings decodes as ` 11:00`; treat bare `HH:MM` as positive offset.
+    m = re.match(r"^([+-]?)(\d{2}):?(\d{2})$", s)
+    if m:
+        sign = -1 if m.group(1) == "-" else 1
+        hours, mins = int(m.group(2)), int(m.group(3))
+        if hours > 23 or mins > 59:
+            raise ValidationError(f"invalid timezone offset {s!r}")
+        tz = timezone(timedelta(hours=hours, minutes=mins) * sign)
+        return datetime.now(tz)
+    try:
+        return datetime.now(ZoneInfo(s))
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        raise ValidationError(f"unknown timezone {s!r}") from None
+
+
+def _wants_json(request: Request) -> bool:
+    fmt = (request.query_params.get("format") or "").strip().lower()
+    if fmt == "json":
+        return True
+    if fmt in ("text", "txt", "plain"):
+        return False
+    accept = (request.headers.get("accept") or "").lower()
+    return "application/json" in accept and "text/plain" not in accept
 
 
 def _parse_int(raw: Any, label: str = "value") -> int:
@@ -400,6 +434,38 @@ def build_routes(state: WebState) -> list[Route]:
             ],
         })
 
+    async def api_voice_list(ctx: Ctx) -> Response:
+        assert ctx.store is not None
+        prefix = url_prefix(ctx.request)
+        rows = V.list_voice_readouts(ctx.store)
+        return JSONResponse({
+            "ok": True,
+            "readouts": [
+                {
+                    **r,
+                    "url": f"{prefix}/voice/{quote(r['name'], safe='')}",
+                    "api_url": f"{prefix}/api/voice/{quote(r['name'], safe='')}",
+                }
+                for r in rows
+            ],
+        })
+
+    async def api_voice_readout(ctx: Ctx) -> Response:
+        assert ctx.store is not None
+        name = ctx.request.path_params["name"]
+        want_json = _wants_json(ctx.request)
+        row = V.find_voice_readout(ctx.store, name)
+        if row is None:
+            msg = f"voice readout not found: {name}"
+            if want_json:
+                return JSONResponse({"ok": False, "error": msg}, status_code=404)
+            return Response(msg, status_code=404, media_type="text/plain; charset=utf-8")
+        now_dt = _parse_tz_now(ctx.request.query_params.get("tz"))
+        result = V.evaluate_voice_readout(ctx.store, row, now=now_dt)
+        if want_json:
+            return JSONResponse(result.to_dict())
+        return Response(result.text, media_type="text/plain; charset=utf-8")
+
     async def api_backup(ctx: Ctx) -> Response:
         import sqlite3
         assert ctx.store is not None
@@ -438,6 +504,8 @@ def build_routes(state: WebState) -> list[Route]:
         get("/api/check", api_check),
         post("/api/repair", api_repair),
         post("/api/backup", api_backup),
+        get("/api/voice", api_voice_list),
+        get("/api/voice/{name}", api_voice_readout),
         # SPA page routes (all rendered via spa.html with Frame-1 bootstrap)
         get("/", spa_page),
         get("/home", spa_page),
@@ -454,6 +522,8 @@ def build_routes(state: WebState) -> list[Route]:
         get("/tools", spa_page),
         get("/settings", spa_page),
         get("/search", spa_page),
+        get("/voice", spa_page),
+        get("/voice/{name}", spa_page),
         get("/welcome", spa_page),
         get("/nodb", spa_page),
     ]

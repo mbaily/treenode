@@ -209,7 +209,7 @@ export class SyncEngine {
     this.meta.seq = snap.seq;
     this.meta.lastSyncedAt = new Date().toISOString();
     if (snap.generation !== undefined) this.generation = snap.generation;
-    this.tables = snap.tables;
+    this.tables = { ...emptyTables(), ...snap.tables };
     this.lww = snap.lww || {};
     if (snap.undo_history) this.undoHistory = snap.undo_history;
     this.index.rebuild(this.tables.node);
@@ -319,7 +319,7 @@ export class SyncEngine {
 
   private applyBundle(bundle: CachedDbBundle): void {
     this.meta = bundle.meta;
-    this.tables = bundle.tables;
+    this.tables = { ...emptyTables(), ...bundle.tables };
     this.outbox = bundle.outbox;
     this.lww = bundle.lww;
     this.idMap = bundle.idMap;

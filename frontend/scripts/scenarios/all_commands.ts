@@ -74,6 +74,14 @@ export default async function ({ client: c, settle }: { client: TreenodeClient; 
   await step(c.updateSavedSearch(s1, 'Urgent items', '#urgent'));
   await step(c.shiftSavedSearch(s1, 1));
 
+  // voice readouts
+  const v1 = real('voice_readout', (await step(c.saveVoiceReadout('Morning', 'children:"Work"', 4, false))).id);
+  const v2 = real('voice_readout', (await step(c.saveVoiceReadout('Evening', '#urgent', 0, true))).id);
+  await step(c.updateVoiceReadout(v1, 'AM Briefing', 'children:"Work"', 3, true));
+  await step(c.setVoiceReadoutPinned(v1, true));
+  await step(c.shiftVoiceReadout(v1, 1));
+  await step(c.deleteVoiceReadout(v2));
+
   // trash
   const oa = byName('Outline A');
   await step(c.trashNodes([oa]));

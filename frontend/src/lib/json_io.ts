@@ -23,6 +23,7 @@ export interface TreenodeJsonDoc {
   nodes: Record<string, unknown>[];
   bookmarks: Record<string, unknown>[];
   saved_searches: Record<string, unknown>[];
+  voice_readouts?: Record<string, unknown>[];
 }
 
 export function exportTablesToJson(tables: DbTables): string {
@@ -148,6 +149,20 @@ export function exportTablesToJson(tables: DbTables): string {
       .slice()
       .sort((a, b) => a.position - b.position || a.id - b.id)
       .map((s) => ({ name: s.name, query: s.query, ...(s.pinned ? { pinned: true } : {}) })),
+    ...((tables.voice_readout ?? []).length > 0
+      ? {
+          voice_readouts: (tables.voice_readout ?? [])
+            .slice()
+            .sort((a, b) => a.position - b.position || a.id - b.id)
+            .map((v) => ({
+              name: v.name,
+              query: v.query,
+              max_words: v.max_words,
+              ...(v.skip_tags ? { skip_tags: true } : {}),
+              ...(v.pinned ? { pinned: true } : {}),
+            })),
+        }
+      : {}),
   };
   return JSON.stringify(doc, null, 2) + '\n';
 }
@@ -396,6 +411,25 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
           query: s.query,
           position: pos++,
           pinned: s.pinned ? 1 : 0,
+        });
+      }
+    }
+  }
+
+  if (Array.isArray(doc.voice_readouts)) {
+    let pos = 0;
+    for (const v of doc.voice_readouts as Record<string, unknown>[]) {
+      if (typeof v.name === 'string' && typeof v.query === 'string') {
+        const rawMw = v.max_words;
+        const mw = typeof rawMw === 'number' && Number.isInteger(rawMw) && rawMw >= 0 ? rawMw : 10;
+        tables.voice_readout.push({
+          id: alloc(),
+          name: v.name.trim(),
+          query: v.query,
+          max_words: mw,
+          position: pos++,
+          skip_tags: v.skip_tags ? 1 : 0,
+          pinned: v.pinned ? 1 : 0,
         });
       }
     }

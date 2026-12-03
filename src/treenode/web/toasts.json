@@ -57,7 +57,7 @@
   "mounts.offline_disabled": {"example": "Offline cache cleared for …"},
   "mounts.offline_enabled": {"example": "Offline mode enabled for …"},
   "mounts.offline_failed": {"example": "error message (or Failed to update offline setting)", "kind": "error"},
-  "node.add_child_needs_one": {"example": "select exactly one node to add a child under it", "kind": "cant"},
+  "node.add_child_needs_one": {"example": "select exactly one node to add a child under it | … nodes selected — select just one node to add a child under it", "kind": "cant"},
   "node.children_sorted": {"example": "sorted children by … [(desc)]"},
   "node.cloned": {"example": "cloned … node(s) | cloned (shallow)"},
   "node.created": {"example": "created '…'"},
@@ -87,7 +87,7 @@
   "selection.cleared": {"example": "selection cleared"},
   "selection.empty": {"example": "nothing selected", "kind": "cant"},
   "selection.from_filter": {"example": "selected … node(s) (Select all on the tree filter)"},
-  "selection.from_query": {"example": "selected … node(s) (select by query)"},
+  "selection.from_query": {"example": "selected … node(s) | no nodes matched query (select by query)"},
   "selection.from_search": {"example": "selected … node(s) from '…' | selected … node(s)"},
   "selection.from_tags": {"example": "selected … node(s) matching … | selected … node(s)"},
   "selection.inverted": {"example": "inverted selection (… selected)"},
@@ -96,6 +96,7 @@
   "selection.visible": {"example": "selected … visible node(s)"},
   "series.added": {"example": "added '…' | added … nodes: '…' … '…'"},
   "series.needs_node": {"example": "select a node to fill a series from", "kind": "cant"},
+  "settings.drag_drop": {"example": "tree drag and drop is on | tree drag and drop is off"},
   "settings.wrap": {"example": "word wrap is on by default | word wrap is off by default"},
   "sheet.copied": {"example": "copied …"},
   "sheet.csv_imported": {"example": "imported CSV (…)"},
@@ -129,5 +130,11 @@
   "type.moved": {"example": "moved type under '…'"},
   "type.renamed": {"example": "renamed type to '…'"},
   "type.saved": {"example": "type saved"},
-  "type.shifted": {"example": "moved type … | can't move further"}
+  "type.shifted": {"example": "moved type … | can't move further"},
+  "voice.deleted": {"example": "voice readout deleted"},
+  "voice.pinned": {"example": "pinned '…' | unpinned '…'"},
+  "voice.saved": {"example": "saved voice readout '…'"},
+  "voice.shifted": {"example": "moved voice readout … | can't move further"},
+  "voice.speech_unsupported": {"example": "speech synthesis is not supported in this browser", "kind": "cant"},
+  "voice.updated": {"example": "updated voice readout '…'"}
 }

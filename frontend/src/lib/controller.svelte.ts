@@ -41,6 +41,7 @@ export class DbController {
   current = $state<number | null>(null);
   hoist = $state<number | null>(null);
   wrap = $state(getSettings().wrapByDefault);
+  dragDrop = $state(getSettings().treeDragDrop);
   treeFilter = $state('');
   rowFields = $state<string[]>([]);
 

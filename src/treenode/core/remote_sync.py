@@ -63,6 +63,7 @@ _TEMP_ID_COLUMNS: dict[str, tuple[str, ...]] = {
     "field_value": ("node_id", "field_def_id"),
     "bookmark": ("id", "node_id"),
     "saved_search": ("id",),
+    "voice_readout": ("id",),
     "node_branch": ("id", "node_id", "stash_node_id", "base_snapshot_id"),
     "node_snapshot": ("id", "node_id"),
     "db_snapshot": ("id",),
@@ -411,6 +412,7 @@ def _remap_outbox_payload(op_type: str, payload: dict[str, Any], id_map: dict[st
     fmap = id_map.get("field_def")
     bmap = id_map.get("bookmark")
     smap = id_map.get("saved_search")
+    vmap = id_map.get("voice_readout")
     brmap = id_map.get("node_branch")
     nsmap = id_map.get("node_snapshot")
     dsmap = id_map.get("db_snapshot")
@@ -451,6 +453,8 @@ def _remap_outbox_payload(op_type: str, payload: dict[str, Any], id_map: dict[st
         p["bookmark_id"] = _map_id(bmap, p["bookmark_id"])
     if "search_id" in p:
         p["search_id"] = _map_id(smap, p["search_id"])
+    if "readout_id" in p:
+        p["readout_id"] = _map_id(vmap, p["readout_id"])
     if "branch_id" in p:
         p["branch_id"] = _map_id(brmap, p["branch_id"])
     if "from_snapshot_id" in p:
@@ -512,6 +516,7 @@ def _remap_row_dict(
     fmap = id_map.get("field_def")
     bmap = id_map.get("bookmark")
     smap = id_map.get("saved_search")
+    vmap = id_map.get("voice_readout")
     brmap = id_map.get("node_branch")
     nsmap = id_map.get("node_snapshot")
     dsmap = id_map.get("db_snapshot")
@@ -564,6 +569,9 @@ def _remap_row_dict(
     elif table == "saved_search":
         if "id" in out:
             out["id"] = _map_id(smap, out["id"])
+    elif table == "voice_readout":
+        if "id" in out:
+            out["id"] = _map_id(vmap, out["id"])
     elif table == "node_branch":
         if "id" in out:
             out["id"] = _map_id(brmap, out["id"])
@@ -632,6 +640,9 @@ def _remap_lww_key(key: str, id_map: dict[str, dict[str, int]]) -> str:
     if pfx == "ss" and len(parts) == 2:
         m = _map_id(id_map.get("saved_search"), parts[1])
         return f"ss:{m}"
+    if pfx == "vr" and len(parts) == 2:
+        m = _map_id(id_map.get("voice_readout"), parts[1])
+        return f"vr:{m}"
     return key
 
 
@@ -648,6 +659,7 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
     fmap = {int(k): int(v) for k, v in (id_map.get("field_def") or {}).items()}
     bmap = {int(k): int(v) for k, v in (id_map.get("bookmark") or {}).items()}
     smap = {int(k): int(v) for k, v in (id_map.get("saved_search") or {}).items()}
+    vmap = {int(k): int(v) for k, v in (id_map.get("voice_readout") or {}).items()}
     brmap = {int(k): int(v) for k, v in (id_map.get("node_branch") or {}).items()}
     nsmap = {int(k): int(v) for k, v in (id_map.get("node_snapshot") or {}).items()}
     dsmap = {int(k): int(v) for k, v in (id_map.get("db_snapshot") or {}).items()}
@@ -743,6 +755,13 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
             conn.execute("DELETE FROM saved_search WHERE id = ?", (old,))
         else:
             conn.execute("UPDATE saved_search SET id = ? WHERE id = ?", (new, old))
+
+    for old, new in vmap.items():
+        if conn.execute("SELECT 1 FROM voice_readout WHERE id = ?", (new,)).fetchone() is not None:
+            had_collision = True
+            conn.execute("DELETE FROM voice_readout WHERE id = ?", (old,))
+        else:
+            conn.execute("UPDATE voice_readout SET id = ? WHERE id = ?", (new, old))
 
     for old, new in brmap.items():
         if conn.execute("SELECT 1 FROM node_branch WHERE id = ?", (new,)).fetchone() is not None:

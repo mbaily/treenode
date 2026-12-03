@@ -42,6 +42,7 @@
   import TrashView from './TrashView.svelte';
   import TreeView from './TreeView.svelte';
   import TypesView from './TypesView.svelte';
+  import VoiceView from './VoiceView.svelte';
 
   const MAX_RESULTS = 200;
 
@@ -80,7 +81,8 @@
     | { kind: 'tools' }
     | { kind: 'settings' }
     | { kind: 'search'; id: number | null; q: string }
-    | { kind: 'subtree'; id: number };
+    | { kind: 'subtree'; id: number }
+    | { kind: 'voice'; name: string | null };
 
   let ctrl = $state<DbController | null>(null);
   let view = $state<ViewState>({ kind: 'home' });
@@ -94,6 +96,8 @@
         return `${v.kind}:${v.id}`;
       case 'sheet':
         return `sheet:${v.nid}:${v.did}`;
+      case 'voice':
+        return `voice:${v.name ?? ''}`;
       default:
         return v.kind;
     }
@@ -247,6 +251,18 @@
     if (rel === 'history') { view = { kind: 'history' }; return; }
     if (rel === 'tools') { view = { kind: 'tools' }; return; }
     if (rel === 'settings') { view = { kind: 'settings' }; return; }
+    if (rel === 'voice') { view = { kind: 'voice', name: null }; return; }
+    const voiceMatch = /^voice\/(.+)$/.exec(rel);
+    if (voiceMatch) {
+      let decoded = voiceMatch[1];
+      try {
+        decoded = decodeURIComponent(decoded);
+      } catch {
+        // leave raw if malformed percent-encoding
+      }
+      view = { kind: 'voice', name: decoded };
+      return;
+    }
     if (rel === 'search') {
       const sid = qp.get('id');
       view = { kind: 'search', id: sid && /^-?\d+$/.test(sid) ? Number(sid) : null, q: qp.get('q') ?? '' };
@@ -401,13 +417,21 @@
     replaceUrl(buildHomeUrl(true));
   }
 
-  function goView(kindName: 'trash' | 'bookmarks' | 'tags' | 'types' | 'snapshots' | 'history' | 'tools' | 'settings') {
+  function goView(kindName: 'trash' | 'bookmarks' | 'tags' | 'types' | 'snapshots' | 'history' | 'tools' | 'settings' | 'voice') {
     if (kindName === 'tags') {
       view = { kind: 'tags', q: '' };
+    } else if (kindName === 'voice') {
+      view = { kind: 'voice', name: null };
     } else {
       view = { kind: kindName };
     }
     pushUrl(`${cleanBase()}/${kindName}`);
+  }
+
+  function goVoice(name: string | null = null) {
+    searchOpen = false;
+    view = { kind: 'voice', name };
+    pushUrl(name ? `${cleanBase()}/voice/${encodeURIComponent(name)}` : `${cleanBase()}/voice`);
   }
 
   function handleTagsQueryChange(q: string) {
@@ -962,6 +986,7 @@
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => ctrl?.redo()} title="Redo" aria-label="Redo"><Icons name="redo" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('trash')} title="Trash" aria-label="Trash"><Icons name="trash" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('bookmarks')} title="Bookmarks & saved searches" aria-label="Bookmarks"><Icons name="bookmark" /></button>
+    <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goVoice(null)} title="Voice readouts" aria-label="Voice readouts"><Icons name="voice" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('tags')} title="Tags" aria-label="Tags"><Icons name="tag" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('types')} title="Types" aria-label="Types"><Icons name="types" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('snapshots')} title="Database snapshots" aria-label="Snapshots"><Icons name="snapshots" /></button>
@@ -1256,6 +1281,18 @@
       {/key}
     {:else if view.kind === 'settings'}
       <SettingsView {ctrl} onHome={() => goHome(true)} />
+    {:else if view.kind === 'voice'}
+      {#key view.name ?? ''}
+        <VoiceView
+          {ctrl}
+          {dbBase}
+          isLocal={kind === 'local'}
+          playName={view.name}
+          onHome={() => goHome(true)}
+          onOpenNode={(id) => goNode(id, true)}
+          onOpenVoice={(name) => goVoice(name ?? null)}
+        />
+      {/key}
     {:else}
       <GoneView onHome={() => goHome(true)} />
     {/if}

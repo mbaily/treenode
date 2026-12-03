@@ -1603,6 +1603,131 @@ def shift_search(store: Store, search_id: int, delta: int) -> bool:
         return True
 
 
+def _validate_voice_name(raw: str) -> str:
+    name = raw.strip()
+    if not name:
+        raise ValidationError("voice readout name cannot be empty")
+    if "/" in name:
+        raise ValidationError("voice readout name cannot contain '/'")
+    return name
+
+
+def _validate_voice_query(raw: str) -> str:
+    from treenode.core.query import expand_date_templates, parse_query, strip_query_prefix
+    q = strip_query_prefix(raw)
+    if not q:
+        raise ValidationError("voice readout query cannot be empty")
+    parse_query(expand_date_templates(q))
+    return q
+
+
+def _validate_max_words(max_words: int) -> int:
+    if isinstance(max_words, bool) or not isinstance(max_words, int) or max_words < 0:
+        raise ValidationError("max_words must be a non-negative integer (0 = all words)")
+    return max_words
+
+
+def save_voice_readout(
+    store: Store,
+    name: str,
+    query: str,
+    max_words: int = 10,
+    *,
+    skip_tags: bool = False,
+) -> int:
+    clean_name = _validate_voice_name(name)
+    q = _validate_voice_query(query)
+    mw = _validate_max_words(max_words)
+    st = 1 if skip_tags else 0
+    with store.action(f"Save voice readout {clean_name!r}") as tx:
+        old = tx.read_one("SELECT id FROM voice_readout WHERE name = ? COLLATE NOCASE", (clean_name,))
+        if old is not None:
+            tx.update("voice_readout", old["id"], {
+                "name": clean_name, "query": q, "max_words": mw, "skip_tags": st,
+            })
+            tx.emit_sync("voice_readout.save", {
+                "name": clean_name, "query": q, "max_words": mw, "skip_tags": bool(st), "temp_id": old["id"],
+            })
+            return old["id"]
+        vid = tx.insert("voice_readout", {
+            "name": clean_name,
+            "query": q,
+            "max_words": mw,
+            "position": _count(tx, "voice_readout"),
+            "skip_tags": st,
+        })
+        tx.emit_sync("voice_readout.save", {
+            "name": clean_name, "query": q, "max_words": mw, "skip_tags": bool(st), "temp_id": vid,
+        })
+        return vid
+
+
+def update_voice_readout(
+    store: Store,
+    readout_id: int,
+    *,
+    name: str | None = None,
+    query: str | None = None,
+    max_words: int | None = None,
+    skip_tags: bool | None = None,
+) -> None:
+    with store.action("Edit voice readout") as tx:
+        row = tx.get("voice_readout", readout_id)
+        if row is None:
+            raise NotFoundError(f"voice readout {readout_id} not found")
+        new_name = _validate_voice_name(name) if name is not None else row["name"]
+        new_query = _validate_voice_query(query) if query is not None else row["query"]
+        new_mw = _validate_max_words(max_words) if max_words is not None else row["max_words"]
+        new_st = (1 if skip_tags else 0) if skip_tags is not None else int(row.get("skip_tags", 0))
+        other = tx.read_one(
+            "SELECT id FROM voice_readout WHERE name = ? COLLATE NOCASE",
+            (new_name,),
+        )
+        if other is not None and other["id"] != readout_id:
+            raise NameConflictError(f"a voice readout named {new_name!r} exists")
+        if tx.update("voice_readout", readout_id, {
+            "name": new_name, "query": new_query, "max_words": new_mw, "skip_tags": new_st,
+        }):
+            tx.emit_sync("voice_readout.update", {
+                "readout_id": readout_id,
+                "name": new_name,
+                "query": new_query,
+                "max_words": new_mw,
+                "skip_tags": bool(new_st),
+            })
+
+
+def shift_voice_readout(store: Store, readout_id: int, delta: int) -> bool:
+    with store.action("Reorder voice readout") as tx:
+        ids = [r["id"] for r in tx.read("SELECT id FROM voice_readout ORDER BY position, id")]
+        if readout_id not in ids:
+            raise NotFoundError(f"voice readout {readout_id} not found")
+        i = ids.index(readout_id)
+        j = max(0, min(len(ids) - 1, i + delta))
+        if i == j:
+            return False
+        ids.insert(j, ids.pop(i))
+        for pos, v in enumerate(ids):
+            tx.update("voice_readout", v, {"position": pos})
+        tx.emit_sync("voice_readout.shift", {"readout_id": readout_id, "delta": delta})
+        return True
+
+
+def set_voice_readout_pinned(store: Store, readout_id: int, pinned: bool) -> None:
+    """Pin a voice readout as a quick chip above the tree (synced to all devices)."""
+    with store.action(f"{'Pin' if pinned else 'Unpin'} voice readout") as tx:
+        if tx.get("voice_readout", readout_id) is None:
+            raise NotFoundError(f"voice readout {readout_id} not found")
+        if tx.update("voice_readout", readout_id, {"pinned": 1 if pinned else 0}):
+            tx.emit_sync("voice_readout.pin", {"readout_id": readout_id, "pinned": bool(pinned)})
+
+
+def delete_voice_readout(store: Store, readout_id: int) -> None:
+    with store.action("Delete voice readout") as tx:
+        tx.delete("voice_readout", readout_id)
+        tx.emit_sync("voice_readout.delete", {"readout_id": readout_id})
+
+
 # =============================================================================
 # Bulk helpers used by the UI
 # =============================================================================

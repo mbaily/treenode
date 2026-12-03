@@ -30,7 +30,7 @@ export class QueryError extends Error {
 
 export interface TermExpr {
   node: 'term';
-  kind: 'tag' | 'type' | 'name' | 'notes' | 'text' | 'under' | 'has' | 'defined' | 'cmp' | 'is';
+  kind: 'tag' | 'type' | 'name' | 'notes' | 'text' | 'under' | 'children' | 'path' | 'has' | 'defined' | 'cmp' | 'is';
   value: string;
   field?: string;
   op?: string;
@@ -93,12 +93,23 @@ interface LexTok {
 }
 
 const CMP_RE = /^([^:=<>!~"]+?)\s*(<=|>=|!=|=|<|>|~)\s*(.*)$/s;
-const PREFIXES = new Set(['type', 'name', 'notes', 'text', 'under', 'has', 'defined', 'is', 'sort', 'group']);
+const PREFIXES = new Set(['type', 'name', 'notes', 'text', 'under', 'children', 'path', 'has', 'defined', 'is', 'sort', 'group']);
 const REL_PREFIXES = new Set(['parent', 'child', 'ancestor', 'descendant']);
 const IS_FLAGS = new Set(['trashed', 'tagged', 'leaf', 'root', 'bookmarked']);
 const REL_DATE_RE = /^([+-])(\d+)([hdwmy])$/i;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const HAS_CODE_RE = /(?<![A-Za-z])[A-Za-z]{3}(?![A-Za-z])/;
+const DATE_TPL_RE = /\{\{([^{}]*)\}\}/g;
+const DATE_FMT_TOK_RE =
+  /\[([^\]]*)\]|%[-]?[YymBbhdAaHIMSpjGVuwFT%]|GGGG|YYYY|yyyy|YY|yy|MMMM|MMM|MM|M|DDDD|DDD|Do|DD|D|dddd|ddd|dd|d|WW|W|HH|H|hh|h|mm|m|ss|s|Q|E|A|a/g;
+const MONTHS_FULL = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+] as const;
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+const DAYS_FULL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const;
+const DAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+const DAYS_MIN = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'] as const;
 
 export const QUERY_HELP_LINES: readonly [string, string][] = [
   ['#tag  #a/*  #*  #*sub*', 'Exact tag, nested prefix, any tag, or wildcard glob'],
@@ -108,6 +119,8 @@ export const QUERY_HELP_LINES: readonly [string, string][] = [
   ['has:notes  has:children  has:tag', 'Built-in node content/structure/tag presence'],
   ['is:tagged  is:leaf  is:root  is:bookmarked  is:trashed', 'Built-in node state flags'],
   ['type:Name  name:txt  notes:txt  text:txt  under:Path', 'Type, name, notes, full text (name+notes+fields), or subtree'],
+  ['children:Path  path:Path', 'Direct children of node (empty if missing) or exact path/name'],
+  ['{{YYYY-MM-DD}}  {{+1d:D MMM}}  {{%Y-%m-%d}}', 'Current date template anywhere (any format tokens or strftime; optional ±Nd/w/m/y/h)'],
   ['due<=+7d  modified>=today  depth<=2', 'Relative dates (today/yesterday/tomorrow/±Nd/w/m/y/h) & metadata'],
   ['parent:(...)  child:(...)  ancestor:(...)  descendant:(...)', 'Tree-relational subqueries'],
   ['sort:due  sort:-modified', 'Sort results ascending or descending (missing values last)'],
@@ -541,6 +554,162 @@ function addMonths(d: LocalDate, months: number): LocalDate {
   return { y, m, d: day };
 }
 
+function pad(n: number, width: number): string {
+  return String(n).padStart(width, '0');
+}
+
+function ordinal(n: number): string {
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  const mod10 = n % 10;
+  if (mod10 === 1) return `${n}st`;
+  if (mod10 === 2) return `${n}nd`;
+  if (mod10 === 3) return `${n}rd`;
+  return `${n}th`;
+}
+
+function isoWeekInfo(y: number, m: number, d: number): [number, number] {
+  const utc = new Date(Date.UTC(y, m - 1, d));
+  const dayNum = utc.getUTCDay() || 7; // 1=Mon..7=Sun
+  utc.setUTCDate(utc.getUTCDate() + 4 - dayNum);
+  const isoYear = utc.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const isoWeek = Math.ceil(((utc.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return [isoYear, isoWeek];
+}
+
+function shiftLocalDate(now: Date, spec: string): Date | null {
+  const sl = spec.trim().toLowerCase();
+  const ld = localDateOf(now);
+  const makeLocal = (d: LocalDate): Date =>
+    new Date(d.y, d.m - 1, d.d, now.getHours(), now.getMinutes(), now.getSeconds(), now.getMilliseconds());
+  if (sl === 'today') return now;
+  if (sl === 'yesterday') return makeLocal(addDays(ld, -1));
+  if (sl === 'tomorrow') return makeLocal(addDays(ld, 1));
+  const m = REL_DATE_RE.exec(sl);
+  if (!m) return null;
+  const sign = m[1] === '+' ? 1 : -1;
+  const n = Number(m[2]) * sign;
+  const unit = m[3];
+  if (unit === 'h') return new Date(now.getTime() + n * 3600 * 1000);
+  if (unit === 'd') return makeLocal(addDays(ld, n));
+  if (unit === 'w') return makeLocal(addDays(ld, n * 7));
+  if (unit === 'm') return makeLocal(addMonths(ld, n));
+  return makeLocal(addMonths(ld, n * 12));
+}
+
+export function formatDateTemplate(fmt: string, dt: Date): string {
+  const y = dt.getFullYear();
+  const mo = dt.getMonth() + 1;
+  const d = dt.getDate();
+  const H = dt.getHours();
+  const mi = dt.getMinutes();
+  const s = dt.getSeconds();
+  const dowSun = dt.getDay();
+  const dowIso = dowSun === 0 ? 7 : dowSun;
+  const [isoYear, isoWeek] = isoWeekInfo(y, mo, d);
+  const doy = Math.floor((Date.UTC(y, mo - 1, d) - Date.UTC(y, 0, 1)) / 86400000) + 1;
+  const quarter = Math.floor((mo - 1) / 3) + 1;
+  const h12 = H % 12 || 12;
+  const ampm = H < 12 ? 'AM' : 'PM';
+
+  return fmt.replace(DATE_FMT_TOK_RE, (tok, lit: string | undefined) => {
+    if (lit !== undefined) return lit;
+    if (tok.startsWith('%')) {
+      switch (tok) {
+        case '%%': return '%';
+        case '%Y': return pad(y, 4);
+        case '%y': return pad(((y % 100) + 100) % 100, 2);
+        case '%m': return pad(mo, 2);
+        case '%-m': return String(mo);
+        case '%B': return MONTHS_FULL[mo - 1];
+        case '%b':
+        case '%h': return MONTHS_SHORT[mo - 1];
+        case '%d': return pad(d, 2);
+        case '%-d': return String(d);
+        case '%A': return DAYS_FULL[dowSun];
+        case '%a': return DAYS_SHORT[dowSun];
+        case '%H': return pad(H, 2);
+        case '%-H': return String(H);
+        case '%I': return pad(h12, 2);
+        case '%-I': return String(h12);
+        case '%M': return pad(mi, 2);
+        case '%-M': return String(mi);
+        case '%S': return pad(s, 2);
+        case '%-S': return String(s);
+        case '%p': return ampm;
+        case '%j': return pad(doy, 3);
+        case '%-j': return String(doy);
+        case '%G': return pad(isoYear, 4);
+        case '%V': return pad(isoWeek, 2);
+        case '%-V': return String(isoWeek);
+        case '%u': return String(dowIso);
+        case '%w': return String(dowSun);
+        case '%F': return `${pad(y, 4)}-${pad(mo, 2)}-${pad(d, 2)}`;
+        case '%T': return `${pad(H, 2)}:${pad(mi, 2)}:${pad(s, 2)}`;
+        default: return tok;
+      }
+    }
+    switch (tok) {
+      case 'GGGG': return pad(isoYear, 4);
+      case 'YYYY':
+      case 'yyyy': return pad(y, 4);
+      case 'YY':
+      case 'yy': return pad(((y % 100) + 100) % 100, 2);
+      case 'MMMM': return MONTHS_FULL[mo - 1];
+      case 'MMM': return MONTHS_SHORT[mo - 1];
+      case 'MM': return pad(mo, 2);
+      case 'M': return String(mo);
+      case 'DDDD': return pad(doy, 3);
+      case 'DDD': return String(doy);
+      case 'Do': return ordinal(d);
+      case 'DD': return pad(d, 2);
+      case 'D': return String(d);
+      case 'dddd': return DAYS_FULL[dowSun];
+      case 'ddd': return DAYS_SHORT[dowSun];
+      case 'dd': return DAYS_MIN[dowSun];
+      case 'd': return String(dowSun);
+      case 'WW': return pad(isoWeek, 2);
+      case 'W': return String(isoWeek);
+      case 'HH': return pad(H, 2);
+      case 'H': return String(H);
+      case 'hh': return pad(h12, 2);
+      case 'h': return String(h12);
+      case 'mm': return pad(mi, 2);
+      case 'm': return String(mi);
+      case 'ss': return pad(s, 2);
+      case 's': return String(s);
+      case 'Q': return String(quarter);
+      case 'E': return String(dowIso);
+      case 'A': return ampm;
+      case 'a': return ampm.toLowerCase();
+      default: return tok;
+    }
+  });
+}
+
+export function expandDateTemplates(text: string, now?: Date): string {
+  if (!text.includes('{{')) return text;
+  const nowDt = now ?? new Date();
+  return text.replace(DATE_TPL_RE, (full, body: string) => {
+    if (!body.trim()) throw new QueryError('empty date template {{}}');
+    const ci = body.indexOf(':');
+    let target = nowDt;
+    let fmt = body;
+    if (ci !== -1) {
+      const head = body.slice(0, ci);
+      const rest = body.slice(ci + 1);
+      const shifted = shiftLocalDate(nowDt, head);
+      if (shifted !== null) {
+        if (!rest) throw new QueryError(`date template ${JSON.stringify(full)} needs a format after ':'`);
+        target = shifted;
+        fmt = rest;
+      }
+    }
+    return formatDateTemplate(fmt, target);
+  });
+}
+
 function parseDateQuery(
   raw: string,
   now: Date,
@@ -769,10 +938,10 @@ export function runQuery(
   text: string,
   opts?: { index?: NodeIndex; root?: number | null; now?: Date },
 ): number[] {
-  const parsed = parseQuery(text);
+  const now = opts?.now ?? new Date();
+  const parsed = parseQuery(expandDateTemplates(text, now));
   const idx = opts?.index ?? new NodeIndex(tables.node);
   const root = opts?.root ?? null;
-  const now = opts?.now ?? new Date();
 
   const liveUniverse = [...idx.walk(root)];
   const includeTrashed = hasPositiveTrashed(parsed.expr);
@@ -965,6 +1134,22 @@ function evalTerm(ctx: EvalCtx, t: TermExpr, cands: Set<number>): Set<number> {
         for (const d of idx.descendants(n)) {
           if (cands.has(d)) matched.add(d);
         }
+      }
+      return matched;
+    }
+    case 'children': {
+      const targets = resolveNodeRef(idx, t.value);
+      for (const n of targets) {
+        for (const ch of idx.children(n)) {
+          if (cands.has(ch)) matched.add(ch);
+        }
+      }
+      return matched;
+    }
+    case 'path': {
+      const targets = resolveNodeRef(idx, t.value);
+      for (const n of targets) {
+        if (cands.has(n)) matched.add(n);
       }
       return matched;
     }
@@ -1455,9 +1640,11 @@ export function runGroupedQuery(
   text: string,
   opts?: { index?: NodeIndex; root?: number | null; now?: Date },
 ): ResultGroup[] | null {
-  const parsed = parseQuery(text);
+  const now = opts?.now ?? new Date();
+  const expanded = expandDateTemplates(text, now);
+  const parsed = parseQuery(expanded);
   if (!parsed.group) return null;
-  return groupResults(tables, parsed, runQuery(tables, text, opts), { index: opts?.index });
+  return groupResults(tables, parsed, runQuery(tables, expanded, { ...opts, now }), { index: opts?.index });
 }
 
 // ---- full-text highlighted snippets (mirrors core/query.py) -----------------

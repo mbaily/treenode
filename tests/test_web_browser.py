@@ -1062,6 +1062,45 @@ def test_settings_page_word_wrap_default(page):
     pg.wait_for_selector("#tree li")
     assert pg.query_selector("#tree ul.tn-wrap") is None
 
+    # Drag-and-drop setting: on by default, turning it off disables row/link dragging
+    # so users can highlight and copy text directly from tree rows without opening the node
+    assert pg.get_attribute("#tree li", "draggable") == "true"
+    pg.goto(f"{base}/settings")
+    pg.wait_for_selector("[data-settings]")
+    assert pg.is_checked("[data-setting-drag-drop]")
+    pg.click("[data-setting-drag-drop]")
+    assert not pg.is_checked("[data-setting-drag-drop]")
+    pg.goto(f"{base}/")
+    pg.wait_for_selector("#tree li")
+    assert pg.get_attribute("#tree li", "draggable") == "false"
+    assert pg.get_attribute("#tree li a.tn-node-name", "draggable") == "false"
+    box = pg.locator("#tree li a.tn-node-name").first.bounding_box()
+    assert box is not None
+    pg.mouse.move(box["x"] + 2, box["y"] + box["height"] / 2)
+    pg.mouse.down()
+    pg.mouse.move(box["x"] + min(box["width"] - 2, 60), box["y"] + box["height"] / 2, steps=5)
+    pg.mouse.up()
+    selected = pg.evaluate("window.getSelection().toString()")
+    assert len(selected) > 0
+    assert "/node/" not in pg.url  # highlighting text did not navigate into the node
+    # remembered across reload
+    pg.reload()
+    pg.wait_for_selector("#tree li")
+    assert pg.get_attribute("#tree li", "draggable") == "false"
+
+    # Favourite voice readout appears as a chip above the main tree
+    pg.click("button[aria-label='Voice readouts']")
+    pg.wait_for_selector("[data-voice-config]")
+    pg.fill("input[aria-label='New voice readout name']", "Daily Brief")
+    pg.fill("textarea[aria-label='New voice readout query']", "is:root")
+    pg.click("[data-voice-add-form] button:has-text('Save readout')")
+    pg.wait_for_selector("[data-voice-row='Daily Brief']")
+    pg.click("[data-voice-row='Daily Brief'] [data-voice-pin]")
+    pg.click("button:has-text('← Tree')")
+    pg.wait_for_selector("[data-pinned-voice]")
+    chip_text = pg.locator("[data-pinned-voice]").first.inner_text()
+    assert "Daily Brief" in chip_text
+
 
 def test_word_wrap_flows_notes_icon_and_tags_with_the_name(page):
     """In word-wrap mode the notes icon and #tags follow the name's last

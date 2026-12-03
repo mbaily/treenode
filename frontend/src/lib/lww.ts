@@ -115,11 +115,12 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
   const fmap = idMap.field_def;
   const bmap = idMap.bookmark;
   const smap = idMap.saved_search;
+  const vmap = idMap.voice_readout;
   const brmap = idMap.node_branch;
   const nsmap = idMap.node_snapshot;
   const dsmap = idMap.db_snapshot;
 
-  const hasAny = Boolean(nmap || tmap || fmap || bmap || smap || brmap || nsmap || dsmap);
+  const hasAny = Boolean(nmap || tmap || fmap || bmap || smap || vmap || brmap || nsmap || dsmap);
   if (!hasAny) return tables;
 
   // Lookup field_def kinds before remapping so we know which field_values are node_link / text
@@ -186,6 +187,10 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
       ...s,
       id: mapReq(smap, s.id),
     })),
+    voice_readout: (tables.voice_readout ?? []).map((v) => ({
+      ...v,
+      id: mapReq(vmap, v.id),
+    })),
     node_branch: tables.node_branch.map((b) => ({
       ...b,
       id: mapReq(brmap, b.id),
@@ -212,6 +217,7 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
   const fmap = idMap.field_def;
   const bmap = idMap.bookmark;
   const smap = idMap.saved_search;
+  const vmap = idMap.voice_readout;
   const brmap = idMap.node_branch;
   const nsmap = idMap.node_snapshot;
   const dsmap = idMap.db_snapshot;
@@ -246,6 +252,7 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
     }
     if ('bookmark_id' in p) p.bookmark_id = mapVal(bmap, p.bookmark_id);
     if ('search_id' in p) p.search_id = mapVal(smap, p.search_id);
+    if ('readout_id' in p) p.readout_id = mapVal(vmap, p.readout_id);
     if ('branch_id' in p) p.branch_id = mapVal(brmap, p.branch_id);
     if ('from_snapshot_id' in p) p.from_snapshot_id = mapVal(nsmap, p.from_snapshot_id);
     if ('snapshot_id' in p) {

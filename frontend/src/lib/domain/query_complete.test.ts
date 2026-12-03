@@ -57,9 +57,13 @@ describe('stripQueryPrefix & query autocomplete', () => {
     expect(acType.items[0].insert).toBe('type:"Big Invoice"');
     expect(applyQuerySuggestion('type:Big', acType, acType.items[0]).value).toBe('type:"Big Invoice"');
 
-    // under: quotes paths with spaces
+    // under:, children:, path: quote paths with spaces
     const acUnder = getQuerySuggestions(tables, index, 'under:Work', 10)!;
     expect(acUnder.items.some((i) => i.insert.startsWith('under:"Work Projects'))).toBe(true);
+    const acChildren = getQuerySuggestions(tables, index, 'children:Work', 13)!;
+    expect(acChildren.items.some((i) => i.insert.startsWith('children:"Work Projects'))).toBe(true);
+    const acPath = getQuerySuggestions(tables, index, 'path:Work', 9)!;
+    expect(acPath.items.some((i) => i.insert.startsWith('path:"Work Projects'))).toBe(true);
 
     // is:, has:, defined:, sort:
     expect(getQuerySuggestions(tables, index, 'is:le', 5)!.items[0].insert).toBe('is:leaf');

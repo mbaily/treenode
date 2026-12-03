@@ -40,6 +40,7 @@ SYNC_TABLES: tuple[str, ...] = (
     "field_value",
     "bookmark",
     "saved_search",
+    "voice_readout",
     "node_branch",
     "node_snapshot",
     "db_snapshot",
@@ -179,6 +180,8 @@ def get_changes_since(
             lww_prefixes.add(f"bm:{pk['id']}")
         elif t == "saved_search" and "id" in pk:
             lww_prefixes.add(f"ss:{pk['id']}")
+        elif t == "voice_readout" and "id" in pk:
+            lww_prefixes.add(f"vr:{pk['id']}")
 
     lww: dict[str, list[str]] = {}
     if lww_prefixes:
@@ -1276,6 +1279,83 @@ def _apply_one(
             ops.delete_search(store, sid)
         return _res()
 
+    # ---- Voice readouts -----------------------------------------------------
+    if op_type == "voice_readout.save":
+        name = str(p.get("name") or "").strip()
+        query = str(p.get("query") or "").strip()
+        raw_mw = p.get("max_words", 10)
+        if isinstance(raw_mw, bool) or not isinstance(raw_mw, int):
+            try:
+                mw = int(raw_mw)
+            except (TypeError, ValueError):
+                raise ValidationError("max_words must be a non-negative integer") from None
+        else:
+            mw = raw_mw
+        skip_tags = bool(p.get("skip_tags", False))
+        with _action(f"Save voice readout {name!r}"):
+            vid = ops.save_voice_readout(store, name, query, mw, skip_tags=skip_tags)
+            _rec("voice_readout", p.get("temp_id"), vid)
+        return _res(id=vid)
+
+    if op_type == "voice_readout.update":
+        vid = mapper.resolve("voice_readout", p.get("readout_id"))
+        assert vid is not None
+        row = store.get("voice_readout", vid)
+        if row is None:
+            return _res("lww_skipped", reason="voice readout deleted")
+        if not lww_wins(store, f"vr:{vid}", ts, writer):
+            return _res("lww_skipped", reason="stale voice readout update")
+        name = str(p["name"]).strip() if p.get("name") is not None else None
+        query = str(p["query"]).strip() if p.get("query") is not None else None
+        mw: int | None = None
+        if p.get("max_words") is not None:
+            raw_mw = p["max_words"]
+            if isinstance(raw_mw, bool):
+                raise ValidationError("max_words must be a non-negative integer")
+            try:
+                mw = int(raw_mw)
+            except (TypeError, ValueError):
+                raise ValidationError("max_words must be a non-negative integer") from None
+        skip_tags = bool(p["skip_tags"]) if p.get("skip_tags") is not None else None
+        with _action("Edit voice readout"):
+            ops.update_voice_readout(store, vid, name=name, query=query, max_words=mw, skip_tags=skip_tags)
+        return _res()
+
+    if op_type == "voice_readout.shift":
+        vid = mapper.resolve("voice_readout", p.get("readout_id"))
+        assert vid is not None
+        if store.get("voice_readout", vid) is None:
+            return _res("lww_skipped", reason="voice readout deleted")
+        if not lww_wins(store, f"vr:{vid}", ts, writer):
+            return _res("lww_skipped", reason="stale voice readout shift")
+        delta = int(p.get("delta", 0))
+        with _action("Reorder voice readout"):
+            ops.shift_voice_readout(store, vid, delta)
+        return _res()
+
+    if op_type == "voice_readout.pin":
+        vid = mapper.resolve("voice_readout", p.get("readout_id"))
+        assert vid is not None
+        if store.get("voice_readout", vid) is None:
+            return _res("lww_skipped", reason="voice readout deleted")
+        if not lww_wins(store, f"vr:{vid}", ts, writer):
+            return _res("lww_skipped", reason="stale voice readout pin")
+        pinned = bool(p.get("pinned"))
+        with _action(f"{'Pin' if pinned else 'Unpin'} voice readout"):
+            ops.set_voice_readout_pinned(store, vid, pinned)
+        return _res()
+
+    if op_type == "voice_readout.delete":
+        vid = mapper.resolve("voice_readout", p.get("readout_id"))
+        assert vid is not None
+        if store.get("voice_readout", vid) is None:
+            return _res("lww_skipped", reason="already deleted")
+        if not lww_wins(store, f"vr:{vid}", ts, writer):
+            return _res("lww_skipped", reason="stale voice readout delete")
+        with _action("Delete voice readout"):
+            ops.delete_voice_readout(store, vid)
+        return _res()
+
     # ---- Tags ---------------------------------------------------------------
     if op_type == "tag.rename":
         old = str(p.get("old") or "")
@@ -1508,6 +1588,9 @@ def _remap_replay_dict(
     elif table == "saved_search":
         if "id" in out and out["id"] is not None:
             out["id"] = mapper.resolve("saved_search", out["id"])
+    elif table == "voice_readout":
+        if "id" in out and out["id"] is not None:
+            out["id"] = mapper.resolve("voice_readout", out["id"])
     elif table == "node_branch":
         if "id" in out and out["id"] is not None:
             out["id"] = mapper.resolve("node_branch", out["id"])
@@ -1603,6 +1686,9 @@ def _replay_lww_ok(
         elif t == "saved_search":
             sid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
             keys.add(f"ss:{sid}")
+        elif t == "voice_readout":
+            vid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
+            keys.add(f"vr:{vid}")
     return all(lww_wins(store, k, ts, writer) for k in keys)
 
 

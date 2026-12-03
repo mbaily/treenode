@@ -138,6 +138,18 @@ def export(store: Store, roots: list[int] | None = None) -> str:
              **({"pinned": True} if s.get("pinned") else {})}
             for s in store.read("SELECT * FROM saved_search ORDER BY position")
         ]
+        voice_rows = store.read("SELECT * FROM voice_readout ORDER BY position")
+        if voice_rows:
+            doc["voice_readouts"] = [
+                {
+                    "name": v["name"],
+                    "query": v["query"],
+                    "max_words": v["max_words"],
+                    **({"skip_tags": True} if v.get("skip_tags") else {}),
+                    **({"pinned": True} if v.get("pinned") else {}),
+                }
+                for v in voice_rows
+            ]
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -182,7 +194,7 @@ def _normalize_doc(raw: Any) -> dict[str, Any]:
                 raise ValidationError("invalid JSON export version")
             if ver > VERSION:
                 raise ValidationError("JSON export is from a newer version")
-            for key in ("types", "nodes", "bookmarks", "saved_searches"):
+            for key in ("types", "nodes", "bookmarks", "saved_searches", "voice_readouts"):
                 if key in raw and raw[key] is not None and not isinstance(raw[key], list):
                     raise ValidationError(f"JSON export '{key}' must be a list")
             return raw
@@ -566,4 +578,14 @@ def import_doc(
             sid = ops.save_search(store, s["name"], s["query"])
             if s.get("pinned"):
                 ops.set_search_pinned(store, sid, True)
+    for v in _check_opt_list(doc.get("voice_readouts"), "'voice_readouts'"):
+        if not isinstance(v, dict) or not isinstance(v.get("name"), str) or not isinstance(v.get("query"), str):
+            raise ValidationError("voice_readout entries must have string 'name' and 'query'")
+        mw = v.get("max_words", 10)
+        if isinstance(mw, bool) or not isinstance(mw, int) or mw < 0:
+            raise ValidationError("voice_readout 'max_words' must be a non-negative integer")
+        if not tx.read_one("SELECT 1 FROM voice_readout WHERE name = ? COLLATE NOCASE", (v["name"].strip(),)):
+            vid = ops.save_voice_readout(store, v["name"], v["query"], mw, skip_tags=bool(v.get("skip_tags")))
+            if v.get("pinned"):
+                ops.set_voice_readout_pinned(store, vid, True)
     return root_ids

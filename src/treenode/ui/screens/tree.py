@@ -1282,6 +1282,47 @@ class TreeScreen(BaseScreen):
         from treenode.ui.screens.lists import SavedSearchesScreen
         self.app.push_screen(SavedSearchesScreen())
 
+    def cmd_voices(self, args: list[str], rest: str) -> None:
+        from treenode.ui.screens.lists import VoiceReadoutsScreen
+        self.app.push_screen(VoiceReadoutsScreen())
+
+    def cmd_voice(self, args: list[str], rest: str) -> None:
+        from treenode.core import voice as V
+        from treenode.ui.screens.lists import VoiceReadoutsScreen
+        if not args:
+            self.app.push_screen(VoiceReadoutsScreen())
+            return
+        sub = args[0].lower()
+        if sub in ("add", "save"):
+            if len(args) < 3:
+                raise ValidationError("usage: voice add NAME [MAX_WORDS] QUERY")
+            name = args[1]
+            mw = V.DEFAULT_MAX_WORDS
+            parts = rest.split(None, 2)
+            tail = parts[2].strip() if len(parts) > 2 else ""
+            if len(args) >= 4 and args[2].isdigit():
+                mw = int(args[2])
+                parts4 = rest.split(None, 3)
+                tail = parts4[3].strip() if len(parts4) > 3 else ""
+            if len(tail) > 1 and tail[0] == tail[-1] == '"' and tail.count('"') == 2:
+                tail = tail[1:-1]
+            ops.save_voice_readout(self.store, name, tail, mw)
+            self.flash(f"saved voice readout {name!r}")
+            return
+        if sub in ("delete", "del", "rm"):
+            if len(args) < 2:
+                raise ValidationError("usage: voice delete NAME")
+            target = rest.split(None, 1)[1].strip()
+            if len(target) > 1 and target[0] == target[-1] == '"' and target.count('"') == 2:
+                target = target[1:-1]
+            row = V.find_voice_readout(self.store, target)
+            if row is None:
+                raise ValidationError(f"no voice readout named {target!r}")
+            ops.delete_voice_readout(self.store, row["id"])
+            self.flash(f"deleted voice readout {row['name']!r}")
+            return
+        raise ValidationError("usage: voice [add NAME [MAX_WORDS] QUERY | delete NAME]")
+
     def cmd_search(self, args: list[str], rest: str) -> None:
         if args and args[0] == "save":
             if len(args) < 3:

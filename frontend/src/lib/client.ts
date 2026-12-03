@@ -1009,6 +1009,58 @@ export class TreenodeClient {
     });
   }
 
+  // -- voice readouts --
+
+  saveVoiceReadout(
+    name: string,
+    query: string,
+    maxWords = 10,
+    skipTags = false,
+    opts?: CmdOpts<{ id: number }>,
+  ): Promise<{ id: number }> {
+    return this.cmd(`Save voice readout '${name}'`, opts, (ctx) => {
+      const r = ops.saveVoiceReadout(ctx, name, query, maxWords, skipTags);
+      return [r, 'voice_readout.save', { temp_id: r.id, name, query, max_words: maxWords, skip_tags: skipTags }];
+    });
+  }
+
+  updateVoiceReadout(
+    readoutId: number,
+    name: string,
+    query: string,
+    maxWords: number,
+    skipTags?: boolean,
+    opts?: CmdOpts<void>,
+  ): Promise<void> {
+    return this.cmd('Edit voice readout', opts, (ctx) => {
+      ops.updateVoiceReadout(ctx, readoutId, name, query, maxWords, skipTags);
+      const payload: Record<string, unknown> = { readout_id: readoutId, name, query, max_words: maxWords };
+      if (skipTags !== undefined) payload.skip_tags = skipTags;
+      return [undefined, 'voice_readout.update', payload];
+    });
+  }
+
+  shiftVoiceReadout(readoutId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
+    return this.cmd('Reorder voice readout', opts, (ctx) => {
+      const moved = ops.shiftVoiceReadout(ctx, readoutId, delta);
+      return [moved, 'voice_readout.shift', { readout_id: readoutId, delta }];
+    });
+  }
+
+  setVoiceReadoutPinned(readoutId: number, pinned: boolean, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`${pinned ? 'Pin' : 'Unpin'} voice readout`, opts, (ctx) => {
+      ops.setVoiceReadoutPinned(ctx, readoutId, pinned);
+      return [undefined, 'voice_readout.pin', { readout_id: readoutId, pinned }];
+    });
+  }
+
+  deleteVoiceReadout(readoutId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Delete voice readout', opts, (ctx) => {
+      ops.deleteVoiceReadout(ctx, readoutId);
+      return [undefined, 'voice_readout.delete', { readout_id: readoutId }];
+    });
+  }
+
   // -- branches & node snapshots --
 
   /** Create a branch on a node and switch to it; resolves to the branch id. */

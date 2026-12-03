@@ -99,6 +99,19 @@ export interface SavedSearchRow {
   pinned?: number;
 }
 
+export interface VoiceReadoutRow {
+  id: number;
+  name: string;
+  query: string;
+  /** Number of words to read from each matching item (0 = all words). */
+  max_words: number;
+  position: number;
+  /** 1: omit #tags from spoken output (schema v12; absent in older cached rows = 0) */
+  skip_tags?: number;
+  /** 1: pinned as a quick chip above the tree (schema v13; absent in older cached rows = 0) */
+  pinned?: number;
+}
+
 export interface NodeBranchRow {
   id: number;
   node_id: number;
@@ -137,6 +150,7 @@ export interface DbTables {
   field_value: FieldValueRow[];
   bookmark: BookmarkRow[];
   saved_search: SavedSearchRow[];
+  voice_readout: VoiceReadoutRow[];
   node_branch: NodeBranchRow[];
   node_snapshot: NodeSnapshotRow[];
   db_snapshot: DbSnapshotRow[];
@@ -153,6 +167,7 @@ export const TABLE_NAMES: TableName[] = [
   'field_value',
   'bookmark',
   'saved_search',
+  'voice_readout',
   'node_branch',
   'node_snapshot',
   'db_snapshot',
@@ -168,6 +183,7 @@ export const TABLE_PKS: Record<TableName, string[]> = {
   field_value: ['node_id', 'field_def_id'],
   bookmark: ['id'],
   saved_search: ['id'],
+  voice_readout: ['id'],
   node_branch: ['id'],
   node_snapshot: ['id'],
   db_snapshot: ['id'],
@@ -337,6 +353,7 @@ export function emptyTables(): DbTables {
     field_value: [],
     bookmark: [],
     saved_search: [],
+    voice_readout: [],
     node_branch: [],
     node_snapshot: [],
     db_snapshot: [],

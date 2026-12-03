@@ -16,6 +16,12 @@
     ctrl.wrap = on; // apply now
     ctrl.showToast('settings.wrap', on ? 'word wrap is on by default' : 'word wrap is off by default');
   }
+
+  function setDragDrop(on: boolean) {
+    settings = setSetting('treeDragDrop', on);
+    ctrl.dragDrop = on; // apply now
+    ctrl.showToast('settings.drag_drop', on ? 'tree drag and drop is on' : 'tree drag and drop is off');
+  }
 </script>
 
 <div class="flex flex-col gap-6 max-w-4xl" data-settings>
@@ -40,6 +46,23 @@
         <span class="text-xs opacity-60">
           Long node names wrap onto more lines instead of being cut off. The tree's wrap button still
           switches it for the current view. Default: {DEFAULT_SETTINGS.wrapByDefault ? 'on' : 'off'}.
+        </span>
+      </span>
+    </label>
+    <label class="flex items-start gap-3 cursor-pointer">
+      <input
+        type="checkbox"
+        class="toggle toggle-sm toggle-primary mt-0.5"
+        checked={settings.treeDragDrop}
+        aria-label="Drag and drop in tree"
+        data-setting-drag-drop
+        onchange={(e) => setDragDrop(e.currentTarget.checked)}
+      />
+      <span class="flex flex-col">
+        <span>Drag and drop rows</span>
+        <span class="text-xs opacity-60">
+          Drag rows in the main tree to move or reorder them. Turn off to highlight and copy text directly
+          from tree rows. Default: {DEFAULT_SETTINGS.treeDragDrop ? 'on' : 'off'}.
         </span>
       </span>
     </label>

@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 13
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -21,6 +21,7 @@ TABLE_KEYS: dict[str, tuple[str, ...]] = {
     "field_value": ("node_id", "field_def_id"),
     "bookmark": ("id",),
     "saved_search": ("id",),
+    "voice_readout": ("id",),
     "node_branch": ("id",),
     "node_snapshot": ("id",),
 }
@@ -125,6 +126,16 @@ CREATE TABLE saved_search (
     query    TEXT NOT NULL,
     position INTEGER NOT NULL,
     pinned   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE voice_readout (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    name      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    query     TEXT NOT NULL,
+    max_words INTEGER NOT NULL DEFAULT 10,
+    position  INTEGER NOT NULL,
+    skip_tags INTEGER NOT NULL DEFAULT 0,
+    pinned    INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE undo_group (
@@ -567,6 +578,57 @@ def _migrate_9_to_10(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _migrate_10_to_11(conn: sqlite3.Connection) -> None:
+    """Preprogrammed voice readouts (synced across TUI and web clients)."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) < 11:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS voice_readout (
+                    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    query     TEXT NOT NULL,
+                    max_words INTEGER NOT NULL DEFAULT 10,
+                    position  INTEGER NOT NULL
+                )
+            """)
+            conn.execute("UPDATE meta SET value = '11' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _migrate_11_to_12(conn: sqlite3.Connection) -> None:
+    """Per-readout option to omit #tags from spoken voice output."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) < 12:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(voice_readout)")}
+            if "skip_tags" not in cols:
+                conn.execute("ALTER TABLE voice_readout ADD COLUMN skip_tags INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE meta SET value = '12' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _migrate_12_to_13(conn: sqlite3.Connection) -> None:
+    """Pinned/favourite voice readouts (quick chips above the tree, synced to all devices)."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) < 13:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(voice_readout)")}
+            if "pinned" not in cols:
+                conn.execute("ALTER TABLE voice_readout ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE meta SET value = '13' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 MIGRATIONS: dict[int, object] = {
     1: _migrate_1_to_2,
     2: _migrate_2_to_3,
@@ -577,6 +639,9 @@ MIGRATIONS: dict[int, object] = {
     7: _migrate_7_to_8,
     8: _migrate_8_to_9,
     9: _migrate_9_to_10,
+    10: _migrate_10_to_11,
+    11: _migrate_11_to_12,
+    12: _migrate_12_to_13,
 }
 
 

@@ -32,9 +32,9 @@ import {
   YES_NO_KINDS,
   type ParsedFieldDef,
 } from './fields';
-import { resolveNodeRef, runQuery, stripQueryPrefix } from './query';
+import { expandDateTemplates, parseQuery, resolveNodeRef, runQuery, stripQueryPrefix } from './query';
 import { MAX_FILL, nextInSeries } from './series';
-import { expandTabs, PY_WS, pyLstrip, pyRstrip, pySplit, pyStrip } from './pystr';
+import { expandTabs, PY_WS, pyCasefold, pyLstrip, pyRstrip, pySplit, pyStrip } from './pystr';
 import { normalizeTag, parseTags, rewriteTags } from './tags';
 import {
   childTypes,
@@ -2110,6 +2110,111 @@ export function shiftSavedSearch(ctx: OpContext, searchId: number, delta: number
 
 export function deleteSavedSearch(ctx: OpContext, searchId: number): void {
   ctx.tables.saved_search = ctx.tables.saved_search.filter((s) => s.id !== searchId);
+}
+
+function validateVoiceName(raw: string): string {
+  const name = pyStrip(raw);
+  if (!name) throw new Error('voice readout name cannot be empty');
+  if (name.includes('/')) throw new Error("voice readout name cannot contain '/'");
+  return name;
+}
+
+function validateVoiceQuery(raw: string): string {
+  const cleanQ = stripQueryPrefix(raw);
+  if (!cleanQ) throw new Error('voice readout query cannot be empty');
+  parseQuery(expandDateTemplates(cleanQ));
+  return cleanQ;
+}
+
+function validateMaxWords(maxWords: number): number {
+  if (!Number.isInteger(maxWords) || maxWords < 0) {
+    throw new Error('max_words must be a non-negative integer (0 = all words)');
+  }
+  return maxWords;
+}
+
+export function saveVoiceReadout(
+  ctx: OpContext,
+  name: string,
+  query: string,
+  maxWords = 10,
+  skipTags = false,
+): { id: number } {
+  const cleanName = validateVoiceName(name);
+  const cleanQ = validateVoiceQuery(query);
+  const mw = validateMaxWords(maxWords);
+  const st = skipTags ? 1 : 0;
+  ctx.tables.voice_readout ??= [];
+  const key = pyCasefold(cleanName);
+  const existing = ctx.tables.voice_readout.find((v) => pyCasefold(v.name) === key);
+  if (existing) {
+    existing.name = cleanName;
+    existing.query = cleanQ;
+    existing.max_words = mw;
+    existing.skip_tags = st;
+    return { id: existing.id };
+  }
+  const vid = ctx.allocId();
+  ctx.tables.voice_readout.push({
+    id: vid,
+    name: cleanName,
+    query: cleanQ,
+    max_words: mw,
+    position: ctx.tables.voice_readout.length,
+    skip_tags: st,
+    pinned: 0,
+  });
+  return { id: vid };
+}
+
+export function updateVoiceReadout(
+  ctx: OpContext,
+  readoutId: number,
+  name: string,
+  query: string,
+  maxWords: number,
+  skipTags?: boolean,
+): void {
+  ctx.tables.voice_readout ??= [];
+  const row = ctx.tables.voice_readout.find((v) => v.id === readoutId);
+  if (!row) throw new Error(`voice readout ${readoutId} not found`);
+  const cleanName = validateVoiceName(name);
+  const cleanQ = validateVoiceQuery(query);
+  const mw = validateMaxWords(maxWords);
+  const key = pyCasefold(cleanName);
+  const clash = ctx.tables.voice_readout.find((v) => pyCasefold(v.name) === key && v.id !== readoutId);
+  if (clash) throw new Error(`a voice readout named ${JSON.stringify(cleanName)} exists`);
+  row.name = cleanName;
+  row.query = cleanQ;
+  row.max_words = mw;
+  if (skipTags !== undefined) row.skip_tags = skipTags ? 1 : 0;
+}
+
+export function shiftVoiceReadout(ctx: OpContext, readoutId: number, delta: number): boolean {
+  ctx.tables.voice_readout ??= [];
+  const ordered = ctx.tables.voice_readout
+    .slice()
+    .sort((a, b) => a.position - b.position || a.id - b.id);
+  const i = ordered.findIndex((v) => v.id === readoutId);
+  if (i < 0) throw new Error(`voice readout ${readoutId} not found`);
+  const j = Math.max(0, Math.min(ordered.length - 1, i + delta));
+  if (i === j) return false;
+  const [item] = ordered.splice(i, 1);
+  ordered.splice(j, 0, item);
+  ordered.forEach((v, pos) => {
+    v.position = pos;
+  });
+  return true;
+}
+
+export function setVoiceReadoutPinned(ctx: OpContext, readoutId: number, pinned: boolean): void {
+  const row = (ctx.tables.voice_readout ?? []).find((v) => v.id === readoutId);
+  if (!row) throw new Error(`voice readout ${readoutId} not found`);
+  row.pinned = pinned ? 1 : 0;
+}
+
+export function deleteVoiceReadout(ctx: OpContext, readoutId: number): void {
+  ctx.tables.voice_readout = (ctx.tables.voice_readout ?? []).filter((v) => v.id !== readoutId);
 }
 
 export function updateSheet(ctx: OpContext, nodeId: number, defId: number, sheetJson: string): void {

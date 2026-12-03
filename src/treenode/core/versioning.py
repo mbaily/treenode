@@ -1220,7 +1220,7 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
 
 _DB_TABLES = (
     "type", "type_default_tag", "node", "node_tag",
-    "field_def", "field_value", "bookmark", "saved_search",
+    "field_def", "field_value", "bookmark", "saved_search", "voice_readout",
     "node_snapshot", "node_branch",
 )
 
@@ -1358,6 +1358,8 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
             tx.delete("bookmark", r["id"])
         for r in tx.read("SELECT * FROM saved_search"):
             tx.delete("saved_search", r["id"])
+        for r in tx.read("SELECT * FROM voice_readout"):
+            tx.delete("voice_readout", r["id"])
         for r in tx.read("SELECT * FROM node_tag"):
             tx.delete("node_tag", r)
         for r in tx.read("SELECT * FROM field_value"):
@@ -1450,6 +1452,8 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
             tx.insert("bookmark", r)
         for r in tables.get("saved_search", []):
             tx.insert("saved_search", r)
+        for r in tables.get("voice_readout", []):
+            tx.insert("voice_readout", r)
 
     return safety_id
 

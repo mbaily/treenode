@@ -188,7 +188,7 @@ class HelpScreen(ListScreen):
                 t = Text.assemble((f"  :{c.name} {c.args}".ljust(46), "bold cyan"))
                 t.append(c.help)
                 out.append((c.name, t))
-        if scr is not None and scr.SCREEN_NAME in ("tree", "tags", "searches", "results"):
+        if scr is not None and scr.SCREEN_NAME in ("tree", "tags", "searches", "results", "voice"):
             out.append((None, Text("")))
             out.append((None, Text("Query syntax (:search, :select, :tags, Tags filter)", style="bold underline")))
             for syntax, desc in QUERY_HELP_LINES:
@@ -591,6 +591,143 @@ class SavedSearchesScreen(ListScreen):
         s = self.current
         if s:
             self.app.push_screen(TagBrowserScreen(node_query=s["query"]))
+
+
+# ---- voice readouts (config only; speech runs in the web client) ---------------------------
+
+def _parse_nonneg_int(raw: str) -> int:
+    s = raw.strip()
+    if not s or not s.isdigit():
+        raise ValidationError("enter a non-negative integer (0 = all words)")
+    return int(s)
+
+
+class VoiceReadoutsScreen(ListScreen):
+    KEYMAP = LIST_KEYS | UNDO_KEYS | {
+        "open": ["enter"],
+        "add": ["a", "o"],
+        "edit": ["e", "i"],
+        "words": ["w"],
+        "toggle_tags": ["t"],
+        "pin": ["p"],
+        "rename": ["r"],
+        "delete": ["d d", "x"],
+        "move_down": ["J"],
+        "move_up": ["K"],
+    }
+    SCREEN_NAME = "voice"
+    TITLE_TEXT = "Voice readouts"
+    HELP = "(enter: preview · a: add · e: edit · w: words · t: #tags · p: favourite · r: rename · J/K: reorder · dd: delete · q: back)"
+
+    def empty_text(self) -> str:
+        return "(no voice readouts — press a to add one)"
+
+    def load(self) -> list[tuple[Any, Text]]:
+        out = []
+        for v in self.store.read("SELECT * FROM voice_readout ORDER BY position, id"):
+            mw = int(v["max_words"])
+            wlabel = "all words" if mw <= 0 else ("1 word" if mw == 1 else f"{mw} words")
+            t = Text()
+            if v.get("pinned"):
+                t.append("★ ", style="bold yellow")
+            t.append(v["name"], style="bold")
+            t.append(f"  [{wlabel}]", style="yellow")
+            if v.get("skip_tags"):
+                t.append(" [skip #tags]", style="dim")
+            t.append(f"   {v['query']}", style="cyan")
+            out.append((v, t))
+        return out
+
+    def do_open(self) -> None:
+        v = self.current
+        if v:
+            self.app.push_screen(
+                SearchResultsScreen(
+                    v["query"],
+                    run_query(self.store, v["query"]),
+                    title=f"Voice: {v['name']}",
+                )
+            )
+
+    async def do_add(self) -> None:
+        name = await self.ask("Voice readout name:")
+        if not name or not name.strip():
+            return
+        q = await self.ask("Filter query:")
+        if not q or not q.strip():
+            return
+        raw_mw = await self.ask("First N words per item (0 = all):", "10")
+        if raw_mw is None:
+            return
+        mw = _parse_nonneg_int(raw_mw)
+        ops.save_voice_readout(self.store, name, q, mw)
+        self.flash(f"saved voice readout {name.strip()!r}")
+        self.reload()
+
+    async def do_edit(self) -> None:
+        v = self.current
+        if not v:
+            return
+        q = await self.ask("Filter query:", v["query"])
+        if q is None or not q.strip():
+            return
+        ops.update_voice_readout(self.store, v["id"], query=q)
+        self.reload()
+
+    async def do_words(self) -> None:
+        v = self.current
+        if not v:
+            return
+        raw_mw = await self.ask("First N words per item (0 = all):", str(v["max_words"]))
+        if raw_mw is None:
+            return
+        mw = _parse_nonneg_int(raw_mw)
+        ops.update_voice_readout(self.store, v["id"], max_words=mw)
+        self.reload()
+
+    def do_toggle_tags(self) -> None:
+        v = self.current
+        if not v:
+            return
+        new_skip = not bool(v.get("skip_tags"))
+        ops.update_voice_readout(self.store, v["id"], skip_tags=new_skip)
+        self.flash("skipping #tags" if new_skip else "speaking cleaned #tags")
+        self.reload()
+
+    def do_pin(self) -> None:
+        v = self.current
+        if not v:
+            return
+        new_pin = not bool(v.get("pinned"))
+        ops.set_voice_readout_pinned(self.store, v["id"], new_pin)
+        self.flash(f"{'favourited' if new_pin else 'unfavourited'} {v['name']!r}")
+        self.reload()
+
+    async def do_rename(self) -> None:
+        v = self.current
+        if not v:
+            return
+        new_name = await self.ask("Name:", v["name"])
+        if new_name and new_name.strip() != v["name"]:
+            ops.update_voice_readout(self.store, v["id"], name=new_name)
+            self.reload()
+
+    def do_delete(self) -> None:
+        v = self.current
+        if v:
+            ops.delete_voice_readout(self.store, v["id"])
+            self.reload()
+
+    def _shift(self, d: int) -> None:
+        v = self.current
+        if v and ops.shift_voice_readout(self.store, v["id"], d):
+            self.reload(self.lst.cursor + d)
+
+    def do_move_down(self) -> None:
+        self._shift(1)
+
+    def do_move_up(self) -> None:
+        self._shift(-1)
 
 
 # ---- search results -------------------------------------------------------------------------

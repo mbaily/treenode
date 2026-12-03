@@ -9,10 +9,13 @@ Grammar:
   - Tags: `#tag` (exact), `#a/*` (tag + subtags), `#*` (any tag), glob `#*foo*` / `#a?b`.
   - Prefixes:
       type:Name  name:text  notes:text  under:"path or name"
+      children:"path or name"  path:"path or name"
       has:field | has:tag | has:tags | has:notes | has:children
       defined:field
       is:trashed | is:tagged | is:leaf | is:root | is:bookmarked
       parent:(...)  child:(...)  ancestor:(...)  descendant:(...)
+      Date templates anywhere in the query: {{YYYY-MM-DD}}, {{DD/MM/YYYY}},
+        {{dddd, D MMM}}, {{%Y-%m-%d}}, with optional offset {{+1d:YYYY-MM-DD}}.
       sort:key | sort:-key   (name, type, created, modified, depth, or any field)
       group:key | group:-key (top level, once; see `group_results`):
         tag     one group per matching tag (a node can be in several)
@@ -123,12 +126,26 @@ class _Tok:
 
 
 _CMP_RE = re.compile(r"^([^:=<>!~\"]+?)\s*(<=|>=|!=|=|<|>|~)\s*(.*)$", re.S)
-_PREFIXES = frozenset({"type", "name", "notes", "text", "under", "has", "defined", "is", "sort", "group"})
+_PREFIXES = frozenset({"type", "name", "notes", "text", "under", "children", "path", "has", "defined", "is", "sort", "group"})
 _REL_PREFIXES = frozenset({"parent", "child", "ancestor", "descendant"})
 _IS_FLAGS = frozenset({"trashed", "tagged", "leaf", "root", "bookmarked"})
 _REL_DATE_RE = re.compile(r"^([+-])(\d+)([hdwmy])$", re.I)
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HAS_CODE = re.compile(r"(?<![A-Za-z])[A-Za-z]{3}(?![A-Za-z])")
+_DATE_TPL_RE = re.compile(r"\{\{([^{}]*)\}\}")
+_DATE_FMT_TOK_RE = re.compile(
+    r"\[([^\]]*)\]"
+    r"|%[-]?[YymBbhdAaHIMSpjGVuwFT%]"
+    r"|GGGG|YYYY|yyyy|YY|yy|MMMM|MMM|MM|M|DDDD|DDD|Do|DD|D|dddd|ddd|dd|d|WW|W|HH|H|hh|h|mm|m|ss|s|Q|E|A|a"
+)
+_MONTHS_FULL = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+_MONTHS_SHORT = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_DAYS_FULL = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+_DAYS_SHORT = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+_DAYS_MIN = ("Su", "Mo", "Tu", "We", "Th", "Fr", "Sa")
 
 QUERY_HELP_LINES: tuple[tuple[str, str], ...] = (
     ("#tag  #a/*  #*  #*sub*", "Exact tag, nested prefix, any tag, or wildcard glob"),
@@ -138,6 +155,8 @@ QUERY_HELP_LINES: tuple[tuple[str, str], ...] = (
     ("has:notes  has:children  has:tag", "Built-in node content/structure/tag presence"),
     ("is:tagged  is:leaf  is:root  is:bookmarked  is:trashed", "Built-in node state flags"),
     ("type:Name  name:txt  notes:txt  text:txt  under:Path", "Type, name, notes, full text (name+notes+fields), or subtree"),
+    ("children:Path  path:Path", "Direct children of node (empty if missing) or exact path/name"),
+    ("{{YYYY-MM-DD}}  {{+1d:D MMM}}  {{%Y-%m-%d}}", "Current date template anywhere (any format tokens or strftime; optional ±Nd/w/m/y/h)"),
     ("due<=+7d  modified>=today  depth<=2", "Relative dates (today/yesterday/tomorrow/±Nd/w/m/y/h) & metadata"),
     ("parent:(...)  child:(...)  ancestor:(...)  descendant:(...)", "Tree-relational subqueries"),
     ("sort:due  sort:-modified", "Sort results ascending or descending (missing values last)"),
@@ -513,13 +532,231 @@ def _add_months(d: date, months: int) -> date:
     return date(y, m, day)
 
 
+def _ordinal(n: int) -> str:
+    if 11 <= (n % 100) <= 13:
+        return f"{n}th"
+    return f"{n}{({1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th'))}"
+
+
+def _shift_local_dt(now_local: datetime, spec: str) -> datetime | None:
+    sl = spec.strip().lower()
+    if sl == "today":
+        return now_local
+    if sl == "yesterday":
+        d = now_local.date() - timedelta(days=1)
+        return now_local.replace(year=d.year, month=d.month, day=d.day)
+    if sl == "tomorrow":
+        d = now_local.date() + timedelta(days=1)
+        return now_local.replace(year=d.year, month=d.month, day=d.day)
+    m = _REL_DATE_RE.match(sl)
+    if not m:
+        return None
+    sign = 1 if m.group(1) == "+" else -1
+    n = int(m.group(2)) * sign
+    unit = m.group(3)
+    if unit == "h":
+        return (now_local.astimezone(UTC) + timedelta(hours=n)).astimezone(now_local.tzinfo)
+    if unit == "d":
+        d = now_local.date() + timedelta(days=n)
+    elif unit == "w":
+        d = now_local.date() + timedelta(weeks=n)
+    elif unit == "m":
+        d = _add_months(now_local.date(), n)
+    else:  # unit == "y"
+        d = _add_months(now_local.date(), n * 12)
+    return now_local.replace(year=d.year, month=d.month, day=d.day)
+
+
+def format_date_template(fmt: str, dt: datetime) -> str:
+    """Format `dt` (local datetime) using Moment/Day.js tokens, strftime `%` codes,
+    and `[literal]` escapes. Matches `formatDateTemplate` in TypeScript exactly."""
+    y = dt.year
+    mo = dt.month
+    d = dt.day
+    H = dt.hour
+    mi = dt.minute
+    s = dt.second
+    dow_sun = (dt.weekday() + 1) % 7
+    dow_iso = dt.isoweekday()
+    iso_year, iso_week, _ = dt.isocalendar()
+    doy = dt.timetuple().tm_yday
+    quarter = (mo - 1) // 3 + 1
+    h12 = H % 12 or 12
+    ampm = "AM" if H < 12 else "PM"
+
+    def repl(m: re.Match[str]) -> str:
+        lit = m.group(1)
+        if lit is not None:
+            return lit
+        tok = m.group(0)
+        if tok.startswith("%"):
+            if tok == "%%":
+                return "%"
+            if tok == "%Y":
+                return f"{y:04d}"
+            if tok == "%y":
+                return f"{y % 100:02d}"
+            if tok == "%m":
+                return f"{mo:02d}"
+            if tok == "%-m":
+                return str(mo)
+            if tok == "%B":
+                return _MONTHS_FULL[mo - 1]
+            if tok in ("%b", "%h"):
+                return _MONTHS_SHORT[mo - 1]
+            if tok == "%d":
+                return f"{d:02d}"
+            if tok == "%-d":
+                return str(d)
+            if tok == "%A":
+                return _DAYS_FULL[dow_sun]
+            if tok == "%a":
+                return _DAYS_SHORT[dow_sun]
+            if tok == "%H":
+                return f"{H:02d}"
+            if tok == "%-H":
+                return str(H)
+            if tok == "%I":
+                return f"{h12:02d}"
+            if tok == "%-I":
+                return str(h12)
+            if tok == "%M":
+                return f"{mi:02d}"
+            if tok == "%-M":
+                return str(mi)
+            if tok == "%S":
+                return f"{s:02d}"
+            if tok == "%-S":
+                return str(s)
+            if tok == "%p":
+                return ampm
+            if tok == "%j":
+                return f"{doy:03d}"
+            if tok == "%-j":
+                return str(doy)
+            if tok == "%G":
+                return f"{iso_year:04d}"
+            if tok == "%V":
+                return f"{iso_week:02d}"
+            if tok == "%-V":
+                return str(iso_week)
+            if tok == "%u":
+                return str(dow_iso)
+            if tok == "%w":
+                return str(dow_sun)
+            if tok == "%F":
+                return f"{y:04d}-{mo:02d}-{d:02d}"
+            if tok == "%T":
+                return f"{H:02d}:{mi:02d}:{s:02d}"
+            return tok
+        if tok == "GGGG":
+            return f"{iso_year:04d}"
+        if tok in ("YYYY", "yyyy"):
+            return f"{y:04d}"
+        if tok in ("YY", "yy"):
+            return f"{y % 100:02d}"
+        if tok == "MMMM":
+            return _MONTHS_FULL[mo - 1]
+        if tok == "MMM":
+            return _MONTHS_SHORT[mo - 1]
+        if tok == "MM":
+            return f"{mo:02d}"
+        if tok == "M":
+            return str(mo)
+        if tok == "DDDD":
+            return f"{doy:03d}"
+        if tok == "DDD":
+            return str(doy)
+        if tok == "Do":
+            return _ordinal(d)
+        if tok == "DD":
+            return f"{d:02d}"
+        if tok == "D":
+            return str(d)
+        if tok == "dddd":
+            return _DAYS_FULL[dow_sun]
+        if tok == "ddd":
+            return _DAYS_SHORT[dow_sun]
+        if tok == "dd":
+            return _DAYS_MIN[dow_sun]
+        if tok == "d":
+            return str(dow_sun)
+        if tok == "WW":
+            return f"{iso_week:02d}"
+        if tok == "W":
+            return str(iso_week)
+        if tok == "HH":
+            return f"{H:02d}"
+        if tok == "H":
+            return str(H)
+        if tok == "hh":
+            return f"{h12:02d}"
+        if tok == "h":
+            return str(h12)
+        if tok == "mm":
+            return f"{mi:02d}"
+        if tok == "m":
+            return str(mi)
+        if tok == "ss":
+            return f"{s:02d}"
+        if tok == "s":
+            return str(s)
+        if tok == "Q":
+            return str(quarter)
+        if tok == "E":
+            return str(dow_iso)
+        if tok == "A":
+            return ampm
+        if tok == "a":
+            return ampm.lower()
+        return tok
+
+    return _DATE_FMT_TOK_RE.sub(repl, fmt)
+
+
+def _to_local_dt(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now().astimezone()
+    if now.tzinfo is None:
+        return now.replace(tzinfo=UTC).astimezone()
+    if now.tzinfo is UTC:
+        return now.astimezone()
+    return now
+
+
+def expand_date_templates(text: str, now: datetime | None = None) -> str:
+    """Expand `{{...}}` date templates against `now` (local timezone, or explicit tz).
+    Supports optional relative offset prefix, e.g. `{{+1d:YYYY-MM-DD}}`."""
+    if "{{" not in text:
+        return text
+    now_local = _to_local_dt(now)
+
+    def repl(m: re.Match[str]) -> str:
+        body = m.group(1)
+        if not body.strip():
+            raise QueryError("empty date template {{}}")
+        head, sep, rest = body.partition(":")
+        target = now_local
+        fmt = body
+        if sep:
+            shifted = _shift_local_dt(now_local, head)
+            if shifted is not None:
+                if not rest:
+                    raise QueryError(f"date template {m.group(0)!r} needs a format after ':'")
+                target = shifted
+                fmt = rest
+        return format_date_template(fmt, target)
+
+    return _DATE_TPL_RE.sub(repl, text)
+
+
 def _parse_date_query(raw: str, now: datetime) -> tuple[str, Any] | None:
     """Parse an absolute or relative date/datetime query token.
     Returns `("date", date)` for date-only expressions or `("datetime", float_utc_ts)`
     for timestamp expressions, or `None` if not parseable."""
     s = raw.strip()
     sl = s.lower()
-    now_local = now.astimezone()
+    now_local = _to_local_dt(now)
     today = now_local.date()
 
     if sl == "today":
@@ -703,11 +940,9 @@ def run_query(
     """Matching node ids in tree order (or sorted by `sort:` directives).
     Live nodes only (below `root` if given), unless the query includes a
     positive `is:trashed` term."""
-    parsed = parse_query(text)
+    now_dt = _to_local_dt(now)
+    parsed = parse_query(expand_date_templates(text, now_dt))
     idx = store.index
-    now_dt = now if now is not None else datetime.now(UTC)
-    if now_dt.tzinfo is None:
-        now_dt = now_dt.replace(tzinfo=UTC)
 
     live_universe = list(idx.walk(root))
     include_trashed = _has_positive_trashed(parsed.expr)
@@ -827,6 +1062,15 @@ def _eval_term(ctx: _EvalCtx, t: Term, cands: set[int]) -> set[int]:
         for n in targets:
             out.update(ctx.idx.descendants(n))
         return out & cands
+    if t.kind == "children":
+        targets = resolve_node_ref(ctx.store, t.value)
+        out: set[int] = set()
+        for n in targets:
+            out.update(ctx.idx.children(n))
+        return out & cands
+    if t.kind == "path":
+        targets = resolve_node_ref(ctx.store, t.value)
+        return set(targets) & cands
     if t.kind == "is":
         return _eval_is(ctx, t.value, cands)
     if t.kind == "has":
@@ -1265,10 +1509,12 @@ def run_grouped_query(
     store: Store, text: str, root: int | None = None, *, now: datetime | None = None,
 ) -> list[ResultGroup] | None:
     """`run_query` split by its `group:` directive; None when it has none."""
-    parsed = parse_query(text)
+    now_dt = _to_local_dt(now)
+    expanded = expand_date_templates(text, now_dt)
+    parsed = parse_query(expanded)
     if parsed.group is None:
         return None
-    return group_results(store, parsed, run_query(store, text, root, now=now))
+    return group_results(store, parsed, run_query(store, expanded, root, now=now_dt))
 
 
 # ---- full-text grep & highlighted snippets ----------------------------------

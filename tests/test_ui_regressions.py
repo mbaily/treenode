@@ -17,6 +17,7 @@ from treenode.ui.screens.lists import (
     TagBrowserScreen,
     TrashScreen,
     UndoHistoryScreen,
+    VoiceReadoutsScreen,
 )
 from treenode.ui.screens.markdown import MarkdownScreen
 from treenode.ui.screens.picker import COMMANDS
@@ -40,6 +41,7 @@ ALL_SCREENS = [
     TagBrowserScreen,
     BookmarksScreen,
     SavedSearchesScreen,
+    VoiceReadoutsScreen,
     SearchResultsScreen,
     UndoHistoryScreen,
     EventLogScreen,
