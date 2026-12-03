@@ -93,7 +93,7 @@ def export_node_dicts(store: Store, roots: list[int] | None = None) -> tuple[lis
     root_ids = export_roots(store, roots)
     snap = Snapshot(store)
 
-    def node(nid: int) -> dict:
+    def make_dict(nid: int) -> dict:
         row = snap.nodes[nid]
         fl = []
         for d, value in snap.field_values(nid):
@@ -108,13 +108,22 @@ def export_node_dicts(store: Store, roots: list[int] | None = None) -> tuple[lis
             "notes": row["notes"], "tags": snap.tags.get(nid, []),
             "expanded": bool(row["expanded"]), "created_at": row["created_at"],
             "modified_at": row["modified_at"], "fields": fl,
-            "children": [node(c) for c in store.index.children(nid)],
+            "children": [],
         }
 
     exported: set[int] = set()
-    for r in root_ids:
-        exported.update(store.index.walk(r, include_root=True))
-    return [node(r) for r in root_ids], exported, snap
+    nodes_out: list[dict] = []
+    stack: list[tuple[int, list[dict]]] = [(r, nodes_out) for r in reversed(root_ids)]
+    while stack:
+        nid, target = stack.pop()
+        exported.add(nid)
+        obj = make_dict(nid)
+        target.append(obj)
+        kids = store.index.children(nid)
+        if kids:
+            child_list = obj["children"]
+            stack.extend((c, child_list) for c in reversed(kids))
+    return nodes_out, exported, snap
 
 
 def export(store: Store, roots: list[int] | None = None) -> str:
