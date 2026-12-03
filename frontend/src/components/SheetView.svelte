@@ -915,7 +915,9 @@
     const a = document.createElement('a');
     a.href = url;
     a.download = `${slug}${rawFormulas ? '_formulas' : ''}.csv`;
+    document.body.appendChild(a);
     a.click();
+    a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 

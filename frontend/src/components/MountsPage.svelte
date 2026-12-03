@@ -220,8 +220,10 @@
     const a = document.createElement('a');
     a.href = url;
     a.download = `${meta.title.replace(/[^A-Za-z0-9._-]+/g, '_') || 'treenode'}.json`;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   async function handleImportLocal(e: Event) {
