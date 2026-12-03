@@ -23,7 +23,7 @@
  * Seeds: TREENODE_FUZZ_SEEDS ("N" or "A-B"), default 0..39.
  */
 
-import { execFileSync } from 'child_process';
+import { spawn } from 'child_process';
 import { resolve } from 'path';
 import { describe, expect, it } from 'vitest';
 import { checkTables } from './domain/check';
@@ -246,17 +246,34 @@ const CHUNK = 50;
 const ALL = seeds();
 const CHUNKS = Array.from({ length: Math.ceil(ALL.length / CHUNK) }, (_, i) => ALL.slice(i * CHUNK, (i + 1) * CHUNK));
 
+function runPython(code: string, input: string): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const proc = spawn('uv', ['run', 'python', '-c', code], {
+      cwd: REPO_ROOT,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    proc.stdout.on('data', (chunk: Buffer) => out.push(chunk));
+    proc.stderr.on('data', (chunk: Buffer) => err.push(chunk));
+    proc.on('error', reject);
+    proc.on('close', (codeExit) => {
+      if (codeExit !== 0) {
+        reject(new Error(`python exited ${codeExit}: ${Buffer.concat(err).toString('utf-8')}`));
+      } else {
+        resolvePromise(Buffer.concat(out).toString('utf-8'));
+      }
+    });
+    proc.stdin.end(input, 'utf-8');
+  });
+}
+
 describe('Python-vs-JS parity & cross-engine fuzz: JSON full-fidelity export/import', () => {
   it.each(CHUNKS.map((c) => [c[0], c[c.length - 1], c]))(
     'seeds %i-%i: JSON full-fidelity export & import agree',
     { timeout: 600_000 },
-    (_a, _b, chunk) => {
-      const raw = execFileSync('uv', ['run', 'python', '-c', PY_GEN], {
-        cwd: REPO_ROOT,
-        input: JSON.stringify(chunk),
-        encoding: 'utf-8',
-        maxBuffer: 1 << 30,
-      });
+    async (_a, _b, chunk) => {
+      const raw = await runPython(PY_GEN, JSON.stringify(chunk));
       const cases = JSON.parse(raw) as PySeed[];
       const failures: string[] = [];
       const toReimportInPy: { seed: number; py_json: string; js_json: string }[] = [];
@@ -423,12 +440,7 @@ describe('Python-vs-JS parity & cross-engine fuzz: JSON full-fidelity export/imp
       }
 
       if (toReimportInPy.length > 0) {
-        const pyErrsRaw = execFileSync('uv', ['run', 'python', '-c', PY_REIMPORT], {
-          cwd: REPO_ROOT,
-          input: JSON.stringify(toReimportInPy),
-          encoding: 'utf-8',
-          maxBuffer: 1 << 30,
-        });
+        const pyErrsRaw = await runPython(PY_REIMPORT, JSON.stringify(toReimportInPy));
         const pyErrs = JSON.parse(pyErrsRaw) as string[];
         failures.push(...pyErrs);
       }
