@@ -144,7 +144,7 @@ export function exportTablesToJson(tables: DbTables, roots?: number[] | null): s
   const nodeById = new Map<number, NodeRow>(tables.node.map((n) => [n.id, n]));
 
   const isSubtree = roots !== undefined && roots !== null;
-  const rootIds = isSubtree ? index.topmost(roots) : index.roots();
+  const rootIds = isSubtree ? index.topmost(roots.filter((r) => index.isLive(r))) : index.roots();
 
   const valsByNodeDef = new Map<number, Map<number, FieldValueRow>>();
   for (const v of tables.field_value) {
@@ -289,7 +289,8 @@ export function exportTablesToJson(tables: DbTables, roots?: number[] | null): s
             peff.get(d.overrides_def_id!),
           ),
         }))
-        .filter((ov) => Object.keys(ov).length > 1),
+        .filter((ov) => Object.keys(ov).length > 1)
+        .sort((a, b) => pyCmp(a.field, b.field)),
     });
   }
 

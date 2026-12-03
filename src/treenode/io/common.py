@@ -11,7 +11,9 @@ from treenode.errors import NotFoundError
 
 
 def export_roots(store: Store, roots: list[int] | None) -> list[int]:
-    return list(store.index.roots()) if roots is None else store.index.topmost(roots)
+    if roots is None:
+        return list(store.index.roots())
+    return store.index.topmost([r for r in roots if store.index.is_live(r)])
 
 
 def walk_with_depth(store: Store, roots: list[int]) -> Iterator[tuple[int, int]]:

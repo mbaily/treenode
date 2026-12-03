@@ -156,11 +156,14 @@ def export(store: Store, roots: list[int] | None = None) -> str:
             "default_tags": T.own_default_tags(store, t.id),
             "fields": [{"name": d.name, "kind": d.kind.value, **_opts(d)}
                        for d in own if d.overrides_def_id is None],
-            "overrides": [
-                {"field": d.name, **ov}
-                for d in own if d.overrides_def_id
-                if (ov := _override_opts(d, all_type_defs.get(d.overrides_def_id), peff.get(d.overrides_def_id)))
-            ],
+            "overrides": sorted(
+                (
+                    {"field": d.name, **ov}
+                    for d in own if d.overrides_def_id
+                    if (ov := _override_opts(d, all_type_defs.get(d.overrides_def_id), peff.get(d.overrides_def_id)))
+                ),
+                key=lambda o: o["field"],
+            ),
         })
 
     doc: dict[str, Any] = {

@@ -186,8 +186,10 @@ for seed in json.loads(sys.stdin.read()):
     s = build_rich_db(rnd)
     py_json = export_text(s, "json")
     live = list(s.index.walk())
+    dead = [nid for nid in s.index.entries if not s.index.is_live(nid)]
     picks = rnd.sample(live, min(len(live), rnd.randint(1, 3))) if live else []
     py_sub = export_text(s, "json", picks) if picks else None
+    py_empty_sub = export_text(s, "json", [])
     parsed_tags = [
         sorted(r["tag"] for r in s.read("SELECT tag FROM node_tag WHERE node_id=? AND source='parsed'", (nid,)))
         for nid in live
@@ -197,7 +199,9 @@ for seed in json.loads(sys.stdin.read()):
         "tables": sync.get_full_snapshot(s)["tables"],
         "py_json": py_json,
         "picks": picks,
+        "dead": dead[:2],
         "py_sub": py_sub,
+        "py_empty_sub": py_empty_sub,
         "eff_types": effective_type_summary(s),
         "parsed_tags": parsed_tags,
     })
@@ -231,7 +235,9 @@ type PySeed = {
   tables: DbTables;
   py_json: string;
   picks: number[];
+  dead: number[];
   py_sub: string | null;
+  py_empty_sub: string;
   eff_types: unknown[];
   parsed_tags: string[][];
 };
@@ -266,13 +272,22 @@ describe('Python-vs-JS parity & cross-engine fuzz: JSON full-fidelity export/imp
           );
         }
 
-        // 2. Subtree export parity (when non-empty)
+        // 2. Subtree export parity (empty roots, live picks, and dirty roots with non-existent/dead IDs)
+        const jsEmptySub = exportTablesToJson(cs.tables, []);
+        if (jsEmptySub !== cs.py_empty_sub) {
+          failures.push(`seed ${cs.seed} empty-roots export mismatch`);
+        }
         if (cs.py_sub !== null && cs.picks.length > 0) {
           const jsSub = exportTablesToJson(cs.tables, cs.picks);
           if (jsSub !== cs.py_sub) {
             failures.push(
               `seed ${cs.seed} subtree export mismatch (picks=${JSON.stringify(cs.picks)}):\n  js: ${jsSub.slice(0, 600)}\n  py: ${cs.py_sub.slice(0, 600)}`,
             );
+          }
+          const dirty = [...cs.picks, 999999, ...cs.dead];
+          const jsDirty = exportTablesToJson(cs.tables, dirty);
+          if (jsDirty !== cs.py_sub) {
+            failures.push(`seed ${cs.seed} dirty-roots export mismatch (dirty=${JSON.stringify(dirty)})`);
           }
         }
 
@@ -311,30 +326,53 @@ describe('Python-vs-JS parity & cross-engine fuzz: JSON full-fidelity export/imp
           failures.push(`seed ${cs.seed} JS import threw: ${(err as Error).stack || String(err)}`);
         }
 
-        // 3b. Simulate offline negative temp IDs (as produced by SyncEngine while offline)
+        // 3b. Simulate offline negative temp IDs across nodes, types, field_defs, and bookmarks
         if (cs.seed % 5 === 0 && cs.tables.node.length > 0) {
           const cloned = JSON.parse(JSON.stringify(cs.tables)) as DbTables;
           let nextNeg = -1;
           const nodeRemap = new Map<number, number>();
+          const typeRemap = new Map<number, number>();
+          const defRemap = new Map<number, number>();
+          for (const t of cloned.type) {
+            if (!t.builtin && rnd() < 0.5) typeRemap.set(t.id, nextNeg--);
+          }
+          for (const d of cloned.field_def) {
+            if (rnd() < 0.5) defRemap.set(d.id, nextNeg--);
+          }
           for (const n of cloned.node) {
             if (n.deleted_at === null && n.branch_id === null && rnd() < 0.5) {
               nodeRemap.set(n.id, nextNeg--);
             }
           }
-          if (nodeRemap.size > 0) {
+          if (nodeRemap.size > 0 || typeRemap.size > 0 || defRemap.size > 0) {
+            for (const t of cloned.type) {
+              if (typeRemap.has(t.id)) t.id = typeRemap.get(t.id)!;
+              if (t.parent_id !== null && typeRemap.has(t.parent_id)) t.parent_id = typeRemap.get(t.parent_id)!;
+              if (t.child_type_id !== null && typeRemap.has(t.child_type_id)) t.child_type_id = typeRemap.get(t.child_type_id)!;
+            }
+            for (const td of cloned.type_default_tag) {
+              if (typeRemap.has(td.type_id)) td.type_id = typeRemap.get(td.type_id)!;
+            }
             for (const n of cloned.node) {
               if (nodeRemap.has(n.id)) n.id = nodeRemap.get(n.id)!;
               if (n.parent_id !== null && nodeRemap.has(n.parent_id)) n.parent_id = nodeRemap.get(n.parent_id)!;
+              if (typeRemap.has(n.type_id)) n.type_id = typeRemap.get(n.type_id)!;
             }
             for (const r of cloned.node_tag) {
               if (nodeRemap.has(r.node_id)) r.node_id = nodeRemap.get(r.node_id)!;
             }
             for (const d of cloned.field_def) {
+              if (defRemap.has(d.id)) d.id = defRemap.get(d.id)!;
               if (d.owner_kind === 'node' && nodeRemap.has(d.owner_id)) d.owner_id = nodeRemap.get(d.owner_id)!;
+              if (d.owner_kind === 'type' && typeRemap.has(d.owner_id)) d.owner_id = typeRemap.get(d.owner_id)!;
+              if (d.overrides_def_id !== null && defRemap.has(d.overrides_def_id)) {
+                d.overrides_def_id = defRemap.get(d.overrides_def_id)!;
+              }
             }
             const linkDefIds = new Set(cloned.field_def.filter((d) => d.kind === 'node_link').map((d) => d.id));
             for (const fv of cloned.field_value) {
               if (nodeRemap.has(fv.node_id)) fv.node_id = nodeRemap.get(fv.node_id)!;
+              if (defRemap.has(fv.field_def_id)) fv.field_def_id = defRemap.get(fv.field_def_id)!;
               if (linkDefIds.has(fv.field_def_id)) {
                 const oldTarget = Number(fv.value_text);
                 if (nodeRemap.has(oldTarget)) {

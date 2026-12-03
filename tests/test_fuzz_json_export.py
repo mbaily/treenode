@@ -41,7 +41,9 @@ from typing import Any
 
 import pytest
 from conftest import dump, fuzz_seeds, index_snapshot
+from uihelp import run_ui
 
+from treenode.cli import main as cli_main
 from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
@@ -52,7 +54,7 @@ from treenode.core.index import NodeIndex
 from treenode.core.sheet import Sheet
 from treenode.core.store import Store
 from treenode.errors import TreenodeError
-from treenode.io import export_text, import_text
+from treenode.io import export_file, export_text, import_file, import_text
 from treenode.web.app import create_app
 
 ALL_KINDS = list(Kind)
@@ -69,7 +71,7 @@ NOTE_LINES = [
 ]
 TYPE_NAMES = [
     "Task", "Project", "Sub Task", "Café", "项目", "Item-A", "Log_1", "Invoice", "Note+",
-    "Event", "Metric", "Contact", "Bug #1",
+    "Event", "Metric", "Contact", "Bug #1", "Multi\nLineType",
 ]
 ICONS = [None, "★", "📋", "D", "🔧", "$", "🔥"]
 COLORS = [None, "red", "cyan", "#ff00aa", "green", "yellow"]
@@ -602,7 +604,11 @@ def effective_type_summary(store: Store) -> list[dict[str, Any]]:
 
 def live_node_summary(store: Store, roots: list[int] | None = None) -> list[dict[str, Any]]:
     """Summarize live nodes in walk order with ref-independent node_link indices."""
-    root_ids = list(store.index.roots()) if roots is None else store.index.topmost(roots)
+    root_ids = (
+        list(store.index.roots())
+        if roots is None
+        else store.index.topmost([r for r in roots if store.index.is_live(r)])
+    )
     walked: list[tuple[int, int]] = []
     stack = [(r, 0) for r in reversed(root_ids)]
     while stack:
@@ -718,7 +724,7 @@ def corrupt_doc(rnd: random.Random, text: str) -> str:
 
 
 @pytest.mark.parametrize("seed", fuzz_seeds(range(20)))
-def test_fuzz_json_full_fidelity(seed: int) -> None:
+def test_fuzz_json_full_fidelity(seed: int, tmp_path) -> None:
     rnd = random.Random(seed)
     src = build_rich_db(rnd)
     assert_intact(src, f"seed={seed} build")
@@ -746,6 +752,15 @@ def test_fuzz_json_full_fidelity(seed: int) -> None:
     assert dst_doc.get("saved_searches") == src_doc.get("saved_searches"), f"seed={seed}: saved_searches diverged"
     assert dst_doc.get("voice_readouts") == src_doc.get("voice_readouts"), f"seed={seed}: voice_readouts diverged"
 
+    # File-based export_file / import_file parity (TUI & CLI disk layer)
+    f_out = tmp_path / f"exp_{seed}.json"
+    export_file(src, None, f_out)
+    assert f_out.read_text(encoding="utf-8") == json1, f"seed={seed}: export_file mismatch"
+    f_dst = Store.memory()
+    import_file(f_dst, None, f_out)
+    assert_intact(f_dst, f"seed={seed} import_file")
+    assert normalize_json_doc(export_text(f_dst, "json")) == src_doc, f"seed={seed}: import_file diverged"
+
     # Undo/redo of whole-DB import (when anything was imported)
     after_import = dump(dst), index_snapshot(dst)
     if dst.undo_history():
@@ -755,14 +770,23 @@ def test_fuzz_json_full_fidelity(seed: int) -> None:
         assert dst.redo() is not None
         assert (dump(dst), index_snapshot(dst)) == after_import, f"seed={seed}: redo diverged"
 
-    # 2. Subtree export (1..3 random roots, testing topmost deduplication & type pruning)
+    # 2. Subtree export (1..3 random roots + empty roots + stale/non-live roots)
     live = list(src.index.walk())
+    dead = [nid for nid in src.index.entries if not src.index.is_live(nid)]
+    empty_sub = export_text(src, "json", [])
+    parsed_empty = json.loads(empty_sub)
+    assert parsed_empty["nodes"] == [] and "saved_searches" not in parsed_empty
+
     if live:
         picks = rnd.sample(live, min(len(live), rnd.randint(1, 3)))
         sub1 = export_text(src, "json", picks)
         parsed_sub = json.loads(sub1)
         assert "saved_searches" not in parsed_sub, f"seed={seed}: subtree had saved_searches"
         assert "voice_readouts" not in parsed_sub, f"seed={seed}: subtree had voice_readouts"
+
+        # Mixing non-existent / trashed / inactive-branch IDs into roots must ignore them cleanly
+        dirty_roots = list(picks) + [999999] + (dead[:1] if dead else [])
+        assert export_text(src, "json", dirty_roots) == sub1, f"seed={seed}: dirty roots diverged"
 
         sub_dst = Store.memory()
         import_text(sub_dst, "json", sub1)
@@ -781,7 +805,7 @@ def test_fuzz_json_full_fidelity(seed: int) -> None:
         assert src.undo() is not None
         assert (dump(src), index_snapshot(src)) == before_src, f"seed={seed}: subtree re-import undo"
 
-    # 3. Web `/api/export/json` endpoint parity (on 1 in 5 seeds to keep 2600-seed runtime snappy)
+    # 3. Web HTTP `/api/export/json`, `/api/import/json`, and `/api/sync/full` (1 in 5 seeds = 1200/6000)
     if seed % 5 == 0:
         from starlette.testclient import TestClient
 
@@ -798,8 +822,100 @@ def test_fuzz_json_full_fidelity(seed: int) -> None:
                 resp_sub = client.get(f"/api/export/json?roots={qs}")
                 assert resp_sub.status_code == 200
                 assert resp_sub.text == export_text(src, "json", picks), f"seed={seed}: web subtree export mismatch"
+                # Stale/non-existent/dead root IDs in query string must not 500 or leak trashed nodes
+                dirty_qs = qs + ",999999" + (f",{dead[0]}" if dead else "")
+                resp_dirty = client.get(f"/api/export/json?roots={dirty_qs}")
+                assert resp_dirty.status_code == 200, f"seed={seed}: web dirty roots status {resp_dirty.status_code}"
+                assert resp_dirty.text == resp_sub.text, f"seed={seed}: web dirty roots mismatch"
 
-    # 4. Mangled text & structurally corrupted JSON payloads
+        # Web POST /api/import/json into fresh server DB -> GET /api/export/json & /api/sync/full
+        web_dst = Store.memory()
+        dst_app = create_app(web_dst)
+        with TestClient(dst_app, base_url="http://testserver") as dclient:
+            r_imp = dclient.post(
+                "/api/import/json",
+                json={"text": json1, "parent_id": None},
+                headers={"X-Requested-With": "treenode", "Accept": "application/json"},
+            )
+            assert r_imp.status_code == 200 and r_imp.json().get("ok") is True, (seed, r_imp.text)
+            r_exp = dclient.get("/api/export/json")
+            assert r_exp.status_code == 200
+            assert normalize_json_doc(r_exp.text) == src_doc, f"seed={seed}: web import->export diverged"
+            r_snap = dclient.get("/api/sync/full", headers={"Accept": "application/json"})
+            assert r_snap.status_code == 200 and "tables" in r_snap.json()
+        assert_intact(web_dst, f"seed={seed} web POST /api/import/json")
+
+    # 4. TUI `:export` and `:import` commands (1 in 15 seeds = 400 real Textual TUI sessions / 6000)
+    if seed % 15 == 0:
+        tui_whole = tmp_path / f"tui_whole_{seed}.json"
+        tui_hoist = tmp_path / f"tui_hoist_{seed}.json"
+        tui_sub = tmp_path / f"tui_sub_{seed}.json"
+        hoist_id = rnd.choice(live) if live else None
+        sel_ids = rnd.sample(live, min(len(live), rnd.randint(1, 3))) if live else []
+
+        async def _tui_export_session(ui):
+            await ui.cmd(f"export {tui_whole}")
+            assert "exported to" in ui.status, (seed, ui.status)
+            if hoist_id is not None:
+                ui.app.tree_screen.tree.root = hoist_id
+                ui.app.tree_screen.refresh_tree()
+                await ui.settle()
+                await ui.cmd(f"export json {tui_hoist}")
+                assert "exported to" in ui.status, (seed, ui.status)
+                ui.app.tree_screen.tree.root = None
+                ui.app.tree_screen.refresh_tree()
+                await ui.settle()
+            if sel_ids:
+                ui.app.selection = set(sel_ids)
+                await ui.settle()
+                await ui.cmd(f"export json {tui_sub} --subtree")
+                assert "exported to" in ui.status, (seed, ui.status)
+
+        run_ui(src, _tui_export_session)
+        assert tui_whole.read_text(encoding="utf-8") == json1, f"seed={seed}: TUI :export whole mismatch"
+        if hoist_id is not None:
+            assert tui_hoist.read_text(encoding="utf-8") == export_text(src, "json", [hoist_id]), (
+                f"seed={seed}: TUI :export hoist mismatch"
+            )
+        if sel_ids:
+            assert tui_sub.read_text(encoding="utf-8") == export_text(src, "json", sel_ids), (
+                f"seed={seed}: TUI :export --subtree mismatch"
+            )
+
+        # Import in a fresh TUI session + TUI undo
+        tui_dst = Store.memory()
+
+        async def _tui_import_session(ui):
+            await ui.cmd(f"import {tui_whole} --top")
+            assert "imported" in ui.status, (seed, ui.status)
+            assert normalize_json_doc(export_text(ui.store, "json")) == src_doc
+            if ui.store.undo_history():
+                await ui.press("u")
+                assert ui.store.index.roots() == []
+
+        run_ui(tui_dst, _tui_import_session)
+        assert_intact(tui_dst, f"seed={seed} TUI :import + undo")
+
+    # 5. CLI `treenode export` / `treenode import` on real SQLite DB files (1 in 20 seeds = 300/6000)
+    if seed % 20 == 0:
+        src_db = tmp_path / f"cli_src_{seed}.db"
+        dst_db = tmp_path / f"cli_dst_{seed}.db"
+        cli_json = tmp_path / f"cli_out_{seed}.json"
+        # Save src memory DB to disk via SQLite backup API
+        disk = Store.open(src_db)
+        src.conn.backup(disk.conn)
+        disk.close()
+        assert cli_main(["export", str(src_db), str(cli_json)]) == 0
+        assert cli_json.read_text(encoding="utf-8") == json1, f"seed={seed}: CLI export mismatch"
+        assert cli_main(["import", str(dst_db), str(cli_json)]) == 0
+        reopened = Store.open(dst_db)
+        try:
+            assert_intact(reopened, f"seed={seed} CLI import")
+            assert normalize_json_doc(export_text(reopened, "json")) == src_doc, f"seed={seed}: CLI round-trip diverged"
+        finally:
+            reopened.close()
+
+    # 6. Mangled text & structurally corrupted JSON payloads
     for bad in (mangle_text(rnd, json1), corrupt_doc(rnd, json1), corrupt_doc(rnd, json1)):
         ms = Store.memory()
         b0 = dump(ms)
