@@ -39,9 +39,9 @@ def import_(
         if not line:
             continue
         try:
-            obj = json.loads(line)
-        except json.JSONDecodeError as e:
-            raise ValidationError(f"line {lineno}: invalid JSON: {e}") from e
+            obj = json_io.loads_strict(line)
+        except ValidationError as e:
+            raise ValidationError(f"line {lineno}: {e}") from e
         try:
             docs.append(json_io._normalize_doc(obj))
         except ValidationError as e:
@@ -54,12 +54,14 @@ def import_(
         "nodes": [],
         "bookmarks": [],
         "saved_searches": [],
+        "voice_readouts": [],
     }
     for doc in docs:
         combined["types"].extend(doc.get("types") or [])
         combined["nodes"].extend(doc.get("nodes") or [])
         combined["bookmarks"].extend(doc.get("bookmarks") or [])
         combined["saved_searches"].extend(doc.get("saved_searches") or [])
+        combined["voice_readouts"].extend(doc.get("voice_readouts") or [])
     try:
         return json_io.import_doc(
             tx, combined, parent_id,

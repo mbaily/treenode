@@ -44,6 +44,30 @@ export interface TreenodeJsonDoc {
 
 const VALID_KINDS = new Set<string>(ALL_KINDS);
 const ISO_UTC_DT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function validateParsedJson(root: unknown): void {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (typeof cur === 'string') {
+      if (LONE_SURROGATE_RE.test(cur)) {
+        throw new Error('JSON contains invalid lone UTF-16 surrogate');
+      }
+    } else if (typeof cur === 'number') {
+      if (!Number.isFinite(cur)) {
+        throw new Error('non-finite JSON number not allowed');
+      }
+    } else if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
+    } else if (cur !== null && typeof cur === 'object') {
+      for (const k of Object.keys(cur as Record<string, unknown>)) {
+        stack.push(k);
+        stack.push((cur as Record<string, unknown>)[k]);
+      }
+    }
+  }
+}
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -493,6 +517,7 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
   } catch (e) {
     throw new Error(`Invalid JSON: ${(e as Error).message}`);
   }
+  validateParsedJson(parsed);
   if (!isPlainObject(parsed) || parsed.format !== 'treenode') {
     throw new Error('Not a treenode JSON export');
   }
@@ -752,7 +777,10 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
 
     if ('ref' in item && item.ref !== null && item.ref !== undefined) {
       const ref = item.ref;
-      if (typeof ref === 'boolean' || (typeof ref !== 'string' && typeof ref !== 'number')) {
+      if (
+        typeof ref === 'boolean' ||
+        (typeof ref !== 'string' && !(typeof ref === 'number' && Number.isInteger(ref)))
+      ) {
         throw new Error("node 'ref' must be a string or integer");
       }
       refMap.set(ref, nid);
@@ -939,7 +967,10 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
   for (const bItem of rawBookmarks) {
     if (!isPlainObject(bItem)) throw new Error('bookmark entries must be objects');
     const bnode = bItem.node;
-    if (typeof bnode === 'boolean' || (typeof bnode !== 'string' && typeof bnode !== 'number')) {
+    if (
+      typeof bnode === 'boolean' ||
+      (typeof bnode !== 'string' && !(typeof bnode === 'number' && Number.isInteger(bnode)))
+    ) {
       continue;
     }
     const target = refMap.get(bnode);

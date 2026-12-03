@@ -23,6 +23,7 @@ deleting unmentioned fields, manual tags, or children.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -276,6 +277,44 @@ def _normalize_doc(raw: Any) -> dict[str, Any]:
     raise ValidationError("not a treenode JSON export (expected 'format': 'treenode' or a node with 'name')")
 
 
+def _reject_constant(val: str) -> Any:
+    raise ValidationError(f"non-standard JSON constant not allowed: {val}")
+
+
+def _validate_parsed_json(obj: Any) -> None:
+    """Reject lone UTF-16 surrogates and non-finite floats (e.g. 1e1000) iteratively."""
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            try:
+                cur.encode("utf-8")
+            except UnicodeEncodeError as e:
+                raise ValidationError("JSON contains invalid lone UTF-16 surrogate") from e
+        elif isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise ValidationError("non-finite JSON number not allowed")
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def loads_strict(text: str) -> Any:
+    """Parse strict RFC 8259 JSON (rejects NaN/Infinity, >4300-digit ints,
+    overflow floats, and lone UTF-16 surrogates) raising ValidationError."""
+    try:
+        raw = json.loads(text, parse_constant=_reject_constant)
+    except ValidationError:
+        raise
+    except (json.JSONDecodeError, ValueError) as e:
+        raise ValidationError(f"invalid JSON: {e}") from e
+    _validate_parsed_json(raw)
+    return raw
+
+
 def import_(
     tx: Tx,
     text: str,
@@ -286,10 +325,7 @@ def import_(
     merge_key: str | None = None,
     stats: dict[str, int] | None = None,
 ) -> list[int]:
-    try:
-        raw = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise ValidationError(f"invalid JSON: {e}") from e
+    raw = loads_strict(text)
     is_envelope = isinstance(raw, dict) and "format" in raw
     doc = _normalize_doc(raw)
     try:
