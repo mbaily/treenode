@@ -29,6 +29,7 @@ SUITES = [
     "tests/test_remote_sync.py::test_replica_restart_after_lost_push_fuzz",
     "tests/test_fuzz_formats.py",
     "tests/test_fuzz_json_export.py",
+    "tests/test_fuzz_backup.py",
     "tests/test_ui_random.py",
     "tests/test_headless_fuzz.py",
     "frontend/src/lib/domain/fuzz_parity.test.ts",
