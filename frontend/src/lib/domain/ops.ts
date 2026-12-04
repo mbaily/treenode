@@ -1100,9 +1100,82 @@ export { expandTabs, PY_WS, pyLstrip, pyRstrip, pySplit, pyStrip };
 // A name that reads as a bulleted line once leading backslashes are removed
 // (see escape_bullet in src/treenode/io/common.py).
 const ESCAPABLE_BULLET_RE = /^(\\*)[-*+•](?: |$)/;
+// A name that reads as a checkbox prefix (`[ ] `, `[x] `, `[X] `, `[c] `, `[C] `)
+// once leading backslashes are removed (see escape_checkbox in src/treenode/io/common.py).
+const ESCAPABLE_CHECKBOX_RE = /^(\\*)\[([ xXcC])\][ \t]+([^\n]+)$/;
+
+export type CheckboxState = boolean | typeof CANCELLED;
 
 export function escapeBullet(name: string): string {
   return ESCAPABLE_BULLET_RE.test(name) ? '\\' + name : name;
+}
+
+export function escapeCheckbox(name: string): string {
+  return ESCAPABLE_CHECKBOX_RE.test(name) ? '\\' + name : name;
+}
+
+export function stripCheckbox(text: string): [string, CheckboxState | null] {
+  const m = ESCAPABLE_CHECKBOX_RE.exec(text);
+  if (!m) return [text, null];
+  if (m[1]) return [text.slice(1), null];
+  const name = pyStrip(m[3]);
+  if (!name) return [text, null];
+  const ch = m[2];
+  const state: CheckboxState = ch === ' ' ? false : ch === 'x' || ch === 'X' ? true : CANCELLED;
+  return [name, state];
+}
+
+function pickCheckboxName(taken: Set<string>): string {
+  for (const cand of ['completed', 'done', 'checked', 'checkbox']) {
+    if (!taken.has(cand)) return cand;
+  }
+  let i = 2;
+  while (taken.has(`completed_${i}`)) i++;
+  return `completed_${i}`;
+}
+
+export function applyCheckbox(ctx: OpContext, nid: number, state: CheckboxState): void {
+  const node = getNode(ctx.tables, nid);
+  const typeId = node.type_id;
+  const cbDefs = effectiveTypeFields(ctx.tables, typeId).filter((d) => d.kind === 'checkbox');
+  let def: ParsedFieldDef;
+  if (cbDefs.length > 0) {
+    def = cbDefs[0];
+    if (state === CANCELLED && !def.allow_cancelled) {
+      let effId = def.id;
+      for (const t of typeChain(ctx.tables, typeId)) {
+        for (const od of ownFieldDefs(ctx.tables, 'type', t.id)) {
+          if (od.id === def.id || od.overrides_def_id === def.id) {
+            effId = od.id;
+          }
+        }
+      }
+      const row = ctx.tables.field_def.find((r) => r.id === effId);
+      if (row) row.allow_cancelled = 1;
+      def = { ...def, allow_cancelled: true };
+    }
+  } else {
+    const taken = new Set(nodeFields(ctx.tables, nid).map((f) => pyCasefold(f.name)));
+    const name = pickCheckboxName(taken);
+    const did = addFieldDef(
+      ctx,
+      'node',
+      nid,
+      name,
+      'checkbox',
+      state === CANCELLED ? { allow_cancelled: true } : {},
+    );
+    const row = ctx.tables.field_def.find((r) => r.id === did)!;
+    def = fieldDefFromRow(row);
+  }
+  if (state === false) {
+    const cur = ctx.tables.field_value.find((v) => v.node_id === nid && v.field_def_id === def.id);
+    if (cur && cur.value_text !== 'false') {
+      writeFieldValueRow(ctx.tables, nid, def, false);
+    }
+  } else {
+    writeFieldValueRow(ctx.tables, nid, def, state);
+  }
 }
 
 /** Indented outline text -> [depth, name] (parse_indented in src/treenode/io/common.py). */
@@ -1143,7 +1216,7 @@ export function exportSubtreeText(
   const visit = (nid: number, depth: number) => {
     const e = index.get(nid);
     if (!e) return;
-    lines.push('  '.repeat(depth) + escapeBullet(e.name));
+    lines.push('  '.repeat(depth) + escapeCheckbox(escapeBullet(e.name)));
     for (const c of index.children(nid)) {
       visit(c, depth + 1);
     }
@@ -1152,22 +1225,61 @@ export function exportSubtreeText(
   return lines.length > 0 ? lines.join('\n') + '\n' : '';
 }
 
+export type PastePlacement = {
+  where?: 'child' | 'below' | 'above' | 'top';
+  targetId?: number | null;
+};
+
 export function pasteOutline(
   ctx: OpContext,
   text: string,
   parentId: number | null = null,
+  placement?: PastePlacement,
 ): number[] {
-  if (parentId !== null) requireLive(ctx.index, parentId);
+  let dstParent: number | null = parentId;
+  let dstPos: number | null = null;
+  const where = placement?.where;
+  if (where) {
+    if (where === 'top') {
+      dstParent = null;
+      dstPos = null;
+    } else {
+      const anchor =
+        placement?.targetId !== undefined && placement.targetId !== null ? placement.targetId : parentId;
+      if (anchor === null) {
+        dstParent = null;
+        dstPos = null;
+      } else {
+        requireLive(ctx.index, anchor);
+        if (where === 'child') {
+          dstParent = anchor;
+          dstPos = null;
+        } else {
+          const e = ctx.index.get(anchor)!;
+          dstParent = e.parent_id;
+          dstPos = e.position + (where === 'below' ? 1 : 0);
+        }
+      }
+    }
+  } else if (dstParent !== null) {
+    requireLive(ctx.index, dstParent);
+  }
+
   const parsed = parseIndented(text);
   if (parsed.length === 0) throw new Error('nothing to paste');
 
   const topCreated: number[] = [];
   const stack: number[] = []; // node id at each depth
-  for (const [depth, name] of parsed) {
+  let curPos = dstPos;
+  for (const [depth, rawName] of parsed) {
+    const [name, cb] = stripCheckbox(rawName);
     stack.length = Math.min(depth, stack.length);
-    const targetParent = stack.length > 0 ? stack[stack.length - 1] : parentId;
-    const nid = createNode(ctx, name, targetParent, null, null);
-    if (stack.length === 0) topCreated.push(nid);
+    const isTop = stack.length === 0;
+    const targetParent = isTop ? dstParent : stack[stack.length - 1];
+    const pos = isTop && curPos !== null ? curPos++ : null;
+    const nid = createNode(ctx, name, targetParent, pos, null);
+    if (cb !== null) applyCheckbox(ctx, nid, cb);
+    if (isTop) topCreated.push(nid);
     stack.push(nid);
   }
   return topCreated;

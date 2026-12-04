@@ -929,15 +929,33 @@ class TreeScreen(BaseScreen):
     def do_paste_child(self) -> None:
         self._paste("child")
 
-    def do_paste_clipboard(self) -> None:
+    def _paste_clipboard(self, where: str) -> None:
         text = clipboard.paste()
         if not text.strip():
             raise ValidationError("clipboard is empty")
-        parent = self.cursor if self.cursor is not None else self.tree.root
-        new = import_text(self.store, "txt", text, parent)
-        if parent is not None:
-            ops.set_expanded(self.store, parent, True)
-        self.after_change(new[0] if new else None, f"pasted {_plural(len(new), 'top-level node')}")
+        cid = self.cursor
+        if cid is None:
+            new = import_text(self.store, "txt", text, self.tree.root)
+            if self.tree.root is not None:
+                ops.set_expanded(self.store, self.tree.root, True)
+        elif where == "child":
+            new = import_text(self.store, "txt", text, cid)
+            ops.set_expanded(self.store, cid, True)
+        else:
+            new = import_text(self.store, "txt", text, where=where, target_id=cid)
+        if not new:
+            raise ValidationError("clipboard has no items to paste")
+        self.after_change(new[0], f"pasted {_plural(len(new), 'top-level node')}")
+        self.goto(new[0], record=False)
+
+    def do_paste_clipboard(self) -> None:
+        self._paste_clipboard("child")
+
+    def do_paste_clipboard_sibling(self) -> None:
+        self._paste_clipboard("below")
+
+    def do_paste_clipboard_sibling_above(self) -> None:
+        self._paste_clipboard("above")
 
     async def do_move_to(self) -> None:
         targets = self.targets()

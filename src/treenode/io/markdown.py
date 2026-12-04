@@ -12,7 +12,8 @@ import re
 import textwrap
 
 from treenode.core.store import Store, Tx
-from treenode.io.common import build_from_items, export_roots, walk_with_depth
+from treenode.io.common import (build_from_items, escape_checkbox, export_roots,
+                                strip_checkbox, walk_with_depth)
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 _BULLET = re.compile(r"^(\s*)(?:[-*+•]|[0-9]+[.)])\s+(.*)$")
@@ -53,7 +54,7 @@ def export(store: Store, roots: list[int] | None = None) -> str:
         row = store.get("node", nid)
         assert row is not None
         pad = "  " * d
-        out.append(f"{pad}- {row['name']}")
+        out.append(f"{pad}- {escape_checkbox(row['name'])}")
         if row["notes"]:
             for line in row["notes"].rstrip("\n").split("\n"):
                 out.append(f"{pad}  {_escape_note(line)}" if line.strip() else "")
@@ -89,5 +90,6 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
         else:
             lines = _content_lines(raws, col)
         body = "\n".join(_unescape_note(ln) for ln in lines).strip("\n")
-        built.append((depth, name, body, [], None))
+        clean_name, cb = strip_checkbox(name)
+        built.append((depth, clean_name, body, [], None, cb))
     return build_from_items(tx, built, parent_id)

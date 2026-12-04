@@ -79,6 +79,7 @@ interface OutlineItem {
   notes: string;
   tags: string[];
   typeName: string | null;
+  checkbox?: ops.CheckboxState | null;
 }
 
 function buildFromItems(
@@ -98,6 +99,9 @@ function buildFromItems(
     const tid = resolveOrCreateType(ctx, it.typeName, typeCache);
     const nid = ops.createNode(ctx, it.name, par, null, tid, it.notes);
     if (it.tags.length > 0) safeAddManualTags(ctx, nid, it.tags);
+    if (it.checkbox !== undefined && it.checkbox !== null) {
+      ops.applyCheckbox(ctx, nid, it.checkbox);
+    }
     if (par === parentId) roots.push(nid);
     stack.push([it.depth, nid]);
   }
@@ -323,7 +327,7 @@ export function exportMarkdown(
     const row = nodeById.get(nid);
     if (!row) continue;
     const pad = '  '.repeat(d);
-    out.push(`${pad}- ${row.name}`);
+    out.push(`${pad}- ${ops.escapeCheckbox(row.name)}`);
     if (row.notes) {
       const trimmed = row.notes.replace(/\n+$/, '');
       for (const line of trimmed.split('\n')) {
@@ -374,12 +378,14 @@ export function importMarkdown(
     const noteLines = it.col === null
       ? dedent(it.raws.map((r) => pyRstrip(ops.expandTabs(r, 4))).join('\n')).split('\n')
       : contentLines(it.raws, it.col);
+    const [cleanName, checkbox] = ops.stripCheckbox(it.name);
     return {
       depth: it.depth,
-      name: it.name,
+      name: cleanName,
       notes: noteLines.map(unescapeNote).join('\n').replace(/^\n+|\n+$/g, ''),
       tags: [],
       typeName: null,
+      checkbox,
     };
   });
   return buildFromItems(ctx, built, parentId);

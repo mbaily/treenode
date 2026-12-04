@@ -186,3 +186,88 @@ def test_csv_subtree_paths_escaped(store):
     c = ops.create_node(store, "c", a)
     text = export_text(store, "csv", [c])
     assert "a\\/b/c" in text
+
+
+@pytest.mark.parametrize("fmt", ["txt", "md"])
+def test_checkbox_import_adhoc_and_typed(store, fmt):
+    # 1. Plain Node (no checkbox field on type): adds ad-hoc 'completed' checkbox
+    if fmt == "txt":
+        src = "[ ] open task\n  - [x] nested done\n[X] upper done\n- [C] cancelled item\n[c] lower cancelled\nplain item\n"
+    else:
+        src = "- [ ] open task\n  - [x] nested done\n- [X] upper done\n- [C] cancelled item\n- [c] lower cancelled\n- plain item\n"
+    roots = import_text(store, fmt, src)
+    assert [store.index.get(i).name for i in roots] == [
+        "open task", "upper done", "cancelled item", "lower cancelled", "plain item",
+    ]
+    nested = store.index.children(roots[0])[0]
+    assert store.index.get(nested).name == "nested done"
+
+    def cb_info(nid):
+        return [(d.name, d.is_adhoc, d.allow_cancelled, st) for d, st in ops.checkbox_states(store, nid)]
+
+    assert cb_info(roots[0]) == [("completed", True, False, False)]
+    assert cb_info(nested) == [("completed", True, False, True)]
+    assert cb_info(roots[1]) == [("completed", True, False, True)]
+    assert cb_info(roots[2]) == [("completed", True, True, "cancelled")]
+    assert cb_info(roots[3]) == [("completed", True, True, "cancelled")]
+    assert cb_info(roots[4]) == []
+
+    # Undo cleanly removes created nodes and ad-hoc fields
+    assert store.undo() == f"Import {fmt}"
+    assert store.index.roots() == []
+
+
+@pytest.mark.parametrize("fmt", ["txt", "md"])
+def test_checkbox_import_uses_type_field_and_enables_cancelled(store, fmt):
+    task_t = ops.create_type(store, "Task")
+    ops.add_field_def(store, "type", task_t, "done", "checkbox", default_value="true")
+    list_t = ops.create_type(store, "TaskList")
+    ops.set_type_child_type(store, list_t, task_t)
+    parent = ops.create_node(store, "Sprint", type_id=list_t)
+
+    src = "- [ ] unchecked\n- [x] checked\n- [C] dropped\n"
+    kids = import_text(store, fmt, src, parent)
+    assert [store.index.get(i).name for i in kids] == ["unchecked", "checked", "dropped"]
+    # Uses type's 'done' field (not ad-hoc), overrides default_value="true" for [ ], enables allow_cancelled for [C]
+    for nid, want in zip(kids, [False, True, "cancelled"]):
+        cbs = ops.checkbox_states(store, nid)
+        assert len(cbs) == 1
+        d, st = cbs[0]
+        assert d.name == "done" and not d.is_adhoc
+        assert d.allow_cancelled is True
+        assert st == want
+
+
+def test_checkbox_import_name_collision_fallback(store):
+    t = ops.create_type(store, "Note")
+    ops.add_field_def(store, "type", t, "completed", "string")
+    holder = ops.create_type(store, "Folder")
+    ops.set_type_child_type(store, holder, t)
+    p = ops.create_node(store, "Folder", type_id=holder)
+    nid, = import_text(store, "txt", "[x] Finish docs\n", p)
+    cbs = ops.checkbox_states(store, nid)
+    assert len(cbs) == 1 and cbs[0][0].name == "done" and cbs[0][1] is True
+
+
+@pytest.mark.parametrize("fmt", ["txt", "md"])
+def test_checkbox_literal_names_roundtrip(store, fmt):
+    names = ["[ ] literal", "[x] done literal", "[C] cancel literal", "\\[ ] escaped", "- [ ] dash box", "[ ]"]
+    for n in names:
+        ops.create_node(store, n)
+    exported = export_text(store, fmt)
+    fresh = Store.memory()
+    import_text(fresh, fmt, exported)
+    assert [fresh.index.get(i).name for i in fresh.index.roots()] == names
+    for i in fresh.index.roots():
+        assert ops.checkbox_states(fresh, i) == []
+
+
+def test_txt_import_as_siblings_below_and_above(store):
+    p = ops.create_node(store, "Parent")
+    a = ops.create_node(store, "A", p)
+    b = ops.create_node(store, "B", p)
+    import_text(store, "txt", "[x] X\n  SubX\n[ ] Y\n", where="below", target_id=a)
+    assert outline(store, p) == ["A", "X", "  SubX", "Y", "B"]
+    import_text(store, "txt", "Top0\n", where="above", target_id=a)
+    assert outline(store, p) == ["Top0", "A", "X", "  SubX", "Y", "B"]
+    del b

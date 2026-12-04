@@ -165,4 +165,64 @@ print(json.dumps(out))
       ]);
     }
   });
+
+  it('parses [ ], [x]/[X], [C]/[c] checkboxes in pasteOutline and importMarkdown and escapes literals', () => {
+    // 1. Plain nodes -> ad-hoc 'completed' checkbox
+    const d1 = newCtx();
+    const roots = ops.pasteOutline(
+      d1.ctx,
+      '[ ] open\n  - [x] sub done\n[X] done\n- [C] dropped\n[c] dropped2\nplain\n',
+      null,
+    );
+    expect(roots.map((i) => d1.index.get(i)!.name)).toEqual(['open', 'done', 'dropped', 'dropped2', 'plain']);
+    const sub = d1.index.children(roots[0])[0];
+    expect(d1.index.get(sub)!.name).toBe('sub done');
+
+    const cbOf = (c: ReturnType<typeof newCtx>, nid: number) =>
+      ops.checkboxStates(c.tables, nid).map(([def, st]) => [def.name, def.is_adhoc, def.allow_cancelled, st]);
+
+    expect(cbOf(d1, roots[0])).toEqual([['completed', true, false, false]]);
+    expect(cbOf(d1, sub)).toEqual([['completed', true, false, true]]);
+    expect(cbOf(d1, roots[1])).toEqual([['completed', true, false, true]]);
+    expect(cbOf(d1, roots[2])).toEqual([['completed', true, true, 'cancelled']]);
+    expect(cbOf(d1, roots[3])).toEqual([['completed', true, true, 'cancelled']]);
+    expect(cbOf(d1, roots[4])).toEqual([]);
+
+    // 2. Typed nodes with existing checkbox field -> sets first checkbox, overrides default, enables allow_cancelled
+    const d2 = newCtx();
+    const taskT = ops.createType(d2.ctx, 'Task');
+    ops.addFieldDef(d2.ctx, 'type', taskT, 'done', 'checkbox', { default_value: 'true' });
+    const listT = ops.createType(d2.ctx, 'List');
+    ops.setTypeChildType(d2.ctx, listT, taskT);
+    const parent = ops.createNode(d2.ctx, 'Sprint', null, null, listT);
+    const mdKids = importMarkdown(d2.ctx, '- [ ] a\n- [x] b\n- [C] c\n', parent);
+    expect(mdKids.map((i) => d2.index.get(i)!.name)).toEqual(['a', 'b', 'c']);
+    expect(cbOf(d2, mdKids[0])).toEqual([['done', false, true, false]]);
+    expect(cbOf(d2, mdKids[1])).toEqual([['done', false, true, true]]);
+    expect(cbOf(d2, mdKids[2])).toEqual([['done', false, true, 'cancelled']]);
+
+    // 3. Literal checkbox names round-trip without creating checkboxes
+    const d3 = newCtx();
+    const litNames = ['[ ] literal', '[x] done lit', '[C] cancel lit', '\\[ ] esc', '- [ ] dash box', '[ ]'];
+    for (const n of litNames) ops.createNode(d3.ctx, n);
+    for (const [exp, imp] of [
+      [() => ops.exportSubtreeText(d3.index), (ctx: ops.OpContext, t: string) => ops.pasteOutline(ctx, t, null)],
+      [() => exportMarkdown(d3.tables, d3.index), (ctx: ops.OpContext, t: string) => importMarkdown(ctx, t, null)],
+    ] as const) {
+      const dst = newCtx();
+      const ids = imp(dst.ctx, exp());
+      expect(ids.map((i) => dst.index.get(i)!.name)).toEqual(litNames);
+      for (const i of ids) expect(ops.checkboxStates(dst.tables, i)).toEqual([]);
+    }
+
+    // 4. pasteOutline as siblings below and above
+    const d4 = newCtx();
+    const p = ops.createNode(d4.ctx, 'Parent');
+    const a = ops.createNode(d4.ctx, 'A', p);
+    ops.createNode(d4.ctx, 'B', p);
+    ops.pasteOutline(d4.ctx, '[x] X\n  SubX\n[ ] Y\n', null, { where: 'below', targetId: a });
+    expect(d4.index.children(p).map((i) => d4.index.get(i)!.name)).toEqual(['A', 'X', 'Y', 'B']);
+    ops.pasteOutline(d4.ctx, 'Top0\n', null, { where: 'above', targetId: a });
+    expect(d4.index.children(p).map((i) => d4.index.get(i)!.name)).toEqual(['Top0', 'A', 'X', 'Y', 'B']);
+  });
 });

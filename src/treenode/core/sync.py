@@ -623,11 +623,20 @@ def _apply_one(
         parent_id = mapper.resolve("node", p.get("parent_id"))
         if parent_id is not None and not store.index.is_live(parent_id):
             parent_id = None
+        target_id = mapper.resolve("node", p.get("target_id"))
+        if target_id is not None and not store.index.is_live(target_id):
+            target_id = None
+        where = p.get("where")
+        if where in ("below", "above", "child") and target_id is None and parent_id is None:
+            where = "top"
         text = str(p.get("text") or "")
         if not text.strip():
             return _res("lww_skipped", reason="empty outline")
         with _action("Import txt"):
-            new_ids = import_text(store, "txt", text, parent_id=parent_id)
+            new_ids = import_text(
+                store, "txt", text, parent_id=parent_id,
+                where=where, target_id=target_id,
+            )
         return _res(ids=new_ids)
 
     if op_type == "node.import_text":

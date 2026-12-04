@@ -228,6 +228,35 @@ def test_clipboard_paste_creates_nodes(store, monkeypatch):
     del a
 
 
+def test_clipboard_paste_as_siblings_and_checkboxes(store, monkeypatch):
+    p = ops.create_node(store, "Parent")
+    a = ops.create_node(store, "A", p)
+    b = ops.create_node(store, "B", p)
+    ops.set_expanded(store, p, True)
+    monkeypatch.setattr(clipboard, "paste", lambda: "[ ] one\n  [x] sub\n[C] two\n")
+
+    async def s(ui):
+        await ui.press("j")  # cursor on A
+        await ui.press("g", "v")  # siblings below A
+        assert ui.children("Parent") == ["A", "one", "two", "B"]
+        assert ui.children("one") == ["sub"]
+        one_id = store.index.children(p)[1]
+        two_id = store.index.children(p)[2]
+        sub_id = store.index.children(one_id)[0]
+        assert ops.checkbox_states(store, one_id)[0][1] is False
+        assert ops.checkbox_states(store, sub_id)[0][1] is True
+        assert ops.checkbox_states(store, two_id)[0][1] == "cancelled"
+
+        # Now paste above current node ('one')
+        monkeypatch.setattr(clipboard, "paste", lambda: "above1\nabove2\n")
+        await ui.press("g", "V")
+        assert ui.children("Parent") == ["A", "above1", "above2", "one", "two", "B"]
+        await ui.press("u")
+        assert ui.children("Parent") == ["A", "one", "two", "B"]
+    run_ui(store, s)
+    del a, b
+
+
 def test_clipboard_paste_error_shown(store, monkeypatch):
     def boom():
         raise clipboard.ClipboardError("no clipboard tool found")

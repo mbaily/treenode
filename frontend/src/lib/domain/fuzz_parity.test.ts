@@ -48,6 +48,7 @@ const NAME_BITS = [
   'alpha', 'Beta', 'gamma #x', '#lead', 'δέλτα', '日本', 'a,b', 'q"uote', "it's", '<&>', 'a/b', 'x\\y',
   '- dash', '* star', '+ plus', '1. one', '## hash', '@@@', '\\- esc', 'tab\tin', '😀', '#a/b', 'a:b',
   '(paren)', '-', '•', 'nb sp', 'zw​sp', 'ﬁ', '&amp;', ']]>', '<!-- c -->',
+  '[ ] box', '[x] done', '[C] stop', '\\[ ] esc',
 ];
 const NOTE_LINES = [
   '', 'plain', '#tag in notes', '  indented', '- [ ] task', '* item', '+ plus', '1. item', '2) item',
@@ -55,10 +56,10 @@ const NOTE_LINES = [
   '[[Alpha]]', '> quote', '```', '---', '日本語', '    deep', '   ', 'x y', '&lt;',
 ];
 const JUNK = ['"', '<', '>', '&', '\n', ' ', '\t', ',', '{', '}', '#', '-', '\\', '\r', '@@@ ', '\r\n',
-  '  ', '- ', '* ', '<outline text="z">', '</outline>', '"\n', ' ', ' ', '\x85', '\x1c', '﻿'];
+  '  ', '- ', '* ', '[ ] ', '[X] ', '[C] ', '<outline text="z">', '</outline>', '"\n', ' ', ' ', '\x85', '\x1c', '﻿'];
 
 type TreeNode = { depth: number; name: string; notes: string; tags: string[]; task: boolean };
-type Outline = [number, string, string, string[], string][];
+type Outline = [number, string, string, string[], string, [string, boolean | string][]][];
 
 function gen(seed: number) {
   const rnd = mulberry32(seed);
@@ -118,7 +119,8 @@ function outlineJs(c: ReturnType<typeof newCtx>): Outline {
   for (const id of c.index.walk()) {
     const n = byId.get(id)!;
     const tags = c.tables.node_tag.filter((t) => t.node_id === id && t.source === 'manual').map((t) => t.tag).sort();
-    out.push([c.index.ancestors(id).length, n.name, n.notes, tags, typeName.get(n.type_id) ?? '?']);
+    const cbs: [string, boolean | string][] = ops.checkboxStates(c.tables, id).map(([d, st]) => [d.name, st]);
+    out.push([c.index.ancestors(id).length, n.name, n.notes, tags, typeName.get(n.type_id) ?? '?', cbs]);
   }
   return out;
 }
@@ -158,7 +160,8 @@ def outline(s):
     for i in s.index.walk():
         row = s.get("node", i)
         tags = sorted(r["tag"] for r in s.read("SELECT tag FROM node_tag WHERE node_id=? AND source='manual'", (i,)))
-        out.append([len(s.index.ancestors(i)), row["name"], row["notes"], tags, T.get_type(s, row["type_id"]).name])
+        cbs = [[d.name, st] for d, st in ops.checkbox_states(s, i)]
+        out.append([len(s.index.ancestors(i)), row["name"], row["notes"], tags, T.get_type(s, row["type_id"]).name, cbs])
     return out
 
 res = []

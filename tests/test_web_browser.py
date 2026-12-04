@@ -765,6 +765,48 @@ def test_copy_path_buttons(page):
     assert pg.evaluate("() => navigator.clipboard.readText()") == "Projects/Alpha"
 
 
+def test_paste_outline_siblings_checkboxes_and_clipboard(page):
+    pg, store, tui, base = page
+    pg.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=base)
+    p = nid(store, "Projects")
+    a = nid(store, "Alpha")
+    pg.click(f"#row-{p} button[aria-label=toggle]")
+    wait_tree(pg, "Alpha")
+
+    # Select Alpha, open Paste bar, read from clipboard, paste as siblings below
+    pg.click(f"#row-{a} input[aria-label=select]")
+    pg.click("button:has-text('Paste')")
+    pg.wait_for_selector("[data-paste-outline-bar]")
+    pg.evaluate("() => navigator.clipboard.writeText('[ ] Open item\\n[X] Done item\\n[C] Dropped item\\n')")
+    pg.click("[data-paste-read-clipboard]")
+    pg.click("[data-paste-where='below']")
+    pg.click("[data-paste-outline-bar] button[type='submit']")
+    toast_has(pg, "pasted 3 top-level node(s)")
+    wait_tree(pg, "Open item")
+
+    store.sync()
+    kids = store.index.children(p)
+    names = [store.index.get(i).name for i in kids]
+    idx_a = names.index("Alpha")
+    assert names[idx_a : idx_a + 4] == ["Alpha", "Open item", "Done item", "Dropped item"]
+    assert ops.checkbox_states(store, kids[idx_a + 1])[0][1] is False
+    assert ops.checkbox_states(store, kids[idx_a + 2])[0][1] is True
+    assert ops.checkbox_states(store, kids[idx_a + 3])[0][1] == "cancelled"
+
+    # Paste as sibling above Alpha
+    pg.click("button:has-text('Paste')")
+    pg.wait_for_selector("[data-paste-outline-bar]")
+    pg.fill("[data-paste-outline-bar] textarea", "Before Alpha\n")
+    pg.click("[data-paste-where='above']")
+    pg.click("[data-paste-outline-bar] button[type='submit']")
+    toast_has(pg, "pasted 1 top-level node(s)")
+    wait_tree(pg, "Before Alpha")
+
+    store.sync()
+    names2 = [store.index.get(i).name for i in store.index.children(p)]
+    assert names2.index("Before Alpha") + 1 == names2.index("Alpha")
+
+
 def test_hoist_and_wrap_persisted_in_url_across_reload_and_back(page):
     pg, store, tui, base = page
     p = nid(store, "Projects")

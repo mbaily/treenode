@@ -235,6 +235,7 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
   return ops.map((op) => {
     const p = { ...op.payload };
     if ('node_id' in p) p.node_id = mapVal(nmap, p.node_id);
+    if ('target_id' in p) p.target_id = mapVal(nmap, p.target_id);
     if ('src_node_id' in p) p.src_node_id = mapVal(nmap, p.src_node_id);
     if ('dst_node_id' in p) p.dst_node_id = mapVal(nmap, p.dst_node_id);
     if ('parent_id' in p) {

@@ -486,6 +486,7 @@ def test_phase2_sync_ops_tools_api_and_mounts_live_count(tmp_path):
                 "ops": [
                     _op("op-bt", "node.bulk_tags", {"ids": [a, b], "add": ["work", "home"], "remove": ["home"]}, "2030-01-01T00:00:01Z"),
                     _op("op-po", "node.paste_outline", {"parent_id": a, "text": "Child1\n  Grand1\nChild2\n"}, "2030-01-01T00:00:02Z"),
+                    _op("op-pos", "node.paste_outline", {"parent_id": None, "where": "below", "target_id": a, "text": "[x] Sib1\n[C] Sib2\n"}, "2030-01-01T00:00:02.500000Z"),
                     _op("op-bm", "bookmark.add", {"temp_id": -1, "node_id": a, "name": "Alpha"}, "2030-01-01T00:00:03Z"),
                     _op("op-bml", "bookmark.set_letter", {"bookmark_id": -1, "letter": "k"}, "2030-01-01T00:00:04Z"),
                 ],
@@ -497,6 +498,15 @@ def test_phase2_sync_ops_tools_api_and_mounts_live_count(tmp_path):
         assert any(t["node_id"] == a and t["tag"] == "work" for t in snap["tables"]["node_tag"])
         assert any(t["node_id"] == b and t["tag"] == "work" for t in snap["tables"]["node_tag"])
         assert any(n["name"] == "Grand1" for n in snap["tables"]["node"])
+        roots_ordered = sorted(
+            [n for n in snap["tables"]["node"] if n["parent_id"] is None and n["deleted_at"] is None and n["branch_id"] is None],
+            key=lambda n: n["position"],
+        )
+        assert [n["name"] for n in roots_ordered] == ["Alpha", "Sib1", "Sib2", "Beta"]
+        sib1 = next(n for n in roots_ordered if n["name"] == "Sib1")
+        sib2 = next(n for n in roots_ordered if n["name"] == "Sib2")
+        assert any(fv["node_id"] == sib1["id"] and fv["value_text"] == "true" for fv in snap["tables"]["field_value"])
+        assert any(fv["node_id"] == sib2["id"] and fv["value_text"] == "cancelled" for fv in snap["tables"]["field_value"])
         assert any(bm["letter"] == "k" and bm["node_id"] == a for bm in snap["tables"]["bookmark"])
 
         # Trash Beta and check that mounts HTML bootstrap & /api/mounts agree on live node count!

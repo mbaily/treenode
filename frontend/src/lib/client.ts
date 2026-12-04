@@ -668,10 +668,24 @@ export class TreenodeClient {
   }
 
   /** Create nodes from indented text lines; resolves to the new top-level ids. */
-  pasteOutline(text: string, parentId: number | null, opts?: CmdOpts<number[]>): Promise<number[]> {
+  pasteOutline(
+    text: string,
+    parentId: number | null,
+    opts?: CmdOpts<number[]> & ops.PastePlacement,
+  ): Promise<number[]> {
+    const where = opts?.where;
+    const targetId = opts?.targetId ?? null;
     return this.cmd('Paste outline', opts, (ctx) => {
-      const created = ops.pasteOutline(ctx, text, parentId);
-      return [created, 'node.paste_outline', { parent_id: parentId, text }];
+      const created = ops.pasteOutline(
+        ctx,
+        text,
+        parentId,
+        where ? { where, targetId } : undefined,
+      );
+      const payload: Record<string, unknown> = { parent_id: parentId, text };
+      if (where) payload.where = where;
+      if (targetId !== null) payload.target_id = targetId;
+      return [created, 'node.paste_outline', payload];
     });
   }
 

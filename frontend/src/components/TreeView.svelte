@@ -74,6 +74,7 @@
   let rowFieldsOpen = $state(false);
   let pasteOutlineOpen = $state(false);
   let pasteOutlineText = $state('');
+  let pasteOutlineWhere = $state<'child' | 'below' | 'above'>('child');
   let lastQuickParentId: number | null | undefined = undefined;
   let lastBottomParentId: number | null | undefined = undefined;
 
@@ -1056,13 +1057,41 @@
       ctrl.showToast('paste.nothing', 'paste indented lines first', true);
       return;
     }
-    const targetParent = onlySel ? onlySel.id : hoistInfo?.id ?? null;
-    const created = await ctrl.run(() => ctrl.client.pasteOutline(text, targetParent), '');
+    const useSibling = !!onlySel && (pasteOutlineWhere === 'below' || pasteOutlineWhere === 'above');
+    const created = useSibling
+      ? await ctrl.run(
+          () => ctrl.client.pasteOutline(text, null, { where: pasteOutlineWhere, targetId: onlySel!.id }),
+          '',
+        )
+      : await ctrl.run(
+          () => ctrl.client.pasteOutline(text, onlySel ? onlySel.id : hoistInfo?.id ?? null),
+          '',
+        );
     if (created) {
-      if (targetParent !== null) ctrl.ensureExpanded([targetParent]);
+      if (!useSibling) {
+        const targetParent = onlySel ? onlySel.id : hoistInfo?.id ?? null;
+        if (targetParent !== null) ctrl.ensureExpanded([targetParent]);
+      }
       pasteOutlineText = '';
       pasteOutlineOpen = false;
       ctrl.showToast('paste.done', `pasted ${created.length} top-level node(s)`);
+    }
+  }
+
+  async function handleReadClipboardForPaste() {
+    if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
+      ctrl.showToast('clipboard.failed', 'Clipboard reading is not available in this browser', true);
+      return;
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        ctrl.showToast('paste.nothing', 'clipboard is empty', true);
+        return;
+      }
+      pasteOutlineText = text;
+    } catch {
+      ctrl.showToast('clipboard.failed', 'Could not read clipboard (paste manually into the box)', true);
     }
   }
 
@@ -1468,18 +1497,56 @@
       onsubmit={handlePasteOutline}
       data-paste-outline-bar
     >
-      <div class="opacity-70">
-        Paste indented outline text (2 spaces per level) under <b>{onlySel ? onlySel.name : hoistInfo ? hoistInfo.name : 'top level'}</b>:
+      <div class="flex flex-wrap items-center gap-1.5">
+        {#if onlySel}
+          <span class="opacity-70">Paste</span>
+          <div class="join" role="group" aria-label="Paste placement">
+            <button
+              type="button"
+              class="btn btn-xs join-item {pasteOutlineWhere === 'child' ? 'btn-primary' : 'btn-ghost border-neutral-700'}"
+              data-paste-where="child"
+              onclick={() => { pasteOutlineWhere = 'child'; }}
+            >as children of</button>
+            <button
+              type="button"
+              class="btn btn-xs join-item {pasteOutlineWhere === 'below' ? 'btn-primary' : 'btn-ghost border-neutral-700'}"
+              data-paste-where="below"
+              onclick={() => { pasteOutlineWhere = 'below'; }}
+            >as siblings below</button>
+            <button
+              type="button"
+              class="btn btn-xs join-item {pasteOutlineWhere === 'above' ? 'btn-primary' : 'btn-ghost border-neutral-700'}"
+              data-paste-where="above"
+              onclick={() => { pasteOutlineWhere = 'above'; }}
+            >as siblings above</button>
+          </div>
+          <b>{onlySel.name}</b>
+        {:else}
+          <span class="opacity-70">
+            Paste lines under <b>{hoistInfo ? hoistInfo.name : 'top level'}</b> (select one node to paste as siblings)
+          </span>
+        {/if}
+      </div>
+      <div class="opacity-50 text-[11px]">
+        One node per line, indent to nest; optional <code>[ ]</code>, <code>[x]</code>, <code>[C]</code> checkboxes.
       </div>
       <textarea
         bind:value={pasteOutlineText}
         rows="4"
         class="textarea textarea-xs textarea-bordered bg-black font-mono"
-        placeholder={'Parent item\n  Child 1\n  Child 2'}
+        placeholder={'[ ] Task 1\n  Sub-item\n[x] Done task\n[C] Cancelled task'}
         aria-label="Paste outline text"
       ></textarea>
-      <div class="flex gap-1.5">
+      <div class="flex flex-wrap gap-1.5">
         <button type="submit" class="btn btn-xs btn-primary">Paste as nodes</button>
+        {#if typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.readText === 'function'}
+          <button
+            type="button"
+            class="btn btn-xs btn-ghost border border-neutral-700"
+            data-paste-read-clipboard
+            onclick={handleReadClipboardForPaste}
+          >Read clipboard</button>
+        {/if}
         <button type="button" class="btn btn-xs btn-ghost" onclick={() => { pasteOutlineOpen = false; }}>Cancel</button>
       </div>
     </form>

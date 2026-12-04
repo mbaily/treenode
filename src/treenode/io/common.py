@@ -3,8 +3,10 @@
 import re
 from collections.abc import Iterator
 
+from treenode.core import fields as F
 from treenode.core import ops
 from treenode.core import typesys as T
+from treenode.core.fields import Kind
 from treenode.core.store import Store, Tx
 from treenode.core.tags import normalize_tag
 from treenode.errors import NotFoundError
@@ -67,10 +69,80 @@ BULLETS = ("- ", "* ", "+ ", "• ")
 # A name that would read as a bulleted line once leading backslashes are
 # removed; the text format writes it with one more backslash.
 _ESCAPABLE_BULLET = re.compile(r"^(\\*)[-*+•](?: |$)")
+# A name that would read as a checkbox prefix (`[ ] `, `[x] `, `[X] `, `[c] `, `[C] `)
+# once leading backslashes are removed; txt/md export writes it with one more backslash.
+_ESCAPABLE_CHECKBOX = re.compile(r"^(\\*)\[([ xXcC])\][ \t]+([^\n]+)$")
 
 
 def escape_bullet(name: str) -> str:
     return "\\" + name if _ESCAPABLE_BULLET.match(name) else name
+
+
+def escape_checkbox(name: str) -> str:
+    return "\\" + name if _ESCAPABLE_CHECKBOX.match(name) else name
+
+
+def strip_checkbox(text: str) -> tuple[str, bool | str | None]:
+    """Parse a leading `[ ]`, `[x]`/`[X]`, or `[c]`/`[C]` checkbox marker.
+    Returns `(name, state)` where state is False, True, 'cancelled', or None.
+    A leading backslash unescapes a literal checkbox prefix."""
+    m = _ESCAPABLE_CHECKBOX.match(text)
+    if not m:
+        return text, None
+    if m.group(1):
+        return text[1:], None
+    name = m.group(3).strip()
+    if not name:
+        return text, None
+    ch = m.group(2)
+    if ch == " ":
+        state: bool | str = False
+    elif ch in ("x", "X"):
+        state = True
+    else:
+        state = F.CANCELLED
+    return name, state
+
+
+def _pick_checkbox_name(taken: set[str]) -> str:
+    for cand in ("completed", "done", "checked", "checkbox"):
+        if cand not in taken:
+            return cand
+    i = 2
+    while f"completed_{i}" in taken:
+        i += 1
+    return f"completed_{i}"
+
+
+def apply_checkbox(tx: Tx, nid: int, state: bool | str) -> None:
+    """Apply a parsed checkbox state (False, True, 'cancelled') to a newly
+    created node: set the type's first checkbox field if present (enabling
+    allow_cancelled if needed), otherwise add an ad-hoc 'completed' checkbox."""
+    row = tx.get("node", nid)
+    assert row is not None
+    type_id = row["type_id"]
+    cb_defs = [d for d in T.effective_type_fields(tx, type_id) if d.kind is Kind.CHECKBOX]
+    if cb_defs:
+        d = cb_defs[0]
+        if state == F.CANCELLED and not d.allow_cancelled:
+            eff_id = d.id
+            for t in T.type_chain(tx, type_id):
+                for od in T.own_field_defs(tx, "type", t.id):
+                    if od.id == d.id or od.overrides_def_id == d.id:
+                        eff_id = od.id
+            tx.update("field_def", eff_id, {"allow_cancelled": 1})
+    else:
+        taken = {f.name.casefold() for f in ops.node_fields(tx, nid)}
+        name = _pick_checkbox_name(taken)
+        opts = {"allow_cancelled": True} if state == F.CANCELLED else {}
+        did = ops._add_field_def(tx, "node", nid, name, Kind.CHECKBOX, ops.DEFAULT_CURRENCY, opts)
+        d = ops._get_def(tx, did)
+    if state is False:
+        cur = tx.get("field_value", {"node_id": nid, "field_def_id": d.id})
+        if cur is not None and cur["value_text"] != "false":
+            ops._write_value(tx, nid, d, False)
+    else:
+        ops._write_value(tx, nid, d, state)
 
 
 def strip_bullet(text: str) -> tuple[str, bool]:
@@ -107,19 +179,23 @@ def parse_indented(lines: list[str]) -> list[tuple[int, str]]:
     return items
 
 
-def build_from_items(tx: Tx, items: list[tuple[int, str, str, list[str], str | None]],
+def build_from_items(tx: Tx, items: list[tuple],
                      parent_id: int | None, types: dict[str, int] | None = None) -> list[int]:
-    """Create nodes from (depth, name, notes, manual_tags, type_name) in
+    """Create nodes from (depth, name, notes, manual_tags, type_name[, checkbox]) in
     pre-order. Depth jumps are clamped. Returns new root ids."""
     types = {} if types is None else types
     roots: list[int] = []
     stack: list[int] = []  # node id at each depth
-    for depth, name, notes, tags, tname in items:
+    for item in items:
+        depth, name, notes, tags, tname = item[:5]
+        checkbox = item[5] if len(item) > 5 else None
         depth = min(depth, len(stack))
         del stack[depth:]
         parent = stack[-1] if stack else parent_id
         nid = ops._create_node(tx, name, parent, None, resolve_type(tx, tname, types), notes)
         add_manual(tx, nid, tags)
+        if checkbox is not None:
+            apply_checkbox(tx, nid, checkbox)
         if depth == 0:
             roots.append(nid)
         stack.append(nid)

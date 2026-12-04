@@ -44,6 +44,8 @@ export default async function ({ client: c, settle }: { client: TreenodeClient; 
   await step(c.cloneNodes([b], p, 0, true));
   await step(c.sortChildren(p, 'name', false));
   await step(c.pasteOutline('Outline A\n  Child A1\nOutline B', p));
+  await step(c.pasteOutline('[ ] Sib Open\n[X] Sib Done\n[C] Sib Cancelled', null, { where: 'below', targetId: a }));
+  await step(c.pasteOutline('Sib Above', null, { where: 'above', targetId: a }));
   {
     // subtree notes document: notes on the root, a rename, two new (nested) nodes
     const base = c.subtreeDoc(p);
