@@ -3,6 +3,7 @@ name = "treenode"
 version = "0.1.23"
 description = "Keyboard-driven hierarchical tree node editor (Textual TUI, SQLite storage)"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.14"
 dependencies = [
     "jinja2>=3.1.6",

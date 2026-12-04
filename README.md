@@ -22,16 +22,16 @@ with a message, if someone else has changed the same thing since).
 
 ## Linux client with a private TLS server
 
-For a fresh checkout on a laptop with SSH access to `nucbox3`, install Git,
+For a fresh checkout on a Linux machine, install Git,
 OpenSSH, and [uv](https://docs.astral.sh/uv/getting-started/installation/) first.
-Clone the code and copy the public root CA to a location outside the checkout.
+Clone the code and copy your server's public root CA to a location outside the checkout.
 
 ```bash
-git clone mbaily@nucbox3:/encrypted/other_git/treenode_tui
-cd treenode_tui
-ca="$HOME/.config/treenode/nucbox3-root-ca.crt"
+git clone https://github.com/mbaily/treenode.git
+cd treenode
+ca="$HOME/.config/treenode/server-root-ca.crt"
 mkdir -p "$(dirname "$ca")"
-scp mbaily@nucbox3:/etc/ssl/nucbox3/nucbox3-ca/nucbox3.crt "$ca"
+scp user@your-server:/path/to/root-ca.crt "$ca"
 uv run --locked treenode clone --ca-cert "$ca" \
   https://your-server.example.com:9443/treenode_web/
 ```
@@ -65,17 +65,16 @@ If `Get-Command ssh, scp` reports either command missing, install the
 from an administrator PowerShell window with
 `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0`.
 
-Clone the repository and copy the private root CA over SSH. Use the SSH
-hostname or alias you normally use to reach `nucbox3`.
+Clone the repository and copy your private root CA over SSH.
 
 ```powershell
-git clone mbaily@nucbox3:/encrypted/other_git/treenode_tui
-Set-Location treenode_tui
+git clone https://github.com/mbaily/treenode.git
+Set-Location treenode
 
 $configDir = Join-Path $HOME '.config\treenode'
 New-Item -ItemType Directory -Force -Path $configDir | Out-Null
-$ca = Join-Path $configDir 'nucbox3-root-ca.crt'
-scp mbaily@nucbox3:/etc/ssl/nucbox3/nucbox3-ca/nucbox3.crt "$ca"
+$ca = Join-Path $configDir 'server-root-ca.crt'
+scp user@your-server:/path/to/root-ca.crt "$ca"
 
 uv run --locked --no-dev treenode clone --ca-cert "$ca" https://your-server.example.com:9443/treenode_web/
 ```
@@ -139,7 +138,7 @@ database was removed reloads to the list.
 
 ### Running as a service behind Caddy (`/treenode_web`)
 
-`deploy/` has a systemd unit (runs out of `/opt/treenode_tui` as `mbaily` on
+`deploy/` has a systemd unit (runs out of `/opt/treenode_tui` on
 127.0.0.1:3109), a Caddy snippet (login via `basic_auth`, `/admin` not
 published, prefix stripped with `X-Forwarded-Prefix`), and an installer.
 `./deploy.sh` syncs the repo to `/opt/treenode_tui`, refreshes its production
@@ -149,15 +148,11 @@ the service:
 ```
 sudo deploy/install.sh        # first-time install: deploys to /opt/treenode_tui, Caddy login & route
 ./deploy.sh                   # redeploy updates from git repo -> /opt/treenode_tui and restart
-# Data lives in /encrypted/web_apps_data/treenode_tui/ (e.g. my_lists.db), which
-# the gmktec_green_backup daily app-data archive covers automatically (ZFS
-# snapshot, so live SQLite + WAL are captured consistently). Move a database
-# there with:  ./rename_db.py old.db /encrypted/web_apps_data/treenode_tui/new.db
 ./web_start.sh                # start / stop the service (uses sudo systemctl)
 ./web_stop.sh
 ./web_service.sh restart      # also: status (lists what is served), logs
 treenode-ctl add ~/notes/main.db main
-# → https://nucbox3.local:9443/treenode_web/main/   (…/treenode_web/ lists all)
+# → https://your-server.example.com:9443/treenode_web/main/   (…/treenode_web/ lists all)
 ```
 
 ## Keys (tree)
@@ -183,3 +178,7 @@ src/treenode/
 Web frontend & styling: Svelte 5 (`frontend/src/`) compiled into `src/treenode/web/static/app/app.js`
 (`cd frontend && npm run build`), plus DaisyUI and prebuilt Tailwind utilities in `src/treenode/web/static/app.css`.
 After changing classes in `frontend/src/` or `web/templates/`, regenerate CSS with `uv run python tools/build_css.py`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
