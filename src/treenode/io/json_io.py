@@ -91,43 +91,49 @@ def _needed_type_ids(store: Store, snap: Snapshot, exported: set[int]) -> set[in
 
 def export_node_dicts(store: Store, roots: list[int] | None = None) -> tuple[list[dict], set[int], Snapshot]:
     """Return `(root_node_dicts, all_exported_node_ids, snap)`."""
-    root_ids = export_roots(store, roots)
-    snap = Snapshot(store)
+    with store.read_snapshot(sync=True):
+        root_ids = export_roots(store, roots)
+        snap = Snapshot(store)
 
-    def make_dict(nid: int) -> dict:
-        row = snap.nodes[nid]
-        fl = []
-        for d, value in snap.field_values(nid):
-            f: dict[str, Any] = {"name": d.name, "kind": d.kind.value,
-                                 "value": F.canonical_text(d.kind, value)}
-            if d.is_adhoc:
-                f["adhoc"] = True
-                f.update(_opts(d))
-            fl.append(f)
-        return {
-            "ref": nid, "name": row["name"], "type": snap.type_name(row["type_id"]),
-            "notes": row["notes"], "tags": snap.tags.get(nid, []),
-            "expanded": bool(row["expanded"]), "created_at": row["created_at"],
-            "modified_at": row["modified_at"], "fields": fl,
-            "children": [],
-        }
+        def make_dict(nid: int) -> dict:
+            row = snap.nodes[nid]
+            fl = []
+            for d, value in snap.field_values(nid):
+                f: dict[str, Any] = {"name": d.name, "kind": d.kind.value,
+                                     "value": F.canonical_text(d.kind, value)}
+                if d.is_adhoc:
+                    f["adhoc"] = True
+                    f.update(_opts(d))
+                fl.append(f)
+            return {
+                "ref": nid, "name": row["name"], "type": snap.type_name(row["type_id"]),
+                "notes": row["notes"], "tags": snap.tags.get(nid, []),
+                "expanded": bool(row["expanded"]), "created_at": row["created_at"],
+                "modified_at": row["modified_at"], "fields": fl,
+                "children": [],
+            }
 
-    exported: set[int] = set()
-    nodes_out: list[dict] = []
-    stack: list[tuple[int, list[dict]]] = [(r, nodes_out) for r in reversed(root_ids)]
-    while stack:
-        nid, target = stack.pop()
-        exported.add(nid)
-        obj = make_dict(nid)
-        target.append(obj)
-        kids = store.index.children(nid)
-        if kids:
-            child_list = obj["children"]
-            stack.extend((c, child_list) for c in reversed(kids))
-    return nodes_out, exported, snap
+        exported: set[int] = set()
+        nodes_out: list[dict] = []
+        stack: list[tuple[int, list[dict]]] = [(r, nodes_out) for r in reversed(root_ids)]
+        while stack:
+            nid, target = stack.pop()
+            exported.add(nid)
+            obj = make_dict(nid)
+            target.append(obj)
+            kids = store.index.children(nid)
+            if kids:
+                child_list = obj["children"]
+                stack.extend((c, child_list) for c in reversed(kids))
+        return nodes_out, exported, snap
 
 
 def export(store: Store, roots: list[int] | None = None) -> str:
+    with store.read_snapshot(sync=True):
+        return _export_in_snapshot(store, roots)
+
+
+def _export_in_snapshot(store: Store, roots: list[int] | None = None) -> str:
     nodes_out, exported, snap = export_node_dicts(store, roots)
     is_subtree = roots is not None
     needed = _needed_type_ids(store, snap, exported) if is_subtree else None

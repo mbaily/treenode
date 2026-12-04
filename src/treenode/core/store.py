@@ -277,16 +277,30 @@ class Store(_Reader):
         return True
 
     @contextmanager
-    def read_snapshot(self) -> Iterator[None]:
-        """Keep related SQL reads on one SQLite snapshot."""
+    def read_snapshot(self, *, sync: bool = False) -> Iterator[None]:
+        """Keep related SQL reads on one SQLite snapshot.
+
+        When `sync=True`, acquires the SQLite read snapshot immediately and
+        rebuilds `self.index` against that exact snapshot if another connection
+        has committed since the last sync, guaranteeing that `self.index` and
+        every SQL read inside the block observe the same committed state.
+        """
         if self.conn.in_transaction:
+            if sync and self._tx is None:
+                self._sync()
             yield
             return
         self.conn.execute("BEGIN")
         try:
+            # BEGIN is deferred until the first table read; read `meta` now so
+            # SQLite pins the WAL read mark before `_sync()` checks data_version.
+            self.conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
+            if sync:
+                self._sync()
             yield
         finally:
-            self.conn.execute("ROLLBACK")
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
 
     # ---- replica metadata & outbox -----------------------------------------
 

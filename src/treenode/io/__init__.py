@@ -117,7 +117,7 @@ def _placement_target(
 def export_text(store: Store, fmt: str, roots: list[int] | None = None) -> str:
     """Export the whole tree (roots=None) or the given subtrees."""
     mod = _module(fmt)
-    with _headroom():
+    with _headroom(), store.read_snapshot(sync=True):
         return mod.export(store, roots)
 
 

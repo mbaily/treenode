@@ -130,6 +130,10 @@ def _parse_tz_now(tz_raw: str | None) -> datetime | None:
         hours, mins = int(m.group(2)), int(m.group(3))
         if hours > 23 or mins > 59:
             raise ValidationError(f"invalid timezone offset {s!r}")
+        if hours == 0 and mins == 0:
+            # Avoid the `timezone.utc` singleton: `_to_local_dt` treats bare UTC
+            # as a server-clock timestamp and converts it to local time.
+            return datetime.now(ZoneInfo("UTC"))
         tz = timezone(timedelta(hours=hours, minutes=mins) * sign)
         return datetime.now(tz)
     try:

@@ -87,27 +87,27 @@ def lww_wins(store: Store, entity_key: str, ts: str, writer: str) -> bool:
 
 def get_full_snapshot(store: Store, *, default_currency: str = ops.DEFAULT_CURRENCY) -> dict[str, Any]:
     """Return a complete JSON-serializable snapshot of the database + LWW metadata."""
-    store.sync()
-    tables = {t: store.read(f'SELECT * FROM "{t}"') for t in SYNC_TABLES}
-    lww = {
-        r["entity_key"]: [r["ts"], r["writer"]]
-        for r in store.read("SELECT entity_key, ts, writer FROM sync_lww")
-    }
-    seq = store.sync_seq()
-    min_seq_raw = store.scalar("SELECT value FROM meta WHERE key = 'sync_min_seq'")
-    min_seq = int(min_seq_raw) if min_seq_raw is not None else 1
-    return {
-        "full": True,
-        "file_uuid": store.file_uuid(),
-        "schema_version": SCHEMA_VERSION,
-        "readonly": store.readonly,
-        "default_currency": default_currency,
-        "seq": seq,
-        "min_seq": min_seq,
-        "tables": tables,
-        "lww": lww,
-        "undo_history": store.undo_history(),
-    }
+    with store.read_snapshot(sync=True):
+        tables = {t: store.read(f'SELECT * FROM "{t}"') for t in SYNC_TABLES}
+        lww = {
+            r["entity_key"]: [r["ts"], r["writer"]]
+            for r in store.read("SELECT entity_key, ts, writer FROM sync_lww")
+        }
+        seq = store.sync_seq()
+        min_seq_raw = store.scalar("SELECT value FROM meta WHERE key = 'sync_min_seq'")
+        min_seq = int(min_seq_raw) if min_seq_raw is not None else 1
+        return {
+            "full": True,
+            "file_uuid": store.file_uuid(),
+            "schema_version": SCHEMA_VERSION,
+            "readonly": store.readonly,
+            "default_currency": default_currency,
+            "seq": seq,
+            "min_seq": min_seq,
+            "tables": tables,
+            "lww": lww,
+            "undo_history": store.undo_history(),
+        }
 
 
 def get_changes_since(
@@ -118,7 +118,19 @@ def get_changes_since(
     default_currency: str = ops.DEFAULT_CURRENCY,
 ) -> dict[str, Any]:
     """Return incremental changes since `since`, or a full snapshot if needed."""
-    store.sync()
+    with store.read_snapshot(sync=True):
+        return _get_changes_since_in_snapshot(
+            store, since, file_uuid=file_uuid, default_currency=default_currency
+        )
+
+
+def _get_changes_since_in_snapshot(
+    store: Store,
+    since: int,
+    *,
+    file_uuid: str | None = None,
+    default_currency: str = ops.DEFAULT_CURRENCY,
+) -> dict[str, Any]:
     cur_uuid = store.file_uuid()
     if file_uuid and file_uuid != cur_uuid:
         return get_full_snapshot(store, default_currency=default_currency)
