@@ -30,7 +30,7 @@ from treenode.core import typesys as T
 from treenode.core.fields import FieldDef, Kind
 from treenode.core.ops import DEFAULT_CURRENCY
 from treenode.core.sheet import Sheet
-from treenode.core.store import Store, Tx
+from treenode.core.store import Store, Tx, row_stamp
 from treenode.db.schema import ROOT_TYPE_ID, utc_now
 from treenode.errors import NameConflictError, NotFoundError, ReadOnlyError, ValidationError
 
@@ -666,7 +666,9 @@ def _clone_subtree_into_stash(tx: Tx, src_root_id: int, dst_branch_id: int) -> i
                 try:
                     tid = int(v2["value_text"])
                     if tid in id_map:
-                        v2["value_text"] = str(id_map[tid])
+                        mapped = id_map[tid]
+                        v2["value_text"] = str(mapped)
+                        v2["value_num"] = float(mapped)
                 except ValueError:
                     pass
             tx.insert("field_value", v2)
@@ -864,9 +866,10 @@ def create_branch(store: Store, node_id: int, name: str, *,
     with store.action(f"Create branch {name!r}") as tx:
         ops._require_live(tx, node_id)
         _ensure_main_branch(tx, node_id)
-        clash = tx.read_one(
-            "SELECT id FROM node_branch WHERE node_id = ? AND name = ? COLLATE NOCASE",
-            (node_id, name),
+        clash = next(
+            (r for r in tx.read("SELECT id, name FROM node_branch WHERE node_id = ?", (node_id,))
+             if r["name"].casefold() == name.casefold()),
+            None,
         )
         if clash is not None:
             raise NameConflictError(f"branch {name!r} already exists on this node")
@@ -949,11 +952,12 @@ def rename_branch(store: Store, branch_id: int, new_name: str) -> None:
         ops._require_live(tx, br["node_id"])
         if br["name"].casefold() == MAIN_BRANCH:
             raise ValidationError(f"cannot rename {MAIN_BRANCH!r}")
-        clash = tx.read_one(
-            "SELECT id FROM node_branch WHERE node_id = ? AND name = ? COLLATE NOCASE",
-            (br["node_id"], new_name),
+        clash = next(
+            (r for r in tx.read("SELECT id, name FROM node_branch WHERE node_id = ?", (br["node_id"],))
+             if r["id"] != branch_id and r["name"].casefold() == new_name.casefold()),
+            None,
         )
-        if clash is not None and clash["id"] != branch_id:
+        if clash is not None:
             raise NameConflictError(f"branch {new_name!r} already exists on this node")
         tx.update("node_branch", branch_id, {"name": new_name, "updated_at": tx.now})
         tx.emit_sync("branch.rename", {"branch_id": branch_id, "name": new_name})
@@ -1067,9 +1071,13 @@ def fork_branch_to_sibling(store: Store, branch_id: int, name: str | None = None
             assert br["stash_node_id"] is not None
             payload, _ = serialize_subtree(tx, br["stash_node_id"], br["id"])
         if name is not None and name.strip():
-            payload = dict(payload, name=name.strip())
+            clean_name = name.strip()
+            if "\n" in clean_name or "\r" in clean_name:
+                raise ValidationError("name must be a single line")
+            payload = dict(payload, name=clean_name)
         else:
-            payload = dict(payload, name=f"{payload['name']} ({br['name']})")
+            safe_br = br["name"].replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+            payload = dict(payload, name=f"{payload['name']} ({safe_br})")
         tid = _resolve_type_id(tx, payload)
         new_id = tx.insert("node", {
             "parent_id": owner["parent_id"],
@@ -1155,6 +1163,7 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
     - `mode='branch'`: creates a new branch from the snapshot and switches to it. Returns `branch_id`.
     - `mode='copy'`: creates a new live sibling node from the snapshot. Returns new `node_id`.
     """
+    store.sync()
     srow = store.get("node_snapshot", snapshot_id)
     if srow is None:
         raise NotFoundError("snapshot not found")
@@ -1172,16 +1181,24 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
                 n_try += 1
         return create_branch(store, nid, bname, from_snapshot_id=snapshot_id, switch=True)
 
-    payload = json.loads(srow["payload"])
     if mode == "copy":
         with store.action(f"Restore snapshot {srow['label']!r} as copy") as tx:
+            cur_srow = tx.get("node_snapshot", snapshot_id)
+            if cur_srow is None:
+                raise NotFoundError("snapshot not found")
+            nid = cur_srow["node_id"]
+            payload = json.loads(cur_srow["payload"])
             ops._require_live(tx, nid)
             owner = tx.get("node", nid)
             assert owner is not None
             if copy_name and copy_name.strip():
-                payload = dict(payload, name=copy_name.strip())
+                clean_copy = copy_name.strip()
+                if "\n" in clean_copy or "\r" in clean_copy:
+                    raise ValidationError("name must be a single line")
+                payload = dict(payload, name=clean_copy)
             else:
-                payload = dict(payload, name=f"{payload['name']} ({srow['label']})")
+                safe_lbl = cur_srow["label"].replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+                payload = dict(payload, name=f"{payload['name']} ({safe_lbl})")
             tid = _resolve_type_id(tx, payload)
             new_id = tx.insert("node", {
                 "parent_id": owner["parent_id"],
@@ -1204,6 +1221,11 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
 
     if mode == "inplace":
         with store.action(f"Restore snapshot {srow['label']!r}") as tx:
+            cur_srow = tx.get("node_snapshot", snapshot_id)
+            if cur_srow is None:
+                raise NotFoundError("snapshot not found")
+            nid = cur_srow["node_id"]
+            payload = json.loads(cur_srow["payload"])
             ops._require_live(tx, nid)
             _apply_subtree_payload(tx, nid, payload, reuse_ids=True)
             tx.emit_sync("node_snapshot.restore", {
@@ -1234,7 +1256,8 @@ def _dump_db_payload(db: Store | Tx) -> tuple[dict[str, Any], int]:
     return {"v": 1, "tables": tables}, live_count
 
 
-def create_db_snapshot(store: Store, label: str = "", *, _emit_sync: bool = True) -> int:
+def create_db_snapshot(store: Store, label: str = "", *, _emit_sync: bool = True,
+                       ts: str | None = None) -> int:
     """Create a compressed whole-DB snapshot stored inside `db_snapshot`.
     Does not disturb the undo/redo stack."""
     if store.readonly:
@@ -1245,7 +1268,7 @@ def create_db_snapshot(store: Store, label: str = "", *, _emit_sync: bool = True
         store._sync()
         payload, live_count = _dump_db_payload(store)
         blob = _compress_json(payload)
-        now = utc_now()
+        now = row_stamp(ts, utc_now()) if ts else utc_now()
         if store.is_replica and not store._suppress_outbox:
             sid = store._alloc_temp_id()
             store.conn.execute(
@@ -1331,7 +1354,7 @@ def _topo_sort_rows(rows: list[dict], parent_col: str) -> list[dict]:
 
 
 def restore_db_snapshot(store: Store, snapshot_id: int, *,
-                        auto_snapshot: bool = True) -> int | None:
+                        auto_snapshot: bool = True, ts: str | None = None) -> int | None:
     """Restore the entire database from `snapshot_id` as ONE undoable action.
     Preserves the `db_snapshot` table itself; if `auto_snapshot=True`, first takes
     a safety DB snapshot and returns its id."""
@@ -1347,7 +1370,7 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
 
     safety_id: int | None = None
     if auto_snapshot:
-        safety_id = create_db_snapshot(store, f"Before restore: {snap_label}", _emit_sync=False)
+        safety_id = create_db_snapshot(store, f"Before restore: {snap_label}", _emit_sync=False, ts=ts)
 
     with store.action(f"Restore DB snapshot {snap_label!r}", full_sync_marker=True) as tx:
         tx.emit_sync("db_snapshot.restore", {
@@ -1373,10 +1396,9 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
             tx.delete("node_branch", r["id"])
         for r in tx.read("SELECT id FROM node_snapshot"):
             tx.delete("node_snapshot", r["id"])
-        # Delete field_def overrides before base defs
-        for r in tx.read("SELECT id FROM field_def WHERE overrides_def_id IS NOT NULL"):
-            tx.delete("field_def", r["id"])
-        for r in tx.read("SELECT id FROM field_def"):
+        # Delete field_def overrides before base defs (topologically safe for any override chain)
+        cur_defs = _topo_sort_rows(tx.read("SELECT * FROM field_def"), "overrides_def_id")
+        for r in reversed(cur_defs):
             tx.delete("field_def", r["id"])
         # Delete nodes children-before-parents
         cur_nodes = _topo_sort_rows(tx.read("SELECT * FROM node"), "parent_id")
@@ -1435,14 +1457,10 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
                     "base_snapshot_id": base_sid,
                 })
 
-        # Insert field_defs: base defs before overrides
-        snap_defs = tables.get("field_def", [])
+        # Insert field_defs: base defs before overrides (topologically safe for any override chain)
+        snap_defs = _topo_sort_rows(tables.get("field_def", []), "overrides_def_id")
         for r in snap_defs:
-            if r.get("overrides_def_id") is None:
-                tx.insert("field_def", r)
-        for r in snap_defs:
-            if r.get("overrides_def_id") is not None:
-                tx.insert("field_def", r)
+            tx.insert("field_def", r)
 
         for r in tables.get("field_value", []):
             tx.insert("field_value", r)
@@ -1462,17 +1480,18 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
 # Structured diff engine
 # =============================================================================
 
-def _flatten_payload(payload: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """Return list of `(relative_path, node_dict)` in pre-order."""
-    out: list[tuple[str, dict[str, Any]]] = []
+def _flatten_payload(payload: dict[str, Any]) -> list[tuple[tuple[str, ...], str, dict[str, Any]]]:
+    """Return list of `(parent_parts, relative_path, node_dict)` in pre-order."""
+    out: list[tuple[tuple[str, ...], str, dict[str, Any]]] = []
 
-    def _walk(node: dict[str, Any], prefix: str) -> None:
-        path = f"{prefix}/{node['name']}" if prefix else node["name"]
-        out.append((path, node))
+    def _walk(node: dict[str, Any], parts: tuple[str, ...]) -> None:
+        path = "/".join((*parts, node["name"])) if parts else node["name"]
+        out.append((parts, path, node))
+        child_parts = (*parts, node["name"])
         for ch in node.get("children", []):
-            _walk(ch, path)
+            _walk(ch, child_parts)
 
-    _walk(payload, "")
+    _walk(payload, ())
     return out
 
 
@@ -1544,7 +1563,7 @@ def _diff_node_pair(path: str, left: dict[str, Any], right: dict[str, Any],
                 a["value_text"] if a and a["kind"] == fkind else None,
                 b["value_text"] if b and b["kind"] == fkind else None,
             )
-            if not cells and a is not None and b is not None:
+            if not cells and a is not None and b is not None and a["kind"] == b["kind"]:
                 continue
         field_diffs.append(FieldDiff(
             name=fname,
@@ -1579,68 +1598,59 @@ def diff_subtrees(left: dict[str, Any], right: dict[str, Any], *,
 
     # Match root-to-root first, then descendants by orig_id, then by relative path
     diffs: list[NodeDiff] = []
-    root_diff = _diff_node_pair(right_flat[0][0], left_flat[0][1], right_flat[0][1])
+    root_diff = _diff_node_pair(right_flat[0][1], left_flat[0][2], right_flat[0][2])
     if root_diff is not None:
         diffs.append(root_diff)
 
     left_rest = left_flat[1:]
     right_rest = right_flat[1:]
 
-    # Strip root prefix for cleaner relative child paths
-    l_root_pfx = left_flat[0][0] + "/"
-    r_root_pfx = right_flat[0][0] + "/"
+    # Strip root prefix for cleaner relative child paths (preserving actual parent tuple)
+    l_items = [(par[1:], "/".join((*par[1:], n["name"])) if par[1:] else n["name"], n) for par, _, n in left_rest]
+    r_items = [(par[1:], "/".join((*par[1:], n["name"])) if par[1:] else n["name"], n) for par, _, n in right_rest]
 
-    def rel(p: str, pfx: str) -> str:
-        return p[len(pfx):] if p.startswith(pfx) else p
-
-    l_items = [(rel(p, l_root_pfx), n) for p, n in left_rest]
-    r_items = [(rel(p, r_root_pfx), n) for p, n in right_rest]
-
-    l_by_id = {n["orig_id"]: (i, p, n) for i, (p, n) in enumerate(l_items) if n.get("orig_id") is not None}
-    l_by_path: dict[str, list[tuple[int, str, dict]]] = {}
-    for i, (p, n) in enumerate(l_items):
-        l_by_path.setdefault(p, []).append((i, p, n))
+    l_by_id = {n["orig_id"]: (i, par, p, n) for i, (par, p, n) in enumerate(l_items) if n.get("orig_id") is not None}
+    l_by_path: dict[tuple[tuple[str, ...], str], list[tuple[int, tuple[str, ...], str, dict]]] = {}
+    for i, (par, p, n) in enumerate(l_items):
+        l_by_path.setdefault((par, n["name"]), []).append((i, par, p, n))
 
     matched_l: set[int] = set()
     matched_r: set[int] = set()
-    pairs: list[tuple[int, str, dict, str, dict]] = []
+    pairs: list[tuple[int, tuple[str, ...], str, dict, tuple[str, ...], str, dict]] = []
 
     # 1. Match by orig_id
-    for ri, (rp, rn) in enumerate(r_items):
+    for ri, (rpar, rp, rn) in enumerate(r_items):
         oid = rn.get("orig_id")
         if oid is not None and oid in l_by_id:
-            li, lp, ln = l_by_id[oid]
+            li, lpar, lp, ln = l_by_id[oid]
             if li not in matched_l:
                 matched_l.add(li)
                 matched_r.add(ri)
-                pairs.append((ri, lp, ln, rp, rn))
+                pairs.append((ri, lpar, lp, ln, rpar, rp, rn))
 
-    # 2. Match remaining by exact relative path
-    for ri, (rp, rn) in enumerate(r_items):
+    # 2. Match remaining by exact relative parent tuple + name
+    for ri, (rpar, rp, rn) in enumerate(r_items):
         if ri in matched_r:
             continue
-        for li, lp, ln in l_by_path.get(rp, ()):
+        for li, lpar, lp, ln in l_by_path.get((rpar, rn["name"]), ()):
             if li not in matched_l:
                 matched_l.add(li)
                 matched_r.add(ri)
-                pairs.append((ri, lp, ln, rp, rn))
+                pairs.append((ri, lpar, lp, ln, rpar, rp, rn))
                 break
 
     pairs.sort(key=lambda x: x[0])
-    for _, lp, ln, rp, rn in pairs:
-        # Check if parent path changed (moved)
-        lp_parent = lp.rpartition("/")[0]
-        rp_parent = rp.rpartition("/")[0]
-        moved_from = lp if lp_parent != rp_parent else None
+    for _, lpar, lp, ln, rpar, rp, rn in pairs:
+        moved_from = lp if lpar != rpar else None
         nd = _diff_node_pair(rp, ln, rn, moved_from=moved_from)
         if nd is not None:
             diffs.append(nd)
 
-    for ri, (rp, rn) in enumerate(r_items):
+    for ri, (_, rp, rn) in enumerate(r_items):
         if ri not in matched_r:
             diffs.append(NodeDiff(path=rp, status="added", new_name=rn["name"]))
 
-    for li, (lp, ln) in enumerate(l_items):
+    for li, (_, lp, ln) in enumerate(l_items):
         if li not in matched_l:
             diffs.append(NodeDiff(path=lp, status="removed", old_name=ln["name"]))
 

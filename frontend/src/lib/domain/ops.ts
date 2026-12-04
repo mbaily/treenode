@@ -1421,7 +1421,9 @@ export function cloneNodes(
     });
     attachNode(ctx.tables, nid, parId, pos);
     const defMap = new Map<number, number>();
-    for (const d of ctx.tables.field_def.filter((x) => x.owner_kind === 'node' && x.owner_id === srcId)) {
+    for (const d of ctx.tables.field_def
+      .filter((x) => x.owner_kind === 'node' && x.owner_id === srcId)
+      .sort((a, b) => a.position - b.position || a.id - b.id)) {
       const ndid = ctx.allocId();
       defMap.set(d.id, ndid);
       ctx.tables.field_def.push({ ...d, id: ndid, owner_id: nid });
@@ -1546,9 +1548,17 @@ export function purgeNodes(ctx: OpContext, ids: number[]): void {
   ctx.tables.field_def = ctx.tables.field_def.filter(
     (d) => !(d.owner_kind === 'node' && doomed.has(d.owner_id)),
   );
+  const doomedSnapIds = new Set(
+    ctx.tables.node_snapshot.filter((s) => doomed.has(s.node_id)).map((s) => s.id),
+  );
+  for (const br of ctx.tables.node_branch) {
+    if (br.base_snapshot_id !== null && doomedSnapIds.has(br.base_snapshot_id)) {
+      br.base_snapshot_id = null;
+    }
+  }
   ctx.tables.bookmark = ctx.tables.bookmark.filter((b) => !doomed.has(b.node_id));
   ctx.tables.node_branch = ctx.tables.node_branch.filter((b) => !doomed.has(b.node_id));
-  ctx.tables.node_snapshot = ctx.tables.node_snapshot.filter((s) => !doomed.has(s.node_id));
+  ctx.tables.node_snapshot = ctx.tables.node_snapshot.filter((s) => !doomedSnapIds.has(s.id));
   ctx.tables.node = ctx.tables.node.filter((n) => !doomed.has(n.id));
   ctx.index.rebuild(ctx.tables.node);
 }

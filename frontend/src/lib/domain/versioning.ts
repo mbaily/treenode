@@ -19,10 +19,12 @@ import {
   fieldDefFromRow,
   formatFieldValue,
   fromStorage,
+  toStorage,
   validateFieldValue,
   type ParsedFieldDef,
 } from './fields';
 import * as ops from './ops';
+import { pyCasefold, pyStrip } from './pystr';
 import { Sheet } from './sheet';
 import { effectiveTypeFields, getType, ownFieldDefs } from './typesys';
 
@@ -359,12 +361,12 @@ function resolveTypeId(tables: DbTables, nodeData: SerializedNode): number {
   const tname = nodeData.type_name;
   if (tid !== undefined && tid !== null) {
     const r = tables.type.find((t) => t.id === tid);
-    if (r && (!tname || r.name.toLowerCase() === tname.toLowerCase())) {
+    if (r && (!tname || pyCasefold(r.name) === pyCasefold(tname))) {
       return tid;
     }
   }
   if (tname) {
-    const r = tables.type.find((t) => t.name.toLowerCase() === tname.toLowerCase());
+    const r = tables.type.find((t) => pyCasefold(t.name) === pyCasefold(tname));
     if (r) return r.id;
   }
   return ROOT_TYPE_ID;
@@ -395,16 +397,16 @@ function applyNodeData(
   }
 
   const typeDefs = new Map<string, ParsedFieldDef>(
-    effectiveTypeFields(tables, tid).map((d) => [d.name.toLowerCase(), d]),
+    effectiveTypeFields(tables, tid).map((d) => [pyCasefold(d.name), d]),
   );
   const existingAdhoc = new Map<string, ParsedFieldDef>(
-    ownFieldDefs(tables, 'node', nid).map((d) => [d.name.toLowerCase(), d]),
+    ownFieldDefs(tables, 'node', nid).map((d) => [pyCasefold(d.name), d]),
   );
   const adhocByName = new Map<string, ParsedFieldDef>();
   const keptAdhocIds = new Set<number>();
 
   for (const ad of data.adhoc_defs ?? []) {
-    const key = ad.name.toLowerCase();
+    const key = pyCasefold(ad.name);
     if (typeDefs.has(key) || adhocByName.has(key)) continue;
     const opts = ad.options ?? {};
     const oldD = existingAdhoc.get(key);
@@ -449,7 +451,7 @@ function applyNodeData(
   }
 
   for (const v of data.values ?? []) {
-    const key = v.name.toLowerCase();
+    const key = pyCasefold(v.name);
     const srcKind = v.kind as FieldKind;
     let dstDef = typeDefs.get(key) ?? adhocByName.get(key) ?? null;
     let rawVal = fromStorage(srcKind, v.value_text, v.currency_code ?? null);
@@ -481,10 +483,29 @@ function applyNodeData(
       dstDef = fieldDefFromRow(row);
       adhocByName.set(key, dstDef);
     }
+    const writeVal = (val: unknown) => {
+      const [text, num, code] = toStorage(dstDef!.kind, val);
+      const existing = tables.field_value.find(
+        (x) => x.node_id === nid && x.field_def_id === dstDef!.id,
+      );
+      if (existing) {
+        existing.value_text = text;
+        existing.value_num = num;
+        existing.currency_code = code;
+      } else {
+        tables.field_value.push({
+          node_id: nid,
+          field_def_id: dstDef!.id,
+          value_text: text,
+          value_num: num,
+          currency_code: code,
+        });
+      }
+    };
     if (dstDef.kind === srcKind) {
       try {
         validateFieldValue(dstDef, rawVal);
-        ops.setFieldValue(ctx, nid, dstDef.id, rawVal);
+        writeVal(rawVal);
       } catch {
         // skip invalid restored value
       }
@@ -492,7 +513,7 @@ function applyNodeData(
       try {
         const conv = convertFieldValue(rawVal, srcKind, dstDef.kind, ctx.defaultCurrency);
         validateFieldValue(dstDef, conv);
-        ops.setFieldValue(ctx, nid, dstDef.id, conv);
+        writeVal(conv);
       } catch {
         // skip unconvertible value
       }
@@ -702,10 +723,13 @@ function cloneSubtreeIntoStash(
     for (const v of tables.field_value.filter((x) => x.node_id === oldId)) {
       const fd = tables.field_def.find((d) => d.id === v.field_def_id);
       let valText = v.value_text;
+      let valNum = v.value_num;
       if (fd && fd.kind === 'node_link') {
         const parsed = parseInt(valText, 10);
         if (!Number.isNaN(parsed) && idMap.has(parsed)) {
-          valText = String(idMap.get(parsed)!);
+          const mapped = idMap.get(parsed)!;
+          valText = String(mapped);
+          valNum = mapped;
         }
       }
       tables.field_value.push({
@@ -713,6 +737,7 @@ function cloneSubtreeIntoStash(
         node_id: newId,
         field_def_id: defMap.get(v.field_def_id) ?? v.field_def_id,
         value_text: valText,
+        value_num: valNum,
       });
     }
     for (const t of tables.node_tag.filter((x) => x.node_id === oldId)) {
@@ -774,7 +799,7 @@ function cloneSubtreeIntoStash(
 // =============================================================================
 
 function checkBranchName(name: string): string {
-  const clean = name.trim();
+  const clean = pyStrip(name);
   if (!clean) throw new Error('branch name cannot be empty');
   if (clean.includes('\n') || clean.includes('\r')) {
     throw new Error('branch name must be a single line');
@@ -784,7 +809,7 @@ function checkBranchName(name: string): string {
 
 function ensureMainBranch(ctx: ops.OpContext, nodeId: number, now: string): NodeBranchRow {
   const existing = ctx.tables.node_branch.find(
-    (b) => b.node_id === nodeId && b.name.toLowerCase() === MAIN_BRANCH,
+    (b) => b.node_id === nodeId && pyCasefold(b.name) === MAIN_BRANCH,
   );
   if (existing) return existing;
   const row: NodeBranchRow = {
@@ -927,7 +952,7 @@ export function createBranch(
   ensureMainBranch(ctx, nodeId, now);
   if (
     ctx.tables.node_branch.some(
-      (b) => b.node_id === nodeId && b.name.toLowerCase() === clean.toLowerCase(),
+      (b) => b.node_id === nodeId && pyCasefold(b.name) === pyCasefold(clean),
     )
   ) {
     throw new Error(`branch '${clean}' already exists on this node`);
@@ -1014,10 +1039,10 @@ export function renameBranch(ctx: ops.OpContext, branchId: number, newName: stri
   const br = ctx.tables.node_branch.find((b) => b.id === branchId);
   if (!br) throw new Error('branch not found');
   if (!ctx.index.isLive(br.node_id)) throw new Error('node is not in the tree');
-  if (br.name.toLowerCase() === MAIN_BRANCH) throw new Error(`cannot rename '${MAIN_BRANCH}'`);
+  if (pyCasefold(br.name) === MAIN_BRANCH) throw new Error(`cannot rename '${MAIN_BRANCH}'`);
   if (
     ctx.tables.node_branch.some(
-      (b) => b.node_id === br.node_id && b.id !== branchId && b.name.toLowerCase() === clean.toLowerCase(),
+      (b) => b.node_id === br.node_id && b.id !== branchId && pyCasefold(b.name) === pyCasefold(clean),
     )
   ) {
     throw new Error(`branch '${clean}' already exists on this node`);
@@ -1032,7 +1057,7 @@ export function deleteBranch(ctx: ops.OpContext, branchId: number): void {
   const nid = br.node_id;
   if (!ctx.index.isLive(nid)) throw new Error('node is not in the tree');
   if (br.is_active) throw new Error('cannot delete the currently active branch — switch branches first');
-  if (br.name.toLowerCase() === MAIN_BRANCH) throw new Error(`cannot delete '${MAIN_BRANCH}'`);
+  if (pyCasefold(br.name) === MAIN_BRANCH) throw new Error(`cannot delete '${MAIN_BRANCH}'`);
 
   const stashId = br.stash_node_id;
   br.stash_node_id = null;
@@ -1042,7 +1067,7 @@ export function deleteBranch(ctx: ops.OpContext, branchId: number): void {
   }
   ctx.tables.node_branch = ctx.tables.node_branch.filter((b) => b.id !== branchId);
   const rest = ctx.tables.node_branch.filter((b) => b.node_id === nid);
-  if (rest.length === 1 && rest[0].name.toLowerCase() === MAIN_BRANCH && rest[0].is_active === 1) {
+  if (rest.length === 1 && pyCasefold(rest[0].name) === MAIN_BRANCH && rest[0].is_active === 1) {
     ctx.tables.node_branch = ctx.tables.node_branch.filter((b) => b.id !== rest[0].id);
   }
   ctx.index.rebuild(ctx.tables.node);
@@ -1053,9 +1078,9 @@ export function promoteBranch(ctx: ops.OpContext, branchId: number): number {
   if (!br) throw new Error('branch not found');
   const nid = br.node_id;
   if (!ctx.index.isLive(nid)) throw new Error('node is not in the tree');
-  if (br.name.toLowerCase() === MAIN_BRANCH) throw new Error('already on main');
+  if (pyCasefold(br.name) === MAIN_BRANCH) throw new Error('already on main');
   const mainBr = ctx.tables.node_branch.find(
-    (b) => b.node_id === nid && b.name.toLowerCase() === MAIN_BRANCH,
+    (b) => b.node_id === nid && pyCasefold(b.name) === MAIN_BRANCH,
   );
   if (!mainBr) throw new Error('main branch not found');
 
@@ -1088,7 +1113,7 @@ export function promoteBranch(ctx: ops.OpContext, branchId: number): number {
     hardDeleteSubtrees(ctx.tables, [oldMainStash]);
   }
   const rest = ctx.tables.node_branch.filter((b) => b.node_id === nid);
-  if (rest.length === 1 && rest[0].name.toLowerCase() === MAIN_BRANCH && rest[0].is_active === 1) {
+  if (rest.length === 1 && pyCasefold(rest[0].name) === MAIN_BRANCH && rest[0].is_active === 1) {
     ctx.tables.node_branch = ctx.tables.node_branch.filter((b) => b.id !== rest[0].id);
   }
   ctx.index.rebuild(ctx.tables.node);
@@ -1108,9 +1133,18 @@ export function forkBranchToSibling(
   const [rawPayload] = br.is_active
     ? serializeSubtree(ctx.tables, nid)
     : serializeSubtree(ctx.tables, br.stash_node_id!, br.id);
+  const safeBr = br.name.replace(/\r\n|\r|\n/g, ' ');
+  let forkName = `${rawPayload.name} (${safeBr})`;
+  if (name && pyStrip(name)) {
+    const clean = pyStrip(name);
+    if (clean.includes('\n') || clean.includes('\r')) {
+      throw new Error('name must be a single line');
+    }
+    forkName = clean;
+  }
   const payload: SerializedNode = {
     ...rawPayload,
-    name: name && name.trim() ? name.trim() : `${rawPayload.name} (${br.name})`,
+    name: forkName,
   };
   const tid = resolveTypeId(ctx.tables, payload);
   const newId = ops.createNode(ctx, payload.name, owner.parent_id, owner.position + 1, tid);
@@ -1125,7 +1159,7 @@ export function forkBranchToSibling(
 export function createNodeSnapshot(ctx: ops.OpContext, nodeId: number, label = ''): number {
   if (!ctx.index.isLive(nodeId)) throw new Error('node is not in the tree');
   const now = monotonicUtcNow();
-  const clean = label.trim() || `Snapshot ${now.slice(0, 16).replace('T', ' ')}`;
+  const clean = pyStrip(label) || `Snapshot ${now.slice(0, 16).replace('T', ' ')}`;
   const bname = activeBranchName(ctx.tables, nodeId) ?? MAIN_BRANCH;
   const [payload, cnt] = serializeSubtree(ctx.tables, nodeId);
   const sid = ctx.allocId();
@@ -1176,14 +1210,14 @@ export function restoreNodeSnapshot(
 
   if (mode === 'branch') {
     let bname: string;
-    if (opts?.branchName && opts.branchName.trim()) {
-      bname = opts.branchName.trim();
+    if (opts?.branchName && pyStrip(opts.branchName)) {
+      bname = pyStrip(opts.branchName);
     } else {
-      const existing = new Set(listBranches(ctx.tables, nid).map((b) => b.name.toLowerCase()));
+      const existing = new Set(listBranches(ctx.tables, nid).map((b) => pyCasefold(b.name)));
       const base = `from-${srow.id}`;
       bname = base;
       let nTry = 2;
-      while (existing.has(bname.toLowerCase())) {
+      while (existing.has(pyCasefold(bname))) {
         bname = `${base}-${nTry}`;
         nTry += 1;
       }
@@ -1195,12 +1229,18 @@ export function restoreNodeSnapshot(
   if (mode === 'copy') {
     if (!ctx.index.isLive(nid)) throw new Error('node is not in the tree');
     const owner = ctx.tables.node.find((n) => n.id === nid)!;
+    const safeLbl = srow.label.replace(/\r\n|\r|\n/g, ' ');
+    let copyNameVal = `${rawPayload.name} (${safeLbl})`;
+    if (opts?.copyName && pyStrip(opts.copyName)) {
+      const clean = pyStrip(opts.copyName);
+      if (clean.includes('\n') || clean.includes('\r')) {
+        throw new Error('name must be a single line');
+      }
+      copyNameVal = clean;
+    }
     const payload: SerializedNode = {
       ...rawPayload,
-      name:
-        opts?.copyName && opts.copyName.trim()
-          ? opts.copyName.trim()
-          : `${rawPayload.name} (${srow.label})`,
+      name: copyNameVal,
     };
     const tid = resolveTypeId(ctx.tables, payload);
     const newId = ops.createNode(ctx, payload.name, owner.parent_id, owner.position + 1, tid);
@@ -1253,7 +1293,7 @@ function dumpDbPayload(tables: DbTables): [DbPayload, number] {
 
 export function createDbSnapshot(ctx: ops.OpContext, label = ''): number {
   const now = monotonicUtcNow();
-  const clean = label.trim() || `DB Snapshot ${now.slice(0, 16).replace('T', ' ')}`;
+  const clean = pyStrip(label) || `DB Snapshot ${now.slice(0, 16).replace('T', ' ')}`;
   const [payload, liveCount] = dumpDbPayload(ctx.tables);
   const blob = compressJson(payload);
   const sid = ctx.allocId();
@@ -1323,16 +1363,17 @@ export function restoreDbSnapshot(
 // Structured Diff Engine
 // =============================================================================
 
-function flattenPayload(payload: SerializedNode): [string, SerializedNode][] {
-  const out: [string, SerializedNode][] = [];
-  const walk = (node: SerializedNode, prefix: string) => {
-    const p = prefix ? `${prefix}/${node.name}` : node.name;
-    out.push([p, node]);
+function flattenPayload(payload: SerializedNode): [string[], string, SerializedNode][] {
+  const out: [string[], string, SerializedNode][] = [];
+  const walk = (node: SerializedNode, parts: string[]) => {
+    const p = parts.length > 0 ? `${parts.join('/')}/${node.name}` : node.name;
+    out.push([parts, p, node]);
+    const nextParts = [...parts, node.name];
     for (const ch of node.children ?? []) {
-      walk(ch, p);
+      walk(ch, nextParts);
     }
   };
-  walk(payload, '');
+  walk(payload, []);
   return out;
 }
 
@@ -1470,8 +1511,8 @@ function diffNodePair(
   const tagsAdded = [...rt].filter((t) => !lt.has(t)).sort();
   const tagsRemoved = [...lt].filter((t) => !rt.has(t)).sort();
 
-  const lv = new Map((left.values ?? []).map((v) => [v.name.toLowerCase(), v]));
-  const rv = new Map((right.values ?? []).map((v) => [v.name.toLowerCase(), v]));
+  const lv = new Map((left.values ?? []).map((v) => [pyCasefold(v.name), v]));
+  const rv = new Map((right.values ?? []).map((v) => [pyCasefold(v.name), v]));
   const allKeys = [...new Set([...lv.keys(), ...rv.keys()])].sort();
   const fieldDiffs: FieldDiff[] = [];
 
@@ -1495,7 +1536,7 @@ function diffNodePair(
         a && a.kind === fkind ? a.value_text : null,
         b && b.kind === fkind ? b.value_text : null,
       );
-      if (cells.length === 0 && a && b) continue;
+      if (cells.length === 0 && a && b && a.kind === b.kind) continue;
     }
     fieldDiffs.push({
       name: fname,
@@ -1555,67 +1596,71 @@ export function diffSubtrees(
   const rightFlat = flattenPayload(right);
 
   const diffs: NodeDiff[] = [];
-  const rootDiff = diffNodePair(rightFlat[0][0], leftFlat[0][1], rightFlat[0][1]);
+  const rootDiff = diffNodePair(rightFlat[0][1], leftFlat[0][2], rightFlat[0][2]);
   if (rootDiff) diffs.push(rootDiff);
 
-  const lRootPfx = leftFlat[0][0] + '/';
-  const rRootPfx = rightFlat[0][0] + '/';
-  const rel = (p: string, pfx: string) => (p.startsWith(pfx) ? p.slice(pfx.length) : p);
+  const lItems: [string[], string, SerializedNode][] = leftFlat.slice(1).map(([par, , n]) => {
+    const relPar = par.slice(1);
+    return [relPar, relPar.length > 0 ? `${relPar.join('/')}/${n.name}` : n.name, n];
+  });
+  const rItems: [string[], string, SerializedNode][] = rightFlat.slice(1).map(([par, , n]) => {
+    const relPar = par.slice(1);
+    return [relPar, relPar.length > 0 ? `${relPar.join('/')}/${n.name}` : n.name, n];
+  });
 
-  const lItems: [string, SerializedNode][] = leftFlat.slice(1).map(([p, n]) => [rel(p, lRootPfx), n]);
-  const rItems: [string, SerializedNode][] = rightFlat.slice(1).map(([p, n]) => [rel(p, rRootPfx), n]);
+  const pathKey = (par: string[], name: string) => JSON.stringify([...par, name]);
+  const parEq = (a: string[], b: string[]) => a.length === b.length && a.every((v, idx) => v === b[idx]);
 
-  const lById = new Map<number, [number, string, SerializedNode]>();
-  const lByPath = new Map<string, [number, string, SerializedNode][]>();
-  lItems.forEach(([p, n], i) => {
+  const lById = new Map<number, [number, string[], string, SerializedNode]>();
+  const lByPath = new Map<string, [number, string[], string, SerializedNode][]>();
+  lItems.forEach(([par, p, n], i) => {
     if (n.orig_id !== undefined && n.orig_id !== null) {
-      lById.set(n.orig_id, [i, p, n]);
+      lById.set(n.orig_id, [i, par, p, n]);
     }
-    const arr = lByPath.get(p) ?? [];
-    arr.push([i, p, n]);
-    lByPath.set(p, arr);
+    const key = pathKey(par, n.name);
+    const arr = lByPath.get(key) ?? [];
+    arr.push([i, par, p, n]);
+    lByPath.set(key, arr);
   });
 
   const matchedL = new Set<number>();
   const matchedR = new Set<number>();
-  const pairs: [number, string, SerializedNode, string, SerializedNode][] = [];
+  const pairs: [number, string[], string, SerializedNode, string[], string, SerializedNode][] = [];
 
   // 1. Match by orig_id
-  rItems.forEach(([rp, rn], ri) => {
+  rItems.forEach(([rpar, rp, rn], ri) => {
     const oid = rn.orig_id;
     if (oid !== undefined && oid !== null && lById.has(oid)) {
-      const [li, lp, ln] = lById.get(oid)!;
+      const [li, lpar, lp, ln] = lById.get(oid)!;
       if (!matchedL.has(li)) {
         matchedL.add(li);
         matchedR.add(ri);
-        pairs.push([ri, lp, ln, rp, rn]);
+        pairs.push([ri, lpar, lp, ln, rpar, rp, rn]);
       }
     }
   });
 
-  // 2. Match remaining by exact relative path
-  rItems.forEach(([rp, rn], ri) => {
+  // 2. Match remaining by exact relative parent tuple + name
+  rItems.forEach(([rpar, rp, rn], ri) => {
     if (matchedR.has(ri)) return;
-    for (const [li, lp, ln] of lByPath.get(rp) ?? []) {
+    for (const [li, lpar, lp, ln] of lByPath.get(pathKey(rpar, rn.name)) ?? []) {
       if (!matchedL.has(li)) {
         matchedL.add(li);
         matchedR.add(ri);
-        pairs.push([ri, lp, ln, rp, rn]);
+        pairs.push([ri, lpar, lp, ln, rpar, rp, rn]);
         break;
       }
     }
   });
 
   pairs.sort((a, b) => a[0] - b[0]);
-  for (const [, lp, ln, rp, rn] of pairs) {
-    const lpParent = lp.includes('/') ? lp.slice(0, lp.lastIndexOf('/')) : '';
-    const rpParent = rp.includes('/') ? rp.slice(0, rp.lastIndexOf('/')) : '';
-    const movedFrom = lpParent !== rpParent ? lp : null;
+  for (const [, lpar, lp, ln, rpar, rp, rn] of pairs) {
+    const movedFrom = !parEq(lpar, rpar) ? lp : null;
     const nd = diffNodePair(rp, ln, rn, movedFrom);
     if (nd) diffs.push(nd);
   }
 
-  rItems.forEach(([rp, rn], ri) => {
+  rItems.forEach(([, rp, rn], ri) => {
     if (!matchedR.has(ri)) {
       diffs.push({
         path: rp,
@@ -1633,7 +1678,7 @@ export function diffSubtrees(
     }
   });
 
-  lItems.forEach(([lp, ln], li) => {
+  lItems.forEach(([, lp, ln], li) => {
     if (!matchedL.has(li)) {
       diffs.push({
         path: lp,
@@ -1660,10 +1705,26 @@ export function diffSubtrees(
   };
 }
 
+function isNodeLive(tables: DbTables, nodeId: number): boolean {
+  let cur: number | null = nodeId;
+  const seen = new Set<number>();
+  while (cur !== null) {
+    if (seen.has(cur)) return false;
+    seen.add(cur);
+    const row = tables.node.find((n) => n.id === cur);
+    if (!row || row.deleted_at !== null || row.branch_id !== null || row.position < 0) {
+      return false;
+    }
+    cur = row.parent_id;
+  }
+  return true;
+}
+
 export function diffNodeSnapshot(tables: DbTables, snapshotId: number): SubtreeDiff {
   const srow = tables.node_snapshot.find((s) => s.id === snapshotId);
   if (!srow) throw new Error('snapshot not found');
   const nid = srow.node_id;
+  if (!isNodeLive(tables, nid)) throw new Error('node is not in the tree');
   const snapPayload = JSON.parse(srow.payload) as SerializedNode;
   const [curPayload] = serializeSubtree(tables, nid);
   const curBr = activeBranchName(tables, nid) ?? MAIN_BRANCH;

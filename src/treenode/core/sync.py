@@ -371,8 +371,9 @@ def apply_sync_ops(
             except TreenodeError as e:
                 res = {"op_id": op_id, "status": "error", "error": str(e)}
 
-            # Record idempotency entry (applied + lww_skipped prevents retries from re-executing).
-            if res["status"] in ("applied", "lww_skipped"):
+            # Record idempotency entry (applied, lww_skipped, and domain errors prevent retries
+            # from re-executing a previously rejected op against later-mutated state).
+            if res["status"] in ("applied", "lww_skipped", "error"):
                 store.conn.execute("BEGIN IMMEDIATE")
                 try:
                     _save_client_op(store, client_id, op_id, res)
@@ -1503,7 +1504,7 @@ def _apply_one(
 
     if op_type == "db_snapshot.create":
         label = str(p.get("label") or "")
-        sid = V.create_db_snapshot(store, label)
+        sid = V.create_db_snapshot(store, label, ts=ts)
         _rec("db_snapshot", p.get("temp_id"), sid)
         return _res(id=sid)
 
@@ -1513,7 +1514,9 @@ def _apply_one(
         if store.read_one("SELECT 1 FROM db_snapshot WHERE id = ?", (sid,)) is None:
             return _res("lww_skipped", reason="DB snapshot missing")
         auto_snap = bool(p.get("auto_snapshot", True))
-        safety_id = V.restore_db_snapshot(store, sid, auto_snapshot=auto_snap)
+        safety_id = V.restore_db_snapshot(store, sid, auto_snapshot=auto_snap, ts=ts)
+        if safety_id is not None:
+            _rec("db_snapshot", p.get("temp_safety_id"), safety_id)
         return _res(safety_snapshot_id=safety_id)
 
     if op_type == "db_snapshot.delete":

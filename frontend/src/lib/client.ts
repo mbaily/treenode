@@ -1153,10 +1153,14 @@ export class TreenodeClient {
   ): Promise<number> {
     return this.cmd('Restore snapshot', opts, (ctx) => {
       const resId = V.restoreNodeSnapshot(ctx, snapshotId, { mode, branchName });
+      const resolvedBranchName =
+        mode === 'branch'
+          ? (branchName || ctx.tables.node_branch.find((b) => b.id === resId)?.name)
+          : branchName;
       return [resId, 'node_snapshot.restore', {
         snapshot_id: snapshotId,
         mode,
-        branch_name: branchName,
+        branch_name: resolvedBranchName,
         temp_id: mode === 'branch' || mode === 'copy' ? resId : undefined,
       }];
     });
@@ -1182,7 +1186,11 @@ export class TreenodeClient {
   restoreDbSnapshot(snapshotId: number, opts?: CmdOpts<number | null>): Promise<number | null> {
     return this.cmd('Restore DB snapshot', opts, (ctx) => {
       const safetyId = V.restoreDbSnapshot(ctx, snapshotId, true);
-      return [safetyId, 'db_snapshot.restore', { snapshot_id: snapshotId, auto_snapshot: true }];
+      return [safetyId, 'db_snapshot.restore', {
+        snapshot_id: snapshotId,
+        auto_snapshot: true,
+        temp_safety_id: safetyId ?? undefined,
+      }];
     });
   }
 
