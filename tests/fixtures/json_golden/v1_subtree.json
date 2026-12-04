@@ -1,0 +1,241 @@
+{
+  "format": "treenode",
+  "version": 1,
+  "types": [
+    {
+      "name": "WorkItem",
+      "parent": "Node",
+      "icon": "W",
+      "color": "cyan",
+      "child_type": "SprintTask",
+      "default_tags": [
+        "work"
+      ],
+      "fields": [
+        {
+          "name": "code",
+          "kind": "string",
+          "required": true,
+          "default_value": "WI-0"
+        },
+        {
+          "name": "summary",
+          "kind": "text"
+        },
+        {
+          "name": "points",
+          "kind": "integer"
+        },
+        {
+          "name": "hours",
+          "kind": "float"
+        },
+        {
+          "name": "budget",
+          "kind": "currency"
+        },
+        {
+          "name": "billable",
+          "kind": "boolean"
+        },
+        {
+          "name": "done",
+          "kind": "checkbox",
+          "allow_cancelled": true
+        },
+        {
+          "name": "due",
+          "kind": "date"
+        },
+        {
+          "name": "scheduled",
+          "kind": "datetime"
+        },
+        {
+          "name": "priority",
+          "kind": "enum",
+          "enum_values": [
+            "low",
+            "med",
+            "high"
+          ]
+        },
+        {
+          "name": "spec",
+          "kind": "url"
+        },
+        {
+          "name": "related",
+          "kind": "node_link"
+        },
+        {
+          "name": "estimate",
+          "kind": "spreadsheet"
+        }
+      ],
+      "overrides": []
+    },
+    {
+      "name": "SprintTask",
+      "parent": "WorkItem",
+      "icon": "S",
+      "color": "green",
+      "child_type": null,
+      "default_tags": [
+        "sprint"
+      ],
+      "fields": [],
+      "overrides": [
+        {
+          "field": "code",
+          "required": true,
+          "default_value": "SP-1"
+        },
+        {
+          "field": "priority",
+          "enum_values": [
+            "p1",
+            "p2",
+            "p3"
+          ]
+        }
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "ref": 1,
+      "name": "Alpha Project #alpha",
+      "type": "WorkItem",
+      "notes": "Line 1\nLine 2 — café 🚀 \"quoted\"",
+      "tags": [
+        "manual_top",
+        "roadmap"
+      ],
+      "expanded": true,
+      "created_at": "2026-01-02T03:04:05.000000Z",
+      "modified_at": "2026-01-02T03:04:06.000000Z",
+      "fields": [
+        {
+          "name": "code",
+          "kind": "string",
+          "value": "WI-101"
+        },
+        {
+          "name": "summary",
+          "kind": "text",
+          "value": "Multi-line\ntext field"
+        },
+        {
+          "name": "points",
+          "kind": "integer",
+          "value": "42"
+        },
+        {
+          "name": "hours",
+          "kind": "float",
+          "value": "3.75"
+        },
+        {
+          "name": "budget",
+          "kind": "currency",
+          "value": "1250.50 AUD"
+        },
+        {
+          "name": "billable",
+          "kind": "boolean",
+          "value": "true"
+        },
+        {
+          "name": "done",
+          "kind": "checkbox",
+          "value": "true"
+        },
+        {
+          "name": "due",
+          "kind": "date",
+          "value": "2026-06-15"
+        },
+        {
+          "name": "scheduled",
+          "kind": "datetime",
+          "value": "2026-06-15T09:30:00Z"
+        },
+        {
+          "name": "priority",
+          "kind": "enum",
+          "value": "high"
+        },
+        {
+          "name": "spec",
+          "kind": "url",
+          "value": "https://example.com/spec?v=1"
+        },
+        {
+          "name": "related",
+          "kind": "node_link",
+          "value": "2"
+        },
+        {
+          "name": "estimate",
+          "kind": "spreadsheet",
+          "value": "{\"v\":1,\"cells\":{\"A1\":\"Item\",\"B1\":\"Cost\",\"A2\":\"Parts\",\"B2\":\"100\",\"A3\":\"Total\",\"B3\":\"=SUM(B2:B2)\"},\"col_widths\":{\"A\":16}}"
+        },
+        {
+          "name": "owner",
+          "kind": "string",
+          "value": "Alice",
+          "adhoc": true,
+          "required": true
+        }
+      ],
+      "children": [
+        {
+          "ref": 2,
+          "name": "Build API #backend",
+          "type": "SprintTask",
+          "notes": "Child task",
+          "tags": [],
+          "expanded": false,
+          "created_at": "2026-01-02T03:04:05.000000Z",
+          "modified_at": "2026-01-02T03:04:06.000000Z",
+          "fields": [
+            {
+              "name": "code",
+              "kind": "string",
+              "value": "SP-202"
+            },
+            {
+              "name": "done",
+              "kind": "checkbox",
+              "value": "cancelled"
+            },
+            {
+              "name": "priority",
+              "kind": "enum",
+              "value": "p1"
+            },
+            {
+              "name": "related",
+              "kind": "node_link",
+              "value": "1"
+            }
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "bookmarks": [
+    {
+      "letter": "a",
+      "name": "Alpha Root",
+      "node": 1
+    },
+    {
+      "letter": null,
+      "name": "API Task",
+      "node": 2
+    }
+  ]
+}

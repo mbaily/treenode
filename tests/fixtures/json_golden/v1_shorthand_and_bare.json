@@ -1,0 +1,35 @@
+[
+  {
+    "name": "Widget A #catalog",
+    "notes": "Shorthand fields & nested child",
+    "tags": ["featured"],
+    "fields": {
+      "sku": "SKU-001",
+      "count": 7,
+      "in_stock": true,
+      "price": {
+        "kind": "currency",
+        "value": "19.95 AUD"
+      },
+      "launch": {
+        "kind": "date",
+        "value": "2026-07-01"
+      }
+    },
+    "children": [
+      {
+        "name": "Spare Part",
+        "fields": {
+          "sku": "SKU-001-P1"
+        }
+      }
+    ]
+  },
+  {
+    "name": "Widget B",
+    "fields": {
+      "sku": "SKU-002",
+      "homepage": "https://example.com/widget-b"
+    }
+  }
+]

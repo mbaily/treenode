@@ -1,0 +1,79 @@
+{
+  "format": "treenode",
+  "version": 1,
+  "types": [
+    {
+      "name": "LegacyTask",
+      "parent": "Node",
+      "icon": "T",
+      "color": "blue",
+      "child_type": null,
+      "default_tags": [
+        "legacy"
+      ],
+      "fields": [
+        {
+          "name": "done",
+          "kind": "checkbox"
+        },
+        {
+          "name": "cost",
+          "kind": "currency"
+        }
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "ref": 10,
+      "name": "Old Backup Root #archive",
+      "type": "LegacyTask",
+      "notes": "Exported before voice_readouts and saved_search.pinned existed.",
+      "tags": [
+        "v0_legacy"
+      ],
+      "expanded": true,
+      "created_at": "2025-03-01T00:00:00.000000Z",
+      "modified_at": "2025-03-01T00:01:00.000000Z",
+      "fields": [
+        {
+          "name": "done",
+          "kind": "checkbox",
+          "value": "true"
+        },
+        {
+          "name": "cost",
+          "kind": "currency",
+          "value": "49.95 USD"
+        }
+      ],
+      "children": [
+        {
+          "ref": 20,
+          "name": "Legacy Child",
+          "type": "Node",
+          "notes": "",
+          "tags": [],
+          "expanded": false,
+          "created_at": "2025-03-01T00:02:00.000000Z",
+          "modified_at": "2025-03-01T00:02:00.000000Z",
+          "fields": [],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "bookmarks": [
+    {
+      "letter": "b",
+      "name": "Legacy Root",
+      "node": 10
+    }
+  ],
+  "saved_searches": [
+    {
+      "name": "Legacy Items",
+      "query": "type:LegacyTask"
+    }
+  ]
+}
