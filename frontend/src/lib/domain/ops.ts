@@ -1388,6 +1388,7 @@ export function cloneNodes(
   parentId: number | null,
   position: number | null = null,
   deep = true,
+  idsOut?: { nodeIds?: number[]; defIds?: number[] },
 ): number[] {
   if (parentId !== null) requireLive(ctx.index, parentId);
   for (const i of ids) requireLive(ctx.index, i);
@@ -1420,6 +1421,7 @@ export function cloneNodes(
       branch_id: null,
     });
     attachNode(ctx.tables, nid, parId, pos);
+    idsOut?.nodeIds?.push(nid);
     const defMap = new Map<number, number>();
     for (const d of ctx.tables.field_def
       .filter((x) => x.owner_kind === 'node' && x.owner_id === srcId)
@@ -1427,6 +1429,7 @@ export function cloneNodes(
       const ndid = ctx.allocId();
       defMap.set(d.id, ndid);
       ctx.tables.field_def.push({ ...d, id: ndid, owner_id: nid });
+      idsOut?.defIds?.push(ndid);
     }
     for (const v of ctx.tables.field_value.filter((x) => x.node_id === srcId)) {
       ctx.tables.field_value.push({
@@ -1441,9 +1444,10 @@ export function cloneNodes(
     return nid;
   };
 
+  const basePos = position === null ? null : Math.max(position, 0);
   const out: number[] = [];
   roots.forEach((r, k) => {
-    const pos = position === null ? null : position + k;
+    const pos = basePos === null ? null : basePos + k;
     const newRoot = cloneOne(r, parentId, pos);
     out.push(newRoot);
     const stack: [number, number][] = (kidsMap.get(r) ?? [])

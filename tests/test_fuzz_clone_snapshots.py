@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import random
+import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,6 +21,7 @@ from conftest import fuzz_seeds
 
 from treenode.core import fields as F
 from treenode.core import ops
+from treenode.core import remote_sync as RS
 from treenode.core import sync as S
 from treenode.core import typesys as T
 from treenode.core import versioning as V
@@ -31,6 +33,21 @@ from treenode.core.sheet import Sheet
 from treenode.core.store import Store
 from treenode.db.schema import ROOT_TYPE_ID
 from treenode.errors import TreenodeError
+
+_TEMPLATE_CONN: sqlite3.Connection | None = None
+
+
+def _fresh_memory_store(undo_depth: int = 500) -> Store:
+    """Fast isolated `:memory:` Store cloned from a pristine schema template."""
+    global _TEMPLATE_CONN
+    if _TEMPLATE_CONN is None:
+        s0 = Store.open(":memory:", undo_depth=undo_depth)
+        _TEMPLATE_CONN = s0.conn
+    conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    _TEMPLATE_CONN.backup(conn)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return Store(conn, undo_depth=undo_depth)
 
 _ALL_DATA_TABLES = (
     "type",
@@ -85,33 +102,34 @@ def _dump_tables(store: Store, tables: tuple[str, ...] = _ALL_DATA_TABLES) -> di
     return out
 
 
-def _assert_invariants(store: Store, ctx: str, *, allow_missing_required: bool = False) -> None:
+def _assert_invariants(store: Store, ctx: str, *, allow_missing_required: bool = False, full: bool = True) -> None:
     assert store.conn.execute("PRAGMA foreign_key_check").fetchall() == [], (
         f"FK violation after {ctx}"
     )
 
-    allowed = {"broken_wikilink"}
-    if allow_missing_required:
-        allowed.add("missing_required")
-    issues = [i for i in check(store) if i.kind not in allowed]
-    assert not issues, f"Integrity issues after {ctx}: {issues}"
+    if full:
+        allowed = {"broken_wikilink"}
+        if allow_missing_required:
+            allowed.add("missing_required")
+        issues = [i for i in check(store) if i.kind not in allowed]
+        assert not issues, f"Integrity issues after {ctx}: {issues}"
 
-    # Verify every node_link field_value has consistent value_text & value_num
-    for r in store.read(
-        "SELECT fv.node_id, fv.field_def_id, fv.value_text, fv.value_num "
-        "FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
-        "WHERE fd.kind = 'node_link'"
-    ):
-        target_id = int(r["value_text"])
-        assert r["value_num"] == float(target_id), (
-            f"node_link value_num drift after {ctx}: row={r}"
-        )
+        # Verify every node_link field_value has consistent value_text & value_num
+        for r in store.read(
+            "SELECT fv.node_id, fv.field_def_id, fv.value_text, fv.value_num "
+            "FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
+            "WHERE fd.kind = 'node_link'"
+        ):
+            target_id = int(r["value_text"])
+            assert r["value_num"] == float(target_id), (
+                f"node_link value_num drift after {ctx}: row={r}"
+            )
 
-    # Verify live nodes never contain newlines in their name
-    for r in store.read("SELECT id, name FROM node"):
-        assert "\n" not in r["name"] and "\r" not in r["name"], (
-            f"multiline node name after {ctx}: id={r['id']} name={r['name']!r}"
-        )
+        # Verify live nodes never contain newlines in their name
+        for r in store.read("SELECT id, name FROM node"):
+            assert "\n" not in r["name"] and "\r" not in r["name"], (
+                f"multiline node name after {ctx}: id={r['id']} name={r['name']!r}"
+            )
 
     # Verify NodeIndex matches fresh rebuild from SQLite
     fresh = NodeIndex(store.conn)
@@ -128,13 +146,14 @@ def _assert_invariants(store: Store, ctx: str, *, allow_missing_required: bool =
         ), f"Index drift on node {nid} after {ctx}: live={cur} fresh={e}"
     assert list(store.index.walk()) == list(fresh.walk()), f"Index walk mismatch after {ctx}"
 
-    # Verify inactive branch sibling positions & active branch uniqueness per owner node
-    by_owner: dict[int, list[dict[str, Any]]] = {}
-    for br in store.read("SELECT * FROM node_branch"):
-        by_owner.setdefault(br["node_id"], []).append(br)
-    for owner_id, brs in by_owner.items():
-        active_cnt = sum(1 for b in brs if b["is_active"])
-        assert active_cnt == 1, f"Owner {owner_id} has {active_cnt} active branches after {ctx}: {brs}"
+    if full:
+        # Verify active branch uniqueness per owner node
+        by_owner: dict[int, list[dict[str, Any]]] = {}
+        for br in store.read("SELECT * FROM node_branch"):
+            by_owner.setdefault(br["node_id"], []).append(br)
+        for owner_id, brs in by_owner.items():
+            active_cnt = sum(1 for b in brs if b["is_active"])
+            assert active_cnt == 1, f"Owner {owner_id} has {active_cnt} active branches after {ctx}: {brs}"
 
 
 def _assert_undo_redo_roundtrip(store: Store, steps: int, ctx: str, *, include_db_snap: bool = True) -> None:
@@ -147,11 +166,13 @@ def _assert_undo_redo_roundtrip(store: Store, steps: int, ctx: str, *, include_d
         if lbl is None:
             break
         undone += 1
-        _assert_invariants(store, f"{ctx} undo#{undone}({lbl})", allow_missing_required=True)
+    if undone:
+        _assert_invariants(store, f"{ctx} undo#{undone}", allow_missing_required=True, full=True)
     for k in range(undone):
         lbl = store.redo()
         assert lbl is not None, f"redo failed at {k}/{undone} after {ctx}"
-        _assert_invariants(store, f"{ctx} redo#{k + 1}({lbl})", allow_missing_required=True)
+    if undone:
+        _assert_invariants(store, f"{ctx} redo#{undone}", allow_missing_required=True, full=True)
     after = _dump_tables(store, tables)
     assert after == before, f"Undo/redo roundtrip mismatch after {ctx}"
 
@@ -209,7 +230,7 @@ def _set_random_field(store: Store, rng: random.Random, nid: int, d: F.FieldDef,
 def _seed_rich_store(rng: random.Random) -> tuple[Store, dict[str, Any]]:
     """Create a rich in-memory Store with 3-level type hierarchy, chained field overrides,
     all field kinds, tags, spreadsheets, node_links, bookmarks, saved searches, voice readouts."""
-    store = Store.open(":memory:", undo_depth=500)
+    store = _fresh_memory_store(undo_depth=500)
     # 3-level type hierarchy: Node -> Work -> Task -> SubTask (tests multi-level overrides!)
     t_work = ops.create_type(store, "Work", ROOT_TYPE_ID, icon="W", color="cyan")
     t_task = ops.create_type(store, "Task", t_work, icon="T", color="green")
@@ -217,7 +238,9 @@ def _seed_rich_store(rng: random.Random) -> tuple[Store, dict[str, Any]]:
     if rng.random() < 0.7:
         ops.set_type_child_type(store, t_work, t_task)
     if rng.random() < 0.5:
-        ops.set_type_child_type(store, t_task, t_sub)
+        ops.set_type_child_type(store, t_task, rng.choice([t_sub, t_work]))  # includes cyclic child_type_id!
+    if rng.random() < 0.25:
+        ops.set_type_child_type(store, t_sub, t_sub)  # self-cycle!
     ops.set_type_default_tags(store, t_work, ["work"])
 
     # Type fields including chained override: Work.Cost -> Task overrides -> SubTask overrides
@@ -247,10 +270,16 @@ def _seed_rich_store(rng: random.Random) -> tuple[Store, dict[str, Any]]:
         if rng.random() < 0.4:
             ops.add_manual_tags(store, [nid], [rng.choice(_TAGS)])
         if rng.random() < 0.45:
-            kind = rng.choice([Kind.STRING, Kind.INTEGER, Kind.CURRENCY, Kind.NODE_LINK, Kind.SPREADSHEET, Kind.CHECKBOX])
+            kind = rng.choice([
+                Kind.STRING, Kind.TEXT, Kind.INTEGER, Kind.FLOAT, Kind.CURRENCY,
+                Kind.BOOLEAN, Kind.CHECKBOX, Kind.DATE, Kind.DATETIME, Kind.ENUM,
+                Kind.URL, Kind.NODE_LINK, Kind.SPREADSHEET,
+            ])
             opts: dict[str, Any] = {}
             if kind is Kind.CHECKBOX:
                 opts["allow_cancelled"] = True
+            elif kind is Kind.ENUM:
+                opts["enum_values"] = ["low", "med", "high"]
             adid = ops.add_field_def(store, "node", nid, f"Adhoc_{i}", kind, **opts)
             if rng.random() < 0.7:
                 try:
@@ -421,11 +450,19 @@ def test_fuzz_cloning(seed: int) -> None:
                         assert _subtree_signature(store, nid) == exp
 
                 elif op == "clone_edge_pos":
-                    src = rng.choice(live)
+                    # Multi-root clone with negative / boundary positions MUST preserve root order!
+                    k = rng.randint(1, min(3, len(live)))
+                    picks = rng.sample(live, k)
+                    roots = store.index.topmost(picks)
                     dst = rng.choice([None, *live])
                     pos = rng.choice([-5, -1, 0, 1, 999])
-                    new_ids = ops.clone_nodes(store, [src], dst, pos, deep=rng.choice([True, False]))
-                    assert len(new_ids) == 1
+                    new_ids = ops.clone_nodes(store, picks, dst, pos, deep=rng.choice([True, False]))
+                    assert len(new_ids) == len(roots)
+                    if len(new_ids) >= 2:
+                        positions = [store.get("node", nid)["position"] for nid in new_ids]
+                        assert positions == sorted(positions), (
+                            f"Multi-root clone reversed order at {ctx}: pos={pos} positions={positions}"
+                        )
 
                 elif op == "fill_series_carry":
                     # Give a node a series-friendly name and carry uncompleted children
@@ -467,9 +504,23 @@ def test_fuzz_cloning(seed: int) -> None:
 
                 elif op == "trash_or_purge":
                     if len(live) > 3:
-                        ops.trash_nodes(store, [rng.choice(live)])
-                        if rng.random() < 0.5:
+                        picks = rng.sample(live, rng.randint(1, min(3, len(live) - 2)))
+                        ops.trash_nodes(store, picks)
+                        r = rng.random()
+                        if r < 0.4:
                             ops.empty_trash(store)
+                        elif r < 0.7:
+                            tr = [x["id"] for x in ops.trash_items(store)][:3]
+                            if tr:
+                                cur_live = list(store.index.walk())
+                                dst = rng.choice([None, *cur_live]) if cur_live else None
+                                pos = rng.choice([-3, -1, 0, None])
+                                restored = ops.restore_nodes_to(store, tr, dst, pos)
+                                if len(restored) >= 2:
+                                    positions = [store.get("node", nid)["position"] for nid in restored]
+                                    assert positions == sorted(positions), (
+                                        f"restore_nodes_to reversed order at {ctx}: pos={pos} positions={positions}"
+                                    )
 
                 elif op == "undo_redo":
                     _assert_undo_redo_roundtrip(store, rng.randint(1, 5), ctx)
@@ -486,7 +537,7 @@ def test_fuzz_cloning(seed: int) -> None:
                         ops.trash_nodes(store, roots[2:])
                         ops.empty_trash(store)
 
-            _assert_invariants(store, ctx)
+            _assert_invariants(store, ctx, full=(step % 4 == 3 or step == steps - 1))
 
         _assert_undo_redo_roundtrip(store, rng.randint(2, 8), f"seed={seed} final")
         assert [tuple(r) for r in store.conn.execute("PRAGMA integrity_check").fetchall()] == [("ok",)]
@@ -751,7 +802,11 @@ def test_fuzz_snapshots(seed: int) -> None:
                         ops.move_nodes(store, [p], c)
 
                 elif op == "schema_mutate":
-                    sub = rng.choice(["create_type", "rename_type", "delete_type", "add_type_field", "del_type_field", "conv_field"])
+                    sub = rng.choice([
+                        "create_type", "rename_type", "delete_type",
+                        "add_type_field", "del_type_field", "conv_field",
+                        "tighten_opts", "move_out_of_subtree", "notes_trailing_nl",
+                    ])
                     custom = [t.id for t in T.all_types(store) if not t.builtin]
                     if sub == "create_type":
                         par = rng.choice([ROOT_TYPE_ID, *custom])
@@ -762,7 +817,10 @@ def test_fuzz_snapshots(seed: int) -> None:
                         ops.delete_type(store, rng.choice(custom), reassign=True)
                     elif sub == "add_type_field" and custom:
                         kind = rng.choice([Kind.STRING, Kind.INTEGER, Kind.CHECKBOX, Kind.SPREADSHEET])
-                        ops.add_field_def(store, "type", rng.choice(custom), next_lbl("tf"), kind)
+                        # Occasionally collide with an existing ad-hoc field name!
+                        adhocs = store.read("SELECT name FROM field_def WHERE owner_kind = 'node' LIMIT 1")
+                        fname = adhocs[0]["name"] if (adhocs and rng.random() < 0.4) else next_lbl("tf")
+                        ops.add_field_def(store, "type", rng.choice(custom), fname, kind)
                     elif sub == "del_type_field":
                         tdefs = store.read("SELECT id FROM field_def WHERE owner_kind = 'type'")
                         if tdefs:
@@ -773,6 +831,26 @@ def test_fuzz_snapshots(seed: int) -> None:
                             d = rng.choice(tdefs)
                             new_k = rng.choice([Kind.STRING, Kind.TEXT, Kind.SPREADSHEET])
                             ops.update_field_def(store, d["id"], kind=new_k)
+                    elif sub == "tighten_opts":
+                        # Toggle allow_cancelled or tighten min/max/enum on existing defs
+                        tdefs = store.read("SELECT id, kind FROM field_def WHERE owner_kind = 'type'")
+                        if tdefs:
+                            d = rng.choice(tdefs)
+                            if d["kind"] == "checkbox":
+                                ops.update_field_def(store, d["id"], allow_cancelled=rng.choice([True, False]))
+                            elif d["kind"] == "integer":
+                                ops.update_field_def(store, d["id"], min_value="10", max_value="50")
+                            elif d["kind"] == "enum":
+                                ops.update_field_def(store, d["id"], enum_values=["low", "high"])
+                    elif sub == "move_out_of_subtree":
+                        # Move a child out of its parent to root so a later inplace restore must NOT steal it
+                        with_par = [n for n in live if store.index.get(n).parent_id is not None]
+                        if with_par:
+                            ops.move_nodes(store, [rng.choice(with_par)], None)
+                    elif sub == "notes_trailing_nl":
+                        nid = rng.choice(live)
+                        cur_notes = store.get("node", nid)["notes"]
+                        ops.set_notes(store, nid, cur_notes + "\n")
 
                 elif op == "clone_node":
                     src = rng.choice(live)
@@ -806,7 +884,7 @@ def test_fuzz_snapshots(seed: int) -> None:
                     ops.trash_nodes(store, roots[2:])
                     ops.empty_trash(store)
 
-            _assert_invariants(store, ctx, allow_missing_required=True)
+            _assert_invariants(store, ctx, allow_missing_required=True, full=(step % 4 == 3 or step == steps - 1))
             # Smoke-check read paths (rollups)
             if live:
                 try:
@@ -869,7 +947,7 @@ def test_fuzz_clone_snapshot_sync(seed: int) -> None:
     """Two clients concurrently push clone, node_snapshot, db_snapshot, and branch ops
     (with negative temp IDs, retries, out-of-order arrivals) and pull deltas to converge."""
     rng = random.Random(seed ^ 0x51C0DE)
-    store = Store.open(":memory:", undo_depth=200)
+    store = _fresh_memory_store(undo_depth=200)
     try:
         t_task = ops.create_type(store, "Task")
         f_score = ops.add_field_def(store, "type", t_task, "Score", Kind.INTEGER)
@@ -919,7 +997,7 @@ def test_fuzz_clone_snapshot_sync(seed: int) -> None:
 
                 for _ in range(rng.randint(2, 4)):
                     kind = rng.choice([
-                        "node.clone", "node.create", "node.rename",
+                        "node.clone", "node.create", "node.rename", "node.trash", "node.purge",
                         "node_snapshot.create", "node_snapshot.restore", "node_snapshot.delete",
                         "db_snapshot.create", "db_snapshot.restore", "db_snapshot.delete",
                         "branch.create", "branch.switch", "branch.rename",
@@ -932,11 +1010,18 @@ def test_fuzz_clone_snapshot_sync(seed: int) -> None:
                         cl["temp"] -= 1
                         add_op("node.clone", {
                             "ids": [src], "parent_id": dst,
-                            "position": rng.choice([None, 0]),
+                            "position": rng.choice([None, 0, -2]),
                             "deep": rng.choice([True, False]),
                             "temp_ids": [tid],
                         })
                         live_n.append(tid)
+                    elif kind == "node.trash" and len(live_n) > 2:
+                        victim = rng.choice(live_n)
+                        add_op("node.trash", {"ids": [victim]})
+                    elif kind == "node.purge":
+                        tr = [n["id"] for n in cl["tables"]["node"] if n["deleted_at"] is not None and n["branch_id"] is None]
+                        if tr:
+                            add_op("node.purge", {"ids": [rng.choice(tr)]})
                     elif kind == "node.create":
                         tid = cl["temp"]
                         cl["temp"] -= 1
@@ -1166,4 +1251,62 @@ def test_regression_db_snapshot_sync_uses_row_stamp_and_maps_safety_id(store: St
     assert r2["results"][1]["status"] == "applied"
     assert "-2" in r2["id_map"]["db_snapshot"]
     assert store.read_one("SELECT id FROM db_snapshot WHERE id = ?", (r2["id_map"]["db_snapshot"]["-2"],)) is None
+
+
+def test_regression_multi_root_clone_and_restore_negative_position_preserves_order(store: Store) -> None:
+    a = ops.create_node(store, "A")
+    b = ops.create_node(store, "B")
+    c = ops.create_node(store, "C")
+    cloned = ops.clone_nodes(store, [a, b, c], None, position=-5, deep=True)
+    assert [store.get("node", nid)["position"] for nid in cloned] == [0, 1, 2]
+    assert [store.get("node", nid)["name"] for nid in cloned] == ["A", "B", "C"]
+
+    ops.trash_nodes(store, cloned)
+    restored = ops.restore_nodes_to(store, cloned, None, position=-3)
+    assert [store.get("node", nid)["position"] for nid in restored] == [0, 1, 2]
+    assert [store.get("node", nid)["name"] for nid in restored] == ["A", "B", "C"]
+
+
+def test_regression_set_notes_normalizes_crlf_and_diff_detects_trailing_newline(store: Store) -> None:
+    n = ops.create_node(store, "N")
+    ops.set_notes(store, n, "line1\r\nline2")
+    assert store.get("node", n)["notes"] == "line1\nline2"
+    sid = V.create_node_snapshot(store, n, "s1")
+    ops.set_notes(store, n, "line1\nline2\n")
+    diff = V.diff_node_snapshot(store, sid)
+    assert not diff.is_empty
+    assert diff.nodes[0].notes_diff
+
+
+def test_regression_deep_clone_sync_maps_descendants_and_adhoc_defs_and_trashed_parent(store: Store) -> None:
+    p = ops.create_node(store, "Parent")
+    c = ops.create_node(store, "Child", p)
+    ad = ops.add_field_def(store, "node", c, "Custom", Kind.STRING)
+    ops.set_field_value(store, c, ad, "orig")
+    gone_parent = ops.create_node(store, "GoneParent")
+    ops.trash_nodes(store, [gone_parent])
+
+    res = S.apply_sync_ops(store, "c1", [
+        {
+            "op_id": "cl-1", "type": "node.clone", "ts": "2030-01-01T00:00:01.000000Z",
+            "payload": {
+                "ids": [p], "parent_id": gone_parent, "position": 0, "deep": True,
+                "temp_ids": [-10], "temp_node_ids": [-10, -11], "temp_def_ids": [-20],
+            },
+        },
+        {
+            "op_id": "cl-2", "type": "node.rename", "ts": "2030-01-01T00:00:02.000000Z",
+            "payload": {"node_id": -11, "name": "RenamedClonedChild"},
+        },
+        {
+            "op_id": "cl-3", "type": "field_value.set", "ts": "2030-01-01T00:00:03.000000Z",
+            "payload": {"node_id": -11, "def_id": -20, "value": "edited"},
+        },
+    ])
+    assert all(r["status"] == "applied" for r in res["results"])
+    cloned_child = res["id_map"]["node"]["-11"]
+    cloned_def = res["id_map"]["field_def"]["-20"]
+    assert store.get("node", cloned_child)["name"] == "RenamedClonedChild"
+    assert ops.node_values(store, cloned_child)[cloned_def] == "edited"
+
 

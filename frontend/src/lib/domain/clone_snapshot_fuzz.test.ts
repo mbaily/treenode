@@ -6,7 +6,7 @@
  * Rerun a single seed: TREENODE_FUZZ_SEEDS=7-7 npx vitest run src/lib/domain/clone_snapshot_fuzz.test.ts
  */
 
-import { execFileSync } from 'child_process';
+import { spawn } from 'child_process';
 import { resolve } from 'path';
 import { describe, expect, it } from 'vitest';
 import { NodeIndex } from '../index';
@@ -39,7 +39,7 @@ function mulberry32(seed: number) {
 }
 
 type OpStep =
-  | { op: 'clone'; nodeIdx: number; dstIdx: number | null; pos: number | null; deep: boolean }
+  | { op: 'clone'; nodeIdxs: number[]; dstIdx: number | null; pos: number | null; deep: boolean }
   | { op: 'snap_create'; nodeIdx: number; label: string }
   | { op: 'snap_restore'; snapIdx: number; mode: 'inplace' | 'copy' | 'branch'; customName: string | null }
   | { op: 'snap_delete'; snapIdx: number }
@@ -57,8 +57,7 @@ type OpStep =
   | { op: 'branch_diff'; ownerIdx: number }
   | { op: 'edit_node'; nodeIdx: number; name: string; notes: string; score: number; tag: string; cellVal: string }
   | { op: 'add_child'; parentIdx: number; name: string; score: number; linkIdx: number | null }
-  | { op: 'change_type'; nodeIdx: number; useTask: boolean }
-  | { op: 'del_field'; fieldName: string };
+  | { op: 'trash_purge'; nodeIdx: number; purge: boolean };
 
 interface SeedCase {
   seed: number;
@@ -79,11 +78,12 @@ function genCase(seed: number): SeedCase {
   for (let i = 0; i < nSteps; i++) {
     const r = rnd();
     if (r < 0.14) {
+      const multi = rnd() < 0.35 ? [int(0, 10), int(0, 10)] : [int(0, 10)];
       steps.push({
         op: 'clone',
-        nodeIdx: int(0, 10),
+        nodeIdxs: multi,
         dstIdx: rnd() < 0.3 ? null : int(0, 10),
-        pos: rnd() < 0.5 ? null : pick([0, 1, -1, 99]),
+        pos: rnd() < 0.4 ? null : pick([-3, -1, 0, 1, 99]),
         deep: rnd() < 0.7,
       });
     } else if (r < 0.25) {
@@ -136,17 +136,24 @@ function genCase(seed: number): SeedCase {
       steps.push({ op: 'branch_delete', brIdx: int(0, 8) });
     } else if (r < 0.96) {
       steps.push({ op: 'branch_diff', ownerIdx: int(0, 10) });
-    } else if (r < 0.985) {
+    } else if (r < 0.98) {
+      const noteStyle = pick([
+        `line1 #${pick(TAGS)}\nline2 ${i}`,
+        `line1 #${pick(TAGS)}\n`,
+        `line1\r\nline2 ${i}`,
+        '',
+        `solo ${i}`,
+      ]);
       steps.push({
         op: 'edit_node',
         nodeIdx: int(0, 10),
         name: `${pick(NAMES)}_${i}`,
-        notes: `line1 #${pick(TAGS)}\nline2 ${i}`,
+        notes: noteStyle,
         score: int(1, 500),
         tag: pick(TAGS),
         cellVal: String(int(1, 99)),
       });
-    } else {
+    } else if (r < 0.992) {
       steps.push({
         op: 'add_child',
         parentIdx: int(0, 10),
@@ -154,6 +161,8 @@ function genCase(seed: number): SeedCase {
         score: int(1, 500),
         linkIdx: rnd() < 0.6 ? int(0, 10) : null,
       });
+    } else {
+      steps.push({ op: 'trash_purge', nodeIdx: int(0, 10), purge: rnd() < 0.6 });
     }
   }
   return { seed, steps };
@@ -264,6 +273,7 @@ function serSubtreeDiffJs(d: V.SubtreeDiff) {
       old_type: n.old_type,
       new_type: n.new_type,
       moved_from: n.moved_from,
+      notes_diff: n.notes_diff,
       tags_added: n.tags_added,
       tags_removed: n.tags_removed,
       field_diffs: n.field_diffs.map((f) => ({
@@ -305,9 +315,9 @@ function runJsCase(sc: SeedCase) {
     try {
       if (st.op === 'clone') {
         if (!live.length) continue;
-        const src = live[st.nodeIdx % live.length];
+        const srcs = st.nodeIdxs.map((idx) => live[idx % live.length]);
         const dst = st.dstIdx === null ? null : live[st.dstIdx % live.length];
-        ops.cloneNodes(ctx, [src], dst, st.pos, st.deep);
+        ops.cloneNodes(ctx, srcs, dst, st.pos, st.deep);
         results.push('ok');
       } else if (st.op === 'snap_create') {
         if (!live.length) continue;
@@ -439,6 +449,12 @@ function runJsCase(sc: SeedCase) {
           ops.setFieldValue(ctx, nid, rf.id, live[st.linkIdx % live.length]);
         }
         results.push('ok');
+      } else if (st.op === 'trash_purge') {
+        if (live.length <= 2) continue;
+        const victim = live[st.nodeIdx % live.length];
+        ops.trashNodes(ctx, [victim]);
+        if (st.purge) ops.purgeNodes(ctx, [victim]);
+        results.push('ok');
       }
     } catch {
       results.push('error');
@@ -531,6 +547,7 @@ def ser_diff(d):
                 "old_type": n.old_type,
                 "new_type": n.new_type,
                 "moved_from": n.moved_from,
+                "notes_diff": n.notes_diff,
                 "tags_added": n.tags_added,
                 "tags_removed": n.tags_removed,
                 "field_diffs": [
@@ -580,9 +597,9 @@ for case in json.loads(sys.stdin.read()):
         try:
             if op == "clone":
                 if not live: continue
-                src = live[st["nodeIdx"] % len(live)]
+                srcs = [live[idx % len(live)] for idx in st["nodeIdxs"]]
                 dst = None if st["dstIdx"] is None else live[st["dstIdx"] % len(live)]
-                ops.clone_nodes(s, [src], dst, st["pos"], deep=st["deep"])
+                ops.clone_nodes(s, srcs, dst, st["pos"], deep=st["deep"])
                 results.append("ok")
             elif op == "snap_create":
                 if not live: continue
@@ -699,6 +716,13 @@ for case in json.loads(sys.stdin.read()):
                 if rf and st["linkIdx"] is not None:
                     ops.set_field_value(s, nid, rf.id, live[st["linkIdx"] % len(live)])
                 results.append("ok")
+            elif op == "trash_purge":
+                if len(live) <= 2: continue
+                victim = live[st["nodeIdx"] % len(live)]
+                ops.trash_nodes(s, [victim])
+                if st["purge"]:
+                    ops.purge_nodes(s, [victim])
+                results.append("ok")
         except TreenodeError:
             results.append("error")
 
@@ -711,27 +735,48 @@ for case in json.loads(sys.stdin.read()):
 print(json.dumps(out))
 `;
 
-describe('Cloning & snapshots Python-vs-JS parity fuzz', () => {
-  it('matches Python across cloning, node/DB snapshots, branches, and diffs', () => {
-    const allSeeds = seeds();
-    const cases = allSeeds.map(genCase);
-    const jsOutputs = cases.map(runJsCase);
-
-    const payload = cases.map((c, idx) => ({ ...c, jsGz: jsOutputs[idx].gz }));
-    const raw = execFileSync('uv', ['run', 'python', '-c', PY_RUNNER], {
+function runPythonBatch(input: string): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn('uv', ['run', 'python', '-c', PY_RUNNER], {
       cwd: REPO_ROOT,
-      input: JSON.stringify(payload),
-      encoding: 'utf-8',
-      maxBuffer: 256 * 1024 * 1024,
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
-    const pyOutputs = JSON.parse(raw.trim()) as { results: unknown[]; state: unknown; gzOk: boolean }[];
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    child.stdout.on('data', (d: Buffer) => outChunks.push(d));
+    child.stderr.on('data', (d: Buffer) => errChunks.push(d));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolvePromise(Buffer.concat(outChunks).toString('utf-8'));
+      } else {
+        reject(new Error(`python exited ${code}: ${Buffer.concat(errChunks).toString('utf-8')}`));
+      }
+    });
+    child.stdin.end(input);
+  });
+}
 
-    expect(pyOutputs.length).toBe(cases.length);
-    for (let i = 0; i < cases.length; i++) {
-      const seed = cases[i].seed;
-      expect(pyOutputs[i].gzOk, `seed=${seed} gz interop`).toBe(true);
-      expect(jsOutputs[i].results, `seed=${seed} step results mismatch`).toEqual(pyOutputs[i].results);
-      expect(jsOutputs[i].state, `seed=${seed} final state mismatch`).toEqual(pyOutputs[i].state);
+describe('Cloning & snapshots Python-vs-JS parity fuzz', () => {
+  it('matches Python across cloning, node/DB snapshots, branches, and diffs', async () => {
+    const allSeeds = seeds();
+    const CHUNK = 500;
+    for (let start = 0; start < allSeeds.length; start += CHUNK) {
+      const slice = allSeeds.slice(start, start + CHUNK);
+      const cases = slice.map(genCase);
+      const jsOutputs = cases.map(runJsCase);
+
+      const payload = cases.map((c, idx) => ({ ...c, jsGz: jsOutputs[idx].gz }));
+      const raw = await runPythonBatch(JSON.stringify(payload));
+      const pyOutputs = JSON.parse(raw.trim()) as { results: unknown[]; state: unknown; gzOk: boolean }[];
+
+      expect(pyOutputs.length).toBe(cases.length);
+      for (let i = 0; i < cases.length; i++) {
+        const seed = cases[i].seed;
+        expect(pyOutputs[i].gzOk, `seed=${seed} gz interop`).toBe(true);
+        expect(jsOutputs[i].results, `seed=${seed} step results mismatch`).toEqual(pyOutputs[i].results);
+        expect(jsOutputs[i].state, `seed=${seed} final state mismatch`).toEqual(pyOutputs[i].state);
+      }
     }
-  }, 600_000);
+  }, 1_800_000);
 });

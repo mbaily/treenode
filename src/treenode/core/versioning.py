@@ -1532,10 +1532,14 @@ def _diff_node_pair(path: str, left: dict[str, Any], right: dict[str, Any],
     new_type = right.get("type_name") if left.get("type_name") != right.get("type_name") else None
 
     notes_diff: list[str] = []
-    if left.get("notes", "") != right.get("notes", ""):
+    l_notes = left.get("notes", "")
+    r_notes = right.get("notes", "")
+    if l_notes != r_notes:
+        l_lines = l_notes.replace("\r\n", "\n").split("\n") if l_notes != "" else []
+        r_lines = r_notes.replace("\r\n", "\n").split("\n") if r_notes != "" else []
         notes_diff = list(difflib.unified_diff(
-            left.get("notes", "").splitlines(),
-            right.get("notes", "").splitlines(),
+            l_lines,
+            r_lines,
             fromfile="before",
             tofile="after",
             lineterm="",

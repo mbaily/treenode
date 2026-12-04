@@ -655,8 +655,18 @@ export class TreenodeClient {
     opts?: CmdOpts<number[]>,
   ): Promise<number[]> {
     return this.cmd(`Clone ${ids.length} node(s)`, opts, (ctx) => {
-      const created = ops.cloneNodes(ctx, ids, parentId, position, deep);
-      return [created, 'node.clone', { ids, parent_id: parentId, position, deep, temp_ids: created }];
+      const nodeIds: number[] = [];
+      const defIds: number[] = [];
+      const created = ops.cloneNodes(ctx, ids, parentId, position, deep, { nodeIds, defIds });
+      return [created, 'node.clone', {
+        ids,
+        parent_id: parentId,
+        position,
+        deep,
+        temp_ids: created,
+        temp_node_ids: nodeIds,
+        temp_def_ids: defIds,
+      }];
     });
   }
 

@@ -756,19 +756,37 @@ def _apply_one(
         if "parent_id" in p:
             parent_id = mapper.resolve("node", p.get("parent_id"))
             pos = int(p["position"]) if p.get("position") is not None else None
+            if parent_id is not None and not store.index.is_live(parent_id):
+                parent_id = None
+                pos = None
+                notes_warn.append("parent no longer live; cloned at top level")
         else:
             e = store.index.get(live_ids[0])
             parent_id = e.parent_id
             pos = e.position + 1
         deep = bool(p.get("deep", True))
+        all_nodes: list[int] = []
+        all_defs: list[int] = []
         with _action(f"Clone {len(live_ids)} node(s)"):
-            new_ids = ops.clone_nodes(store, live_ids, parent_id, pos, deep=deep)
-            temp_ids = p.get("temp_ids")
-            if isinstance(temp_ids, list):
-                for tid_temp, sid in zip(temp_ids, new_ids):
+            new_ids = ops.clone_nodes(
+                store, live_ids, parent_id, pos, deep=deep,
+                node_ids_out=all_nodes, def_ids_out=all_defs,
+            )
+            temp_node_ids = p.get("temp_node_ids")
+            if isinstance(temp_node_ids, list) and len(temp_node_ids) == len(all_nodes):
+                for tid_temp, sid in zip(temp_node_ids, all_nodes):
                     _rec("node", tid_temp, sid)
-            elif p.get("temp_id") is not None and len(new_ids) == 1:
-                _rec("node", p["temp_id"], new_ids[0])
+            else:
+                temp_ids = p.get("temp_ids")
+                if isinstance(temp_ids, list):
+                    for tid_temp, sid in zip(temp_ids, new_ids):
+                        _rec("node", tid_temp, sid)
+                elif p.get("temp_id") is not None and len(new_ids) == 1:
+                    _rec("node", p["temp_id"], new_ids[0])
+            temp_def_ids = p.get("temp_def_ids")
+            if isinstance(temp_def_ids, list) and len(temp_def_ids) == len(all_defs):
+                for did_temp, sdid in zip(temp_def_ids, all_defs):
+                    _rec("field_def", did_temp, sdid)
         return _res(ids=new_ids)
 
     if op_type == "node.trash":

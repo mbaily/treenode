@@ -1478,14 +1478,17 @@ export function unifiedDiffLines(oldText: string, newText: string, context = 2):
   }
   hunks.push([hStart, hEnd]);
 
+  const fmtRange = (start: number, count: number): string => {
+    if (count === 1) return `${start + 1}`;
+    const beg = count === 0 ? start : start + 1;
+    return `${beg},${count}`;
+  };
   const out: string[] = [];
   for (const [s, e] of hunks) {
     const slice = opsList.slice(s, e + 1);
     const oldCount = slice.filter((o) => o.kind !== 'ins').length;
     const newCount = slice.filter((o) => o.kind !== 'del').length;
-    const oldStart = oldCount === 0 ? slice[0].ai : slice[0].ai + 1;
-    const newStart = newCount === 0 ? slice[0].bi : slice[0].bi + 1;
-    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+    out.push(`@@ -${fmtRange(slice[0].ai, oldCount)} +${fmtRange(slice[0].bi, newCount)} @@`);
     for (const o of slice) {
       out.push((o.kind === 'eq' ? ' ' : o.kind === 'del' ? '-' : '+') + o.line);
     }

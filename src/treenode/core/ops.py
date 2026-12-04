@@ -167,6 +167,7 @@ def rename_node(store: Store, node_id: int, name: str) -> None:
 
 
 def set_notes(store: Store, node_id: int, notes: str) -> None:
+    notes = notes.replace("\r\n", "\n")
     with store.action("Edit notes") as tx:
         node_id, = store.resolve_node_ids([node_id])
         _require_live(tx, node_id)
@@ -391,7 +392,7 @@ def restore_nodes_to(store: Store, ids: Iterable[int], parent_id: int | None,
         if not rows:
             return []
         restored: list[int] = []
-        pos = position
+        pos = None if position is None else max(position, 0)
         for r in rows:
             tx.update("node", r["id"], {"deleted_at": None, "deleted_batch": None,
                                         "orig_parent_id": None, "orig_position": None})
@@ -439,7 +440,9 @@ def _hard_delete(tx: Tx, nid: int) -> None:
 # ---- clone ------------------------------------------------------------------
 
 def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
-                position: int | None = None, deep: bool = True) -> list[int]:
+                position: int | None = None, deep: bool = True, *,
+                node_ids_out: list[int] | None = None,
+                def_ids_out: list[int] | None = None) -> list[int]:
     """Copy topmost nodes (and subtrees if deep) under parent_id. Returns new root ids."""
     ids = list(ids)
     with store.action(f"Clone {_plural(len(ids), 'node')}") as tx:
@@ -455,14 +458,20 @@ def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
                 n = stack.pop()
                 kids[n] = list(tx.index.children(n))
                 stack.extend(kids[n])
+        base_pos = None if position is None else max(position, 0)
+        all_nodes: list[int] = node_ids_out if node_ids_out is not None else []
+        all_defs: list[int] = def_ids_out if def_ids_out is not None else []
         out = []
         for k, r in enumerate(roots):
-            pos = None if position is None else position + k
-            out.append(_clone_tree(tx, r, kids, parent_id, pos))
+            pos = None if base_pos is None else base_pos + k
+            out.append(_clone_tree(tx, r, kids, parent_id, pos,
+                                   node_ids_out=all_nodes, def_ids_out=all_defs))
         if out:
             tx.emit_sync("node.clone", {
                 "ids": roots, "parent_id": parent_id, "position": position,
                 "deep": deep, "temp_ids": out,
+                "temp_node_ids": list(all_nodes),
+                "temp_def_ids": list(all_defs),
             })
         return out
 
