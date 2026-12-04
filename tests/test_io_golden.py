@@ -115,8 +115,8 @@ def test_golden_v1_legacy_minimal_backward_compat():
 
     bms = s.read("SELECT letter, name, node_id FROM bookmark")
     assert bms == [{"letter": "b", "name": "Legacy Root", "node_id": root}]
-    searches = s.read("SELECT name, query, pinned FROM saved_search")
-    assert searches == [{"name": "Legacy Items", "query": "type:LegacyTask", "pinned": 0}]
+    searches = s.read("SELECT name, query, pinned, view_mode FROM saved_search")
+    assert searches == [{"name": "Legacy Items", "query": "type:LegacyTask", "pinned": 0, "view_mode": "list"}]
     assert s.read("SELECT * FROM voice_readout") == []
 
 

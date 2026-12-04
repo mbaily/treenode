@@ -90,6 +90,8 @@ export interface BookmarkRow {
   position: number;
 }
 
+export type SearchViewMode = 'list' | 'tree';
+
 export interface SavedSearchRow {
   id: number;
   name: string;
@@ -97,6 +99,8 @@ export interface SavedSearchRow {
   position: number;
   /** 1: pinned as a quick shortcut (schema v7; absent in rows cached from older servers) */
   pinned?: number;
+  /** How a pinned chip opens this search (schema v14; absent in older cached rows = 'list') */
+  view_mode?: SearchViewMode;
 }
 
 export interface VoiceReadoutRow {

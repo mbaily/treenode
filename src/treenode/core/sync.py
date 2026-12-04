@@ -1238,9 +1238,11 @@ def _apply_one(
             query = query[1:].strip()
         if not query:
             raise ValidationError("query cannot be empty")
+        raw_vm = p.get("view_mode")
+        vm = str(raw_vm) if raw_vm is not None else None
         run_query(store, query)
         with _action(f"Save search {name!r}"):
-            sid = ops.save_search(store, name, query)
+            sid = ops.save_search(store, name, query, view_mode=vm)
             _rec("saved_search", p.get("temp_id"), sid)
         return _res(id=sid)
 
@@ -1287,6 +1289,20 @@ def _apply_one(
         pinned = bool(p.get("pinned"))
         with _action(f"{'Pin' if pinned else 'Unpin'} saved search"):
             ops.set_search_pinned(store, sid, pinned)
+        return _res()
+
+    if op_type == "saved_search.view_mode":
+        sid = mapper.resolve("saved_search", p.get("search_id"))
+        assert sid is not None
+        if store.get("saved_search", sid) is None:
+            return _res("lww_skipped", reason="saved search deleted")
+        if not lww_wins(store, f"ss:{sid}", ts, writer):
+            return _res("lww_skipped", reason="stale saved search view_mode")
+        raw_vm = p.get("view_mode")
+        if not isinstance(raw_vm, str):
+            raise ValidationError("saved search view_mode must be 'list' or 'tree'")
+        with _action(f"Set saved search view to {raw_vm}"):
+            ops.set_search_view_mode(store, sid, raw_vm)
         return _res()
 
     if op_type == "saved_search.delete":

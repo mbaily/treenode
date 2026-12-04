@@ -107,6 +107,7 @@ describe('JS JSON v1 golden fixtures (backward compatibility)', () => {
     expect(tables.saved_search).toHaveLength(1);
     expect(tables.saved_search[0].name).toBe('Legacy Items');
     expect(tables.saved_search[0].pinned).toBe(0);
+    expect(tables.saved_search[0].view_mode).toBe('list');
     expect(tables.voice_readout).toHaveLength(0);
 
     // Re-exporting produces a clean valid v1 JSON envelope

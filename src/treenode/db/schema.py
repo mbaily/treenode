@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -121,11 +121,12 @@ CREATE TABLE bookmark (
 );
 
 CREATE TABLE saved_search (
-    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    name     TEXT NOT NULL UNIQUE,
-    query    TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    pinned   INTEGER NOT NULL DEFAULT 0
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    name      TEXT NOT NULL UNIQUE,
+    query     TEXT NOT NULL,
+    position  INTEGER NOT NULL,
+    pinned    INTEGER NOT NULL DEFAULT 0,
+    view_mode TEXT NOT NULL DEFAULT 'list' CHECK (view_mode IN ('list', 'tree'))
 );
 
 CREATE TABLE voice_readout (
@@ -629,6 +630,24 @@ def _migrate_12_to_13(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _migrate_13_to_14(conn: sqlite3.Connection) -> None:
+    """Per-saved-search preferred view mode ('list' or 'tree') for pinned chips."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) < 14:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(saved_search)")}
+            if "view_mode" not in cols:
+                conn.execute(
+                    "ALTER TABLE saved_search ADD COLUMN view_mode TEXT NOT NULL DEFAULT 'list'"
+                    " CHECK (view_mode IN ('list', 'tree'))"
+                )
+            conn.execute("UPDATE meta SET value = '14' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 MIGRATIONS: dict[int, object] = {
     1: _migrate_1_to_2,
     2: _migrate_2_to_3,
@@ -642,6 +661,7 @@ MIGRATIONS: dict[int, object] = {
     10: _migrate_10_to_11,
     11: _migrate_11_to_12,
     12: _migrate_12_to_13,
+    13: _migrate_13_to_14,
 }
 
 

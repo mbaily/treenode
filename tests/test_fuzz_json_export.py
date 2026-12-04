@@ -305,6 +305,8 @@ def build_rich_db(rnd: random.Random) -> Store:
             sid = ops.save_search(s, "EmptySearch", "#todo")
             if rnd.random() < 0.5:
                 ops.set_search_pinned(s, sid, True)
+            if rnd.random() < 0.5:
+                ops.set_search_view_mode(s, sid, "tree")
         return s
 
     # 1. Custom types (1..6, multi-level hierarchy)
@@ -502,6 +504,8 @@ def build_rich_db(rnd: random.Random) -> Store:
         sid = ops.save_search(s, sname, q)
         if rnd.random() < 0.5:
             ops.set_search_pinned(s, sid, True)
+        if rnd.random() < 0.5:
+            ops.set_search_view_mode(s, sid, "tree")
 
     # 5. Voice readouts (0..4)
     for i in range(rnd.randint(0, 4)):

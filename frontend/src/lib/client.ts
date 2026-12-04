@@ -987,10 +987,17 @@ export class TreenodeClient {
   }
 
   /** Resolves to the new search id and its current matches. */
-  saveSearch(name: string, query: string, opts?: CmdOpts<{ id: number; hits: number[] }>): Promise<{ id: number; hits: number[] }> {
+  saveSearch(
+    name: string,
+    query: string,
+    viewMode?: 'list' | 'tree',
+    opts?: CmdOpts<{ id: number; hits: number[] }>,
+  ): Promise<{ id: number; hits: number[] }> {
     return this.cmd(`Save search '${name}'`, opts, (ctx) => {
-      const r = ops.saveSearch(ctx, name, query);
-      return [r, 'saved_search.save', { temp_id: r.id, name, query }];
+      const r = ops.saveSearch(ctx, name, query, viewMode);
+      const payload: Record<string, unknown> = { temp_id: r.id, name, query };
+      if (viewMode !== undefined) payload.view_mode = viewMode;
+      return [r, 'saved_search.save', payload];
     });
   }
 
@@ -1013,6 +1020,14 @@ export class TreenodeClient {
     return this.cmd(`${pinned ? 'Pin' : 'Unpin'} saved search`, opts, (ctx) => {
       ops.setSearchPinned(ctx, searchId, pinned);
       return [undefined, 'saved_search.pin', { search_id: searchId, pinned }];
+    });
+  }
+
+  /** Set whether a pinned saved search opens as a flat list or filtered tree (synced to all devices). */
+  setSearchViewMode(searchId: number, viewMode: 'list' | 'tree', opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`Set saved search view to ${viewMode}`, opts, (ctx) => {
+      ops.setSearchViewMode(ctx, searchId, viewMode);
+      return [undefined, 'saved_search.view_mode', { search_id: searchId, view_mode: viewMode }];
     });
   }
 

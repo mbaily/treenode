@@ -522,7 +522,8 @@
         } catch {
           count = '!';
         }
-        return { id: s.id, name: s.name, query: s.query, count };
+        const viewMode: 'list' | 'tree' = s.view_mode === 'tree' ? 'tree' : 'list';
+        return { id: s.id, name: s.name, query: s.query, count, viewMode };
       });
   });
 
@@ -1249,17 +1250,35 @@
   {#if pinnedSearches.length > 0 || pinnedVoices.length > 0}
     <div class="flex flex-wrap items-center gap-1" data-pinned-searches>
       {#each pinnedSearches as p (p.id)}
-        <a
-          href="search?id={p.id}"
-          class="badge badge-outline gap-1 hover:badge-primary no-underline"
-          title="Saved search: ?{p.query}"
-          data-pinned-search={p.id}
-          onclick={(e) => {
-            if (!onOpenSearch || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-            e.preventDefault();
-            onOpenSearch(p.id);
-          }}
-        ><Icons name="star" />{p.name}<span class="opacity-60">{p.count}</span></a>
+        {#if p.viewMode === 'tree'}
+          {@const active = stripQueryPrefix(ctrl.treeFilter) === stripQueryPrefix(p.query)}
+          <a
+            href="home?filter={encodeURIComponent(p.query)}"
+            class="badge gap-1 no-underline {active ? 'badge-primary' : 'badge-outline hover:badge-primary'}"
+            title={active ? `Clear tree filter: ?${p.query}` : `Filter tree: ?${p.query}`}
+            aria-current={active ? 'true' : undefined}
+            data-pinned-search={p.id}
+            data-pinned-search-view="tree"
+            onclick={(e) => {
+              if (!onTreeFilterChange || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+              e.preventDefault();
+              onTreeFilterChange(active ? '' : p.query);
+            }}
+          ><Icons name="star" />{p.name}<span class="opacity-60">{p.count}</span></a>
+        {:else}
+          <a
+            href="search?id={p.id}"
+            class="badge badge-outline gap-1 hover:badge-primary no-underline"
+            title="Saved search: ?{p.query}"
+            data-pinned-search={p.id}
+            data-pinned-search-view="list"
+            onclick={(e) => {
+              if (!onOpenSearch || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+              e.preventDefault();
+              onOpenSearch(p.id);
+            }}
+          ><Icons name="star" />{p.name}<span class="opacity-60">{p.count}</span></a>
+        {/if}
       {/each}
       {#each pinnedVoices as pv (pv.row.id)}
         {@const speaking = speakingVoiceId === pv.row.id}

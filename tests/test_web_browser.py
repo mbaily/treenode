@@ -1232,6 +1232,65 @@ def test_pinned_search_shortcuts_sync_and_full_page(page):
     assert pg.query_selector("[data-save-search]")              # unsaved query: can be saved
 
 
+def test_pinned_search_tree_view_mode(page):
+    """Per-saved-search List/Tree toggle in Bookmarks -> Saved Searches controls
+    whether the pinned chip opens search?id= (flat list) or filters the tree."""
+    pg, store, _tui, base = page
+    parent = ops.create_node(store, "Work")
+    ops.create_node(store, "Report #todo", parent)
+    ops.create_node(store, "Unrelated")
+    sid = ops.save_search(store, "Todo", "#todo")
+    ops.set_search_pinned(store, sid, True)
+    pg.reload()
+
+    chip = f"[data-pinned-search='{sid}']"
+    pg.wait_for_selector(chip)
+    assert pg.get_attribute(chip, "data-pinned-search-view") == "list"
+    assert pg.get_attribute(chip, "href") == f"search?id={sid}"
+
+    # toggle to Tree in Bookmarks -> Saved Searches
+    pg.click("button[aria-label='Bookmarks']")
+    toggle = "button[aria-label='Switch Todo to tree view']"
+    pg.wait_for_selector(toggle)
+    assert pg.inner_text(toggle).strip() == "List"
+    pg.click(toggle)
+    wait_until(lambda: (store.sync(), store.get("saved_search", sid)["view_mode"] == "tree")[1])
+    pg.wait_for_selector("button[aria-label='Switch Todo to list view']")
+    assert pg.inner_text("button[aria-label='Switch Todo to list view']").strip() == "Tree"
+
+    # another device sees the tree-mode chip too
+    other = pg.context.browser.new_context()
+    pg2 = other.new_page()
+    pg2.goto(f"{base}/")
+    pg2.wait_for_selector(f"{chip}[data-pinned-search-view='tree']")
+    other.close()
+
+    # back to tree: chip now filters the tree in place and clicking again clears it
+    pg.click("button[aria-label='Tree']")
+    pg.wait_for_selector(f"{chip}[data-pinned-search-view='tree']")
+    assert "home?filter=" in (pg.get_attribute(chip, "href") or "")
+    pg.click(chip)
+    pg.wait_for_selector("[data-tree-filter-bar]")
+    assert pg.query_selector("[data-search-page]") is None
+    assert "filter=" in pg.url
+    pg.wait_for_selector("#tree a:has-text('Report #todo')")
+    assert pg.query_selector("#tree a:has-text('Unrelated')") is None
+    assert pg.get_attribute(chip, "aria-current") == "true"
+
+    # clicking active tree-mode chip clears the filter
+    pg.click(chip)
+    pg.wait_for_selector("[data-tree-filter-bar]", state="detached")
+    pg.wait_for_selector("#tree a:has-text('Unrelated')")
+
+    # creating a new saved search with Tree selected in Bookmarks -> Saved Searches
+    pg.click("button[aria-label='Bookmarks']")
+    pg.fill("input[aria-label='New saved search name']", "WorkTree")
+    pg.fill("textarea[aria-label='New saved search query']", "name:Report")
+    pg.select_option("[data-new-search-view-mode]", "tree")
+    pg.click("button:has-text('Save search')")
+    wait_until(lambda: (store.sync(), store.read_one("SELECT view_mode FROM saved_search WHERE name = 'WorkTree'"))[1] == {"view_mode": "tree"})
+
+
 def test_subtree_notes_summary_and_edit_all(page):
     """node/ID/notes: a summary of a node's and its descendants' notes, and an
     'Edit all' document (same format as the TUI's g n) that saves changed

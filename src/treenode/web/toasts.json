@@ -84,6 +84,7 @@
   "search.saved": {"example": "saved search '…' (… match(es)) | saved search '…'"},
   "search.shifted": {"example": "moved saved search … | can't move further"},
   "search.updated": {"example": "updated saved search '…'"},
+  "search.view_mode": {"example": "'…' opens as tree | '…' opens as list"},
   "selection.cleared": {"example": "selection cleared"},
   "selection.empty": {"example": "nothing selected", "kind": "cant"},
   "selection.from_filter": {"example": "selected … node(s) (Select all on the tree filter)"},

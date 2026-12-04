@@ -690,3 +690,52 @@ def test_schema_v7_pinned_saved_searches_migrate_and_sync(tmp_path):
         assert s.get("saved_search", sid)["pinned"] == 1
     finally:
         s.close()
+
+
+def test_schema_v14_saved_search_view_mode_migrate_and_sync(tmp_path):
+    """Schema 14 adds saved_search.view_mode (default 'list'); changes sync via saved_search.view_mode."""
+    p = tmp_path / "v13.db"
+    s = Store.open(p)
+    sid = ops.save_search(s, "Todo", "#todo")
+    s.close()
+    # make it a v13 file without the column
+    c = sqlite3.connect(p)
+    c.execute("ALTER TABLE saved_search DROP COLUMN view_mode")
+    c.execute("UPDATE meta SET value = '13' WHERE key = 'schema_version'")
+    c.commit()
+    c.close()
+    s = Store.open(p)
+    try:
+        assert s.scalar("SELECT value FROM meta WHERE key = 'schema_version'") == str(SCHEMA_VERSION)
+        assert s.get("saved_search", sid)["view_mode"] == "list"
+        r = S.apply_sync_ops(s, "c1", [_op("v1", "saved_search.view_mode",
+                                           {"search_id": sid, "view_mode": "tree"},
+                                           "2030-01-01T00:00:01Z")])
+        assert r["results"][0]["status"] == "applied"
+        assert s.get("saved_search", sid)["view_mode"] == "tree"
+        # stale update loses (LWW)
+        r = S.apply_sync_ops(s, "c2", [_op("v2", "saved_search.view_mode",
+                                           {"search_id": sid, "view_mode": "list"},
+                                           "2029-01-01T00:00:01Z")])
+        assert r["results"][0]["status"] == "lww_skipped"
+        assert s.get("saved_search", sid)["view_mode"] == "tree"
+        # invalid view_mode is rejected
+        r = S.apply_sync_ops(s, "c1", [_op("v3", "saved_search.view_mode",
+                                           {"search_id": sid, "view_mode": "bogus"},
+                                           "2030-01-01T00:00:02Z")])
+        assert r["results"][0]["status"] == "error"
+        assert s.get("saved_search", sid)["view_mode"] == "tree"
+        # saved_search.save with view_mode='tree'
+        r = S.apply_sync_ops(s, "c1", [_op("v4", "saved_search.save",
+                                           {"temp_id": -5, "name": "Projects", "query": "#proj", "view_mode": "tree"},
+                                           "2030-01-01T00:00:03Z")])
+        assert r["results"][0]["status"] == "applied"
+        sid2 = r["results"][0]["id"]
+        assert s.get("saved_search", sid2)["view_mode"] == "tree"
+        # local set + undo
+        ops.set_search_view_mode(s, sid, "list")
+        assert s.get("saved_search", sid)["view_mode"] == "list"
+        s.undo()
+        assert s.get("saved_search", sid)["view_mode"] == "tree"
+    finally:
+        s.close()

@@ -2157,15 +2157,29 @@ export function deleteBookmark(ctx: OpContext, bookmarkId: number): void {
   ctx.tables.bookmark = ctx.tables.bookmark.filter((b) => b.id !== bookmarkId);
 }
 
-export function saveSearch(ctx: OpContext, name: string, query: string): { id: number; hits: number[] } {
+function validateSearchViewMode(viewMode: string): 'list' | 'tree' {
+  if (viewMode !== 'list' && viewMode !== 'tree') {
+    throw new Error("saved search view_mode must be 'list' or 'tree'");
+  }
+  return viewMode;
+}
+
+export function saveSearch(
+  ctx: OpContext,
+  name: string,
+  query: string,
+  viewMode?: 'list' | 'tree',
+): { id: number; hits: number[] } {
   const cleanName = pyStrip(name);
   if (!cleanName) throw new Error('search name cannot be empty');
   const cleanQ = stripQueryPrefix(query);
   if (!cleanQ) throw new Error('query cannot be empty');
+  const vm = viewMode !== undefined ? validateSearchViewMode(viewMode) : undefined;
   const hits = runQuery(ctx.tables, cleanQ, { index: ctx.index });
   const existing = ctx.tables.saved_search.find((s) => s.name === cleanName);
   if (existing) {
     existing.query = cleanQ;
+    if (vm !== undefined) existing.view_mode = vm;
     return { id: existing.id, hits };
   }
   const sid = ctx.allocId();
@@ -2175,6 +2189,7 @@ export function saveSearch(ctx: OpContext, name: string, query: string): { id: n
     query: cleanQ,
     position: ctx.tables.saved_search.length,
     pinned: 0,
+    view_mode: vm ?? 'list',
   });
   return { id: sid, hits };
 }
@@ -2184,6 +2199,14 @@ export function setSearchPinned(ctx: OpContext, searchId: number, pinned: boolea
   const row = ctx.tables.saved_search.find((s) => s.id === searchId);
   if (!row) throw new Error(`saved search ${searchId} not found`);
   row.pinned = pinned ? 1 : 0;
+}
+
+/** Set whether a pinned saved search opens as a flat 'list' or filtered 'tree'. Mirrors ops.set_search_view_mode. */
+export function setSearchViewMode(ctx: OpContext, searchId: number, viewMode: 'list' | 'tree'): void {
+  const vm = validateSearchViewMode(viewMode);
+  const row = ctx.tables.saved_search.find((s) => s.id === searchId);
+  if (!row) throw new Error(`saved search ${searchId} not found`);
+  row.view_mode = vm;
 }
 
 export function updateSavedSearch(

@@ -371,7 +371,12 @@ export function exportTablesToJson(tables: DbTables, roots?: number[] | null): s
     doc.saved_searches = tables.saved_search
       .slice()
       .sort((a, b) => a.position - b.position || a.id - b.id)
-      .map((s) => ({ name: s.name, query: s.query, ...(s.pinned ? { pinned: true } : {}) }));
+      .map((s) => ({
+        name: s.name,
+        query: s.query,
+        ...(s.pinned ? { pinned: true } : {}),
+        ...(s.view_mode === 'tree' ? { view_mode: 'tree' } : {}),
+      }));
     const vr = tables.voice_readout ?? [];
     if (vr.length > 0) {
       doc.voice_readouts = vr
@@ -1005,6 +1010,11 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
       throw new Error("saved_search entries must have string 'name' and 'query'");
     }
     if (!pyStrip(sItem.name)) throw new Error('search name cannot be empty');
+    const rawVm = sItem.view_mode;
+    if (rawVm !== undefined && rawVm !== null && rawVm !== 'list' && rawVm !== 'tree') {
+      throw new Error("saved_search 'view_mode' must be 'list' or 'tree'");
+    }
+    const viewMode: 'list' | 'tree' = rawVm === 'tree' ? 'tree' : 'list';
     if (seenSearchNames.has(sItem.name)) continue;
     seenSearchNames.add(sItem.name);
     tables.saved_search.push({
@@ -1013,6 +1023,7 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
       query: sItem.query,
       position: ssPos++,
       pinned: sItem.pinned ? 1 : 0,
+      view_mode: viewMode,
     });
   }
 

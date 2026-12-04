@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { DbController } from '../lib/controller.svelte';
   import { QUERY_HELP_LINES, runQuery } from '../lib/domain/query';
+  import type { SearchViewMode } from '../lib/types';
   import Icons from './Icons.svelte';
   import QueryInput from './QueryInput.svelte';
 
@@ -19,6 +20,7 @@
 
   let newSearchName = $state('');
   let newSearchQuery = $state('');
+  let newSearchViewMode = $state<SearchViewMode>('list');
 
   let bookmarks = $derived.by(() => {
     const idx = ctrl.index;
@@ -71,10 +73,12 @@
     e.preventDefault();
     const name = newSearchName.trim();
     const query = newSearchQuery.trim();
-    const res = await ctrl.run(() => ctrl.client.saveSearch(name, query), '');
+    const vm = newSearchViewMode;
+    const res = await ctrl.run(() => ctrl.client.saveSearch(name, query, vm), '');
     if (res) {
       newSearchName = '';
       newSearchQuery = '';
+      newSearchViewMode = 'list';
       ctrl.showToast('search.saved', `saved search '${name}' (${res.hits.length} match(es))`);
     }
   }
@@ -231,6 +235,7 @@
                 >↓</button>
               {/if}
               {#if !ctrl.readonly}
+                {@const isTree = s.view_mode === 'tree'}
                 <button
                   type="button"
                   class="btn btn-xs btn-ghost btn-square {s.pinned ? 'text-warning' : 'opacity-50'}"
@@ -239,6 +244,23 @@
                   aria-label={s.pinned ? `Unpin ${s.name}` : `Pin ${s.name}`}
                   aria-pressed={s.pinned ? 'true' : 'false'}
                 ><Icons name="star" /></button>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost border {isTree ? 'border-info/60 text-info' : 'border-neutral-700 opacity-60'}"
+                  onclick={() => {
+                    const next: SearchViewMode = isTree ? 'list' : 'tree';
+                    void ctrl.run(
+                      () => ctrl.client.setSearchViewMode(s.id, next),
+                      ['search.view_mode', `'${s.name}' opens as ${next}`],
+                    );
+                  }}
+                  title={isTree
+                    ? 'Pinned shortcut opens as a filtered tree (click to switch to flat list)'
+                    : 'Pinned shortcut opens as a flat list (click to switch to filtered tree)'}
+                  aria-label={isTree ? `Switch ${s.name} to list view` : `Switch ${s.name} to tree view`}
+                  aria-pressed={isTree ? 'true' : 'false'}
+                  data-search-view-mode={isTree ? 'tree' : 'list'}
+                >{isTree ? 'Tree' : 'List'}</button>
               {/if}
               <a
                 href="search?id={s.id}"
@@ -319,6 +341,16 @@
           className="textarea textarea-sm textarea-bordered bg-black font-mono"
           wrapperClass="flex-1 min-w-[14rem]"
         />
+        <select
+          bind:value={newSearchViewMode}
+          class="select select-sm select-bordered bg-black"
+          aria-label="Pinned search view mode"
+          title="How this search opens when pinned above the tree"
+          data-new-search-view-mode
+        >
+          <option value="list">List</option>
+          <option value="tree">Tree</option>
+        </select>
         <button class="btn btn-sm btn-primary">Save search</button>
       </form>
       <details class="text-xs opacity-80 mt-2">

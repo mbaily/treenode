@@ -1514,20 +1514,40 @@ def delete_bookmark(store: Store, bookmark_id: int) -> None:
         tx.emit_sync("bookmark.delete", {"bookmark_id": bookmark_id})
 
 
-def save_search(store: Store, name: str, query: str) -> int:
+VALID_SEARCH_VIEW_MODES = ("list", "tree")
+
+
+def _validate_search_view_mode(view_mode: str) -> str:
+    if view_mode not in VALID_SEARCH_VIEW_MODES:
+        raise ValidationError("saved search view_mode must be 'list' or 'tree'")
+    return view_mode
+
+
+def save_search(store: Store, name: str, query: str, *, view_mode: str | None = None) -> int:
     from treenode.core.query import strip_query_prefix
     q = strip_query_prefix(query)
+    vm = _validate_search_view_mode(view_mode) if view_mode is not None else None
     with store.action(f"Save search {name!r}") as tx:
         if not name.strip():
             raise ValidationError("search name cannot be empty")
         old = tx.read_one("SELECT id FROM saved_search WHERE name = ?", (name,))
         if old is not None:
-            tx.update("saved_search", old["id"], {"query": q})
-            tx.emit_sync("saved_search.save", {"name": name, "query": q, "temp_id": old["id"]})
+            patch: dict[str, Any] = {"query": q}
+            payload: dict[str, Any] = {"name": name, "query": q, "temp_id": old["id"]}
+            if vm is not None:
+                patch["view_mode"] = vm
+                payload["view_mode"] = vm
+            tx.update("saved_search", old["id"], patch)
+            tx.emit_sync("saved_search.save", payload)
             return old["id"]
+        insert_vm = vm or "list"
         sid = tx.insert("saved_search", {"name": name, "query": q,
-                                         "position": _count(tx, "saved_search")})
-        tx.emit_sync("saved_search.save", {"name": name, "query": q, "temp_id": sid})
+                                         "position": _count(tx, "saved_search"),
+                                         "view_mode": insert_vm})
+        payload = {"name": name, "query": q, "temp_id": sid}
+        if insert_vm != "list":
+            payload["view_mode"] = insert_vm
+        tx.emit_sync("saved_search.save", payload)
         return sid
 
 
@@ -1586,6 +1606,16 @@ def set_search_pinned(store: Store, search_id: int, pinned: bool) -> None:
             raise NotFoundError(f"saved search {search_id} not found")
         if tx.update("saved_search", search_id, {"pinned": 1 if pinned else 0}):
             tx.emit_sync("saved_search.pin", {"search_id": search_id, "pinned": bool(pinned)})
+
+
+def set_search_view_mode(store: Store, search_id: int, view_mode: str) -> None:
+    """Set whether a pinned saved search opens as a flat 'list' or filtered 'tree'."""
+    vm = _validate_search_view_mode(view_mode)
+    with store.action(f"Set saved search view to {vm}") as tx:
+        if tx.get("saved_search", search_id) is None:
+            raise NotFoundError(f"saved search {search_id} not found")
+        if tx.update("saved_search", search_id, {"view_mode": vm}):
+            tx.emit_sync("saved_search.view_mode", {"search_id": search_id, "view_mode": vm})
 
 
 def shift_search(store: Store, search_id: int, delta: int) -> bool:

@@ -192,7 +192,8 @@ def _export_in_snapshot(store: Store, roots: list[int] | None = None) -> str:
     if not is_subtree:
         doc["saved_searches"] = [
             {"name": s["name"], "query": s["query"],
-             **({"pinned": True} if s.get("pinned") else {})}
+             **({"pinned": True} if s.get("pinned") else {}),
+             **({"view_mode": s["view_mode"]} if s.get("view_mode") == "tree" else {})}
             for s in store.read("SELECT * FROM saved_search ORDER BY position")
         ]
         voice_rows = store.read("SELECT * FROM voice_readout ORDER BY position")
@@ -693,8 +694,11 @@ def import_doc(
     for s in _check_opt_list(doc.get("saved_searches"), "'saved_searches'"):
         if not isinstance(s, dict) or not isinstance(s.get("name"), str) or not isinstance(s.get("query"), str):
             raise ValidationError("saved_search entries must have string 'name' and 'query'")
+        raw_vm = s.get("view_mode")
+        if raw_vm is not None and (not isinstance(raw_vm, str) or raw_vm not in ops.VALID_SEARCH_VIEW_MODES):
+            raise ValidationError("saved_search 'view_mode' must be 'list' or 'tree'")
         if not tx.read_one("SELECT 1 FROM saved_search WHERE name = ?", (s["name"],)):
-            sid = ops.save_search(store, s["name"], s["query"])
+            sid = ops.save_search(store, s["name"], s["query"], view_mode=raw_vm)
             if s.get("pinned"):
                 ops.set_search_pinned(store, sid, True)
     for v in _check_opt_list(doc.get("voice_readouts"), "'voice_readouts'"):
