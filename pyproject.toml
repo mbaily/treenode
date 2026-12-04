@@ -1,6 +1,6 @@
 [project]
 name = "treenode"
-version = "0.1.26"
+version = "0.1.27"
 description = "Keyboard-driven hierarchical tree node editor (Textual TUI, SQLite storage)"
 readme = "README.md"
 license = { file = "LICENSE" }

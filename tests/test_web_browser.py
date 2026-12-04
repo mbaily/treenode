@@ -1332,6 +1332,31 @@ def test_focus_fullscreen_mode(page):
     assert pg.query_selector("[data-tree-toolbar]") is None
     assert pg.query_selector("[data-tree-filter-bar]") is None
 
+    # In full-screen mode with a single node selected, the bottom add form adds a child under it
+    pg.click(f"#row-{parent} input[aria-label=select]")
+    bottom_input = "[data-bottom-add] input[name='name']"
+    pg.wait_for_function(
+        "() => document.querySelector(\"[data-bottom-add] input[name='name']\")?.placeholder === 'Add child under Work'"
+    )
+    pg.fill(bottom_input, "Subtask #todo")
+    pg.press(bottom_input, "Enter")
+    wait_until(
+        lambda: (
+            store.sync(),
+            any(
+                store.index.get(c).name == "Subtask #todo"
+                for c in store.index.children(parent)
+            ),
+        )[1]
+    )
+    pg.wait_for_selector("#tree a:has-text('Subtask #todo')")
+
+    # Deselecting reverts the bottom add form to New top-level node
+    pg.click(f"#row-{parent} input[aria-label=select]")
+    pg.wait_for_function(
+        "() => document.querySelector(\"[data-bottom-add] input[name='name']\")?.placeholder === 'New top-level node'"
+    )
+
     # Toggle off: all three sections return
     pg.click(btn)
     pg.wait_for_selector("[data-pinned-searches]")

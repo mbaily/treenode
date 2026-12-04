@@ -63,6 +63,7 @@
   let quickAddTypeId = $state('');
   let bottomAddTypeId = $state('');
   let quickAddInputEl = $state<HTMLInputElement | null>(null);
+  let bottomAddInputEl = $state<HTMLInputElement | null>(null);
   let movePickQuery = $state('');
   /** highlighted picker row: 0 = (top level), 1.. = movePickHits; -1 none */
   let movePickActive = $state(-1);
@@ -443,8 +444,10 @@
     }
   });
 
+  let bottomChildTarget = $derived(focusMode && onlySel && !ctrl.readonly ? onlySel : null);
+
   $effect(() => {
-    const pid = hoistInfo?.id ?? null;
+    const pid = bottomChildTarget?.id ?? hoistInfo?.id ?? null;
     const validIds = new Set(allTypes.map((t) => String(t.id)));
     if (pid !== lastBottomParentId || !validIds.has(bottomAddTypeId)) {
       lastBottomParentId = pid;
@@ -894,7 +897,8 @@
     e.preventDefault();
     const name = newNodeName.trim();
     if (!name) return;
-    const parentId = hoistInfo?.id ?? null;
+    const addingUnderSel = bottomChildTarget !== null;
+    const parentId = bottomChildTarget ? bottomChildTarget.id : (hoistInfo?.id ?? null);
     const typeId = allTypes.length > 1 && bottomAddTypeId ? Number(bottomAddTypeId) : null;
     const nid = await ctrl.run(
       () =>
@@ -902,13 +906,16 @@
           onApplied: (id) => {
             newNodeName = '';
             if (parentId !== null) ctrl.ensureExpanded([parentId]);
-            ctrl.current = id;
+            if (!addingUnderSel) ctrl.current = id;
           },
         }),
       '',
     );
     if (nid === null && !newNodeName) {
       newNodeName = name;
+    } else if (nid !== null && addingUnderSel) {
+      await tick();
+      bottomAddInputEl?.focus({ preventScroll: true });
     }
   }
 
@@ -2132,30 +2139,31 @@
     {/if}
   </div>
 
-  <form class="flex gap-1 mt-2 w-full max-w-xl min-w-0" {...{ 'hx-post': 'node/new' }} onsubmit={handleAddBottom}>
+  <form class="flex gap-1 mt-2 w-full max-w-xl min-w-0" {...{ 'hx-post': 'node/new' }} onsubmit={handleAddBottom} data-bottom-add>
     <input
+      bind:this={bottomAddInputEl}
       bind:value={newNodeName}
       name="name"
       required
       class="input input-sm input-bordered bg-black flex-1 min-w-0 w-full"
-      placeholder={hoistInfo ? `New child under ${hoistInfo.name}` : 'New top-level node'}
-      aria-label={hoistInfo ? `new child under ${hoistInfo.name}` : 'new top-level node'}
+      placeholder={bottomChildTarget ? `Add child under ${bottomChildTarget.name}` : hoistInfo ? `New child under ${hoistInfo.name}` : 'New top-level node'}
+      aria-label={bottomChildTarget ? `add child under ${bottomChildTarget.name}` : hoistInfo ? `new child under ${hoistInfo.name}` : 'new top-level node'}
     />
     {#if allTypes.length > 1}
       <select
         bind:value={bottomAddTypeId}
         name="type_id"
         class="select select-sm select-bordered bg-black max-w-[6.5rem] sm:max-w-[8rem] min-w-0 shrink"
-        aria-label="type for new node"
-        title="Type for new node"
+        aria-label={bottomChildTarget ? 'type for new child' : 'type for new node'}
+        title={bottomChildTarget ? 'Type for new child' : 'Type for new node'}
       >
         {#each allTypes as t (t.id)}<option value={String(t.id)}>{t.label}</option>{/each}
       </select>
     {/if}
     <button
       class="btn btn-sm btn-primary btn-square shrink-0"
-      title={hoistInfo ? `Add child under ${hoistInfo.name}` : 'Add node'}
-      aria-label={hoistInfo ? `Add child under ${hoistInfo.name}` : 'Add node'}
+      title={bottomChildTarget ? `Add child under ${bottomChildTarget.name}` : hoistInfo ? `Add child under ${hoistInfo.name}` : 'Add node'}
+      aria-label={bottomChildTarget ? `Add child under ${bottomChildTarget.name}` : hoistInfo ? `Add child under ${hoistInfo.name}` : 'Add node'}
     ><Icons name="plus" /></button>
   </form>
 </div>
