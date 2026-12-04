@@ -123,6 +123,24 @@
   let searchCursor = $state(0);
   let searchOpen = $state(false);
   let shortcutsOpen = $state(false);
+  let focusMode = $state((() => {
+    try {
+      return typeof sessionStorage !== 'undefined' && sessionStorage.getItem('tn:focus') === '1';
+    } catch {
+      return false;
+    }
+  })());
+  function toggleFocusMode() {
+    focusMode = !focusMode;
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        if (focusMode) sessionStorage.setItem('tn:focus', '1');
+        else sessionStorage.removeItem('tn:focus');
+      }
+    } catch {
+      // private mode / restricted storage: session-only state still works
+    }
+  }
   let activeSearchIdx = $state(-1);
   let saveSearchName = $state('');
   let searchInputEl = $state<HTMLInputElement | null>(null);
@@ -982,6 +1000,15 @@
       >⚠ {ctrl.conflicts.length}</button>
     {/if}
 
+    <button
+      type="button"
+      class="btn btn-sm btn-square shrink-0 {focusMode ? 'btn-active text-info' : 'btn-ghost'}"
+      onclick={toggleFocusMode}
+      title={focusMode ? 'Exit full-screen mode (show favourites, tree controls, and filter bar)' : 'Full-screen mode (hide favourites, tree controls, and filter bar)'}
+      aria-label={focusMode ? 'Exit full-screen mode' : 'Full-screen mode'}
+      aria-pressed={focusMode ? 'true' : 'false'}
+      data-focus-mode-toggle
+    ><Icons name={focusMode ? 'exit_fullscreen' : 'fullscreen'} /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => ctrl?.undo()} title="Undo your last action" aria-label="Undo"><Icons name="undo" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => ctrl?.redo()} title="Redo" aria-label="Redo"><Icons name="redo" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('trash')} title="Trash" aria-label="Trash"><Icons name="trash" /></button>
@@ -1188,7 +1215,7 @@
   </div>
 </header>
 
-<main class="p-3 max-w-6xl mx-auto">
+<main class={focusMode ? 'px-2 py-1.5 w-full' : 'p-3 max-w-6xl mx-auto'} data-focus-mode={focusMode ? '1' : undefined}>
   <div id="panel">
     {#if !ctrl || !ctrl.ready}
       {#if showLoadingText}
@@ -1197,6 +1224,7 @@
     {:else if view.kind === 'home'}
       <TreeView
         {ctrl}
+        {focusMode}
         onOpenNode={(id) => goNode(id)}
         onOpenSheet={(nid, did) => goSheet(nid, did)}
         onHoist={goHoist}

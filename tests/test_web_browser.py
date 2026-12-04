@@ -1291,6 +1291,56 @@ def test_pinned_search_tree_view_mode(page):
     wait_until(lambda: (store.sync(), store.read_one("SELECT view_mode FROM saved_search WHERE name = 'WorkTree'"))[1] == {"view_mode": "tree"})
 
 
+def test_focus_fullscreen_mode(page):
+    """Top-toolbar icon toggles full-screen mode: keeps top toolbar, hides
+    favourites chips, the select-by-query row, and the active filter box while
+    keeping the tree filtered and full-width."""
+    pg, store, _tui, _base = page
+    parent = ops.create_node(store, "Work")
+    ops.create_node(store, "Task #todo", parent)
+    ops.create_node(store, "Other")
+    sid = ops.save_search(store, "Todo", "#todo", view_mode="tree")
+    ops.set_search_pinned(store, sid, True)
+    pg.reload()
+
+    # Apply the tree-mode pinned chip so favourites, tree toolbar, and filter box are all visible
+    chip = f"[data-pinned-search='{sid}']"
+    pg.wait_for_selector(chip)
+    pg.click(chip)
+    pg.wait_for_selector("[data-tree-filter-bar]")
+    assert pg.query_selector("[data-pinned-searches]") is not None
+    assert pg.query_selector("[data-tree-toolbar]") is not None
+    assert pg.query_selector("[data-tree-filter-bar]") is not None
+
+    # Toggle full-screen mode on via top toolbar icon button
+    btn = "[data-focus-mode-toggle]"
+    pg.click(btn)
+    pg.wait_for_selector("main[data-focus-mode='1']")
+    assert pg.get_attribute(btn, "aria-pressed") == "true"
+    assert pg.query_selector("header .tn-navbar") is not None
+    assert pg.query_selector("[data-pinned-searches]") is None
+    assert pg.query_selector("[data-tree-toolbar]") is None
+    assert pg.query_selector("[data-tree-filter-bar]") is None
+    # Tree remains filtered
+    pg.wait_for_selector("#tree a:has-text('Task #todo')")
+    assert pg.query_selector("#tree a:has-text('Other')") is None
+
+    # Survives reload in the same tab
+    pg.reload()
+    pg.wait_for_selector("main[data-focus-mode='1']")
+    assert pg.query_selector("[data-pinned-searches]") is None
+    assert pg.query_selector("[data-tree-toolbar]") is None
+    assert pg.query_selector("[data-tree-filter-bar]") is None
+
+    # Toggle off: all three sections return
+    pg.click(btn)
+    pg.wait_for_selector("[data-pinned-searches]")
+    assert pg.query_selector("main[data-focus-mode='1']") is None
+    assert pg.get_attribute(btn, "aria-pressed") == "false"
+    assert pg.query_selector("[data-tree-toolbar]") is not None
+    assert pg.query_selector("[data-tree-filter-bar]") is not None
+
+
 def test_subtree_notes_summary_and_edit_all(page):
     """node/ID/notes: a summary of a node's and its descendants' notes, and an
     'Edit all' document (same format as the TUI's g n) that saves changed

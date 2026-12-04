@@ -29,6 +29,7 @@
 
   interface Props {
     ctrl: DbController;
+    focusMode?: boolean;
     onOpenNode: (id: number) => void;
     onOpenSheet: (nid: number, did: number) => void;
     onHoist: (id: number | null) => void;
@@ -43,6 +44,7 @@
 
   let {
     ctrl,
+    focusMode = false,
     onOpenNode,
     onOpenSheet,
     onHoist,
@@ -1247,7 +1249,7 @@
 
 
 <div class="flex flex-col gap-2">
-  {#if pinnedSearches.length > 0 || pinnedVoices.length > 0}
+  {#if !focusMode && (pinnedSearches.length > 0 || pinnedVoices.length > 0)}
     <div class="flex flex-wrap items-center gap-1" data-pinned-searches>
       {#each pinnedSearches as p (p.id)}
         {#if p.viewMode === 'tree'}
@@ -1347,6 +1349,7 @@
     </div>
   {/if}
 
+  {#if !focusMode}
   <div
     data-tree-toolbar
     class="sticky top-14 z-20 bg-black/95 backdrop-blur border-b border-neutral-800/70 py-1 px-0.5 flex gap-1 flex-wrap items-center text-xs"
@@ -1570,8 +1573,9 @@
       </div>
     </form>
   {/if}
+  {/if}
 
-  {#if filterState.active}
+  {#if !focusMode && filterState.active}
     <div
       class="flex flex-col gap-1.5 bg-neutral-950 border border-info/40 rounded px-2.5 py-2 text-xs"
       data-tree-filter-bar
