@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -60,6 +60,7 @@ CREATE TABLE node (
     type_id        INTEGER NOT NULL REFERENCES type(id),
     name           TEXT NOT NULL,
     notes          TEXT NOT NULL DEFAULT '',
+    favourite      INTEGER NOT NULL DEFAULT 0,
     expanded       INTEGER NOT NULL DEFAULT 0,
     created_at     TEXT NOT NULL,
     modified_at    TEXT NOT NULL,
@@ -648,6 +649,24 @@ def _migrate_13_to_14(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _migrate_14_to_15(conn: sqlite3.Connection) -> None:
+    """Store the quick-todos favourite on the node it opens."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) < 15:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(node)")}
+            if "favourite" not in cols:
+                conn.execute("ALTER TABLE node ADD COLUMN favourite INTEGER NOT NULL DEFAULT 0")
+            # Older replicas consumed changes without the favourite column.
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) "
+                         "SELECT 'remote_need_full_pull', '1' FROM meta WHERE key = 'remote_url'")
+            conn.execute("UPDATE meta SET value = '15' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 MIGRATIONS: dict[int, object] = {
     1: _migrate_1_to_2,
     2: _migrate_2_to_3,
@@ -662,6 +681,7 @@ MIGRATIONS: dict[int, object] = {
     11: _migrate_11_to_12,
     12: _migrate_12_to_13,
     13: _migrate_13_to_14,
+    14: _migrate_14_to_15,
 }
 
 
@@ -684,7 +704,8 @@ def ensure_schema(conn: sqlite3.Connection, readonly: bool) -> None:
     if version < SCHEMA_VERSION:
         if readonly:
             # Version 10 only adds bookkeeping for writes to the replica outbox.
-            if version == 9:
+            # Version 14 rows without a favourite flag read as unstarred.
+            if version in (9, 14):
                 return
             raise SchemaError(
                 f"file schema version {version} needs migrating; open without --readonly"

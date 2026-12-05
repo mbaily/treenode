@@ -284,12 +284,27 @@ def build_routes(state: WebState) -> list[Route]:
 
     api_meta.no_db_ok = True  # type: ignore[attr-defined]
 
+    def sync_read_response(ctx: Ctx, data: dict) -> Response:
+        # Desktop replicas insert rows directly into SQLite. Clients through v14
+        # identify themselves by User-Agent and do not send a schema header.
+        headers = ctx.request.headers
+        if headers.get("user-agent", "").startswith("treenode/") and "x-treenode-schema" not in headers:
+            if data["full"]:
+                for row in data["tables"]["node"]:
+                    row.pop("favourite", None)
+                data["schema_version"] = 14
+            else:
+                for change in data["changes"]:
+                    if change["table"] == "node" and change["row"] is not None:
+                        change["row"].pop("favourite", None)
+        data["title"] = _db_title(ctx.store)
+        data["generation"] = ctx.state.generation
+        return JSONResponse(data)
+
     async def api_sync_full(ctx: Ctx) -> Response:
         assert ctx.store is not None
         snap = S.get_full_snapshot(ctx.store, default_currency=ctx.state.default_currency)
-        snap["title"] = _db_title(ctx.store)
-        snap["generation"] = ctx.state.generation
-        return JSONResponse(snap)
+        return sync_read_response(ctx, snap)
 
     async def api_sync_pull(ctx: Ctx) -> Response:
         assert ctx.store is not None
@@ -305,9 +320,7 @@ def build_routes(state: WebState) -> list[Route]:
             file_uuid=file_uuid,
             default_currency=ctx.state.default_currency,
         )
-        data["title"] = _db_title(ctx.store)
-        data["generation"] = ctx.state.generation
-        return JSONResponse(data)
+        return sync_read_response(ctx, data)
 
     async def api_sync_push(ctx: Ctx) -> Response:
         assert ctx.store is not None
@@ -513,6 +526,7 @@ def build_routes(state: WebState) -> list[Route]:
         # SPA page routes (all rendered via spa.html with Frame-1 bootstrap)
         get("/", spa_page),
         get("/home", spa_page),
+        get("/todos", spa_page),
         get("/node/{id}", spa_page),
         get("/node/{id}/sheet/{did}", spa_page),
         get("/node/{id}/notes", spa_page),

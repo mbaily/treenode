@@ -459,3 +459,12 @@ def test_malformed_json_and_jsonl_rejected_cleanly(store, bad):
         with pytest.raises(ValidationError):
             import_text(store, fmt, bad)
         assert list(store.index.roots()) == []
+
+
+def test_json_merge_favourite_only_updates_when_changed(store):
+    n = ops.create_node(store, "Todos")
+    before = store.get("node", n)["modified_at"]
+    import_text(store, "json", json.dumps([{"name": "Todos", "favourite": False}]), merge=True)
+    assert store.get("node", n)["modified_at"] == before
+    import_text(store, "json", json.dumps([{"name": "Todos", "favourite": True}]), merge=True)
+    assert store.get("node", n)["favourite"] == 1

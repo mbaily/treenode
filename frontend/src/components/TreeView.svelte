@@ -30,6 +30,8 @@
   interface Props {
     ctrl: DbController;
     focusMode?: boolean;
+    quickTodos?: boolean;
+    onOpenTodos: (id: number) => void;
     onOpenNode: (id: number) => void;
     onOpenSheet: (nid: number, did: number) => void;
     onHoist: (id: number | null) => void;
@@ -45,6 +47,8 @@
   let {
     ctrl,
     focusMode = false,
+    quickTodos = false,
+    onOpenTodos,
     onOpenNode,
     onOpenSheet,
     onHoist,
@@ -444,7 +448,7 @@
     }
   });
 
-  let bottomChildTarget = $derived(focusMode && onlySel && !ctrl.readonly ? onlySel : null);
+  let bottomChildTarget = $derived(!quickTodos && focusMode && onlySel && !ctrl.readonly ? onlySel : null);
 
   $effect(() => {
     const pid = bottomChildTarget?.id ?? hoistInfo?.id ?? null;
@@ -514,6 +518,8 @@
   // ---- Pinned saved searches & voice readouts: shortcut chips above the tree -
 
   let speakingVoiceId = $state<number | null>(null);
+
+  let favouriteNodes = $derived(ctrl.tables.node.filter((n) => n.favourite && ctrl.index.isLive(n.id)));
 
   let pinnedSearches = $derived.by(() => {
     const tables = ctrl.tables;
@@ -1254,10 +1260,53 @@
   }
 </script>
 
+{#snippet addNodeForm()}
+  <form class="flex gap-1 mt-2 w-full max-w-xl min-w-0" {...{ 'hx-post': 'node/new' }} onsubmit={handleAddBottom} data-bottom-add>
+    <input
+      bind:this={bottomAddInputEl}
+      bind:value={newNodeName}
+      name="name"
+      required
+      class="input input-sm input-bordered bg-black flex-1 min-w-0 w-full"
+      placeholder={bottomChildTarget ? `Add child under ${bottomChildTarget.name}` : hoistInfo ? `New child under ${hoistInfo.name}` : 'New top-level node'}
+      aria-label={bottomChildTarget ? `add child under ${bottomChildTarget.name}` : hoistInfo ? `new child under ${hoistInfo.name}` : 'new top-level node'}
+    />
+    {#if allTypes.length > 1}
+      <select
+        bind:value={bottomAddTypeId}
+        name="type_id"
+        class="select select-sm select-bordered bg-black max-w-[6.5rem] sm:max-w-[8rem] min-w-0 shrink"
+        aria-label={bottomChildTarget ? 'type for new child' : 'type for new node'}
+        title={bottomChildTarget ? 'Type for new child' : 'Type for new node'}
+      >
+        {#each allTypes as t (t.id)}<option value={String(t.id)}>{t.label}</option>{/each}
+      </select>
+    {/if}
+    <button
+      class="btn btn-sm btn-primary btn-square shrink-0"
+      title={bottomChildTarget ? `Add child under ${bottomChildTarget.name}` : hoistInfo ? `Add child under ${hoistInfo.name}` : 'Add node'}
+      aria-label={bottomChildTarget ? `Add child under ${bottomChildTarget.name}` : hoistInfo ? `Add child under ${hoistInfo.name}` : 'Add node'}
+    ><Icons name="plus" /></button>
+  </form>
+{/snippet}
+
 
 <div class="flex flex-col gap-2">
-  {#if !focusMode && (pinnedSearches.length > 0 || pinnedVoices.length > 0)}
+  {#if !focusMode && (favouriteNodes.length || pinnedSearches.length || pinnedVoices.length)}
     <div class="flex flex-wrap items-center gap-1" data-pinned-searches>
+      {#each favouriteNodes as n (n.id)}
+        <a
+          href="todos?hoist={n.id}"
+          class="badge badge-outline gap-1 hover:badge-primary no-underline"
+          title="Quick todos: {ctrl.index.path(n.id)}"
+          data-favourite-node={n.id}
+          onclick={(e) => {
+            if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+            e.preventDefault();
+            onOpenTodos(n.id);
+          }}
+        ><Icons name="star" />{n.name}</a>
+      {/each}
       {#each pinnedSearches as p (p.id)}
         {#if p.viewMode === 'tree'}
           {@const active = stripQueryPrefix(ctrl.treeFilter) === stripQueryPrefix(p.query)}
@@ -1354,6 +1403,9 @@
         aria-label="Zoom out"
       ><Icons name="unhoist" /></button>
     </div>
+    {#if quickTodos && !ctrl.readonly}
+      {@render addNodeForm()}
+    {/if}
   {/if}
 
   {#if !focusMode}
@@ -2139,33 +2191,9 @@
     {/if}
   </div>
 
-  <form class="flex gap-1 mt-2 w-full max-w-xl min-w-0" {...{ 'hx-post': 'node/new' }} onsubmit={handleAddBottom} data-bottom-add>
-    <input
-      bind:this={bottomAddInputEl}
-      bind:value={newNodeName}
-      name="name"
-      required
-      class="input input-sm input-bordered bg-black flex-1 min-w-0 w-full"
-      placeholder={bottomChildTarget ? `Add child under ${bottomChildTarget.name}` : hoistInfo ? `New child under ${hoistInfo.name}` : 'New top-level node'}
-      aria-label={bottomChildTarget ? `add child under ${bottomChildTarget.name}` : hoistInfo ? `new child under ${hoistInfo.name}` : 'new top-level node'}
-    />
-    {#if allTypes.length > 1}
-      <select
-        bind:value={bottomAddTypeId}
-        name="type_id"
-        class="select select-sm select-bordered bg-black max-w-[6.5rem] sm:max-w-[8rem] min-w-0 shrink"
-        aria-label={bottomChildTarget ? 'type for new child' : 'type for new node'}
-        title={bottomChildTarget ? 'Type for new child' : 'Type for new node'}
-      >
-        {#each allTypes as t (t.id)}<option value={String(t.id)}>{t.label}</option>{/each}
-      </select>
-    {/if}
-    <button
-      class="btn btn-sm btn-primary btn-square shrink-0"
-      title={bottomChildTarget ? `Add child under ${bottomChildTarget.name}` : hoistInfo ? `Add child under ${hoistInfo.name}` : 'Add node'}
-      aria-label={bottomChildTarget ? `Add child under ${bottomChildTarget.name}` : hoistInfo ? `Add child under ${hoistInfo.name}` : 'Add node'}
-    ><Icons name="plus" /></button>
-  </form>
+  {#if !quickTodos}
+    {@render addNodeForm()}
+  {/if}
 </div>
 
 {#if fillDialogIds}

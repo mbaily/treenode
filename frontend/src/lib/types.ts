@@ -40,6 +40,7 @@ export interface NodeRow {
   type_id: number;
   name: string;
   notes: string;
+  favourite?: number; // absent on older cached rows
   expanded: number;
   created_at: string;
   modified_at: string;

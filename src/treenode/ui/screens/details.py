@@ -35,6 +35,7 @@ DETAIL_KEYS = LIST_KEYS | {
     "open_url": ["g x"],
     "change_type": ["T"],
     "edit_tags": ["#"],
+    "toggle_favourite": ["*"],
     "branches": ["B"],
     "snapshots": ["s"],
     "event_log": ["L"],
@@ -108,6 +109,9 @@ class DetailsScreen(BaseScreen):
             tt.append(f"#{tag}", style="bold" if "manual" in src else "")
             tt.append(f"({mark}) ", style="dim")
         add(Row("tags", self._line("Tags", tt if tags else Text("—", style="dim"))))
+        fav = bool(node.get("favourite"))
+        add(Row("favourite", self._line("Favourite", "★ yes (quick todos chip on the web)" if fav else "—",
+                                        "bold yellow" if fav else "dim")))
         add(Row("created", self._line("Created", _local(node["created_at"]), "dim")))
         add(Row("modified", self._line("Modified", _local(node["modified_at"]), "dim")))
         notes = node["notes"]
@@ -207,6 +211,9 @@ class DetailsScreen(BaseScreen):
                 return
             case "tags":
                 await self.do_edit_tags()
+                return
+            case "favourite":
+                self.do_toggle_favourite()
                 return
             case "notes":
                 await self.do_edit_notes()
@@ -325,6 +332,15 @@ class DetailsScreen(BaseScreen):
         if tid is not None:
             ops.change_node_type(self.store, [self.node_id], tid)
             self.reload()
+
+    def do_toggle_favourite(self) -> None:
+        node = self.store.get("node", self.node_id)
+        if node is None:
+            raise NotFoundError("node not found")
+        fav = not node.get("favourite")
+        ops.set_node_favourite(self.store, self.node_id, fav)
+        self.reload()
+        self.flash("added to favourites" if fav else "removed from favourites")
 
     async def do_edit_tags(self) -> None:
         nid = self.node_id

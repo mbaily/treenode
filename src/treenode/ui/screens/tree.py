@@ -1296,6 +1296,21 @@ class TreeScreen(BaseScreen):
         ops.set_bookmark(self.store, self.require_cursor(), name=rest or None)
         self.flash("bookmarked")
 
+    def cmd_favourite(self, args: list[str], rest: str) -> None:
+        nid = self.require_cursor()
+        arg = rest.strip().casefold()
+        if arg in ("on", "yes", "1"):
+            fav = True
+        elif arg in ("off", "no", "0"):
+            fav = False
+        elif not arg:
+            node = self.store.get("node", nid)
+            fav = not (node and node.get("favourite"))
+        else:
+            raise ValidationError("usage: :favourite [on|off]")
+        ops.set_node_favourite(self.store, nid, fav)
+        self.flash("added to favourites" if fav else "removed from favourites")
+
     def cmd_searches(self, args: list[str], rest: str) -> None:
         from treenode.ui.screens.lists import SavedSearchesScreen
         self.app.push_screen(SavedSearchesScreen())

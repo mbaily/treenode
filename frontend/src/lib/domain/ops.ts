@@ -602,6 +602,7 @@ export function createNode(
     type_id: tid,
     name,
     notes,
+    favourite: 0,
     expanded: 0,
     created_at: now,
     modified_at: now,
@@ -771,6 +772,7 @@ function carryUncompletedInto(
     const nid = ctx.allocId();
     ctx.tables.node.push({
       ...src,
+      favourite: 0,
       id: nid,
       parent_id: parId,
       position: -1,
@@ -884,6 +886,11 @@ export function renameNode(ctx: OpContext, nodeId: number, name: string): void {
     recomputeParsedTags(ctx.tables, nodeId);
     ctx.index.rebuild(ctx.tables.node);
   }
+}
+
+export function setNodeFavourite(ctx: OpContext, nodeId: number, favourite: boolean): void {
+  requireLive(ctx.index, nodeId);
+  getNode(ctx.tables, nodeId).favourite = favourite ? 1 : 0;
 }
 
 export function setNotes(ctx: OpContext, nodeId: number, notes: string): void {
@@ -1409,6 +1416,7 @@ export function cloneNodes(
     const nid = ctx.allocId();
     ctx.tables.node.push({
       ...src,
+      favourite: 0,
       id: nid,
       parent_id: parId,
       position: -1,

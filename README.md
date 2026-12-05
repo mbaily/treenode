@@ -109,6 +109,10 @@ with a pure-black DaisyUI theme and prebuilt assets (no Node required in product
 - **Online & opt-in offline sync**: Mounts work online by default through the Svelte 5 SPA (with server-inlined
   Frame-1 bootstrap and live ~1.5s sync), or can be toggled to **offline-cached mode** per database on `/`
   with field-level LWW sync, optional Sync Conflict Log/notifications, PWA update prompt, and multi-tab `BroadcastChannel` coordination.
+- **Quick todos** opens a hoisted list in full-screen mode with the add-child field just below its breadcrumb.
+  Within a database mount, bookmark `todos?path=Todos%20Nov%202026/Todos%202026-12-06`.
+  Star a node on its details page (TUI: `*` on the details screen or `:favourite [on|off]`) to add a Quick Todos chip above the tree on all synced devices.
+  Names are case-sensitive. Use a single name or enough consecutive breadcrumb names to identify one visible node.
 - **Standalone local browser databases** (`/local/<id>/`): Create, edit, and export/import JSON, OPML, Markdown, CSV, and indented text completely offline in IndexedDB.
 - **Full TUI parity**: Tree folding/hoisting, live v2 DSL tree filtering with live query autocomplete & multi-line query editors,
   inline node rename (`F2` or pencil button), drag-and-drop node reordering & reparenting, keyboard shortcuts reference (`?`),

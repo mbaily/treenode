@@ -24,7 +24,7 @@ from treenode.errors import NotFoundError, ReadOnlyError, TreenodeError
 DEFAULT_UNDO_DEPTH = 1000
 MAX_SYNC_LOG = 50_000
 MAX_EVENT_NODES = 20
-_NODE_LWW_COLS = ("name", "notes", "type_id", "parent_id", "position", "deleted_at")
+_NODE_LWW_COLS = ("favourite", "name", "notes", "type_id", "parent_id", "position", "deleted_at")
 _TYPE_LWW_COLS = ("name", "icon", "color", "child_type_id", "parent_id", "position")
 
 

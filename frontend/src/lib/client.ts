@@ -534,6 +534,13 @@ export class TreenodeClient {
     });
   }
 
+  setNodeFavourite(nodeId: number, favourite: boolean, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Set node favourite', opts, (ctx) => {
+      ops.setNodeFavourite(ctx, nodeId, favourite);
+      return [undefined, 'node.set_favourite', { node_id: nodeId, favourite }];
+    });
+  }
+
   setNotes(nodeId: number, notes: string, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Edit notes', opts, (ctx) => {
       ops.setNotes(ctx, nodeId, notes);

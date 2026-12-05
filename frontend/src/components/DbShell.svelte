@@ -70,6 +70,7 @@
 
   type ViewState =
     | { kind: 'home' }
+    | { kind: 'todos'; path: string; id: number | null }
     | { kind: 'node'; id: number }
     | { kind: 'sheet'; nid: number; did: number }
     | { kind: 'trash' }
@@ -123,18 +124,35 @@
   let searchCursor = $state(0);
   let searchOpen = $state(false);
   let shortcutsOpen = $state(false);
-  let focusMode = $state((() => {
+  let savedFocusMode = $state((() => {
     try {
       return typeof sessionStorage !== 'undefined' && sessionStorage.getItem('tn:focus') === '1';
     } catch {
       return false;
     }
   })());
+  let focusMode = $derived(view.kind === 'todos' || savedFocusMode);
+  let todoMatches = $derived.by(() => {
+    if (view.kind !== 'todos' || !ctrl?.ready) return [];
+    if (view.id !== null) return ctrl.index.isLive(view.id) ? [view.id] : [];
+    return ctrl.index.matchingNamePath(view.path);
+  });
+  $effect.pre(() => {
+    if (view.kind !== 'todos' || !ctrl?.ready) return;
+    const id = todoMatches.length === 1 ? todoMatches[0] : null;
+    if (ctrl.hoist !== id) {
+      ctrl.hoist = id;
+      ctrl.current = id;
+      if (id !== null) ctrl.ensureExpanded([id]);
+    }
+  });
+
   function toggleFocusMode() {
-    focusMode = !focusMode;
+    savedFocusMode = !focusMode;
+    if (view.kind === 'todos') goHome(false);
     try {
       if (typeof sessionStorage !== 'undefined') {
-        if (focusMode) sessionStorage.setItem('tn:focus', '1');
+        if (savedFocusMode) sessionStorage.setItem('tn:focus', '1');
         else sessionStorage.removeItem('tn:focus');
       }
     } catch {
@@ -190,6 +208,16 @@
       notesEdit = null;
       notesDirty = false;
       closed.onClose?.(notesLastId);
+    }
+
+    if (rel === 'todos') {
+      const hoist = qp.get('hoist') ?? '';
+      view = { kind: 'todos', path: qp.get('path') ?? '', id: /^-?\d+$/.test(hoist) ? Number(hoist) : null };
+      if (ctrl) {
+        ctrl.treeFilter = '';
+        ctrl.selection = new Set();
+      }
+      return;
     }
 
     if (ctrl) {
@@ -797,7 +825,9 @@
         if (nextUrl !== curUrl) {
           window.history.replaceState(null, '', nextUrl);
           // same page under its server id: keep the scroll position
-          if (view.kind === 'node' && idMap.node?.[String(view.id)] !== undefined) {
+          if (view.kind === 'todos' && view.id !== null && idMap.node?.[String(view.id)] !== undefined) {
+            view = { ...view, id: idMap.node[String(view.id)] };
+          } else if (view.kind === 'node' && idMap.node?.[String(view.id)] !== undefined) {
             view = { kind: 'node', id: idMap.node[String(view.id)] };
             shownPage = pageKey(view);
           } else if (view.kind === 'sheet') {
@@ -1221,8 +1251,25 @@
       {#if showLoadingText}
         <p class="opacity-60 p-2 text-sm">Loading…</p>
       {/if}
-    {:else if view.kind === 'home'}
+    {:else if view.kind === 'todos' && todoMatches.length !== 1}
+      <p role="alert">
+        {#if view.id !== null}
+          This node is no longer in the tree.
+        {:else if !view.path}
+          Supply a node name or breadcrumb in the path query parameter.
+        {:else if !todoMatches.length}
+          No node matches “{view.path}”.
+        {:else}
+          Multiple nodes match “{view.path}”. Include more of the breadcrumb in the link.
+        {/if}
+      </p>
+    {:else if view.kind === 'home' || view.kind === 'todos'}
       <TreeView
+        quickTodos={view.kind === 'todos'}
+        onOpenTodos={(id) => {
+          pushUrl(`${cleanBase()}/todos?hoist=${id}`);
+          parseLocation();
+        }}
         {ctrl}
         {focusMode}
         onOpenNode={(id) => goNode(id)}

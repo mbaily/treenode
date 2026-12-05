@@ -68,6 +68,7 @@ export default async function ({ client: c, settle }: { client: TreenodeClient; 
   // tags, bookmarks, searches
   await step(c.renameTag('batch', 'grouped', false));
   const bm = real('bookmark', await step(c.setBookmark(b)));
+  await step(c.setNodeFavourite(b, true));
   await step(c.renameBookmark(bm, 'Report'));
   await step(c.setBookmarkLetter(bm, 'r'));
   const s1 = real('saved_search', (await step(c.saveSearch('Urgent', '#urgent'))).id);

@@ -134,6 +134,21 @@ def test_clone_shallow_and_yank_path(store):
     run_ui(store, s)
 
 
+def test_favourite_command(store):
+    seed(store)
+
+    async def s(ui):
+        await ui.goto("Z")
+        await ui.cmd("favourite")
+        fav = ui.store.read("SELECT name FROM node WHERE favourite = 1")
+        assert [r["name"] for r in fav] == ["Z"]
+        await ui.cmd("favourite on")
+        assert ui.store.scalar("SELECT COUNT(*) FROM node WHERE favourite = 1") == 1
+        await ui.cmd("favourite off")
+        assert ui.store.scalar("SELECT COUNT(*) FROM node WHERE favourite = 1") == 0
+    run_ui(store, s)
+
+
 def test_bookmark_and_bookmarks_screen(store):
     seed(store)
 

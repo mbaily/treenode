@@ -31,7 +31,7 @@ def test_details_shows_and_edits_name(store):
         await ui.press("e")
         assert ui.screen_name == "DetailsScreen"
         kinds = [r.kind for r in ui.screen.rows]
-        assert kinds[:7] == ["name", "type", "path", "tags", "created", "modified", "notes"]
+        assert kinds[:8] == ["name", "type", "path", "tags", "favourite", "created", "modified", "notes"]
         await ui.press("enter", "ctrl+u")
         await ui.enter_text("Renamed")
         assert ui.store.index.get(n).name == "Renamed"
@@ -39,6 +39,23 @@ def test_details_shows_and_edits_name(store):
         await ui.press("q")
         assert ui.screen_name == "TreeScreen"
         assert ui.visible() == ["Renamed"]
+    run_ui(store, s)
+
+
+def test_details_toggles_favourite(store):
+    n = ops.create_node(store, "Todos")
+
+    async def s(ui):
+        await ui.press("e")
+        await ui.press("asterisk")
+        assert ui.store.get("node", n)["favourite"] == 1
+        row = next(r for r in ui.screen.rows if r.kind == "favourite")
+        assert "yes" in str(row.text)
+        ui.screen.lst.move_cursor(ui.screen.rows.index(row))
+        await ui.press("enter")
+        assert ui.store.get("node", n)["favourite"] == 0
+        await ui.press("u")
+        assert ui.store.get("node", n)["favourite"] == 1
     run_ui(store, s)
 
 

@@ -1569,3 +1569,65 @@ def test_event_log_history_and_node_details(page):
     pg.wait_for_selector("[data-event-row]:has-text(\"Create 'LogTarget'\")", state="detached")
     web_rows = pg.eval_on_selector_all("[data-event-row]", "els => els.map(e => e.innerText)")
     assert web_rows and all("web" in r for r in web_rows)
+
+
+def test_quick_todos_by_name_path(page):
+    pg, store, tui, base = page
+    month = ops.create_node(tui, "Todos Nov 2026", nid(tui, "Projects"))
+    day = ops.create_node(tui, "Todos 2026-12-06", month)
+    first = ops.create_node(tui, "First task", day)
+    ops.create_node(tui, "Todos 2026-12-06", nid(tui, "Inbox"))
+
+    url = f"{base}/todos?path=Todos%20Nov%202026/Todos%202026-12-06"
+    pg.goto(url)
+    pg.wait_for_selector("main[data-focus-mode='1'] .breadcrumbs")
+    assert "Todos Nov 2026" in pg.inner_text(".breadcrumbs")
+    assert pg.query_selector("[data-tree-toolbar]") is None
+    assert pg.query_selector("#tree a:has-text('Inbox')") is None
+    assert pg.evaluate("""() => document.querySelector('.breadcrumbs').parentElement.nextElementSibling
+        === document.querySelector('[data-bottom-add]')""")
+
+    pg.click(f"#row-{first} input[aria-label=select]")
+    field = pg.get_by_placeholder("New child under Todos 2026-12-06")
+    field.fill("Second task")
+    field.press("Enter")
+    wait_names(store, day, ["First task", "Second task"])
+    pg.reload()
+    pg.wait_for_selector("#tree a:has-text('Second task')")
+    pg.click("[data-focus-mode-toggle]")
+    assert f"home?hoist={day}" in pg.url
+    assert pg.query_selector("main[data-focus-mode]") is None
+    pg.go_back()
+    field.wait_for()
+
+    for path, message in [("Todos%202026-12-06", "Multiple nodes"), ("Missing", "No node matches")]:
+        pg.goto(f"{base}/todos?path={path}")
+        pg.get_by_role("alert").filter(has_text=message).wait_for()
+        assert pg.query_selector("[data-bottom-add]") is None
+
+
+def test_node_favourite_opens_quick_todos(page):
+    pg, store, tui, base = page
+    parent = nid(tui, "Projects")
+    target = ops.create_node(tui, "Daily", parent)
+    ops.create_node(tui, "Daily", parent)
+    ops.create_node(tui, "Only here", target)
+    pg.goto(f"{base}/node/{target}")
+    pg.get_by_role("button", name="Add to favourites").click()
+    wait_until(lambda: (store.sync(), store.get("node", target)["favourite"])[1])
+    ops.rename_node(tui, target, "Daily / weekly")
+    pg.goto(f"{base}/home")
+    chip = pg.locator(f"[data-favourite-node='{target}']")
+    assert chip.inner_text() == "Daily / weekly"
+    assert chip.get_attribute("href") == f"todos?hoist={target}"
+    chip.click()
+    pg.get_by_placeholder("New child under Daily / weekly").wait_for()
+    assert pg.locator("#tree").get_by_text("Only here").is_visible()
+    pg.reload()
+    pg.get_by_placeholder("New child under Daily / weekly").wait_for()
+    pg.locator(".breadcrumbs").get_by_text("Daily / weekly").click()
+    pg.get_by_role("button", name="Remove from favourites").click()
+    wait_until(lambda: (store.sync(), store.get("node", target)["favourite"] == 0)[1])
+    pg.goto(f"{base}/home")
+    pg.wait_for_selector("#tree")
+    assert chip.count() == 0

@@ -1075,7 +1075,7 @@ def _random_mutation(store: Store, rng: random.Random, step: int) -> None:
     live = list(store.index.walk())
     trashed = [r["id"] for r in ops.trash_items(store)]
     types = [t.id for t in T.all_types(store)]
-    choice = rng.randrange(22)
+    choice = rng.randrange(23)
 
     try:
         if choice in (0, 1, 2) or not live:
@@ -1195,6 +1195,10 @@ def _random_mutation(store: Store, rng: random.Random, step: int) -> None:
                 store.undo()
             else:
                 store.redo()
+
+        elif choice == 22:
+            nid = rng.choice(live)
+            ops.set_node_favourite(store, nid, not store.get("node", nid)["favourite"])
     except (TreenodeError, ConflictError, ValueError):
         pass
 
@@ -1257,3 +1261,42 @@ def test_remote_sync_fuzz(tmp_path: Path, seed: int) -> None:
         sa.close()
         sb.close()
         srv.close()
+
+
+def test_legacy_replica_can_sync_then_upgrade_with_favourites(tmp_path):
+    server = Store.open(tmp_path / "server.db")
+    node = ops.create_node(server, "Daily")
+    ops.set_node_favourite(server, node, True)
+    transport = make_web_transport(server)
+
+    def legacy_transport(method, url, headers, body, timeout):
+        headers = {k: v for k, v in headers.items() if k != "X-Treenode-Schema"}
+        status, data = transport(method, url, headers, body, timeout)
+        if method == "GET":
+            response = json.loads(data)
+            if response["full"]:
+                assert response["schema_version"] == 14
+                assert all("favourite" not in r for r in response["tables"]["node"])
+            else:
+                for change in response["changes"]:
+                    if change["table"] == "node" and change["row"]:
+                        assert "favourite" not in change["row"]
+        return status, data
+
+    local = tmp_path / "laptop.db"
+    clone_remote("https://example.test", local, transport=legacy_transport)
+    replica = Store.open(local)
+    try:
+        ops.rename_node(server, node, "Renamed")
+        sync_once(replica, transport=legacy_transport)
+        assert replica.get("node", node)["name"] == "Renamed"
+        assert replica.get("node", node)["favourite"] == 0
+        replica.conn.execute("ALTER TABLE node DROP COLUMN favourite")
+        replica.conn.execute("UPDATE meta SET value = '14' WHERE key = 'schema_version'")
+        replica.close()
+        replica = Store.open(local)
+        assert sync_once(replica, transport=transport).pulled_full
+        assert replica.get("node", node)["favourite"] == 1
+    finally:
+        replica.close()
+        server.close()

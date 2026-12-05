@@ -166,6 +166,14 @@ def rename_node(store: Store, node_id: int, name: str) -> None:
             tx.emit_sync("node.rename", {"node_id": node_id, "name": name})
 
 
+def set_node_favourite(store: Store, node_id: int, favourite: bool) -> None:
+    with store.action("Set node favourite") as tx:
+        node_id, = store.resolve_node_ids([node_id])
+        _require_live(tx, node_id)
+        if tx.update("node", node_id, {"favourite": int(favourite)}):
+            tx.emit_sync("node.set_favourite", {"node_id": node_id, "favourite": favourite})
+
+
 def set_notes(store: Store, node_id: int, notes: str) -> None:
     notes = notes.replace("\r\n", "\n")
     with store.action("Edit notes") as tx:

@@ -155,6 +155,13 @@ export default async function ({ h, arg, log }: Ctx) {
           : seriesUpToToday([base], today).slice(0, 12);
       if (names && names.length) await c().fillSeriesNames([n], names, { carryUncompleted: rnd() < 0.65 });
     }],
+    ['favourite', 2, async () => {
+      const id = someNode();
+      if (id !== null) {
+        const node = c().tables.node.find((row) => row.id === id)!;
+        await c().setNodeFavourite(id, !node.favourite);
+      }
+    }],
     ['trash', 2, async () => { const n = someNode(); if (n) await c().trashNodes([n]); }],
     ['restore', 1, async () => {
       const t = c().tables.node.filter((n) => n.deleted_at !== null && n.branch_id === null && n.position === -1 && n.orig_parent_id !== undefined);

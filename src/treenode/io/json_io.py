@@ -108,6 +108,7 @@ def export_node_dicts(store: Store, roots: list[int] | None = None) -> tuple[lis
             return {
                 "ref": nid, "name": row["name"], "type": snap.type_name(row["type_id"]),
                 "notes": row["notes"], "tags": snap.tags.get(nid, []),
+                **({"favourite": True} if row.get("favourite") else {}),
                 "expanded": bool(row["expanded"]), "created_at": row["created_at"],
                 "modified_at": row["modified_at"], "fields": fl,
                 "children": [],
@@ -609,6 +610,8 @@ def import_doc(
                 upd["name"] = name
             if "notes" in n and notes is not None and notes != cur["notes"]:
                 upd["notes"] = notes
+            if "favourite" in n and int(bool(n["favourite"])) != cur["favourite"]:
+                upd["favourite"] = int(bool(n["favourite"]))
             if "expanded" in n and n["expanded"] and not cur["expanded"]:
                 upd["expanded"] = 1
             if upd:
@@ -639,6 +642,8 @@ def import_doc(
             ts = _check_opt_str(n.get(k), f"node '{k}'")
             if ts:
                 upd[k] = ts
+        if n.get("favourite"):
+            upd["favourite"] = 1
         if n.get("expanded"):
             upd["expanded"] = 1
         if upd:

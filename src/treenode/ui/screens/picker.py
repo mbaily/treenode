@@ -202,6 +202,7 @@ COMMANDS: list[CommandSpec] = [
     CommandSpec("trash", "", "trash"),
     CommandSpec("bookmarks", "", "bookmarks"),
     CommandSpec("bookmark", "NAME", "bookmark cursor node with a name"),
+    CommandSpec("favourite", "[on|off]", "star/unstar cursor node (web quick todos chip)"),
     CommandSpec("searches", "", "saved searches"),
     CommandSpec("search", "QUERY | save NAME QUERY", "run a query / save it"),
     CommandSpec("voices", "", "voice readouts (web speech config)"),

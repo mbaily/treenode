@@ -635,6 +635,7 @@ function applySubtreePayload(
           type_id: tid,
           name: child.name,
           notes: '',
+          favourite: 0,
           expanded: 0,
           created_at: now,
           modified_at: now,
@@ -697,6 +698,7 @@ function cloneSubtreeIntoStash(
       type_id: r.type_id,
       name: r.name,
       notes: r.notes,
+      favourite: 0,
       expanded: r.expanded,
       created_at: now,
       modified_at: now,
@@ -1006,6 +1008,7 @@ export function createBranch(
       type_id: tid,
       name: snapPayload.name,
       notes: '',
+      favourite: 0,
       expanded: 0,
       created_at: now,
       modified_at: now,
@@ -1345,6 +1348,7 @@ export function restoreDbSnapshot(
       JSON.stringify(data.tables[t] ?? []),
     );
   }
+  for (const n of ctx.tables.node) n.favourite ??= 0;
   // snapshots taken before schema v7/v14 have no saved_search.pinned / view_mode (the server's column defaults)
   for (const s of ctx.tables.saved_search) {
     s.pinned ??= 0;

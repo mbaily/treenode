@@ -195,6 +195,22 @@ export class NodeIndex {
     );
   }
 
+  /** Visible nodes whose name and immediate ancestors match the path suffix. */
+  matchingNamePath(path: string): number[] {
+    const names = path.split('/');
+    if (names.some((name) => !name)) return [];
+    const matches: number[] = [];
+    for (const id of this.walk()) {
+      let entry = this.get(id);
+      for (let i = names.length - 1; i >= 0; i--) {
+        if (!entry || entry.name !== names[i]) break;
+        if (i === 0) matches.push(id);
+        entry = entry.parent_id === null ? undefined : this.get(entry.parent_id);
+      }
+    }
+    return matches;
+  }
+
   path(nodeId: number, sep = '/'): string {
     const e = this.entries.get(nodeId);
     if (!e) return `#${nodeId}`;

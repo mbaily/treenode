@@ -27,7 +27,7 @@ from typing import Any
 from treenode import __version__
 from treenode.core.store import Store, _q
 from treenode.core.sync import SYNC_TABLES, remap_wikilinks_text
-from treenode.db.schema import TABLE_KEYS, monotonic_utc_now
+from treenode.db.schema import SCHEMA_VERSION, TABLE_KEYS, monotonic_utc_now
 from treenode.errors import TreenodeError, ValidationError
 
 DEFAULT_TIMEOUT = 15.0
@@ -353,6 +353,7 @@ def _http_json(
     headers: dict[str, str] = {
         "Accept": "application/json",
         "User-Agent": f"treenode/{__version__}",
+        "X-Treenode-Schema": str(SCHEMA_VERSION),
     }
     body: bytes | None = None
     if method == "POST":

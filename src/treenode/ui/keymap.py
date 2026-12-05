@@ -247,7 +247,7 @@ TREE_DESCRIPTIONS: dict[str, str] = {
     "export_csv": "export sheet to CSV file",
     "move_field": "move field to another node",
     "change_type": "change type",
-    "edit_tags": "edit manual tags", "toggle_select": "toggle selection",
+    "edit_tags": "edit manual tags", "toggle_favourite": "star/unstar node (web quick todos)", "toggle_select": "toggle selection",
     "visual": "visual (range) select", "select_subtree": "select subtree",
     "select_all": "select all visible", "invert_selection": "invert selection",
     "escape": "end visual / clear selection / clear tree filter", "delete": "delete to trash (d in visual; p/P to paste)",

@@ -82,6 +82,11 @@
 
   let node = $derived(isLive ? ctrl.tables.node.find((n) => n.id === nodeId) ?? null : null);
 
+  let favourite = $derived.by(() => {
+    void ctrl.rev; // Offline commands edit the existing row in place.
+    return Boolean(node?.favourite);
+  });
+
   // Dirty-protected form drafts
   let nameDraft = $state('');
   let nameDirty = $state(false);
@@ -727,6 +732,14 @@
         aria-label="Copy path"
       ><Icons name="copy" /></button>
       {#if !ctrl.readonly}
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost btn-square shrink-0 {favourite ? 'text-warning' : ''}"
+          title={favourite ? 'Remove from favourites' : 'Add to favourites for quick todos'}
+          aria-label={favourite ? 'Remove from favourites' : 'Add to favourites'}
+          aria-pressed={favourite}
+          onclick={() => ctrl.run(() => ctrl.client.setNodeFavourite(nodeId, !favourite), '')}
+        ><Icons name="star" /></button>
         {#if bookmark}
           <button
             type="button"

@@ -506,6 +506,26 @@ def _apply_one(
             ops.rename_node(store, nid, name)
         return _res()
 
+    if op_type == "node.set_favourite":
+        nid = mapper.resolve("node", p.get("node_id"))
+        assert nid is not None
+        favourite = p.get("favourite")
+        if not isinstance(favourite, bool):
+            raise ValidationError("favourite must be a boolean")
+        key = f"node:{nid}:favourite"
+        with _action("Set node favourite") as tx:
+            if not store.index.is_live(nid):
+                return _res("lww_skipped", reason="node not live")
+            if not lww_wins(store, key, ts, writer):
+                return _res("lww_skipped", reason="stale node favourite")
+            if tx.get("node", nid)["favourite"] == favourite:
+                # A newer identical value still supersedes older offline toggles.
+                tx.conn.execute("INSERT OR REPLACE INTO sync_lww(entity_key, ts, writer) VALUES (?, ?, ?)",
+                                (key, ts, writer))
+            else:
+                ops.set_node_favourite(store, nid, favourite)
+        return _res()
+
     if op_type == "node.set_notes":
         nid = mapper.resolve("node", p.get("node_id"))
         assert nid is not None

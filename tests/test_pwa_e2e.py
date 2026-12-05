@@ -1562,3 +1562,122 @@ def test_fill_dialog_step_today_up_to_today(tmp_path):
         srv.should_exit = True
         th.join(timeout=5)
         reg.close_all()
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["synced", "standalone"])
+def test_quick_todos_offline_history_and_replica_sync(tmp_path, standalone):
+    from playwright.sync_api import expect, sync_playwright
+
+    from treenode.core.remote_sync import clone_remote, sync_once
+
+    db = tmp_path / "work.db"
+    Store.open(db).close()
+    srv, thread, registry, port = _start_multi_server({"work": db})
+    base = f"http://127.0.0.1:{port}"
+    replica = None
+    try:
+        if not standalone:
+            replica_path = tmp_path / "laptop.db"
+            clone_remote(f"{base}/work", replica_path, remotes_file=tmp_path / "remotes.json")
+            replica = Store.open(replica_path)
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            context = browser.new_context()
+            pg = context.new_page()
+            errors = []
+            pg.on("pageerror", lambda error: errors.append(str(error)))
+            pg.goto(base)
+            pg.evaluate("async () => { await navigator.serviceWorker.ready; }")
+            pg.reload()
+            if standalone:
+                pg.get_by_label("New local database name").fill("Personal")
+                pg.get_by_role("button", name="Create local DB").click()
+                pg.get_by_role("link", name="Personal").click()
+                pg.locator("[data-sync-status=local]").wait_for()
+            else:
+                pg.get_by_label("Enable offline mode for work").click()
+                pg.get_by_text("Offline mode enabled for work").wait_for()
+                pg.get_by_role("link", name="work", exact=True).click()
+            entry = pg.get_by_placeholder("New top-level node")
+            entry.wait_for()
+            context.set_offline(True)
+            entry.fill("Daily")
+            entry.press("Enter")
+            pg.locator("#tree").get_by_role("link", name="Daily", exact=True).click()
+            star = pg.get_by_role("button", name="Add to favourites")
+            unstar = pg.get_by_role("button", name="Remove from favourites")
+            undo = pg.get_by_role("button", name="Undo", exact=True)
+            redo = pg.get_by_role("button", name="Redo", exact=True)
+            star.click()
+            unstar.wait_for()
+            undo.click()
+            star.wait_for()
+            redo.click()
+            unstar.wait_for()
+            pg.get_by_role("button", name="Tree", exact=True).click()
+            pg.locator("[data-favourite-node]").click()
+            child = pg.get_by_placeholder("New child under Daily")
+            child.fill("Buy milk")
+            child.press("Enter")
+            task = pg.locator("#tree").get_by_role("link", name="Buy milk", exact=True)
+            task.wait_for()
+            undo.click()
+            expect(task).to_have_count(0)
+            redo.click()
+            task.wait_for()
+            _wait_idb_has(pg, "Buy milk")
+            pg.reload()
+            child.wait_for()
+            task.wait_for()
+
+            if replica is not None:
+                assert "hoist=-" in pg.url
+                context.set_offline(False)
+                pg.wait_for_url(re.compile(r"/todos\?hoist=\d+$"))
+                nid = int(pg.url.split("hoist=")[1])
+                task.wait_for()
+                assert not sync_once(replica).conflicts
+                assert replica.get("node", nid)["favourite"] == 1
+                assert len(replica.index.children(nid)) == 1
+
+                # Web history after reconnect now uses the server's undo group.
+                undo.click()
+                expect(task).to_have_count(0)
+                assert not sync_once(replica).conflicts
+                assert replica.index.children(nid) == []
+                pg.locator(".breadcrumbs").get_by_role("link", name="Daily").click()
+                undo.click()
+                star.wait_for()
+                assert not sync_once(replica).conflicts
+                assert replica.get("node", nid)["favourite"] == 0
+                redo.click()
+                unstar.wait_for()
+                assert not sync_once(replica).conflicts
+                assert replica.get("node", nid)["favourite"] == 1
+                pg.go_back()
+                child.wait_for()
+                redo.click()
+                task.wait_for()
+                assert not sync_once(replica).conflicts
+                assert len(replica.index.children(nid)) == 1
+
+                ops.rename_node(replica, nid, "Today's list")
+                ops.set_node_favourite(replica, nid, False)
+                assert replica.undo()
+                assert replica.redo()
+                assert not sync_once(replica).conflicts
+                pg.get_by_placeholder("New child under Today's list").wait_for()
+                pg.get_by_role("button", name="Tree", exact=True).click()
+                expect(pg.locator("[data-favourite-node]")).to_have_count(0)
+                assert replica.undo()
+                assert not sync_once(replica).conflicts
+                expect(pg.locator("[data-favourite-node]")).to_have_text("Today's list")
+                assert check(replica) == []
+            assert errors == []
+            browser.close()
+    finally:
+        if replica is not None:
+            replica.close()
+        srv.should_exit = True
+        thread.join(timeout=5)
+        registry.close_all()

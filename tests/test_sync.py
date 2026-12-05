@@ -739,3 +739,35 @@ def test_schema_v14_saved_search_view_mode_migrate_and_sync(tmp_path):
         assert s.get("saved_search", sid)["view_mode"] == "tree"
     finally:
         s.close()
+
+
+def test_node_favourite_v14_migration_and_offline_toggle_order(tmp_path):
+    path = tmp_path / "favourites.db"
+    store = Store.open(path)
+    nid = ops.create_node(store, "Inbox")
+    store.conn.execute("ALTER TABLE node DROP COLUMN favourite")
+    store.conn.execute("UPDATE meta SET value = '14' WHERE key = 'schema_version'")
+    store.close()
+
+    ro = Store.open(path, readonly=True)
+    try:
+        assert ro.index.get(nid).name == "Inbox"
+    finally:
+        ro.close()
+
+    store = Store.open(path)
+    try:
+        assert store.get("node", nid)["favourite"] == 0
+        ops.set_node_favourite(store, nid, True)
+        store.undo()
+        assert store.get("node", nid)["favourite"] == 0
+        store.redo()
+        assert store.get("node", nid)["favourite"] == 1
+
+        for client, value, year in [("newer", True, 2032), ("older", False, 2031)]:
+            op = _op(client, "node.set_favourite", {"node_id": nid, "favourite": value},
+                     f"{year}-01-01T00:00:00Z")
+            S.apply_sync_ops(store, client, [op])
+        assert store.get("node", nid)["favourite"] == 1
+    finally:
+        store.close()
