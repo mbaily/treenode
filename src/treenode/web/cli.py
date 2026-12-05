@@ -37,6 +37,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="public path prefix if not given by X-Forwarded-Prefix, e.g. /treenode_web")
     p.add_argument("--token-file", type=Path, default=None,
                    help=f"admin token for treenode-ctl (default {paths.token_file()})")
+    p.add_argument("--auth-secret-file", type=Path, default=None,
+                   help=f"HMAC signing key for persistent web sessions (default {paths.auth_secret_file()})")
     p.add_argument("--mounts-file", type=Path, default=None,
                    help=f"saved name -> file mappings (default {paths.mounts_file()})")
     p.add_argument("--write-stats", action="store_true",
@@ -61,10 +63,12 @@ def main(argv: list[str] | None = None) -> int:
     for w in [*config.warnings, *toast_warnings]:
         print(f"treenode-web: warning: {w}", file=sys.stderr)
     token = paths.ensure_token(args.token_file or paths.token_file())
+    auth_secret = paths.ensure_token(args.auth_secret_file or paths.auth_secret_file())
 
     from treenode.web.server import create_server
 
     server = create_server(root_path=args.root_path, token=token,
+                           auth_secret=auth_secret,
                            mounts_file=args.mounts_file or paths.mounts_file(),
                            default_currency=config["default_currency"],
                            undo_depth=config["undo_depth"],

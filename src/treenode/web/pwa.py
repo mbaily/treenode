@@ -131,7 +131,7 @@ self.addEventListener("message", (event) => {{
 
 function isBypassPath(pathname) {{
   const rel = PREFIX && pathname.startsWith(PREFIX) ? pathname.slice(PREFIX.length) : pathname;
-  if (rel.startsWith("/api/") || rel.startsWith("/admin/")) return true;
+  if (rel.startsWith("/api/") || rel.startsWith("/admin/") || rel === "/auth" || rel.startsWith("/auth/")) return true;
   // Also bypass per-mount API endpoints: /<mount>/api/...
   const parts = rel.split("/").filter(Boolean);
   if (parts.length >= 2 && parts[1] === "api") return true;

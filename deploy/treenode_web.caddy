@@ -1,17 +1,57 @@
 	# treenode web UI (treenode-web, system service treenode-web, loopback 3109).
-	# Login required; the app's admin API is never published (treenode-ctl uses
-	# the loopback port directly). Paste inside the HTTPS site block, before the
-	# final catch-all `handle { respond "Not found" 404 }`.
+	# Persistent browser session cookie via forward_auth; /auth/login verifies
+	# once with Basic Auth (realm "treenode") and mints a 90-day HttpOnly cookie.
+	# Requests carrying Authorization: Basic (TUI remote sync, CLI, Shortcuts)
+	# authenticate directly. The app's admin API is never published (treenode-ctl
+	# uses the loopback port directly). Paste inside the HTTPS site block, before
+	# the final catch-all `handle { respond "Not found" 404 }`.
 	redir /treenode_web /treenode_web/?{query} 308
 
 	handle_path /treenode_web/* {
-		basic_auth {
-			import "/etc/caddy/treenode-users"
-		}
-		@treenode_admin path /admin /admin/*
-		respond @treenode_admin "Not found" 404
-		reverse_proxy 127.0.0.1:3109 {
-			header_up X-Forwarded-Prefix /treenode_web
-			header_up -Authorization
+		route {
+			@treenode_admin path /admin /admin/*
+			respond @treenode_admin "Not found" 404
+
+			@treenode_login path /auth/login /auth/login/
+			handle @treenode_login {
+				basic_auth bcrypt "treenode" {
+					import "/etc/caddy/treenode-users"
+				}
+				reverse_proxy 127.0.0.1:3109 {
+					header_up X-Forwarded-Prefix /treenode_web
+					header_up X-Treenode-Verified-User {http.auth.user.id}
+					header_up -X-Treenode-Auth-Revision
+					header_up -Authorization
+				}
+			}
+
+			@treenode_basic header_regexp tn_basic Authorization (?i)^Basic[[:space:]]+
+			handle @treenode_basic {
+				basic_auth bcrypt "treenode" {
+					import "/etc/caddy/treenode-users"
+				}
+				reverse_proxy 127.0.0.1:3109 {
+					header_up X-Forwarded-Prefix /treenode_web
+					header_up X-Treenode-Verified-User {http.auth.user.id}
+					header_up -X-Treenode-Auth-Revision
+					header_up -Authorization
+				}
+			}
+
+			handle {
+				forward_auth 127.0.0.1:3109 {
+					uri /auth/check
+					header_up X-Forwarded-Prefix /treenode_web
+					header_up -X-Treenode-Verified-User
+					header_up -X-Treenode-Auth-Revision
+					header_up -Authorization
+				}
+				reverse_proxy 127.0.0.1:3109 {
+					header_up X-Forwarded-Prefix /treenode_web
+					header_up -X-Treenode-Verified-User
+					header_up -X-Treenode-Auth-Revision
+					header_up -Authorization
+				}
+			}
 		}
 	}

@@ -16,6 +16,11 @@ def token_file() -> Path:
     return config_dir() / "web-token"
 
 
+def auth_secret_file() -> Path:
+    """HMAC signing key for persistent browser session cookies (mode 0600)."""
+    return config_dir() / "web-auth-secret"
+
+
 def mounts_file() -> Path:
     """Name -> database file mappings served by treenode-web (survive restarts)."""
     return config_dir() / "web-mounts.json"

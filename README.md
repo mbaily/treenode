@@ -143,8 +143,10 @@ database was removed reloads to the list.
 ### Running as a service behind Caddy (`/treenode_web`)
 
 `deploy/` has a systemd unit (runs out of `/opt/treenode_tui` on
-127.0.0.1:3109), a Caddy snippet (login via `basic_auth`, `/admin` not
-published, prefix stripped with `X-Forwarded-Prefix`), and an installer.
+127.0.0.1:3109), a Caddy snippet (persistent 90-day `HttpOnly` cookie sessions
+via `forward_auth` backed by one-time `basic_auth` on `/auth/login`, direct
+`Authorization: Basic` for TUI remote sync/CLI, `/admin` not published, prefix
+stripped with `X-Forwarded-Prefix`), and an installer.
 `./deploy.sh` syncs the repo to `/opt/treenode_tui`, refreshes its production
 `.venv`, updates `~/.local/bin/{treenode,treenode-ctl}` symlinks, and restarts
 the service:
