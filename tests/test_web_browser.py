@@ -1631,3 +1631,106 @@ def test_node_favourite_opens_quick_todos(page):
     pg.goto(f"{base}/home")
     pg.wait_for_selector("#tree")
     assert chip.count() == 0
+
+
+def test_markdown_toolbar_mobile_and_desktop(page):
+    """Markdown toolbar stays strictly on one horizontally-scrollable row on
+    mobile and desktop, and formats notes across full-screen, inline, and
+    subtree note editors."""
+    pg, store, tui, base = page
+    n = ops.create_node(store, "MdNote")
+    ops.set_notes(store, n, "hello world")
+
+    # Mobile phone width: single row + horizontal scrolling, no page overflow
+    pg.set_viewport_size({"width": 390, "height": 760})
+    pg.reload()
+    pg.wait_for_selector(f"#row-{n}")
+    pg.click(f"#row-{n} [aria-label='Edit notes']")
+    pg.wait_for_selector("[data-notes-editor] [data-md-toolbar]")
+
+    tb_metrics = pg.evaluate("""() => {
+        const tb = document.querySelector('[data-notes-editor] [data-md-toolbar]');
+        const btns = [...tb.querySelectorAll('button')];
+        const tops = btns.map(b => Math.round(b.getBoundingClientRect().top));
+        const rect = tb.getBoundingClientRect();
+        return {
+            count: btns.length,
+            minTop: Math.min(...tops),
+            maxTop: Math.max(...tops),
+            height: rect.height,
+            clientWidth: tb.clientWidth,
+            scrollWidth: tb.scrollWidth,
+            docScrollWidth: document.documentElement.scrollWidth,
+        };
+    }""")
+    assert tb_metrics["count"] >= 15
+    assert tb_metrics["maxTop"] - tb_metrics["minTop"] <= 1, tb_metrics  # strictly one row
+    assert tb_metrics["height"] <= 46, tb_metrics
+    assert tb_metrics["scrollWidth"] > tb_metrics["clientWidth"], tb_metrics  # horizontally scrollable
+    assert tb_metrics["docScrollWidth"] <= 390, tb_metrics  # does not overflow viewport
+
+    # Scroll horizontally to the end and verify scrollLeft updates
+    scrolled = pg.evaluate("""() => {
+        const tb = document.querySelector('[data-notes-editor] [data-md-toolbar]');
+        tb.scrollLeft = tb.scrollWidth;
+        return tb.scrollLeft;
+    }""")
+    assert scrolled > 0
+
+    # Scroll back to start, select "world" and click Bold, then Heading 2
+    pg.evaluate("""() => {
+        const tb = document.querySelector('[data-notes-editor] [data-md-toolbar]');
+        tb.scrollLeft = 0;
+        const ta = document.querySelector('[data-notes-editor] textarea');
+        ta.focus();
+        ta.setSelectionRange(6, 11);
+    }""")
+    pg.click("[data-notes-editor] [data-md-action='bold']")
+    assert pg.input_value("[data-notes-editor] textarea") == "hello **world**"
+    pg.click("[data-notes-editor] [data-md-action='h2']")
+    assert pg.input_value("[data-notes-editor] textarea") == "## hello **world**"
+
+    # Preview on mobile hides the toolbar along with the textarea; toggling back shows it
+    pg.click("[data-notes-editor] [aria-label='Preview']")
+    pg.wait_for_selector("[data-notes-editor-preview] h2 strong:has-text('world')")
+    assert not pg.locator("[data-notes-editor] [data-md-toolbar]").is_visible()
+    pg.click("[data-notes-editor] [aria-label='Preview']")
+    assert pg.locator("[data-notes-editor] [data-md-toolbar]").is_visible()
+
+    pg.click("[data-notes-editor] [aria-label='Save']")
+    wait_until(lambda: _notes(store, "MdNote") == "## hello **world**")
+    pg.click("[data-notes-editor] [aria-label='Close']")
+    pg.wait_for_selector("[data-notes-editor]", state="detached")
+
+    # Desktop width: inline node details editor and subtree notes editor
+    pg.set_viewport_size({"width": 1280, "height": 800})
+    open_node(pg, store, "MdNote")
+    pg.click("[data-notes-toggle]")
+    pg.wait_for_selector("[data-notes-form] [data-md-toolbar]")
+    inline_tops = pg.evaluate("""() => {
+        const btns = [...document.querySelectorAll('[data-notes-form] [data-md-toolbar] button')];
+        const tops = btns.map(b => Math.round(b.getBoundingClientRect().top));
+        return Math.max(...tops) - Math.min(...tops);
+    }""")
+    assert inline_tops <= 1
+    pg.evaluate("""() => {
+        const ta = document.querySelector('[data-notes-form] textarea');
+        ta.focus();
+        ta.setSelectionRange(0, ta.value.length);
+    }""")
+    pg.click("[data-notes-form] [data-md-action='quote']")
+    assert pg.input_value("[data-notes-form] textarea") == "> ## hello **world**"
+    pg.click("[data-notes-form] button:has-text('Save notes')")
+    wait_until(lambda: _notes(store, "MdNote") == "> ## hello **world**")
+
+    # Subtree notes editor
+    pg.click("[data-subtree-notes-link]")
+    pg.wait_for_selector("[data-subtree-edit]")
+    pg.click("[data-subtree-edit]")
+    pg.wait_for_selector("[data-subtree-notes] [data-md-toolbar]")
+    sub_tops = pg.evaluate("""() => {
+        const btns = [...document.querySelectorAll('[data-subtree-notes] [data-md-toolbar] button')];
+        const tops = btns.map(b => Math.round(b.getBoundingClientRect().top));
+        return Math.max(...tops) - Math.min(...tops);
+    }""")
+    assert sub_tops <= 1

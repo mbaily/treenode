@@ -13,6 +13,7 @@
   } from '../lib/domain/fields';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
   import { renderMarkdown } from '../lib/domain/markdown';
+  import { applyMarkdownAction, markdownShortcutAction } from '../lib/domain/md_toolbar';
   import * as ops from '../lib/domain/ops';
   import { rollups } from '../lib/domain/rollup';
   import { Sheet, sheetPreview, type SheetPreview } from '../lib/domain/sheet';
@@ -22,6 +23,7 @@
   import GoneView from './GoneView.svelte';
   import Icons from './Icons.svelte';
   import MarkdownReaderModal from './MarkdownReaderModal.svelte';
+  import MarkdownToolbar from './MarkdownToolbar.svelte';
   import { missingFileLinkMessage, showHeadingInUrl } from '../lib/mdlinks';
   import NodeVersioningSection from './NodeVersioningSection.svelte';
   import NodeEventLogSection from './NodeEventLogSection.svelte';
@@ -93,6 +95,7 @@
   let notesDraft = $state('');
   let notesDirty = $state(false);
   let notesEditing = $state(false);
+  let notesTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let tagsDraft = $state('');
   let tagsDirty = $state(false);
 
@@ -373,6 +376,22 @@
       if (parentId !== null) ctrl.ensureExpanded([parentId]);
       onOpenNode(realId);
     }
+  }
+
+  function handleNotesTextareaKeydown(e: KeyboardEvent) {
+    if (ctrl.readonly) return;
+    const action = markdownShortcutAction(e);
+    if (!action) return;
+    e.preventDefault();
+    const ta = e.currentTarget as HTMLTextAreaElement;
+    const prevScroll = ta.scrollTop;
+    const res = applyMarkdownAction(action, ta.value, ta.selectionStart, ta.selectionEnd);
+    notesDraft = res.text;
+    notesDirty = true;
+    void tick().then(() => {
+      ta.setSelectionRange(res.selectionStart, res.selectionEnd);
+      ta.scrollTop = prevScroll;
+    });
   }
 
   function handleNotesPreviewClick(e: MouseEvent) {
@@ -708,7 +727,7 @@
     {onHome}
   />
 {:else}
-  <div class="flex flex-col gap-4 max-w-4xl">
+  <div class="flex flex-col gap-4 max-w-4xl min-w-0">
     <div class="flex items-center gap-1">
       <button
         type="button"
@@ -852,7 +871,7 @@
       </form>
     </div>
 
-    <div class="flex flex-col gap-2" data-notes-box>
+    <div class="flex flex-col gap-2 min-w-0" data-notes-box>
       <div class="flex items-center justify-between">
         <h3 class="font-bold">Notes</h3>
         <div class="flex items-center gap-1">
@@ -908,20 +927,32 @@
         </div>
       {/if}
       <form
-        class="flex flex-col gap-2"
+        class="flex flex-col gap-2 min-w-0"
         class:hidden={hasNotes && !notesEditing}
         data-notes-form
         onsubmit={handleSaveNotes}
       >
-        <textarea
-          name="notes"
-          rows="6"
-          bind:value={notesDraft}
-          oninput={() => { notesDirty = true; }}
-          class="textarea textarea-bordered bg-black font-mono text-sm"
-          placeholder="Notes (Markdown supported; #hashtags are picked up)"
-          aria-label="notes"
-        ></textarea>
+        <div class="flex flex-col min-w-0">
+          {#if !ctrl.readonly}
+            <MarkdownToolbar
+              textarea={notesTextareaEl}
+              value={notesDraft}
+              onChange={(next) => { notesDraft = next; notesDirty = true; }}
+              class="border border-b-0 border-neutral-800 rounded-t"
+            />
+          {/if}
+          <textarea
+            bind:this={notesTextareaEl}
+            name="notes"
+            rows="6"
+            bind:value={notesDraft}
+            oninput={() => { notesDirty = true; }}
+            onkeydown={handleNotesTextareaKeydown}
+            class="textarea textarea-bordered bg-black font-mono text-sm w-full {!ctrl.readonly ? 'rounded-t-none' : ''}"
+            placeholder="Notes (Markdown supported; #hashtags are picked up)"
+            aria-label="notes"
+          ></textarea>
+        </div>
         <div class="flex gap-2">
           <button class="btn btn-sm self-start">Save notes</button>
           {#if hasNotes}

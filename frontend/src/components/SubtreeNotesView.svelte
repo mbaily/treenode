@@ -13,9 +13,11 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
   import { renderMarkdown } from '../lib/domain/markdown';
+  import { applyMarkdownAction, markdownShortcutAction } from '../lib/domain/md_toolbar';
   import { missingFileLinkMessage } from '../lib/mdlinks';
   import * as subtreedoc from '../lib/domain/subtreedoc';
   import Icons from './Icons.svelte';
+  import MarkdownToolbar from './MarkdownToolbar.svelte';
 
   interface Props {
     ctrl: DbController;
@@ -132,12 +134,26 @@
   }
 
   function handleTextareaKeydown(e: KeyboardEvent) {
+    if (readonly) return;
     if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       const ta = e.currentTarget as HTMLTextAreaElement;
       const { selectionStart: a, selectionEnd: b } = ta;
       draft = draft.slice(0, a) + '  ' + draft.slice(b);
       void tick().then(() => ta.setSelectionRange(a + 2, a + 2));
+      return;
+    }
+    const action = markdownShortcutAction(e);
+    if (action) {
+      e.preventDefault();
+      const ta = e.currentTarget as HTMLTextAreaElement;
+      const prevScroll = ta.scrollTop;
+      const res = applyMarkdownAction(action, ta.value, ta.selectionStart, ta.selectionEnd);
+      draft = res.text;
+      void tick().then(() => {
+        ta.setSelectionRange(res.selectionStart, res.selectionEnd);
+        ta.scrollTop = prevScroll;
+      });
     }
   }
 
@@ -256,16 +272,26 @@
     {#if error}
       <div class="alert alert-error py-2 text-sm" role="alert" data-subtree-error>{error}</div>
     {/if}
-    <textarea
-      bind:this={textareaEl}
-      bind:value={draft}
-      onkeydown={handleTextareaKeydown}
-      readonly={readonly}
-      class="flex-1 min-h-[50vh] w-full resize-none bg-black p-3 font-mono text-sm leading-relaxed outline-none border border-neutral-800 rounded"
-      aria-label="subtree notes editor"
-      spellcheck="true"
-      data-subtree-editor
-    ></textarea>
+    <div class="flex-1 min-h-[50vh] flex flex-col min-w-0">
+      {#if !readonly}
+        <MarkdownToolbar
+          textarea={textareaEl}
+          value={draft}
+          onChange={(next) => { draft = next; }}
+          class="border border-b-0 border-neutral-800 rounded-t shrink-0"
+        />
+      {/if}
+      <textarea
+        bind:this={textareaEl}
+        bind:value={draft}
+        onkeydown={handleTextareaKeydown}
+        readonly={readonly}
+        class="flex-1 min-h-0 w-full resize-none bg-black p-3 font-mono text-sm leading-relaxed outline-none border border-neutral-800 {!readonly ? 'rounded-b rounded-t-none' : 'rounded'}"
+        aria-label="subtree notes editor"
+        spellcheck="true"
+        data-subtree-editor
+      ></textarea>
+    </div>
   {:else}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div class="flex flex-col" onclick={handleSummaryClick} data-subtree-summary>

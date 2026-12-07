@@ -11,8 +11,10 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
   import { extractMarkdownOutline, renderMarkdown } from '../lib/domain/markdown';
+  import { applyMarkdownAction, markdownShortcutAction } from '../lib/domain/md_toolbar';
   import { missingFileLinkMessage } from '../lib/mdlinks';
   import Icons from './Icons.svelte';
+  import MarkdownToolbar from './MarkdownToolbar.svelte';
 
   interface Props {
     ctrl: DbController;
@@ -176,6 +178,7 @@
   }
 
   function handleTextareaKeydown(e: KeyboardEvent) {
+    if (readonly) return;
     if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       // Tab indents (two spaces) instead of leaving the editor
       e.preventDefault();
@@ -183,6 +186,19 @@
       const { selectionStart: a, selectionEnd: b } = ta;
       draft = draft.slice(0, a) + '  ' + draft.slice(b);
       void tick().then(() => ta.setSelectionRange(a + 2, a + 2));
+      return;
+    }
+    const action = markdownShortcutAction(e);
+    if (action) {
+      e.preventDefault();
+      const ta = e.currentTarget as HTMLTextAreaElement;
+      const prevScroll = ta.scrollTop;
+      const res = applyMarkdownAction(action, ta.value, ta.selectionStart, ta.selectionEnd);
+      draft = res.text;
+      void tick().then(() => {
+        ta.setSelectionRange(res.selectionStart, res.selectionEnd);
+        ta.scrollTop = prevScroll;
+      });
     }
   }
 
@@ -312,6 +328,16 @@
       aria-label="Save"
     ><Icons name="check" /></button>
   </div>
+
+  {#if !readonly}
+    <MarkdownToolbar
+      textarea={textareaEl}
+      value={draft}
+      onChange={(next) => { draft = next; }}
+      hiddenOnMobile={preview}
+      class="border-b border-neutral-800 shrink-0"
+    />
+  {/if}
 
   <div class="relative flex-1 min-h-0 flex">
     <textarea
