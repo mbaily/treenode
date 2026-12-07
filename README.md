@@ -11,6 +11,7 @@ one self-contained SQLite file. See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) for
 uv run treenode path/to/file.db             # same, without the wrapper
 ./run_web.sh notes.db                       # web UI on http://127.0.0.1:3109/notes/
 treenode-ctl add other.db                   # also serve other.db at …/other/
+./create_db.py work                         # create & mount a DB in /encrypted/web_apps_data/treenode_tui/
 ./rename_db.py treenode.db my_lists.db      # rename a database with its -wal/-shm files
 uv run pytest                               # ~350 tests, about 5 minutes
 ```
