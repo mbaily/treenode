@@ -8,11 +8,14 @@ from pathlib import Path
 
 from starlette.responses import JSONResponse, Response
 
+from treenode import __version__
+
 STATIC = Path(__file__).parent / "static"
 
 
-def _asset_version() -> str:
+def asset_version() -> str:
     h = hashlib.sha256()
+    h.update(f"ver:{__version__}\n".encode())
     for rel in (
         "daisyui.min.css",
         "app.css",
@@ -26,6 +29,9 @@ def _asset_version() -> str:
             st = p.stat()
             h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}".encode())
     return h.hexdigest()[:12]
+
+
+_asset_version = asset_version
 
 
 def manifest_response(prefix: str, *, title: str = "treenode") -> JSONResponse:
@@ -72,21 +78,22 @@ def manifest_response(prefix: str, *, title: str = "treenode") -> JSONResponse:
 def sw_response(prefix: str) -> Response:
     p = prefix.rstrip("/")
     scope = f"{p}/" if p else "/"
-    ver = _asset_version()
+    ver = asset_version()
+    q = f"?v={ver}"
     precache = [
         scope,
         f"{p}/manifest.webmanifest",
-        f"{p}/static/daisyui.min.css",
-        f"{p}/static/app.css",
+        f"{p}/static/daisyui.min.css{q}",
+        f"{p}/static/app.css{q}",
         f"{p}/static/icons/icon-192.png",
         f"{p}/static/icons/icon-512.png",
         f"{p}/static/icons/icon-512-maskable.png",
         f"{p}/static/icons/apple-touch-icon.png",
     ]
     if (STATIC / "app" / "app.js").is_file():
-        precache.append(f"{p}/static/app/app.js")
+        precache.append(f"{p}/static/app/app.js{q}")
     if (STATIC / "app" / "app.css").is_file():
-        precache.append(f"{p}/static/app/app.css")
+        precache.append(f"{p}/static/app/app.css{q}")
 
     js = f"""/* treenode offline PWA service worker (generated, scoped to {scope}) */
 const PREFIX = {json.dumps(p)};
@@ -188,7 +195,9 @@ self.addEventListener("fetch", (event) => {{
   if (isStaticPath(url.pathname)) {{
     event.respondWith((async () => {{
       const cache = await caches.open(CACHE_NAME);
-      const cached = await cache.match(req, {{ ignoreSearch: true }});
+      // Match the exact URL including ?v=<asset_version> so newly loaded HTML
+      // never receives stale JS/CSS from an older waiting Service Worker cache.
+      const cached = await cache.match(req);
       if (cached) return cached;
       try {{
         const net = await fetch(req);
@@ -197,8 +206,15 @@ self.addEventListener("fetch", (event) => {{
         }}
         return net;
       }} catch (_) {{
-        // Fallback: try mapping /<mount>/static/... to /static/...
+        // Offline fallback: map /<mount>/static/... to /static/... and allow
+        // ignoring ?v= only when offline so a cached shell can still boot.
         const idx = url.pathname.indexOf("/static/");
+        if (idx !== -1) {{
+          const topExact = await cache.match(PREFIX + url.pathname.slice(idx) + url.search);
+          if (topExact) return topExact;
+        }}
+        const loose = await cache.match(req, {{ ignoreSearch: true }});
+        if (loose) return loose;
         if (idx !== -1) {{
           const topStatic = await cache.match(PREFIX + url.pathname.slice(idx), {{ ignoreSearch: true }});
           if (topStatic) return topStatic;

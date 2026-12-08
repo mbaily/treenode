@@ -38,7 +38,7 @@ from treenode.db.connection import backup as db_backup
 from treenode.db.schema import SCHEMA_VERSION
 from treenode.errors import ReadOnlyError, TreenodeError, ValidationError
 from treenode.io import FORMATS as IO_FORMATS, export_text as io_export_text, import_text as io_import_text
-from treenode.web.pwa import manifest_response, sw_response
+from treenode.web.pwa import asset_version, manifest_response, sw_response
 
 COOKIE = "tn_sid"
 
@@ -80,6 +80,7 @@ def set_client_options(*, write_stats: bool = False, debug_api: bool = False,
 
 
 def render(name: str, **ctx: Any) -> str:
+    ctx.setdefault("asset_version", asset_version())
     return env.get_template(name).render(**ctx)
 
 

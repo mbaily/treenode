@@ -1753,3 +1753,61 @@ def test_quick_todos_offline_history_and_replica_sync(tmp_path, standalone):
         srv.should_exit = True
         thread.join(timeout=5)
         registry.close_all()
+
+
+def test_pwa_sw_does_not_serve_stale_static_asset_for_new_version_query(tmp_path):
+    """When a newer HTML page requests ?v=<new>, an older active Service Worker
+    must fetch the new asset from the network instead of returning a cached
+    ?v=<old> copy, while still falling back to cache if offline."""
+    from playwright.sync_api import sync_playwright
+    from treenode.web.pwa import asset_version
+
+    db = tmp_path / "notes.db"
+    Store.open(db).close()
+    srv, th, reg, port = _start_multi_server({"notes": db})
+    base = f"http://127.0.0.1:{port}"
+    ver = asset_version()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            context = browser.new_context()
+            pg = context.new_page()
+            pg.goto(f"{base}/notes/")
+            pg.wait_for_selector("#tree")
+            pg.evaluate("async () => { await navigator.serviceWorker.ready; }")
+            pg.reload()
+            pg.wait_for_selector("#tree")
+            assert pg.evaluate("() => Boolean(navigator.serviceWorker.controller)")
+
+            # Overwrite the active SW cache entry for the current ?v= with a
+            # sentinel, simulating an older SW cache holding stale CSS.
+            pg.evaluate(
+                """async (url) => {
+                    const keys = await caches.keys();
+                    const name = keys.find(k => k.startsWith('treenode-pwa-'));
+                    const cache = await caches.open(name);
+                    await cache.put(url, new Response('/* STALE_V1 */', {
+                        headers: { 'Content-Type': 'text/css' }
+                    }));
+                }""",
+                f"{base}/static/app.css?v={ver}",
+            )
+
+            # Same ?v= hits cache; a newer ?v= bypasses the stale entry and fetches live CSS.
+            same_text = pg.evaluate("async (u) => (await fetch(u)).text()", f"{base}/static/app.css?v={ver}")
+            assert same_text == "/* STALE_V1 */"
+
+            fresh_text = pg.evaluate("async (u) => (await fetch(u)).text()", f"{base}/static/app.css?v=nextver999")
+            assert fresh_text != "/* STALE_V1 */"
+            assert ".flex" in fresh_text
+
+            # Offline fallback: an uncached ?v= still falls back to a cached copy.
+            context.set_offline(True)
+            offline_text = pg.evaluate("async (u) => (await fetch(u)).text()", f"{base}/static/app.css?v=offlineonly")
+            assert offline_text != ""
+            context.set_offline(False)
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()

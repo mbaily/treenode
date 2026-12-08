@@ -100,3 +100,27 @@ def test_debug_api_option_reaches_every_page(tmp_path):
         finally:
             srv.registry.close_all()
     create_server(token="t", mounts_file=tmp_path / "m.json")  # back to the default (off)
+
+
+def test_spa_and_sw_share_versioned_static_asset_urls(tmp_path):
+    """HTML and SW precache must share exact ?v=<hash> URLs, and the SW must
+    match ?v= strictly online so new HTML never loads stale JS/CSS."""
+    from treenode.web.pwa import asset_version
+
+    db = tmp_path / "notes.db"
+    Store.open(db).close()
+    srv = create_server(token="t", mounts_file=tmp_path / "m.json")
+    srv.registry.add(db, "notes")
+    try:
+        c = TestClient(srv)
+        ver = asset_version()
+        hdrs = {"X-Forwarded-Prefix": "/treenode_web"}
+        html = c.get("/notes/", headers=hdrs).text
+        sw = c.get("/sw.js", headers=hdrs).text
+        for rel in ("app/app.js", "app.css", "daisyui.min.css"):
+            url = f"/treenode_web/static/{rel}?v={ver}"
+            assert url in html, url
+            assert f'"{url}"' in sw, url
+        assert "await cache.match(req);" in sw
+    finally:
+        srv.registry.close_all()
