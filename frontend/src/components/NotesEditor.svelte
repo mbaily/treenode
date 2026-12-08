@@ -11,7 +11,7 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
   import { extractMarkdownOutline, renderMarkdown } from '../lib/domain/markdown';
-  import { applyMarkdownAction, markdownShortcutAction } from '../lib/domain/md_toolbar';
+  import { handleMarkdownTextareaBeforeInput, handleMarkdownTextareaKeydown } from '../lib/domain/md_editor';
   import { missingFileLinkMessage } from '../lib/mdlinks';
   import Icons from './Icons.svelte';
   import MarkdownToolbar from './MarkdownToolbar.svelte';
@@ -178,28 +178,11 @@
   }
 
   function handleTextareaKeydown(e: KeyboardEvent) {
-    if (readonly) return;
-    if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      // Tab indents (two spaces) instead of leaving the editor
-      e.preventDefault();
-      const ta = e.currentTarget as HTMLTextAreaElement;
-      const { selectionStart: a, selectionEnd: b } = ta;
-      draft = draft.slice(0, a) + '  ' + draft.slice(b);
-      void tick().then(() => ta.setSelectionRange(a + 2, a + 2));
-      return;
-    }
-    const action = markdownShortcutAction(e);
-    if (action) {
-      e.preventDefault();
-      const ta = e.currentTarget as HTMLTextAreaElement;
-      const prevScroll = ta.scrollTop;
-      const res = applyMarkdownAction(action, ta.value, ta.selectionStart, ta.selectionEnd);
-      draft = res.text;
-      void tick().then(() => {
-        ta.setSelectionRange(res.selectionStart, res.selectionEnd);
-        ta.scrollTop = prevScroll;
-      });
-    }
+    handleMarkdownTextareaKeydown(e, readonly, (next) => { draft = next; });
+  }
+
+  function handleTextareaBeforeInput(e: InputEvent) {
+    handleMarkdownTextareaBeforeInput(e, readonly, (next) => { draft = next; });
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -344,6 +327,7 @@
       bind:this={textareaEl}
       bind:value={draft}
       onkeydown={handleTextareaKeydown}
+      onbeforeinput={handleTextareaBeforeInput}
       readonly={readonly}
       class="flex-1 min-w-0 h-full resize-none bg-black p-3 font-mono text-sm leading-relaxed outline-none {preview ? 'hidden md:block md:border-r md:border-neutral-800' : ''}"
       placeholder="Notes (Markdown; #hashtags and [[wiki links]] are picked up)"

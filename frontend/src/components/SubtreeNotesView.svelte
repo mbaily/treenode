@@ -13,7 +13,7 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
   import { renderMarkdown } from '../lib/domain/markdown';
-  import { applyMarkdownAction, markdownShortcutAction } from '../lib/domain/md_toolbar';
+  import { handleMarkdownTextareaBeforeInput, handleMarkdownTextareaKeydown } from '../lib/domain/md_editor';
   import { missingFileLinkMessage } from '../lib/mdlinks';
   import * as subtreedoc from '../lib/domain/subtreedoc';
   import Icons from './Icons.svelte';
@@ -134,27 +134,11 @@
   }
 
   function handleTextareaKeydown(e: KeyboardEvent) {
-    if (readonly) return;
-    if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      e.preventDefault();
-      const ta = e.currentTarget as HTMLTextAreaElement;
-      const { selectionStart: a, selectionEnd: b } = ta;
-      draft = draft.slice(0, a) + '  ' + draft.slice(b);
-      void tick().then(() => ta.setSelectionRange(a + 2, a + 2));
-      return;
-    }
-    const action = markdownShortcutAction(e);
-    if (action) {
-      e.preventDefault();
-      const ta = e.currentTarget as HTMLTextAreaElement;
-      const prevScroll = ta.scrollTop;
-      const res = applyMarkdownAction(action, ta.value, ta.selectionStart, ta.selectionEnd);
-      draft = res.text;
-      void tick().then(() => {
-        ta.setSelectionRange(res.selectionStart, res.selectionEnd);
-        ta.scrollTop = prevScroll;
-      });
-    }
+    handleMarkdownTextareaKeydown(e, readonly, (next) => { draft = next; });
+  }
+
+  function handleTextareaBeforeInput(e: InputEvent) {
+    handleMarkdownTextareaBeforeInput(e, readonly, (next) => { draft = next; });
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -285,6 +269,7 @@
         bind:this={textareaEl}
         bind:value={draft}
         onkeydown={handleTextareaKeydown}
+        onbeforeinput={handleTextareaBeforeInput}
         readonly={readonly}
         class="flex-1 min-h-0 w-full resize-none bg-black p-3 font-mono text-sm leading-relaxed outline-none border border-neutral-800 {!readonly ? 'rounded-b rounded-t-none' : 'rounded'}"
         aria-label="subtree notes editor"

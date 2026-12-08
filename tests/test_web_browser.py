@@ -1734,3 +1734,96 @@ def test_markdown_toolbar_mobile_and_desktop(page):
         return Math.max(...tops) - Math.min(...tops);
     }""")
     assert sub_tops <= 1
+
+
+def test_markdown_aware_textarea_dokuwiki_editing(page):
+    """DokuWiki-style Markdown-aware textarea: Enter continues dashes/lists at
+    the same indent, Space after an empty marker indents, Backspace outdents or
+    clears the marker, and beforeinput works for mobile virtual keyboards."""
+    pg, store, tui, base = page
+    n = ops.create_node(store, "MdList")
+    pg.reload()
+    pg.wait_for_selector(f"#row-{n}")
+    pg.click(f"#row-{n} [aria-label='Edit notes']")
+    pg.wait_for_selector("[data-notes-editor] textarea")
+
+    ta = pg.locator("[data-notes-editor] textarea")
+    ta.click()
+    ta.type("- parent")
+    ta.press("Enter")
+    assert ta.input_value() == "- parent\n- "
+
+    # Space on an empty dash indents one level
+    ta.press(" ")
+    assert ta.input_value() == "- parent\n  - "
+
+    ta.type("child 1")
+    ta.press("Enter")
+    assert ta.input_value() == "- parent\n  - child 1\n  - "
+
+    ta.type("child 2")
+    ta.press("Enter")
+    assert ta.input_value() == "- parent\n  - child 1\n  - child 2\n  - "
+
+    # Backspace on an indented empty dash outdents one level
+    ta.press("Backspace")
+    assert ta.input_value() == "- parent\n  - child 1\n  - child 2\n- "
+
+    ta.type("sibling")
+    ta.press("Enter")
+    assert ta.input_value() == "- parent\n  - child 1\n  - child 2\n- sibling\n- "
+
+    # Enter on a top-level empty dash exits the list
+    ta.press("Enter")
+    assert ta.input_value() == "- parent\n  - child 1\n  - child 2\n- sibling\n"
+
+    # Mobile virtual keyboard fallback (beforeinput without keydown)
+    ta.type("- mob")
+    pg.evaluate("""() => {
+        const el = document.querySelector('[data-notes-editor] textarea');
+        el.dispatchEvent(new InputEvent('beforeinput', {
+            inputType: 'insertLineBreak',
+            cancelable: true,
+            bubbles: true,
+        }));
+    }""")
+    assert ta.input_value().endswith("- mob\n- ")
+    pg.evaluate("""() => {
+        const el = document.querySelector('[data-notes-editor] textarea');
+        el.dispatchEvent(new InputEvent('beforeinput', {
+            inputType: 'insertText',
+            data: ' ',
+            cancelable: true,
+            bubbles: true,
+        }));
+    }""")
+    assert ta.input_value().endswith("- mob\n  - ")
+    pg.evaluate("""() => {
+        const el = document.querySelector('[data-notes-editor] textarea');
+        el.dispatchEvent(new InputEvent('beforeinput', {
+            inputType: 'deleteContentBackward',
+            cancelable: true,
+            bubbles: true,
+        }));
+    }""")
+    assert ta.input_value().endswith("- mob\n- ")
+
+    pg.click("[data-notes-editor] [aria-label='Save']")
+    wait_until(lambda: "- child 2\n- sibling\n- mob\n- " in _notes(store, "MdList"))
+    pg.click("[data-notes-editor] [aria-label='Close']")
+    pg.wait_for_selector("[data-notes-editor]", state="detached")
+
+    # Inline node notes editor has the same behavior
+    open_node(pg, store, "MdList")
+    pg.click("[data-notes-toggle]")
+    inline_ta = pg.locator("[data-notes-form] textarea")
+    inline_ta.fill("")
+    inline_ta.click()
+    inline_ta.type("1. first")
+    inline_ta.press("Enter")
+    assert inline_ta.input_value() == "1. first\n2. "
+    inline_ta.press(" ")
+    assert inline_ta.input_value() == "1. first\n  1. "
+    inline_ta.type("nested")
+    pg.click("[data-notes-form] button:has-text('Save notes')")
+    wait_until(lambda: _notes(store, "MdList") == "1. first\n  1. nested")

@@ -13,7 +13,7 @@
   } from '../lib/domain/fields';
   import { fuzzySearchNodes } from '../lib/domain/fuzzy';
   import { renderMarkdown } from '../lib/domain/markdown';
-  import { applyMarkdownAction, markdownShortcutAction } from '../lib/domain/md_toolbar';
+  import { handleMarkdownTextareaBeforeInput, handleMarkdownTextareaKeydown } from '../lib/domain/md_editor';
   import * as ops from '../lib/domain/ops';
   import { rollups } from '../lib/domain/rollup';
   import { Sheet, sheetPreview, type SheetPreview } from '../lib/domain/sheet';
@@ -379,18 +379,16 @@
   }
 
   function handleNotesTextareaKeydown(e: KeyboardEvent) {
-    if (ctrl.readonly) return;
-    const action = markdownShortcutAction(e);
-    if (!action) return;
-    e.preventDefault();
-    const ta = e.currentTarget as HTMLTextAreaElement;
-    const prevScroll = ta.scrollTop;
-    const res = applyMarkdownAction(action, ta.value, ta.selectionStart, ta.selectionEnd);
-    notesDraft = res.text;
-    notesDirty = true;
-    void tick().then(() => {
-      ta.setSelectionRange(res.selectionStart, res.selectionEnd);
-      ta.scrollTop = prevScroll;
+    handleMarkdownTextareaKeydown(e, ctrl.readonly, (next) => {
+      notesDraft = next;
+      notesDirty = true;
+    });
+  }
+
+  function handleNotesTextareaBeforeInput(e: InputEvent) {
+    handleMarkdownTextareaBeforeInput(e, ctrl.readonly, (next) => {
+      notesDraft = next;
+      notesDirty = true;
     });
   }
 
@@ -948,6 +946,7 @@
             bind:value={notesDraft}
             oninput={() => { notesDirty = true; }}
             onkeydown={handleNotesTextareaKeydown}
+            onbeforeinput={handleNotesTextareaBeforeInput}
             class="textarea textarea-bordered bg-black font-mono text-sm w-full {!ctrl.readonly ? 'rounded-t-none' : ''}"
             placeholder="Notes (Markdown supported; #hashtags are picked up)"
             aria-label="notes"
