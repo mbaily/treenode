@@ -31,6 +31,7 @@ SUITES = [
     "tests/test_fuzz_json_export.py",
     "tests/test_fuzz_backup.py",
     "tests/test_fuzz_clone_snapshots.py",
+    "tests/test_fuzz_planner.py",
     "tests/test_ui_random.py",
     "tests/test_headless_fuzz.py",
     "frontend/src/lib/domain/fuzz_parity.test.ts",
