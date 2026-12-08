@@ -4,6 +4,7 @@ Public functions open a `store.action(...)` (one undo group). Private `_x`
 helpers take a `Tx` and compose freely. The UI must only mutate through here.
 """
 
+import json
 from collections.abc import Iterable
 from typing import Any
 
@@ -1910,6 +1911,173 @@ def delete_voice_readout(store: Store, readout_id: int) -> None:
     with store.action("Delete voice readout") as tx:
         tx.delete("voice_readout", readout_id)
         tx.emit_sync("voice_readout.delete", {"readout_id": readout_id})
+
+
+# =============================================================================
+# Context / Batch Planner
+# =============================================================================
+
+
+def _validate_planner_context_name(name: str) -> str:
+    clean = name.strip()
+    if not clean:
+        raise ValidationError("context name cannot be empty")
+    return clean
+
+
+def _validate_planner_cost(cost: float) -> float:
+    import math
+    if isinstance(cost, bool):
+        raise ValidationError("context cost must be a positive number")
+    try:
+        v = float(cost)
+    except (TypeError, ValueError):
+        raise ValidationError("context cost must be a positive number") from None
+    if not math.isfinite(v) or v <= 0:
+        raise ValidationError("context cost must be a positive number")
+    return v
+
+
+def save_planner_context(
+    store: Store,
+    name: str,
+    tags: Any,
+    cost: float = 1.0,
+    *,
+    pinned: bool = False,
+) -> int:
+    from treenode.core.planner import normalize_context_tags
+
+    clean_name = _validate_planner_context_name(name)
+    norm_tags = normalize_context_tags(tags)
+    clean_cost = _validate_planner_cost(cost)
+    pin = 1 if pinned else 0
+    tags_json = json.dumps(norm_tags, separators=(",", ":"), ensure_ascii=False)
+    with store.action(f"Save planner context {clean_name!r}") as tx:
+        old = tx.read_one(
+            "SELECT id FROM planner_context WHERE name = ? COLLATE NOCASE",
+            (clean_name,),
+        )
+        if old is not None:
+            tx.update("planner_context", old["id"], {
+                "name": clean_name, "tags": tags_json, "cost": clean_cost, "pinned": pin,
+            })
+            tx.emit_sync("planner_context.save", {
+                "name": clean_name, "tags": norm_tags, "cost": clean_cost, "pinned": bool(pin), "temp_id": old["id"],
+            })
+            return old["id"]
+        cid = tx.insert("planner_context", {
+            "name": clean_name,
+            "tags": tags_json,
+            "cost": clean_cost,
+            "position": _count(tx, "planner_context"),
+            "pinned": pin,
+        })
+        tx.emit_sync("planner_context.save", {
+            "name": clean_name, "tags": norm_tags, "cost": clean_cost, "pinned": bool(pin), "temp_id": cid,
+        })
+        return cid
+
+
+def update_planner_context(
+    store: Store,
+    context_id: int,
+    *,
+    name: str | None = None,
+    tags: Any = None,
+    cost: float | None = None,
+    pinned: bool | None = None,
+) -> None:
+    from treenode.core.planner import normalize_context_tags
+
+    with store.action("Edit planner context") as tx:
+        row = tx.get("planner_context", context_id)
+        if row is None:
+            raise NotFoundError(f"planner context {context_id} not found")
+        new_name = _validate_planner_context_name(name) if name is not None else row["name"]
+        if tags is not None:
+            norm_tags = normalize_context_tags(tags)
+            new_tags = json.dumps(norm_tags, separators=(",", ":"), ensure_ascii=False)
+        else:
+            new_tags = row["tags"]
+            try:
+                norm_tags = json.loads(new_tags or "[]")
+            except (TypeError, ValueError):
+                norm_tags = []
+        new_cost = _validate_planner_cost(cost) if cost is not None else float(row["cost"])
+        new_pin = (1 if pinned else 0) if pinned is not None else int(row.get("pinned", 0))
+        other = tx.read_one(
+            "SELECT id FROM planner_context WHERE name = ? COLLATE NOCASE",
+            (new_name,),
+        )
+        if other is not None and other["id"] != context_id:
+            raise NameConflictError(f"a planner context named {new_name!r} exists")
+        if tx.update("planner_context", context_id, {
+            "name": new_name, "tags": new_tags, "cost": new_cost, "pinned": new_pin,
+        }):
+            tx.emit_sync("planner_context.update", {
+                "context_id": context_id,
+                "name": new_name,
+                "tags": norm_tags,
+                "cost": new_cost,
+                "pinned": bool(new_pin),
+            })
+
+
+def shift_planner_context(store: Store, context_id: int, delta: int) -> bool:
+    with store.action("Reorder planner context") as tx:
+        ids = [r["id"] for r in tx.read("SELECT id FROM planner_context ORDER BY position, id")]
+        if context_id not in ids:
+            raise NotFoundError(f"planner context {context_id} not found")
+        i = ids.index(context_id)
+        j = max(0, min(len(ids) - 1, i + delta))
+        if i == j:
+            return False
+        ids.insert(j, ids.pop(i))
+        for pos, cid in enumerate(ids):
+            tx.update("planner_context", cid, {"position": pos})
+        tx.emit_sync("planner_context.shift", {"context_id": context_id, "delta": delta})
+        return True
+
+
+def set_planner_context_pinned(store: Store, context_id: int, pinned: bool) -> None:
+    with store.action(f"{'Pin' if pinned else 'Unpin'} planner context") as tx:
+        if tx.get("planner_context", context_id) is None:
+            raise NotFoundError(f"planner context {context_id} not found")
+        if tx.update("planner_context", context_id, {"pinned": 1 if pinned else 0}):
+            tx.emit_sync("planner_context.pin", {"context_id": context_id, "pinned": bool(pinned)})
+
+
+def delete_planner_context(store: Store, context_id: int) -> None:
+    with store.action("Delete planner context") as tx:
+        tx.delete("planner_context", context_id)
+        tx.emit_sync("planner_context.delete", {"context_id": context_id})
+
+
+def set_planner_config(store: Store, config: dict[str, Any]) -> None:
+    from treenode.core.planner import config_to_dict, normalize_config
+
+    clean = config_to_dict(normalize_config(config))
+    raw_json = json.dumps(clean, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    with store.action("Update planner settings") as tx:
+        if tx.get("planner_state", "config") is None:
+            tx.insert("planner_state", {"key": "config", "value_json": raw_json})
+            tx.emit_sync("planner_state.set_config", {"config": clean})
+        elif tx.update("planner_state", "config", {"value_json": raw_json}):
+            tx.emit_sync("planner_state.set_config", {"config": clean})
+
+
+def set_planner_session(store: Store, session: dict[str, Any]) -> None:
+    from treenode.core.planner import normalize_session, session_to_dict
+
+    clean = session_to_dict(normalize_session(session))
+    raw_json = json.dumps(clean, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    with store.action("Update planner session") as tx:
+        if tx.get("planner_state", "session") is None:
+            tx.insert("planner_state", {"key": "session", "value_json": raw_json})
+            tx.emit_sync("planner_state.set_session", {"session": clean})
+        elif tx.update("planner_state", "session", {"value_json": raw_json}):
+            tx.emit_sync("planner_state.set_session", {"session": clean})
 
 
 # =============================================================================

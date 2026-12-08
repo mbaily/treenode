@@ -1828,3 +1828,55 @@ def test_markdown_aware_textarea_dokuwiki_editing(page):
     inline_ta.type("nested")
     pg.click("[data-notes-form] button:has-text('Save notes')")
     wait_until(lambda: _notes(store, "MdList") == "1. first\n  1. nested")
+
+
+def test_planner_view_weighted_set_cover_chains_and_session(page):
+    """End-to-end browser check of the hashtag-based Batch / Context Planner."""
+    pg, store, tui, base = page
+    ops.create_node(tui, "Milk #supermarket")
+    ops.create_node(tui, "Carry box #garage -> #study -> #garage")
+    ops.create_node(tui, "Post parcel #errand")
+
+    pg.click("button[aria-label='Planner']")
+    pg.wait_for_selector("[data-planner-view]")
+
+    # Add contexts (Garage, Study, Expensive Mall cost 5, Cheap Coles cost 1)
+    def add_ctx(name: str, tags: str, cost: str = "1"):
+        pg.fill("[data-planner-add-context] input[aria-label='New context name']", name)
+        pg.fill("[data-planner-add-context] input[aria-label='New context tags']", tags)
+        pg.fill("[data-planner-add-context] input[aria-label='New context cost']", cost)
+        pg.click("[data-planner-add-context] button[type='submit']")
+        pg.wait_for_selector(f"[data-planner-setup] li:has-text('{name}')")
+
+    add_ctx("ColesLocal", "#coles", "1")
+    add_ctx("BigMall", "#coles #garage", "5")
+    add_ctx("Garage", "#garage", "1")
+    add_ctx("Study", "#study", "1")
+
+    # Add parent tag rule: #coles -> #supermarket, and flexible tag #errand
+    pg.fill("input[aria-label='Implies child tag']", "#coles")
+    pg.fill("input[aria-label='Implies parent tags']", "#supermarket")
+    pg.click("button:has-text('Add rule')")
+    pg.fill("input[aria-label='Add flexible tag']", "#errand")
+    pg.click("button:has-text('Add flexible tag')")
+
+    # Weighted Set Cover picks ColesLocal (cost 1), Garage (cost 1), Study (cost 1), plus Pass 2 of Garage!
+    pg.wait_for_selector("[data-planner-stop]:has-text('ColesLocal')")
+    pg.wait_for_selector("[data-planner-stop]:has-text('Pass 2')")
+    pg.wait_for_selector("[data-planner-needs-assignment]:has-text('Post parcel')")
+
+    # Assign flexible item to ColesLocal (merges by normalized name!)
+    pg.fill("[data-planner-needs-assignment] input[placeholder='Assign context…']", "coleslocal")
+    pg.click("[data-planner-needs-assignment] button:has-text('Set')")
+    pg.wait_for_selector("[data-planner-needs-assignment]", state="detached")
+    pg.wait_for_selector("[data-planner-stop]:has-text('ColesLocal'):has-text('Post parcel')")
+
+    # Mark ColesLocal Done here -> Milk shifts to BigMall (alternative), Post parcel returns as Revisit!
+    pg.locator("[data-planner-stop]:has-text('ColesLocal') [data-planner-mark-visited]").click()
+    pg.wait_for_selector("[data-planner-stop]:has-text('BigMall'):has-text('Milk')")
+    pg.wait_for_selector("[data-planner-stop][data-return-visit='1']:has-text('ColesLocal')")
+
+    # Reload /planner directly and confirm persisted state survives
+    pg.reload()
+    pg.wait_for_selector("[data-planner-stop]:has-text('BigMall'):has-text('Milk')")
+    pg.wait_for_selector("[data-planner-stop]:has-text('Pass 2')")

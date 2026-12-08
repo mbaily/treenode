@@ -115,7 +115,7 @@ def test_online_mode_writes_no_database_data(server):
 
 
 COMPARED = ("type", "type_default_tag", "node", "node_tag", "field_def", "field_value",
-            "bookmark", "saved_search", "voice_readout")
+            "bookmark", "saved_search", "voice_readout", "planner_context", "planner_state")
 
 
 def _rows(rows: list[dict]) -> list[str]:

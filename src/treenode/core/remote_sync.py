@@ -64,6 +64,7 @@ _TEMP_ID_COLUMNS: dict[str, tuple[str, ...]] = {
     "bookmark": ("id", "node_id"),
     "saved_search": ("id",),
     "voice_readout": ("id",),
+    "planner_context": ("id",),
     "node_branch": ("id", "node_id", "stash_node_id", "base_snapshot_id"),
     "node_snapshot": ("id", "node_id"),
     "db_snapshot": ("id",),
@@ -414,6 +415,7 @@ def _remap_outbox_payload(op_type: str, payload: dict[str, Any], id_map: dict[st
     bmap = id_map.get("bookmark")
     smap = id_map.get("saved_search")
     vmap = id_map.get("voice_readout")
+    pcmap = id_map.get("planner_context")
     brmap = id_map.get("node_branch")
     nsmap = id_map.get("node_snapshot")
     dsmap = id_map.get("db_snapshot")
@@ -456,6 +458,16 @@ def _remap_outbox_payload(op_type: str, payload: dict[str, Any], id_map: dict[st
         p["search_id"] = _map_id(smap, p["search_id"])
     if "readout_id" in p:
         p["readout_id"] = _map_id(vmap, p["readout_id"])
+    if "context_id" in p:
+        p["context_id"] = _map_id(pcmap, p["context_id"])
+    if op_type == "planner_state.set_session" and isinstance(p.get("session"), dict) and (nmap or pcmap):
+        from treenode.core.planner import remap_planner_session_dict
+
+        p["session"] = remap_planner_session_dict(
+            p["session"],
+            {int(k): v for k, v in (nmap or {}).items()},
+            {int(k): v for k, v in (pcmap or {}).items()},
+        )
     if "branch_id" in p:
         p["branch_id"] = _map_id(brmap, p["branch_id"])
     if "from_snapshot_id" in p:
@@ -518,6 +530,7 @@ def _remap_row_dict(
     bmap = id_map.get("bookmark")
     smap = id_map.get("saved_search")
     vmap = id_map.get("voice_readout")
+    pcmap = id_map.get("planner_context")
     brmap = id_map.get("node_branch")
     nsmap = id_map.get("node_snapshot")
     dsmap = id_map.get("db_snapshot")
@@ -573,6 +586,24 @@ def _remap_row_dict(
     elif table == "voice_readout":
         if "id" in out:
             out["id"] = _map_id(vmap, out["id"])
+    elif table == "planner_context":
+        if "id" in out:
+            out["id"] = _map_id(pcmap, out["id"])
+    elif table == "planner_state":
+        if out.get("key") == "session" and isinstance(out.get("value_json"), str) and (nmap or pcmap):
+            from treenode.core.planner import remap_planner_session_dict
+
+            try:
+                parsed = json.loads(out["value_json"])
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                remapped = remap_planner_session_dict(
+                    parsed,
+                    {int(k): v for k, v in (nmap or {}).items()},
+                    {int(k): v for k, v in (pcmap or {}).items()},
+                )
+                out["value_json"] = json.dumps(remapped, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     elif table == "node_branch":
         if "id" in out:
             out["id"] = _map_id(brmap, out["id"])
@@ -644,6 +675,9 @@ def _remap_lww_key(key: str, id_map: dict[str, dict[str, int]]) -> str:
     if pfx == "vr" and len(parts) == 2:
         m = _map_id(id_map.get("voice_readout"), parts[1])
         return f"vr:{m}"
+    if pfx == "pc" and len(parts) == 2:
+        m = _map_id(id_map.get("planner_context"), parts[1])
+        return f"pc:{m}"
     return key
 
 
@@ -661,6 +695,7 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
     bmap = {int(k): int(v) for k, v in (id_map.get("bookmark") or {}).items()}
     smap = {int(k): int(v) for k, v in (id_map.get("saved_search") or {}).items()}
     vmap = {int(k): int(v) for k, v in (id_map.get("voice_readout") or {}).items()}
+    pcmap = {int(k): int(v) for k, v in (id_map.get("planner_context") or {}).items()}
     brmap = {int(k): int(v) for k, v in (id_map.get("node_branch") or {}).items()}
     nsmap = {int(k): int(v) for k, v in (id_map.get("node_snapshot") or {}).items()}
     dsmap = {int(k): int(v) for k, v in (id_map.get("db_snapshot") or {}).items()}
@@ -763,6 +798,27 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
             conn.execute("DELETE FROM voice_readout WHERE id = ?", (old,))
         else:
             conn.execute("UPDATE voice_readout SET id = ? WHERE id = ?", (new, old))
+
+    for old, new in pcmap.items():
+        if conn.execute("SELECT 1 FROM planner_context WHERE id = ?", (new,)).fetchone() is not None:
+            had_collision = True
+            conn.execute("DELETE FROM planner_context WHERE id = ?", (old,))
+        else:
+            conn.execute("UPDATE planner_context SET id = ? WHERE id = ?", (new, old))
+
+    if nmap or pcmap:
+        row = conn.execute("SELECT value_json FROM planner_state WHERE key = 'session'").fetchone()
+        if row is not None and isinstance(row["value_json"], str):
+            from treenode.core.planner import remap_planner_session_dict
+
+            try:
+                parsed = json.loads(row["value_json"])
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                remapped = remap_planner_session_dict(parsed, nmap, pcmap)
+                new_json = json.dumps(remapped, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                conn.execute("UPDATE planner_state SET value_json = ? WHERE key = 'session'", (new_json,))
 
     for old, new in brmap.items():
         if conn.execute("SELECT 1 FROM node_branch WHERE id = ?", (new,)).fetchone() is not None:

@@ -1,0 +1,324 @@
+"""Tests for the hashtag-based Context / Batch Planner (schema v16)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from treenode.core import ops, sync, versioning
+from treenode.core.planner import (
+    evaluate_planner,
+    item_fingerprint,
+    normalize_place_name,
+    remap_planner_session_dict,
+)
+from treenode.core.store import Store
+from treenode.db.schema import SCHEMA_VERSION, ensure_schema
+from treenode.io import export_text, import_text
+
+
+def _make_task_type(store: Store) -> int:
+    tid = ops.create_type(store, "Task")
+    ops.add_field_def(store, "type", tid, "done", "checkbox")
+    return tid
+
+
+def test_weighted_set_cover_and_reverse_pruning():
+    s = Store.memory()
+    try:
+        # Context A (cost 1) covers #a, #b; B (cost 1) covers #b, #c; C (cost 5) covers #a, #b, #c
+        ops.save_planner_context(s, "Cheap1", ["a", "b"], cost=1.0)
+        ops.save_planner_context(s, "Cheap2", ["b", "c"], cost=1.0)
+        ops.save_planner_context(s, "ExpensiveAll", ["a", "b", "c"], cost=5.0)
+        ops.create_node(s, "Item 1 #a")
+        ops.create_node(s, "Item 2 #b")
+        ops.create_node(s, "Item 3 #c")
+
+        res = evaluate_planner(s)
+        # Weighted greedy: Cheap1 (2/1=2) beats ExpensiveAll (3/5=0.6), then Cheap2 (1/1=1) beats ExpensiveAll (1/5=0.2)
+        assert [st.name for st in res.stops] == ["Cheap1", "Cheap2"]
+        assert res.covered_count == 3
+        assert res.total_active == 3
+        assert len(res.alternatives) == 1
+        assert res.alternatives[0].name == "ExpensiveAll"
+        # Disjoint assignment: Item 2 (#b) appears only once
+        all_keys = [it.item_key for st in res.stops for it in st.items]
+        assert len(all_keys) == len(set(all_keys)) == 3
+    finally:
+        s.close()
+
+
+def test_aliases_implies_dag_and_cycles():
+    s = Store.memory()
+    try:
+        ops.save_planner_context(s, "WooliesLocal", ["woolies"])
+        ops.save_planner_context(s, "Bunnings", ["bunnings"])
+        ops.set_planner_config(s, {
+            "aliases": {"woolies": "woolworths", "woolworth": "woolworths", "cyca": "cycb", "cycb": "cyca"},
+            "implies": {"woolworths": ["supermarket"], "supermarket": ["groceries"], "groceries": ["supermarket"]},
+        })
+        ops.create_node(s, "Milk #groceries")
+        ops.create_node(s, "Bread #woolworth")
+        ops.create_node(s, "Screws #bunnings")
+
+        res = evaluate_planner(s)
+        by_name = {st.name: [it.name for it in st.items] for st in res.stops}
+        assert by_name["WooliesLocal"] == ["Milk #groceries", "Bread #woolworth"]
+        assert by_name["Bunnings"] == ["Screws #bunnings"]
+        assert "supermarket" in res.recognised_tags
+        assert "groceries" in res.recognised_tags
+    finally:
+        s.close()
+
+
+def test_tree_inheritance_shadowing_and_completed_parent():
+    s = Store.memory()
+    try:
+        task_tid = _make_task_type(s)
+        ops.save_planner_context(s, "Coles", ["coles"])
+        ops.save_planner_context(s, "Woolworths", ["woolworths"])
+        ops.set_planner_config(s, {"implies": {"coles": ["supermarket"], "woolworths": ["supermarket"]}})
+
+        shopping = ops.create_node(s, "Shopping #supermarket", type_id=task_tid)
+        milk = ops.create_node(s, "Milk #urgent", parent_id=shopping, type_id=task_tid)
+        bread = ops.create_node(s, "Bread #woolworths", parent_id=shopping, type_id=task_tid)
+
+        res = evaluate_planner(s)
+        # Woolworths covers both Milk (via #supermarket) and Bread (#woolworths) in 1 stop!
+        assert [st.name for st in res.stops] == ["Woolworths"]
+        milk_item = next(it for it in res.stops[0].items if it.node_id == milk)
+        bread_item = next(it for it in res.stops[0].items if it.node_id == bread)
+        assert milk_item.inherited_from == shopping
+        assert bread_item.inherited_from is None  # shadowed parent tag!
+
+        # Completing the parent list hides inherited items, keeps overridden items
+        cb_def = ops.checkbox_states(s, shopping)[0][0].id
+        ops.set_field_value(s, shopping, cb_def, "true")
+        res2 = evaluate_planner(s)
+        covered_nids = [it.node_id for st in res2.stops for it in st.items]
+        assert milk not in covered_nids
+        assert bread in covered_nids
+    finally:
+        s.close()
+
+
+def test_three_state_visit_revisit_exhausted_lattice():
+    s = Store.memory()
+    try:
+        c1 = ops.save_planner_context(s, "Shop A", ["supermarket"])
+        c2 = ops.save_planner_context(s, "Shop B", ["supermarket"])
+        n1 = ops.create_node(s, "Eggs #supermarket")
+
+        r1 = evaluate_planner(s)
+        assert [st.key for st in r1.stops] == [f"ctx:{c1}"]
+        assert not r1.stops[0].return_visit
+
+        # Visit Shop A with Eggs still open -> shifts to Shop B
+        ops.set_planner_session(s, {"visits": {f"ctx:{c1}": {"item_ids": [f"node:{n1}"], "exhausted_ids": []}}})
+        r2 = evaluate_planner(s)
+        assert [st.key for st in r2.stops] == [f"ctx:{c2}"]
+        assert not r2.stops[0].return_visit
+
+        # Visit Shop B too -> nowhere fresh left -> Shop A returns as Revisit (tier 2)
+        ops.set_planner_session(s, {
+            "visits": {
+                f"ctx:{c1}": {"item_ids": [f"node:{n1}"], "exhausted_ids": []},
+                f"ctx:{c2}": {"item_ids": [f"node:{n1}"], "exhausted_ids": []},
+            }
+        })
+        r3 = evaluate_planner(s)
+        assert len(r3.stops) == 1
+        assert r3.stops[0].return_visit is True
+
+        # Exhaust both -> Eggs moves to unmatched
+        ops.set_planner_session(s, {
+            "visits": {
+                f"ctx:{c1}": {"item_ids": [f"node:{n1}"], "exhausted_ids": [f"node:{n1}"]},
+                f"ctx:{c2}": {"item_ids": [f"node:{n1}"], "exhausted_ids": [f"node:{n1}"]},
+            }
+        })
+        r4 = evaluate_planner(s)
+        assert r4.stops == ()
+        assert [it.node_id for it in r4.unmatched] == [n1]
+    finally:
+        s.close()
+
+
+def test_ordered_step_chains_and_cycle_unrolling():
+    s = Store.memory()
+    try:
+        ca = ops.save_planner_context(s, "Place A", ["a"])
+        cb = ops.save_planner_context(s, "Place B", ["b"])
+        # Cycle: A -> B -> A forces a Pass 2 repeat visit of Place A
+        ops.create_node(s, "Carry box #a -> #b -> #a")
+
+        res = evaluate_planner(s)
+        keys = [st.key for st in res.stops]
+        assert keys == [f"ctx:{ca}", f"ctx:{cb}", f"ctx:{ca}~visit2"]
+        assert res.stops[2].repeat_of == f"ctx:{ca}"
+        assert res.stops[2].visit_number == 2
+        assert res.stops[0].items[0].leg is not None and res.stops[0].items[0].leg.active is True
+        assert res.stops[1].items[0].leg is not None and res.stops[1].items[0].leg.active is False
+        assert res.covered_count == 1
+    finally:
+        s.close()
+
+
+def test_flexible_tags_place_merging_scope_query_and_prefix():
+    s = Store.memory()
+    try:
+        ops.save_planner_context(s, "Hawker St", ["ctx/hawker"])
+        ops.set_planner_config(s, {
+            "scope_query": "#active",
+            "tag_prefix": "ctx/",
+            "flexible_tags": ["ctx/errand"],
+        })
+        n1 = ops.create_node(s, "Post parcel #ctx/errand #active")
+        n2 = ops.create_node(s, "Ignored inactive #ctx/errand")
+        n3 = ops.create_node(s, "Non-prefix tag #errand #active")
+
+        r1 = evaluate_planner(s)
+        assert [it.node_id for it in r1.needs_assignment] == [n1]
+        assert n2 not in [it.node_id for it in r1.needs_assignment]
+        assert n3 not in [it.node_id for it in r1.needs_assignment]
+
+        # Assign "hawker st." -> merges into saved context "Hawker St" via normalized name!
+        assert normalize_place_name("Hawker St.") == normalize_place_name("hawker st")
+        ops.set_planner_session(s, {"assignments": {f"node:{n1}": "hawker st."}})
+        r2 = evaluate_planner(s)
+        assert r2.needs_assignment == ()
+        assert len(r2.stops) == 1
+        assert r2.stops[0].name == "Hawker St"
+        assert r2.stops[0].context_id is not None
+    finally:
+        s.close()
+
+
+def test_dismiss_until_edited_resurrects_on_change():
+    s = Store.memory()
+    try:
+        ops.save_planner_context(s, "Office", ["office"])
+        n1 = ops.create_node(s, "Print form #office")
+        r1 = evaluate_planner(s)
+        fp = r1.stops[0].items[0].fingerprint
+
+        ops.set_planner_session(s, {"dismissed": {str(n1): fp}})
+        r2 = evaluate_planner(s)
+        assert r2.stops == ()
+        assert [it.node_id for it in r2.dismissed] == [n1]
+
+        # Editing the node changes its fingerprint -> automatically resurrects!
+        ops.rename_node(s, n1, "Print 2 forms #office")
+        r3 = evaluate_planner(s)
+        assert len(r3.stops) == 1
+        assert r3.stops[0].items[0].node_id == n1
+        assert r3.dismissed == ()
+    finally:
+        s.close()
+
+
+def test_schema_v15_to_v16_migration_json_export_snapshot_and_sync(tmp_path):
+    # 1. Create a v15 DB and migrate to v16
+    db_path = tmp_path / "legacy15.db"
+    s0 = Store.open(db_path)
+    s0.conn.execute("DROP TABLE planner_context")
+    s0.conn.execute("DROP TABLE planner_state")
+    s0.conn.execute("UPDATE meta SET value = '15' WHERE key = 'schema_version'")
+    s0.close()
+
+    conn = sqlite3.connect(db_path)
+    ensure_schema(conn, readonly=False)
+    assert conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == str(SCHEMA_VERSION)
+    conn.close()
+
+    # 2. Populate planner data, test JSON round-trip and DB snapshot restore
+    s = Store.open(db_path)
+    try:
+        cid = ops.save_planner_context(s, "Town", ["coles", "kmart"], cost=2.5, pinned=True)
+        ops.set_planner_config(s, {
+            "scope_query": "is:root",
+            "aliases": {"woolies": "woolworths"},
+            "implies": {"coles": ["supermarket"]},
+            "flexible_tags": ["errand"],
+            "muted_tags": ["ikea"],
+        })
+        nid = ops.create_node(s, "Milk #supermarket")
+        ops.set_planner_session(s, {"paused_nodes": [nid]})
+
+        # Full-fidelity JSON export & re-import into fresh DB
+        exported = export_text(s, "json")
+        s2 = Store.memory()
+        try:
+            import_text(s2, "json", exported)
+            assert json.loads(export_text(s2, "json"))["planner_contexts"] == json.loads(exported)["planner_contexts"]
+            assert json.loads(export_text(s2, "json"))["planner_config"] == json.loads(exported)["planner_config"]
+        finally:
+            s2.close()
+
+        # DB snapshot save & restore
+        snap_id = versioning.create_db_snapshot(s, "before")
+        ops.delete_planner_context(s, cid)
+        assert s.read("SELECT * FROM planner_context") == []
+        versioning.restore_db_snapshot(s, snap_id)
+        assert len(s.read("SELECT * FROM planner_context")) == 1
+
+        # Sync push with negative temp IDs remaps cleanly
+        res = sync.apply_sync_ops(s, "c1", [
+            {
+                "op_id": "p1",
+                "type": "planner_context.save",
+                "ts": "2026-12-09T01:00:00.000001Z",
+                "payload": {"temp_id": -10, "name": "Desk", "tags": ["code"], "cost": 0.5, "pinned": False},
+            },
+            {
+                "op_id": "p2",
+                "type": "node.create",
+                "ts": "2026-12-09T01:00:00.000002Z",
+                "payload": {"temp_id": -20, "name": "Ship #code", "parent_id": None, "type_id": 1},
+            },
+            {
+                "op_id": "p3",
+                "type": "planner_state.set_session",
+                "ts": "2026-12-09T01:00:00.000003Z",
+                "payload": {
+                    "session": {
+                        "order": ["ctx:-10"],
+                        "paused_nodes": [-20],
+                        "visits": {"ctx:-10": {"item_ids": ["node:-20"], "exhausted_ids": []}},
+                    }
+                },
+            },
+        ])
+        assert res["ok"] is True
+        new_cid = res["id_map"]["planner_context"]["-10"]
+        new_nid = res["id_map"]["node"]["-20"]
+        sess_row = json.loads(s.get("planner_state", "session")["value_json"])
+        assert sess_row["order"] == [f"ctx:{new_cid}"]
+        assert sess_row["paused_nodes"] == [new_nid]
+        assert f"ctx:{new_cid}" in sess_row["visits"]
+        assert sess_row["visits"][f"ctx:{new_cid}"]["item_ids"] == [f"node:{new_nid}"]
+    finally:
+        s.close()
+
+
+def test_remap_planner_session_dict_direct():
+    remapped = remap_planner_session_dict(
+        {
+            "order": ["ctx:-1", "ctx:-1~visit2", "place:park"],
+            "visits": {"ctx:-1": {"item_ids": ["node:-5", "node:-6~leg2"], "exhausted_ids": ["node:-5"]}},
+            "assignments": {"node:-7~leg1": "Park"},
+            "legs_done": {"-6": 1},
+            "paused_nodes": [-5, 9],
+            "dismissed": {"-5": "abc"},
+        },
+        node_map={-5: 50, -6: 60, -7: 70},
+        ctx_map={-1: 10},
+    )
+    assert remapped["order"] == ["ctx:10", "ctx:10~visit2", "place:park"]
+    assert remapped["visits"] == {"ctx:10": {"item_ids": ["node:50", "node:60~leg2"], "exhausted_ids": ["node:50"]}}
+    assert remapped["assignments"] == {"node:70~leg1": "Park"}
+    assert remapped["legs_done"] == {"60": 1}
+    assert remapped["paused_nodes"] == [50, 9]
+    assert remapped["dismissed"] == {"50": "abc"}

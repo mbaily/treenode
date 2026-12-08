@@ -20,6 +20,7 @@ import { Sheet } from './domain/sheet';
 import { normalizeTag, parseTags } from './domain/tags';
 import { effectiveTypeFields, ownFieldDefs } from './domain/typesys';
 import { NodeIndex } from './index';
+import { configToDict, normalizeConfig, normalizeContextTags, sanitizeCost, stableJsonStringify } from './domain/planner';
 import { monotonicUtcNow } from './lww';
 import {
   emptyTables,
@@ -40,6 +41,8 @@ export interface TreenodeJsonDoc {
   bookmarks: Record<string, unknown>[];
   saved_searches?: Record<string, unknown>[];
   voice_readouts?: Record<string, unknown>[];
+  planner_contexts?: Record<string, unknown>[];
+  planner_config?: Record<string, unknown>;
 }
 
 const VALID_KINDS = new Set<string>(ALL_KINDS);
@@ -391,6 +394,38 @@ export function exportTablesToJson(tables: DbTables, roots?: number[] | null): s
           ...(v.pinned ? { pinned: true } : {}),
         }));
     }
+    const pcs = tables.planner_context ?? [];
+    if (pcs.length > 0) {
+      doc.planner_contexts = pcs
+        .slice()
+        .sort((a, b) => a.position - b.position || a.id - b.id)
+        .map((c) => {
+          let rawTags: unknown = [];
+          try {
+            rawTags = JSON.parse(c.tags || '[]');
+          } catch {
+            rawTags = [];
+          }
+          const cost = sanitizeCost(c.cost);
+          return {
+            name: c.name,
+            tags: normalizeContextTags(rawTags),
+            ...(cost !== 1.0 ? { cost } : {}),
+            ...(c.pinned ? { pinned: true } : {}),
+          };
+        });
+    }
+    const cfgRow = (tables.planner_state ?? []).find((r) => r.key === 'config');
+    if (cfgRow) {
+      try {
+        const parsed = JSON.parse(cfgRow.value_json);
+        if (isPlainObject(parsed)) {
+          doc.planner_config = configToDict(normalizeConfig(parsed)) as unknown as Record<string, unknown>;
+        }
+      } catch {
+        // ignore malformed stored config
+      }
+    }
   }
   return JSON.stringify(doc, null, 2) + '\n';
 }
@@ -538,10 +573,13 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
     }
   }
 
-  for (const key of ['types', 'nodes', 'bookmarks', 'saved_searches', 'voice_readouts'] as const) {
+  for (const key of ['types', 'nodes', 'bookmarks', 'saved_searches', 'voice_readouts', 'planner_contexts'] as const) {
     if (key in doc && doc[key] !== null && doc[key] !== undefined && !Array.isArray(doc[key])) {
       throw new Error(`JSON export '${key}' must be a list`);
     }
+  }
+  if ('planner_config' in doc && doc.planner_config !== null && doc.planner_config !== undefined && !isPlainObject(doc.planner_config)) {
+    throw new Error("JSON export 'planner_config' must be an object");
   }
 
   const tables = emptyTables();
@@ -1054,6 +1092,47 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
       position: vrPos++,
       skip_tags: vItem.skip_tags ? 1 : 0,
       pinned: vItem.pinned ? 1 : 0,
+    });
+  }
+
+  const rawPlannerCtx = checkOptList(doc.planner_contexts, "'planner_contexts'");
+  const seenPcNames = new Set<string>();
+  let pcPos = 0;
+  for (const pcItem of rawPlannerCtx) {
+    if (!isPlainObject(pcItem) || typeof pcItem.name !== 'string') {
+      throw new Error("planner_context entries must have a string 'name'");
+    }
+    const cleanName = pyStrip(pcItem.name);
+    if (!cleanName) throw new Error('context name cannot be empty');
+    const rawTags = 'tags' in pcItem ? pcItem.tags : [];
+    if (!Array.isArray(rawTags) || !rawTags.every((x) => typeof x === 'string')) {
+      throw new Error("planner_context 'tags' must be a list of strings");
+    }
+    const rawCost = 'cost' in pcItem ? pcItem.cost : 1.0;
+    if (typeof rawCost !== 'number' || !Number.isFinite(rawCost) || rawCost <= 0) {
+      throw new Error("planner_context 'cost' must be a positive number");
+    }
+    const pcKey = pyCasefold(cleanName);
+    if (seenPcNames.has(pcKey)) continue;
+    seenPcNames.add(pcKey);
+    tables.planner_context.push({
+      id: alloc(),
+      name: cleanName,
+      tags: JSON.stringify(normalizeContextTags(rawTags)),
+      cost: rawCost,
+      position: pcPos++,
+      pinned: pcItem.pinned ? 1 : 0,
+    });
+  }
+
+  if (doc.planner_config !== undefined && doc.planner_config !== null) {
+    if (!isPlainObject(doc.planner_config)) {
+      throw new Error("JSON export 'planner_config' must be an object");
+    }
+    const cleanCfg = configToDict(normalizeConfig(doc.planner_config));
+    tables.planner_state.push({
+      key: 'config',
+      value_json: stableJsonStringify(cleanCfg),
     });
   }
 

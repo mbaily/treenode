@@ -543,6 +543,7 @@ def build_routes(state: WebState) -> list[Route]:
         get("/search", spa_page),
         get("/voice", spa_page),
         get("/voice/{name}", spa_page),
+        get("/planner", spa_page),
         get("/welcome", spa_page),
         get("/nodb", spa_page),
     ]

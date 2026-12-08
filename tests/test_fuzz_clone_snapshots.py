@@ -59,6 +59,8 @@ _ALL_DATA_TABLES = (
     "bookmark",
     "saved_search",
     "voice_readout",
+    "planner_context",
+    "planner_state",
     "node_branch",
     "node_snapshot",
     "db_snapshot",
@@ -74,6 +76,8 @@ _DB_SNAPSHOT_TABLES = (
     "bookmark",
     "saved_search",
     "voice_readout",
+    "planner_context",
+    "planner_state",
     "node_branch",
     "node_snapshot",
 )

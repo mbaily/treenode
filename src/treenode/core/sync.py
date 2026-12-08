@@ -41,6 +41,8 @@ SYNC_TABLES: tuple[str, ...] = (
     "bookmark",
     "saved_search",
     "voice_readout",
+    "planner_context",
+    "planner_state",
     "node_branch",
     "node_snapshot",
     "db_snapshot",
@@ -194,6 +196,10 @@ def _get_changes_since_in_snapshot(
             lww_prefixes.add(f"ss:{pk['id']}")
         elif t == "voice_readout" and "id" in pk:
             lww_prefixes.add(f"vr:{pk['id']}")
+        elif t == "planner_context" and "id" in pk:
+            lww_prefixes.add(f"pc:{pk['id']}")
+        elif t == "planner_state" and "key" in pk:
+            lww_prefixes.add(f"ps:{pk['key']}")
 
     lww: dict[str, list[str]] = {}
     if lww_prefixes:
@@ -1434,6 +1440,92 @@ def _apply_one(
             return _res("lww_skipped", reason="stale voice readout delete")
         with _action("Delete voice readout"):
             ops.delete_voice_readout(store, vid)
+        return _res()
+
+    # ---- Context / Batch Planner -------------------------------------------
+    if op_type == "planner_context.save":
+        name = str(p.get("name") or "").strip()
+        tags = p.get("tags", [])
+        cost = p.get("cost", 1.0)
+        pinned = bool(p.get("pinned", False))
+        with _action(f"Save planner context {name!r}"):
+            cid = ops.save_planner_context(store, name, tags, cost, pinned=pinned)
+            _rec("planner_context", p.get("temp_id"), cid)
+        return _res(id=cid)
+
+    if op_type == "planner_context.update":
+        cid = mapper.resolve("planner_context", p.get("context_id"))
+        assert cid is not None
+        if store.get("planner_context", cid) is None:
+            return _res("lww_skipped", reason="planner context deleted")
+        if not lww_wins(store, f"pc:{cid}", ts, writer):
+            return _res("lww_skipped", reason="stale planner context update")
+        name = str(p["name"]).strip() if p.get("name") is not None else None
+        tags = p["tags"] if "tags" in p and p["tags"] is not None else None
+        cost = p["cost"] if "cost" in p and p["cost"] is not None else None
+        pinned = bool(p["pinned"]) if "pinned" in p and p["pinned"] is not None else None
+        with _action("Edit planner context"):
+            ops.update_planner_context(store, cid, name=name, tags=tags, cost=cost, pinned=pinned)
+        return _res()
+
+    if op_type == "planner_context.shift":
+        cid = mapper.resolve("planner_context", p.get("context_id"))
+        assert cid is not None
+        if store.get("planner_context", cid) is None:
+            return _res("lww_skipped", reason="planner context deleted")
+        if not lww_wins(store, f"pc:{cid}", ts, writer):
+            return _res("lww_skipped", reason="stale planner context shift")
+        delta = int(p.get("delta", 0))
+        with _action("Reorder planner context"):
+            ops.shift_planner_context(store, cid, delta)
+        return _res()
+
+    if op_type == "planner_context.pin":
+        cid = mapper.resolve("planner_context", p.get("context_id"))
+        assert cid is not None
+        if store.get("planner_context", cid) is None:
+            return _res("lww_skipped", reason="planner context deleted")
+        if not lww_wins(store, f"pc:{cid}", ts, writer):
+            return _res("lww_skipped", reason="stale planner context pin")
+        pinned = bool(p.get("pinned"))
+        with _action(f"{'Pin' if pinned else 'Unpin'} planner context"):
+            ops.set_planner_context_pinned(store, cid, pinned)
+        return _res()
+
+    if op_type == "planner_context.delete":
+        cid = mapper.resolve("planner_context", p.get("context_id"))
+        assert cid is not None
+        if store.get("planner_context", cid) is None:
+            return _res("lww_skipped", reason="already deleted")
+        if not lww_wins(store, f"pc:{cid}", ts, writer):
+            return _res("lww_skipped", reason="stale planner context delete")
+        with _action("Delete planner context"):
+            ops.delete_planner_context(store, cid)
+        return _res()
+
+    if op_type == "planner_state.set_config":
+        if not lww_wins(store, "ps:config", ts, writer):
+            return _res("lww_skipped", reason="stale planner config update")
+        cfg = p.get("config")
+        if not isinstance(cfg, dict):
+            raise ValidationError("planner config must be an object")
+        with _action("Update planner settings"):
+            ops.set_planner_config(store, cfg)
+        return _res()
+
+    if op_type == "planner_state.set_session":
+        from treenode.core.planner import remap_planner_session_dict
+
+        if not lww_wins(store, "ps:session", ts, writer):
+            return _res("lww_skipped", reason="stale planner session update")
+        sess = p.get("session")
+        if not isinstance(sess, dict):
+            raise ValidationError("planner session must be an object")
+        nmap = {int(k): v for k, v in mapper.maps.get("node", {}).items()}
+        cmap = {int(k): v for k, v in mapper.maps.get("planner_context", {}).items()}
+        remapped = remap_planner_session_dict(sess, nmap, cmap)
+        with _action("Update planner session"):
+            ops.set_planner_session(store, remapped)
         return _res()
 
     # ---- Tags ---------------------------------------------------------------

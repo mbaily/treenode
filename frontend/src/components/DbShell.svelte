@@ -43,6 +43,7 @@
   import TreeView from './TreeView.svelte';
   import TypesView from './TypesView.svelte';
   import VoiceView from './VoiceView.svelte';
+  import PlannerView from './PlannerView.svelte';
 
   const MAX_RESULTS = 200;
 
@@ -83,7 +84,8 @@
     | { kind: 'settings' }
     | { kind: 'search'; id: number | null; q: string }
     | { kind: 'subtree'; id: number }
-    | { kind: 'voice'; name: string | null };
+    | { kind: 'voice'; name: string | null }
+    | { kind: 'planner' };
 
   let ctrl = $state<DbController | null>(null);
   let view = $state<ViewState>({ kind: 'home' });
@@ -297,6 +299,7 @@
     if (rel === 'history') { view = { kind: 'history' }; return; }
     if (rel === 'tools') { view = { kind: 'tools' }; return; }
     if (rel === 'settings') { view = { kind: 'settings' }; return; }
+    if (rel === 'planner') { view = { kind: 'planner' }; return; }
     if (rel === 'voice') { view = { kind: 'voice', name: null }; return; }
     const voiceMatch = /^voice\/(.+)$/.exec(rel);
     if (voiceMatch) {
@@ -463,7 +466,7 @@
     replaceUrl(buildHomeUrl(true));
   }
 
-  function goView(kindName: 'trash' | 'bookmarks' | 'tags' | 'types' | 'snapshots' | 'history' | 'tools' | 'settings' | 'voice') {
+  function goView(kindName: 'trash' | 'bookmarks' | 'tags' | 'types' | 'snapshots' | 'history' | 'tools' | 'settings' | 'voice' | 'planner') {
     if (kindName === 'tags') {
       view = { kind: 'tags', q: '' };
     } else if (kindName === 'voice') {
@@ -1044,6 +1047,7 @@
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('trash')} title="Trash" aria-label="Trash"><Icons name="trash" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('bookmarks')} title="Bookmarks & saved searches" aria-label="Bookmarks"><Icons name="bookmark" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goVoice(null)} title="Voice readouts" aria-label="Voice readouts"><Icons name="voice" /></button>
+    <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('planner')} title="Batch / Context Planner" aria-label="Planner"><Icons name="planner" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('tags')} title="Tags" aria-label="Tags"><Icons name="tag" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('types')} title="Types" aria-label="Types"><Icons name="types" /></button>
     <button type="button" class="btn btn-sm btn-ghost btn-square shrink-0" onclick={() => goView('snapshots')} title="Database snapshots" aria-label="Snapshots"><Icons name="snapshots" /></button>
@@ -1356,6 +1360,13 @@
       {/key}
     {:else if view.kind === 'settings'}
       <SettingsView {ctrl} onHome={() => goHome(true)} />
+    {:else if view.kind === 'planner'}
+      <PlannerView
+        {ctrl}
+        onHome={() => goHome(true)}
+        onOpenNode={(id) => goNode(id, true)}
+        onRevealInTree={goRevealInTree}
+      />
     {:else if view.kind === 'voice'}
       {#key view.name ?? ''}
         <VoiceView

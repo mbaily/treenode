@@ -86,6 +86,33 @@ export default async function ({ client: c, settle }: { client: TreenodeClient; 
   await step(c.shiftVoiceReadout(v1, 1));
   await step(c.deleteVoiceReadout(v2));
 
+  // context / batch planner
+  const pc1 = real('planner_context', (await step(c.savePlannerContext('Shop', ['coles', 'kmart'], 1.5, false))).id);
+  const pc2 = real('planner_context', (await step(c.savePlannerContext('Desk', ['code'], 0.5, true))).id);
+  await step(c.updatePlannerContext(pc1, { name: 'Supermarket', tags: ['coles', 'woolworths'], cost: 1.0 }));
+  await step(c.setPlannerContextPinned(pc1, true));
+  await step(c.shiftPlannerContext(pc1, 1));
+  await step(c.deletePlannerContext(pc2));
+  await step(c.setPlannerConfig({
+    scope_query: 'has:tags',
+    tag_prefix: '',
+    inherit_tags: true,
+    group_inherited: true,
+    aliases: { woolies: 'woolworths' },
+    implies: { coles: ['supermarket'] },
+    flexible_tags: ['errand'],
+    muted_tags: [],
+  }));
+  await step(c.setPlannerSession({
+    order: [`ctx:${pc1}`],
+    visits: {},
+    assignments: {},
+    pinned_places: ['Post Office'],
+    legs_done: {},
+    paused_nodes: [],
+    dismissed: {},
+  }));
+
   // trash
   const oa = byName('Outline A');
   await step(c.trashNodes([oa]));

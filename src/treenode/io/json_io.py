@@ -209,6 +209,29 @@ def _export_in_snapshot(store: Store, roots: list[int] | None = None) -> str:
                 }
                 for v in voice_rows
             ]
+        ctx_rows = store.read("SELECT * FROM planner_context ORDER BY position, id")
+        if ctx_rows:
+            from treenode.core.planner import normalize_context_tags, sanitize_cost
+
+            doc["planner_contexts"] = [
+                {
+                    "name": c["name"],
+                    "tags": normalize_context_tags(json.loads(c["tags"] or "[]")),
+                    **({"cost": sanitize_cost(c["cost"])} if sanitize_cost(c["cost"]) != 1.0 else {}),
+                    **({"pinned": True} if c.get("pinned") else {}),
+                }
+                for c in ctx_rows
+            ]
+        cfg_row = store.get("planner_state", "config")
+        if cfg_row is not None:
+            from treenode.core.planner import config_to_dict, normalize_config
+
+            try:
+                parsed_cfg = json.loads(cfg_row["value_json"])
+            except (TypeError, ValueError):
+                parsed_cfg = None
+            if isinstance(parsed_cfg, dict):
+                doc["planner_config"] = config_to_dict(normalize_config(parsed_cfg))
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -274,9 +297,11 @@ def _normalize_doc(raw: Any) -> dict[str, Any]:
                 raise ValidationError("invalid JSON export version")
             if ver > VERSION:
                 raise ValidationError("JSON export is from a newer version")
-            for key in ("types", "nodes", "bookmarks", "saved_searches", "voice_readouts"):
+            for key in ("types", "nodes", "bookmarks", "saved_searches", "voice_readouts", "planner_contexts"):
                 if key in raw and raw[key] is not None and not isinstance(raw[key], list):
                     raise ValidationError(f"JSON export '{key}' must be a list")
+            if "planner_config" in raw and raw["planner_config"] is not None and not isinstance(raw["planner_config"], dict):
+                raise ValidationError("JSON export 'planner_config' must be an object")
             return raw
         if "name" in raw:
             if not isinstance(raw.get("name"), str):
@@ -716,4 +741,22 @@ def import_doc(
             vid = ops.save_voice_readout(store, v["name"], v["query"], mw, skip_tags=bool(v.get("skip_tags")))
             if v.get("pinned"):
                 ops.set_voice_readout_pinned(store, vid, True)
+    for pc in _check_opt_list(doc.get("planner_contexts"), "'planner_contexts'"):
+        if not isinstance(pc, dict) or not isinstance(pc.get("name"), str):
+            raise ValidationError("planner_context entries must have a string 'name'")
+        raw_tags = pc.get("tags", [])
+        if not isinstance(raw_tags, list) or not all(isinstance(x, str) for x in raw_tags):
+            raise ValidationError("planner_context 'tags' must be a list of strings")
+        raw_cost = pc.get("cost", 1.0)
+        if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)) or raw_cost <= 0:
+            raise ValidationError("planner_context 'cost' must be a positive number")
+        if not tx.read_one("SELECT 1 FROM planner_context WHERE name = ? COLLATE NOCASE", (pc["name"].strip(),)):
+            ops.save_planner_context(
+                store, pc["name"], raw_tags, float(raw_cost), pinned=bool(pc.get("pinned")),
+            )
+    raw_pcfg = doc.get("planner_config")
+    if raw_pcfg is not None:
+        if not isinstance(raw_pcfg, dict):
+            raise ValidationError("JSON export 'planner_config' must be an object")
+        ops.set_planner_config(store, raw_pcfg)
     return root_ids

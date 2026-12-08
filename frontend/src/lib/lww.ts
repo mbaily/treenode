@@ -5,6 +5,7 @@
 
 import type { DbTables, IdMap, LwwMap, SyncOp, TableName } from './types';
 import { TABLE_PKS } from './types';
+import { remapPlannerSessionDict, stableJsonStringify } from './domain/planner';
 
 let _lastEpochMs = 0;
 let _subMsCounter = 0;
@@ -116,6 +117,7 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
   const bmap = idMap.bookmark;
   const smap = idMap.saved_search;
   const vmap = idMap.voice_readout;
+  const pcmap = idMap.planner_context;
   const brmap = idMap.node_branch;
   const nsmap = idMap.node_snapshot;
   const dsmap = idMap.db_snapshot;
@@ -191,6 +193,22 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
       ...v,
       id: mapReq(vmap, v.id),
     })),
+    planner_context: (tables.planner_context ?? []).map((c) => ({
+      ...c,
+      id: mapReq(pcmap, c.id),
+    })),
+    planner_state: (tables.planner_state ?? []).map((r) => {
+      if (r.key === 'session' && (nmap || pcmap)) {
+        try {
+          const parsed = JSON.parse(r.value_json);
+          const remapped = remapPlannerSessionDict(parsed, nmap, pcmap);
+          return { ...r, value_json: stableJsonStringify(remapped) };
+        } catch {
+          return r;
+        }
+      }
+      return r;
+    }),
     node_branch: tables.node_branch.map((b) => ({
       ...b,
       id: mapReq(brmap, b.id),
@@ -218,6 +236,7 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
   const bmap = idMap.bookmark;
   const smap = idMap.saved_search;
   const vmap = idMap.voice_readout;
+  const pcmap = idMap.planner_context;
   const brmap = idMap.node_branch;
   const nsmap = idMap.node_snapshot;
   const dsmap = idMap.db_snapshot;
@@ -254,6 +273,10 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
     if ('bookmark_id' in p) p.bookmark_id = mapVal(bmap, p.bookmark_id);
     if ('search_id' in p) p.search_id = mapVal(smap, p.search_id);
     if ('readout_id' in p) p.readout_id = mapVal(vmap, p.readout_id);
+    if ('context_id' in p) p.context_id = mapVal(pcmap, p.context_id);
+    if (op.type === 'planner_state.set_session' && p.session && typeof p.session === 'object' && (nmap || pcmap)) {
+      p.session = remapPlannerSessionDict(p.session, nmap, pcmap);
+    }
     if ('branch_id' in p) p.branch_id = mapVal(brmap, p.branch_id);
     if ('from_snapshot_id' in p) p.from_snapshot_id = mapVal(nsmap, p.from_snapshot_id);
     if ('snapshot_id' in p) {

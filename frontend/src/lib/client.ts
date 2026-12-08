@@ -15,6 +15,7 @@
 import { CANCELLED } from './domain/fields';
 import type { FieldKind } from './types';
 import { importCsv, importMarkdown, importOpml } from './domain/io_formats';
+import * as planner from './domain/planner';
 import * as ops from './domain/ops';
 import * as V from './domain/versioning';
 import * as subtreedoc from './domain/subtreedoc';
@@ -1106,6 +1107,69 @@ export class TreenodeClient {
     return this.cmd('Delete voice readout', opts, (ctx) => {
       ops.deleteVoiceReadout(ctx, readoutId);
       return [undefined, 'voice_readout.delete', { readout_id: readoutId }];
+    });
+  }
+
+  // -- context / batch planner --
+
+  savePlannerContext(
+    name: string,
+    tags: string | string[],
+    cost = 1.0,
+    pinned = false,
+    opts?: CmdOpts<{ id: number }>,
+  ): Promise<{ id: number }> {
+    return this.cmd(`Save planner context '${name}'`, opts, (ctx) => {
+      const r = ops.savePlannerContext(ctx, name, tags, cost, pinned);
+      return [{ id: r.id }, 'planner_context.save', { temp_id: r.id, name, tags: r.tags, cost: r.cost, pinned }];
+    });
+  }
+
+  updatePlannerContext(
+    contextId: number,
+    updates: { name?: string; tags?: string | string[]; cost?: number; pinned?: boolean },
+    opts?: CmdOpts<void>,
+  ): Promise<void> {
+    return this.cmd('Edit planner context', opts, (ctx) => {
+      const r = ops.updatePlannerContext(ctx, contextId, updates);
+      return [undefined, 'planner_context.update', { context_id: contextId, ...r }];
+    });
+  }
+
+  shiftPlannerContext(contextId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
+    return this.cmd('Reorder planner context', opts, (ctx) => {
+      const moved = ops.shiftPlannerContext(ctx, contextId, delta);
+      return [moved, 'planner_context.shift', { context_id: contextId, delta }];
+    });
+  }
+
+  setPlannerContextPinned(contextId: number, pinned: boolean, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`${pinned ? 'Pin' : 'Unpin'} planner context`, opts, (ctx) => {
+      ops.setPlannerContextPinned(ctx, contextId, pinned);
+      return [undefined, 'planner_context.pin', { context_id: contextId, pinned }];
+    });
+  }
+
+  deletePlannerContext(contextId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Delete planner context', opts, (ctx) => {
+      ops.deletePlannerContext(ctx, contextId);
+      return [undefined, 'planner_context.delete', { context_id: contextId }];
+    });
+  }
+
+  setPlannerConfig(config: planner.PlannerConfig, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Update planner settings', opts, (ctx) => {
+      const clean = planner.configToDict(planner.normalizeConfig(config));
+      ops.setPlannerState(ctx, 'config', clean as unknown as Record<string, unknown>);
+      return [undefined, 'planner_state.set_config', { config: clean }];
+    });
+  }
+
+  setPlannerSession(session: planner.PlannerSession, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Update planner session', opts, (ctx) => {
+      const clean = planner.sessionToDict(planner.normalizeSession(session));
+      ops.setPlannerState(ctx, 'session', clean as unknown as Record<string, unknown>);
+      return [undefined, 'planner_state.set_session', { session: clean }];
     });
   }
 

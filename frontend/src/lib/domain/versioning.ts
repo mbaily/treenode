@@ -1274,6 +1274,8 @@ const DB_TABLES = [
   'bookmark',
   'saved_search',
   'voice_readout',
+  'planner_context',
+  'planner_state',
   'node_snapshot',
   'node_branch',
 ] as const;
@@ -1288,7 +1290,7 @@ interface DbPayload {
 function dumpDbPayload(tables: DbTables): [DbPayload, number] {
   const dump: Record<string, unknown[]> = {};
   for (const t of DB_TABLES) {
-    dump[t] = JSON.parse(JSON.stringify(tables[t]));
+    dump[t] = JSON.parse(JSON.stringify(tables[t] ?? []));
   }
   const liveCount = tables.node.filter((n) => n.deleted_at === null && n.branch_id === null).length;
   return [{ v: 1, tables: dump as Record<DumpableTableKey, unknown[]> }, liveCount];

@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
 
@@ -22,6 +22,8 @@ TABLE_KEYS: dict[str, tuple[str, ...]] = {
     "bookmark": ("id",),
     "saved_search": ("id",),
     "voice_readout": ("id",),
+    "planner_context": ("id",),
+    "planner_state": ("key",),
     "node_branch": ("id",),
     "node_snapshot": ("id",),
 }
@@ -138,6 +140,20 @@ CREATE TABLE voice_readout (
     position  INTEGER NOT NULL,
     skip_tags INTEGER NOT NULL DEFAULT 0,
     pinned    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE planner_context (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    name     TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    tags     TEXT NOT NULL DEFAULT '[]',
+    cost     REAL NOT NULL DEFAULT 1.0,
+    position INTEGER NOT NULL,
+    pinned   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE planner_state (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
 );
 
 CREATE TABLE undo_group (
@@ -667,6 +683,42 @@ def _migrate_14_to_15(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _migrate_15_to_16(conn: sqlite3.Connection) -> None:
+    """Add hashtag-based context/batch planner tables (planner_context, planner_state)."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) < 16:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS planner_context (
+                    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name     TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    tags     TEXT NOT NULL DEFAULT '[]',
+                    cost     REAL NOT NULL DEFAULT 1.0,
+                    position INTEGER NOT NULL,
+                    pinned   INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS planner_state (
+                    key        TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) "
+                "SELECT 'remote_need_full_pull', '1' FROM meta WHERE key = 'remote_url'"
+            )
+            conn.execute("UPDATE meta SET value = '16' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 MIGRATIONS: dict[int, object] = {
     1: _migrate_1_to_2,
     2: _migrate_2_to_3,
@@ -682,6 +734,7 @@ MIGRATIONS: dict[int, object] = {
     12: _migrate_12_to_13,
     13: _migrate_13_to_14,
     14: _migrate_14_to_15,
+    15: _migrate_15_to_16,
 }
 
 

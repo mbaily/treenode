@@ -117,6 +117,23 @@ export interface VoiceReadoutRow {
   pinned?: number;
 }
 
+export interface PlannerContextRow {
+  id: number;
+  name: string;
+  /** JSON array of normalised tag strings */
+  tags: string;
+  /** Positive cost/weight for Weighted Set Cover (default 1.0) */
+  cost: number;
+  position: number;
+  /** 1: pinned into the active plan (forced-seed Set Cover) */
+  pinned: number;
+}
+
+export interface PlannerStateRow {
+  key: string;
+  value_json: string;
+}
+
 export interface NodeBranchRow {
   id: number;
   node_id: number;
@@ -156,6 +173,8 @@ export interface DbTables {
   bookmark: BookmarkRow[];
   saved_search: SavedSearchRow[];
   voice_readout: VoiceReadoutRow[];
+  planner_context: PlannerContextRow[];
+  planner_state: PlannerStateRow[];
   node_branch: NodeBranchRow[];
   node_snapshot: NodeSnapshotRow[];
   db_snapshot: DbSnapshotRow[];
@@ -173,6 +192,8 @@ export const TABLE_NAMES: TableName[] = [
   'bookmark',
   'saved_search',
   'voice_readout',
+  'planner_context',
+  'planner_state',
   'node_branch',
   'node_snapshot',
   'db_snapshot',
@@ -189,6 +210,8 @@ export const TABLE_PKS: Record<TableName, string[]> = {
   bookmark: ['id'],
   saved_search: ['id'],
   voice_readout: ['id'],
+  planner_context: ['id'],
+  planner_state: ['key'],
   node_branch: ['id'],
   node_snapshot: ['id'],
   db_snapshot: ['id'],
@@ -359,6 +382,8 @@ export function emptyTables(): DbTables {
     bookmark: [],
     saved_search: [],
     voice_readout: [],
+    planner_context: [],
+    planner_state: [],
     node_branch: [],
     node_snapshot: [],
     db_snapshot: [],

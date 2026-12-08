@@ -516,6 +516,24 @@ def build_rich_db(rnd: random.Random) -> Store:
         if rnd.random() < 0.5:
             ops.set_voice_readout_pinned(s, vid, True)
 
+    # 6. Planner contexts & config (0..3)
+    for i in range(rnd.randint(0, 3)):
+        cname = rnd.choice(["Town", "Desk", "Workshop", "Café"]) + f"_{i}"
+        ctags = rnd.sample(["coles", "kmart", "work", "urgent", "home"], rnd.randint(1, 3))
+        cost = rnd.choice([0.5, 1.0, 2.5])
+        ops.save_planner_context(s, cname, ctags, cost, pinned=rnd.random() < 0.4)
+    if rnd.random() < 0.6:
+        ops.set_planner_config(s, {
+            "scope_query": rnd.choice(["", "has:tags", "is:root"]),
+            "tag_prefix": rnd.choice(["", "ctx/"]),
+            "inherit_tags": rnd.random() < 0.8,
+            "group_inherited": rnd.random() < 0.8,
+            "aliases": {"woolies": "woolworths"} if rnd.random() < 0.5 else {},
+            "implies": {"coles": ["supermarket"]} if rnd.random() < 0.5 else {},
+            "flexible_tags": ["errand"] if rnd.random() < 0.5 else [],
+            "muted_tags": ["ikea"] if rnd.random() < 0.3 else [],
+        })
+
     return s
 
 
@@ -755,6 +773,8 @@ def test_fuzz_json_full_fidelity(seed: int, tmp_path) -> None:
     assert dst_doc.get("bookmarks") == src_doc.get("bookmarks"), f"seed={seed}: bookmarks diverged"
     assert dst_doc.get("saved_searches") == src_doc.get("saved_searches"), f"seed={seed}: saved_searches diverged"
     assert dst_doc.get("voice_readouts") == src_doc.get("voice_readouts"), f"seed={seed}: voice_readouts diverged"
+    assert dst_doc.get("planner_contexts") == src_doc.get("planner_contexts"), f"seed={seed}: planner_contexts diverged"
+    assert dst_doc.get("planner_config") == src_doc.get("planner_config"), f"seed={seed}: planner_config diverged"
 
     # File-based export_file / import_file parity (TUI & CLI disk layer)
     f_out = tmp_path / f"exp_{seed}.json"
@@ -787,6 +807,8 @@ def test_fuzz_json_full_fidelity(seed: int, tmp_path) -> None:
         parsed_sub = json.loads(sub1)
         assert "saved_searches" not in parsed_sub, f"seed={seed}: subtree had saved_searches"
         assert "voice_readouts" not in parsed_sub, f"seed={seed}: subtree had voice_readouts"
+        assert "planner_contexts" not in parsed_sub, f"seed={seed}: subtree had planner_contexts"
+        assert "planner_config" not in parsed_sub, f"seed={seed}: subtree had planner_config"
 
         # Mixing non-existent / trashed / inactive-branch IDs into roots must ignore them cleanly
         dirty_roots = list(picks) + [999999] + (dead[:1] if dead else [])
