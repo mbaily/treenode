@@ -381,6 +381,114 @@ def test_fill_series_carry_uncompleted_recursive(store):
     assert vals["est"] == 30
 
 
+def test_fill_series_carry_uncompleted_move(store):
+    from treenode.core.fields import CANCELLED
+
+    task_t = ops.create_type(store, "Task")
+    t_comp = ops.add_field_def(store, "type", task_t, "completed", "checkbox", allow_cancelled=True)
+    bool_t = ops.create_type(store, "BoolTask")
+    b_comp = ops.add_field_def(store, "type", bool_t, "Completed", "boolean")
+
+    journal = ops.create_node(store, "Journal")
+    day1 = ops.create_node(store, "Day 2026-12-01", journal, type_id=task_t)
+    ops.set_field_value(store, day1, t_comp, True)
+
+    # 1. Direct uncompleted task -> moved whole (same ID)
+    open1 = ops.create_node(store, "Open task", day1, type_id=task_t, notes="remember milk")
+    ops.add_manual_tags(store, [open1], ["errand"])
+    est_def = ops.add_field_def(store, "node", open1, "est", "integer")
+    ops.set_field_value(store, open1, est_def, 30)
+
+    # 2. Completed & cancelled parents -> remain on source untouched
+    done_p = ops.create_node(store, "Done parent", day1, type_id=task_t)
+    ops.set_field_value(store, done_p, t_comp, True)
+    ops.create_node(store, "Uncompleted under done", done_p, type_id=task_t)
+
+    canc_p = ops.create_node(store, "Cancelled parent", day1, type_id=task_t)
+    ops.set_field_value(store, canc_p, t_comp, CANCELLED)
+    ops.create_node(store, "Uncompleted under cancelled", canc_p, type_id=task_t)
+
+    # 3. Uncompleted parent with mixed children (completed sub, open sub, plain note) -> moved whole intact!
+    open_p = ops.create_node(store, "Parent open", day1, type_id=task_t)
+    done_sub = ops.create_node(store, "Done sub", open_p, type_id=task_t)
+    ops.set_field_value(store, done_sub, t_comp, True)
+    open_sub = ops.create_node(store, "Open sub", open_p, type_id=task_t)
+    note_sub = ops.create_node(store, "Sub note", open_p)
+
+    # 4. Pure plain container wrapping only uncompleted children -> plain container moves whole (no empty shell!)
+    pure_plain = ops.create_node(store, "Personal", day1)
+    personal_task = ops.create_node(store, "Buy milk", pure_plain, type_id=task_t)
+
+    # 5. Mixed plain container chain (has both completed & uncompleted) -> plain containers split (cloned),
+    #    uncompleted leaf moves (same ID), completed stays under original containers on day1
+    mixed_plain = ops.create_node(store, "Work", day1)
+    nested_plain = ops.create_node(store, "Urgent", mixed_plain)
+    deep_bool = ops.create_node(store, "Deep bool task", nested_plain, type_id=bool_t)
+    done_bool = ops.create_node(store, "Done bool task", nested_plain, type_id=bool_t)
+    ops.set_field_value(store, done_bool, b_comp, True)
+
+    # 6. Plain leaf -> stays on source
+    ops.create_node(store, "Plain leaf", day1)
+
+    expected_dest = [
+        (0, "Open task"),
+        (0, "Parent open"),
+        (1, "Done sub"),
+        (1, "Open sub"),
+        (1, "Sub note"),
+        (0, "Personal"),
+        (1, "Buy milk"),
+        (0, "Work"),
+        (1, "Urgent"),
+        (2, "Deep bool task"),
+    ]
+    preview = ops.carry_uncompleted_preview(store, day1, mode="move")
+    assert [(d, name) for _, d, name in preview] == expected_dest
+
+    created = assert_undo_roundtrip(
+        store,
+        lambda: ops.fill_series(
+            store, [day1], ["Day 2026-12-02", "Day 2026-12-03"],
+            carry_uncompleted=True, carry_mode="move",
+        ),
+    )
+    day2, day3 = created
+    assert store.index.children(day2) == []
+    assert _subtree_outline(store, day3) == expected_dest
+    assert store.get("node", day3)["expanded"] == 1
+
+    # Moved nodes kept their exact IDs!
+    day3_kids = store.index.children(day3)
+    assert day3_kids[0] == open1
+    assert day3_kids[1] == open_p
+    assert store.index.children(open_p) == [done_sub, open_sub, note_sub]
+    assert day3_kids[2] == pure_plain
+    assert store.index.children(pure_plain) == [personal_task]
+    # Split plain container got new IDs, while Deep bool task kept its ID!
+    cloned_work = day3_kids[3]
+    assert cloned_work != mixed_plain
+    cloned_urgent = store.index.children(cloned_work)[0]
+    assert cloned_urgent != nested_plain
+    assert store.index.children(cloned_urgent) == [deep_bool]
+
+    # Source day1 only keeps completed/cancelled items, mixed containers' completed history, and plain leaf
+    assert _subtree_outline(store, day1) == [
+        (0, "Done parent"),
+        (1, "Uncompleted under done"),
+        (0, "Cancelled parent"),
+        (1, "Uncompleted under cancelled"),
+        (0, "Work"),
+        (1, "Urgent"),
+        (2, "Done bool task"),
+        (0, "Plain leaf"),
+    ]
+    # Preserved data on moved node
+    assert store.get("node", open1)["notes"] == "remember milk"
+    assert ops.effective_tags(store, open1).get("errand") == {"manual"}
+    vals = {d.name: ops.node_values(store, open1).get(d.id) for d in ops.node_fields(store, open1)}
+    assert vals["est"] == 30
+
+
 def test_sync_fill_series_carry_uncompleted(tmp_path):
     from starlette.testclient import TestClient
 
@@ -449,6 +557,84 @@ def test_sync_fill_series_carry_uncompleted(tmp_path):
         store.close()
 
 
+def test_sync_fill_series_carry_move(tmp_path):
+    from starlette.testclient import TestClient
+
+    from treenode.core.store import Store
+    from treenode.web.app import create_app
+
+    store = Store.open(tmp_path / "carry_move.db", session="web")
+    try:
+        task_t = ops.create_type(store, "Task")
+        t_comp = ops.add_field_def(store, "type", task_t, "completed", "checkbox")
+        journal = ops.create_node(store, "Journal")
+        day1 = ops.create_node(store, "Day 2026-12-01", journal)
+        t1 = ops.create_node(store, "Move me", day1, type_id=task_t)
+        grp = ops.create_node(store, "Mixed", day1)
+        g_def = ops.add_field_def(store, "node", grp, "area", "string")
+        ops.set_field_value(store, grp, g_def, "work")
+        t_open = ops.create_node(store, "Open in mixed", grp, type_id=task_t)
+        t_done = ops.create_node(store, "Done in mixed", grp, type_id=task_t)
+        ops.set_field_value(store, t_done, t_comp, True)
+
+        c = TestClient(create_app(store), base_url="http://testserver")
+        r = c.post(
+            "/api/sync/push",
+            headers={"X-Requested-With": "treenode"},
+            json={
+                "client_id": "c1",
+                "ops": [
+                    {
+                        "op_id": "o1",
+                        "type": "node.fill_series",
+                        "ts": "2030-01-01T00:00:00.000001Z",
+                        "payload": {
+                            "temp_ids": [-10, -11],
+                            "names": ["Day 2026-12-02", "Day 2026-12-03"],
+                            "parent_id": journal,
+                            "position": 1,
+                            "type_id": None,
+                            "tags": [],
+                            "carry_from_id": day1,
+                            "carry_mode": "move",
+                            # Only the split plain container 'Mixed' is newly cloned
+                            "carry_temp_ids": [-12],
+                            "carry_def_temp_ids": [-13],
+                        },
+                    },
+                    {
+                        "op_id": "o2",
+                        "type": "node.rename",
+                        "ts": "2030-01-01T00:00:00.000002Z",
+                        "payload": {"node_id": -12, "name": "Mixed carried"},
+                    },
+                    {
+                        "op_id": "o3",
+                        "type": "node.rename",
+                        "ts": "2030-01-01T00:00:00.000003Z",
+                        "payload": {"node_id": t1, "name": "Moved and renamed"},
+                    },
+                ],
+            },
+        )
+        body = r.json()
+        assert all(res["status"] == "applied" for res in body["results"]), body
+        day2, day3 = body["results"][0]["ids"]
+        mapped_grp = body["id_map"]["node"]["-12"]
+        assert "-13" in body["id_map"]["field_def"]
+        store.sync()
+        assert store.index.children(day2) == []
+        assert store.index.children(day3) == [t1, mapped_grp]
+        assert store.index.get(t1).name == "Moved and renamed"
+        assert store.index.get(mapped_grp).name == "Mixed carried"
+        assert store.index.children(mapped_grp) == [t_open]
+        # Original day1 keeps only Mixed -> Done in mixed
+        assert store.index.children(day1) == [grp]
+        assert store.index.children(grp) == [t_done]
+    finally:
+        store.close()
+
+
 def test_tui_fill_preview_carry_uncompleted(store):
     task_t = ops.create_type(store, "Task")
     t_comp = ops.add_field_def(store, "type", task_t, "completed", "checkbox")
@@ -467,12 +653,12 @@ def test_tui_fill_preview_carry_uncompleted(store):
         assert store.index.children(day2) == []
         await ui.press("u")
 
-        # 2. Toggle ON with ctrl+r + ×2: carries over under Day 2026-12-03 only
+        # 2. 1st ctrl+r -> Move mode (default when enabled) + ×2: moves under Day 2026-12-03 only
         await ui.goto("Day 2026-12-01")
         await ui.press("g", "plus")
         assert ui.screen_name == "FillScreen"
         await ui.press("ctrl+r")
-        assert "carry: 3" in str(ui.screen.query_one("#title").render())
+        assert "carry: 3 (move)" in str(ui.screen.query_one("#title").render())
         await ui.press("pageup", "enter")
         assert ui.screen_name == "TreeScreen"
         roots = {store.index.get(c).name: c for c in store.index.roots()}
@@ -482,7 +668,42 @@ def test_tui_fill_preview_carry_uncompleted(store):
             (0, "Group"),
             (1, "Open C"),
         ]
-        # One undo removes both created days + carried-over subtree
+        # Source day1 only keeps Done B -> Child of done (Open A and pure Group moved!)
+        assert _subtree_outline(store, day1) == [
+            (0, "Done B"),
+            (1, "Child of done"),
+        ]
+        # One undo removes both created days + moves carried subtree back to day1
+        await ui.press("u")
+        assert [store.index.get(c).name for c in store.index.roots()] == ["Day 2026-12-01"]
+        assert _subtree_outline(store, day1) == [
+            (0, "Open A"),
+            (0, "Done B"),
+            (1, "Child of done"),
+            (0, "Group"),
+            (1, "Open C"),
+        ]
+
+        # 3. 2nd ctrl+r -> Copy mode: copies under Day 2026-12-02 and leaves originals on day1
+        await ui.goto("Day 2026-12-01")
+        await ui.press("g", "plus")
+        await ui.press("ctrl+r", "ctrl+r")
+        assert "carry: 3 (copy)" in str(ui.screen.query_one("#title").render())
+        await ui.press("enter")
+        roots = {store.index.get(c).name: c for c in store.index.roots()}
+        assert _subtree_outline(store, roots["Day 2026-12-02"]) == [
+            (0, "Open A"),
+            (0, "Group"),
+            (1, "Open C"),
+        ]
+        # Source day1 untouched in Copy mode
+        assert _subtree_outline(store, day1) == [
+            (0, "Open A"),
+            (0, "Done B"),
+            (1, "Child of done"),
+            (0, "Group"),
+            (1, "Open C"),
+        ]
         await ui.press("u")
         assert [store.index.get(c).name for c in store.index.roots()] == ["Day 2026-12-01"]
 
@@ -671,6 +892,181 @@ def test_fuzz_carry_uncompleted(seed):
     assert _actual_subtree_details(store, source) == src_before, f"seed={seed}: source mutated"
 
     # Undo & redo roundtrip
+    after = dump(store), index_snapshot(store)
+    assert store.undo() is not None
+    assert (dump(store), index_snapshot(store)) == before, f"seed={seed}: undo diverged"
+    assert store.redo() is not None
+    assert (dump(store), index_snapshot(store)) == after, f"seed={seed}: redo diverged"
+
+
+def _oracle_carry_move(store: Store, source_id: int) -> tuple[list[tuple[int, dict]], list[tuple[int, dict]], set[int]]:
+    """Independent recursive oracle for move-mode carry-over.
+    Returns `(expected_dest_details, expected_remaining_src_details, expected_moved_ids)`."""
+    def node_state(nid: int) -> bool | None:
+        defs = [
+            d for d in ops.node_fields(store, nid)
+            if d.kind in YES_NO_KINDS and d.name.casefold() == "completed"
+        ]
+        if not defs:
+            return None
+        vals = ops.node_values(store, nid)
+        for d in defs:
+            v = vals.get(d.id)
+            if v is True or v == CANCELLED:
+                return True
+        return False
+
+    def details(nid: int) -> dict:
+        row = store.get("node", nid)
+        assert row is not None
+        vals = ops.node_values(store, nid)
+        return {
+            "name": row["name"],
+            "type_id": row["type_id"],
+            "notes": row["notes"],
+            "tags": ops.effective_tags(store, nid),
+            "fields": sorted(
+                (d.name, d.kind.value, vals.get(d.id))
+                for d in ops.node_fields(store, nid)
+            ),
+        }
+
+    def dump_whole(nid: int, depth: int) -> list[tuple[int, dict]]:
+        out = [(depth, details(nid))]
+        for c in store.index.children(nid):
+            out.extend(dump_whole(c, depth + 1))
+        return out
+
+    # Classify each child recursively: returns ("skip" | "move" | "split", dest_rows, src_rows, moved_ids)
+    def classify(nid: int, depth: int) -> tuple[str, list[tuple[int, dict]], list[tuple[int, dict]], set[int]]:
+        st = node_state(nid)
+        if st is True:
+            return ("skip", [], dump_whole(nid, depth), set())
+        if st is False:
+            return ("move", dump_whole(nid, depth), [], {nid})
+        children = store.index.children(nid)
+        if not children:
+            return ("skip", [], [(depth, details(nid))], set())
+        res = [classify(c, depth + 1) for c in children]
+        if all(r[0] == "skip" for r in res):
+            return ("skip", [], dump_whole(nid, depth), set())
+        if all(r[0] == "move" for r in res):
+            return ("move", dump_whole(nid, depth), [], {nid})
+        dest_rows = [(depth, details(nid))]
+        src_rows = [(depth, details(nid))]
+        moved: set[int] = set()
+        for _, dr, sr, m in res:
+            dest_rows.extend(dr)
+            src_rows.extend(sr)
+            moved.update(m)
+        return ("split", dest_rows, src_rows, moved)
+
+    dest_all: list[tuple[int, dict]] = []
+    src_all: list[tuple[int, dict]] = []
+    moved_all: set[int] = set()
+    for c in store.index.children(source_id):
+        _, dr, sr, m = classify(c, 0)
+        dest_all.extend(dr)
+        src_all.extend(sr)
+        moved_all.update(m)
+    return dest_all, src_all, moved_all
+
+
+@pytest.mark.parametrize("seed", fuzz_seeds(range(30)))
+def test_fuzz_carry_uncompleted_move(seed):
+    rnd = random.Random(seed + 10000)
+    store = Store.memory()
+
+    task_t = ops.create_type(store, "Task")
+    t_comp = ops.add_field_def(store, "type", task_t, "completed", "checkbox", allow_cancelled=True)
+    sub_t = ops.create_type(store, "SubTask", parent_id=task_t)
+    bool_t = ops.create_type(store, "BoolTask")
+    b_comp = ops.add_field_def(store, "type", bool_t, "Completed", "boolean")
+    other_t = ops.create_type(store, "OtherCB")
+    o_arch = ops.add_field_def(store, "type", other_t, "archived", "checkbox")
+
+    container = ops.create_node(store, "Log") if rnd.random() < 0.7 else None
+    src_type = rnd.choice([1, task_t, sub_t, bool_t, other_t])
+    day0 = ops.create_node(store, "Day 2026-12-01", container, type_id=src_type)
+    if src_type in (task_t, sub_t) and rnd.random() < 0.5:
+        ops.set_field_value(store, day0, t_comp, rnd.choice([True, False, CANCELLED]))
+    src_ids = [day0]
+    if rnd.random() < 0.4:
+        src_ids.append(ops.create_node(store, "Day 2026-12-02", container, type_id=src_type))
+    source = src_ids[-1]
+
+    created_desc: list[int] = []
+    parents = [source]
+    for i in range(rnd.randint(0, 45)):
+        par = rnd.choice(parents)
+        kind_choice = rnd.choice(["plain", "task", "sub", "bool", "other", "adhoc_cb", "adhoc_bool", "adhoc_str"])
+        tid = {"task": task_t, "sub": sub_t, "bool": bool_t, "other": other_t}.get(kind_choice, 1)
+        notes = rnd.choice(["", f"note {i}", f"line1 #t{i % 3}\nline2"])
+        name = f"N{i}" + (f" #k{i % 4}" if rnd.random() < 0.3 else "")
+        nid = ops.create_node(store, name, par, type_id=tid, notes=notes)
+        created_desc.append(nid)
+        if rnd.random() < 0.65:
+            parents.append(nid)
+        if rnd.random() < 0.4:
+            ops.add_manual_tags(store, [nid], [f"m{i % 3}"])
+        if rnd.random() < 0.3:
+            ef = ops.add_field_def(store, "node", nid, f"extra_{i % 2}", "integer")
+            ops.set_field_value(store, nid, ef, rnd.randint(-10, 99))
+        if kind_choice in ("task", "sub"):
+            st = rnd.choice([None, False, True, CANCELLED])
+            if st is not None:
+                ops.set_field_value(store, nid, t_comp, st)
+        elif kind_choice == "bool":
+            st = rnd.choice([None, False, True])
+            if st is not None:
+                ops.set_field_value(store, nid, b_comp, st)
+        elif kind_choice == "other":
+            ops.set_field_value(store, nid, o_arch, rnd.choice([True, False]))
+        elif kind_choice == "adhoc_cb":
+            d = ops.add_field_def(store, "node", nid, rnd.choice(["completed", "COMPLETED"]), "checkbox", allow_cancelled=True)
+            st = rnd.choice([None, False, True, CANCELLED])
+            if st is not None:
+                ops.set_field_value(store, nid, d, st)
+        elif kind_choice == "adhoc_bool":
+            d = ops.add_field_def(store, "node", nid, "Completed", "boolean")
+            st = rnd.choice([None, False, True])
+            if st is not None:
+                ops.set_field_value(store, nid, d, st)
+        elif kind_choice == "adhoc_str":
+            d = ops.add_field_def(store, "node", nid, "completed", "string")
+            ops.set_field_value(store, nid, d, rnd.choice(["true", "no", ""]))
+
+    if created_desc and rnd.random() < 0.5:
+        victims = [v for v in rnd.sample(created_desc, min(len(created_desc), rnd.randint(1, 3)))
+                   if store.index.is_live(v)]
+        if victims:
+            ops.trash_nodes(store, victims)
+
+    expected_dest, expected_src, expected_moved = _oracle_carry_move(store, source)
+    preview = ops.carry_uncompleted_preview(store, source, mode="move")
+    assert [(d, name) for _, d, name in preview] == [(d, info["name"]) for d, info in expected_dest], f"seed={seed}"
+
+    before = dump(store), index_snapshot(store)
+    count = rnd.randint(1, 4)
+    new_names = [f"Day 2026-12-{10 + k:02d}" for k in range(count)]
+    created = ops.fill_series(store, src_ids, new_names, carry_uncompleted=True, carry_mode="move")
+
+    issues = [x for x in check(store) if x.kind not in ("missing_required", "broken_wikilink")]
+    assert not issues, f"seed={seed}: {issues}"
+    fresh = NodeIndex(store.conn)
+    assert {i: (e.parent_id, e.position, e.name, e.type_id, e.deleted_at)
+            for i, e in fresh.entries.items()} == index_snapshot(store), f"seed={seed}"
+
+    for earlier in created[:-1]:
+        assert store.index.children(earlier) == [], f"seed={seed}"
+    dest = created[-1]
+    assert _actual_subtree_details(store, dest) == expected_dest, f"seed={seed}"
+    assert _actual_subtree_details(store, source) == expected_src, f"seed={seed}"
+    assert store.get("node", dest)["expanded"] == (1 if expected_dest else 0), f"seed={seed}"
+    # Every moved subtree root kept its exact ID and now sits under `dest`
+    dest_desc = set(store.index.descendants(dest))
+    assert expected_moved.issubset(dest_desc), f"seed={seed}: moved IDs not under dest"
+
     after = dump(store), index_snapshot(store)
     assert store.undo() is not None
     assert (dump(store), index_snapshot(store)) == before, f"seed={seed}: undo diverged"

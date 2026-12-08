@@ -99,6 +99,19 @@
     .tn-md-toolbar { overflow-x: auto; overflow-y: hidden; scrollbar-width: none; -webkit-overflow-scrolling: touch; touch-action: pan-x; }
     .tn-md-toolbar::-webkit-scrollbar { display: none; }
     @media (max-width: 640px) { .menu li > a.tn-search-hit { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; } }
+    @media (max-width: 767px), (max-height: 500px) {
+      #selection-bar {
+        max-height: 28vh;
+        max-height: 28dvh;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
+      }
+      main:has(#selection-bar) {
+        padding-bottom: 30vh;
+        padding-bottom: 30dvh;
+      }
+    }
   </style>
 </head>
 <body class="min-h-screen bg-black text-base-content">

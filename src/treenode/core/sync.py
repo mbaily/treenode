@@ -470,6 +470,9 @@ def _apply_one(
             notes_warn.append("type no longer exists; used Node")
         tags = [str(t) for t in (p.get("tags") or [])]
         carry_from_id = mapper.resolve("node", p.get("carry_from_id"))
+        carry_mode = str(p.get("carry_mode") or "copy")
+        if carry_mode not in ops.CARRY_MODES:
+            raise ValidationError(f"invalid carry_mode: {carry_mode!r}")
         if carry_from_id is not None and not store.index.is_live(carry_from_id):
             carry_from_id = None
             notes_warn.append("carry-over source no longer live; skipped carry-over")
@@ -479,6 +482,7 @@ def _apply_one(
             new_ids = ops.create_series(
                 store, names, parent_id, pos, type_id, tags,
                 carry_from_id=carry_from_id,
+                carry_mode=carry_mode,
                 carried_nodes=carried_nodes,
                 carried_defs=carried_defs,
             )

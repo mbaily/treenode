@@ -733,11 +733,12 @@ export class TreenodeClient {
   fillSeriesNames(
     ids: number[],
     names: string[],
-    opts?: CmdOpts<number[]> & { carryUncompleted?: boolean },
+    opts?: CmdOpts<number[]> & { carryUncompleted?: boolean; carryMode?: ops.CarryMode },
   ): Promise<number[]> {
     const carry = Boolean(opts?.carryUncompleted);
+    const carryMode: ops.CarryMode = opts?.carryMode ?? 'copy';
     return this.cmd('Fill series', opts, (ctx) => {
-      const r = ops.fillSeriesNames(ctx, ids, names, carry);
+      const r = ops.fillSeriesNames(ctx, ids, names, carry, carryMode);
       return [r.ids, 'node.fill_series', {
         temp_ids: r.ids,
         names,
@@ -747,6 +748,7 @@ export class TreenodeClient {
         ...(r.tags.length > 0 ? { tags: r.tags } : {}),
         ...(r.carryFromId !== null ? {
           carry_from_id: r.carryFromId,
+          carry_mode: r.carryMode ?? carryMode,
           carry_temp_ids: r.carriedNodeIds,
           carry_def_temp_ids: r.carriedDefIds,
         } : {}),

@@ -680,8 +680,10 @@ function completedStatus(
   return false;
 }
 
+export type CarryMode = 'copy' | 'move';
+
 /**
- * Plan which descendants of `sourceId` carry over as uncompleted.
+ * Plan which descendants of `sourceId` carry over as uncompleted (copy mode).
  * Mirrors `ops.plan_carry_uncompleted` in Python.
  */
 export function planCarryUncompleted(
@@ -730,6 +732,74 @@ export function planCarryUncompleted(
   return { roots, kids };
 }
 
+/**
+ * Plan which descendants of `sourceId` carry over in `'move'` mode.
+ * Mirrors `ops.plan_carry_move` in Python.
+ */
+export function planCarryMove(
+  tables: DbTables,
+  index: NodeIndex,
+  sourceId: number,
+): { roots: number[]; splitKids: Map<number, number[]>; moveWhole: Set<number> } {
+  if (!index.isLive(sourceId)) {
+    return { roots: [], splitKids: new Map(), moveWhole: new Set() };
+  }
+  const typeCache = new Map<number, ParsedFieldDef[]>();
+  const candKids = new Map<number, number[]>();
+  const isUncompleted = new Map<number, boolean>();
+  const allChildCount = new Map<number, number>();
+  const order: number[] = [];
+  const topCands: number[] = [];
+  const stack: [number, number | null][] = [...index.children(sourceId)]
+    .reverse()
+    .map((c) => [c, null]);
+  while (stack.length > 0) {
+    const [nid, par] = stack.pop()!;
+    const st = completedStatus(tables, nid, typeCache);
+    if (st === true) continue;
+    order.push(nid);
+    if (par === null) {
+      topCands.push(nid);
+    } else {
+      const arr = candKids.get(par);
+      if (arr) arr.push(nid);
+      else candKids.set(par, [nid]);
+    }
+    if (st === false) {
+      isUncompleted.set(nid, true);
+      continue;
+    }
+    isUncompleted.set(nid, false);
+    const children = index.children(nid);
+    allChildCount.set(nid, children.length);
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push([children[i], nid]);
+    }
+  }
+
+  const keep = new Set<number>();
+  const moveWhole = new Set<number>();
+  const splitKids = new Map<number, number[]>();
+  for (let i = order.length - 1; i >= 0; i--) {
+    const nid = order[i];
+    if (isUncompleted.get(nid)) {
+      keep.add(nid);
+      moveWhole.add(nid);
+      continue;
+    }
+    const keptKids = (candKids.get(nid) ?? []).filter((c) => keep.has(c));
+    if (keptKids.length === 0) continue;
+    keep.add(nid);
+    if (keptKids.length === allChildCount.get(nid) && keptKids.every((c) => moveWhole.has(c))) {
+      moveWhole.add(nid);
+    } else {
+      splitKids.set(nid, keptKids);
+    }
+  }
+  const roots = topCands.filter((c) => keep.has(c));
+  return { roots, splitKids, moveWhole };
+}
+
 export interface CarryPreviewItem {
   id: number;
   depth: number;
@@ -741,7 +811,32 @@ export function carryUncompletedPreview(
   tables: DbTables,
   index: NodeIndex,
   sourceId: number,
+  mode: CarryMode = 'copy',
 ): CarryPreviewItem[] {
+  if (mode === 'move') {
+    const { roots, splitKids, moveWhole } = planCarryMove(tables, index, sourceId);
+    const out: CarryPreviewItem[] = [];
+    const stack: [number, number, boolean][] = [...roots]
+      .reverse()
+      .map((r) => [r, 0, moveWhole.has(r)]);
+    while (stack.length > 0) {
+      const [nid, depth, whole] = stack.pop()!;
+      const entry = index.get(nid);
+      out.push({ id: nid, depth, name: entry ? entry.name : '' });
+      if (whole) {
+        const ch = index.children(nid);
+        for (let i = ch.length - 1; i >= 0; i--) stack.push([ch[i], depth + 1, true]);
+      } else {
+        const k = splitKids.get(nid);
+        if (k) {
+          for (let i = k.length - 1; i >= 0; i--) {
+            stack.push([k[i], depth + 1, moveWhole.has(k[i])]);
+          }
+        }
+      }
+    }
+    return out;
+  }
   const { roots, kids } = planCarryUncompleted(tables, index, sourceId);
   const out: CarryPreviewItem[] = [];
   const stack: [number, number][] = [...roots].reverse().map((r) => [r, 0]);
@@ -761,9 +856,8 @@ function carryUncompletedInto(
   ctx: OpContext,
   sourceId: number,
   destId: number,
+  mode: CarryMode = 'copy',
 ): { nodeIds: number[]; defIds: number[] } {
-  const { roots, kids } = planCarryUncompleted(ctx.tables, ctx.index, sourceId);
-  if (roots.length === 0) return { nodeIds: [], defIds: [] };
   const now = monotonicUtcNow();
   const nodeIds: number[] = [];
   const defIds: number[] = [];
@@ -808,6 +902,34 @@ function carryUncompletedInto(
     }
     return nid;
   };
+  if (mode === 'move') {
+    const { roots, splitKids, moveWhole } = planCarryMove(ctx.tables, ctx.index, sourceId);
+    if (roots.length === 0) return { nodeIds: [], defIds: [] };
+    const blocked = new Set([destId, ...ctx.index.ancestors(destId)]);
+    let carriedAny = false;
+    const stack: [number, number, boolean][] = [...roots].reverse().map((r) => [r, destId, true]);
+    while (stack.length > 0) {
+      const [srcId, parId, isRoot] = stack.pop()!;
+      if (moveWhole.has(srcId)) {
+        if (blocked.has(srcId)) continue;
+        detachNode(ctx.tables, srcId);
+        attachNode(ctx.tables, srcId, parId, null);
+        getNode(ctx.tables, srcId).modified_at = now;
+      } else {
+        const nid = cloneOne(srcId, parId, null);
+        const k = splitKids.get(srcId);
+        if (k) {
+          for (let i = k.length - 1; i >= 0; i--) stack.push([k[i], nid, false]);
+        }
+      }
+      if (isRoot) carriedAny = true;
+    }
+    if (carriedAny) getNode(ctx.tables, destId).expanded = 1;
+    ctx.index.rebuild(ctx.tables.node);
+    return { nodeIds, defIds };
+  }
+  const { roots, kids } = planCarryUncompleted(ctx.tables, ctx.index, sourceId);
+  if (roots.length === 0) return { nodeIds: [], defIds: [] };
   for (const r of roots) {
     const newRoot = cloneOne(r, destId, null);
     const stack: [number, number][] = [...(kids.get(r) ?? [])]
@@ -829,15 +951,16 @@ function carryUncompletedInto(
 /**
  * The fill preview: siblings named `names`, in order, just below the last of
  * ids, each with its type and manual tags (one undo step). When
- * `carryUncompleted` is true, recursively clones uncompleted children of
- * `ids[ids.length - 1]` into the last created sibling. Mirrors Python
- * ops.fill_series(names=..., carry_uncompleted=...).
+ * `carryUncompleted` is true, carries uncompleted children of
+ * `ids[ids.length - 1]` into the last created sibling according to `carryMode`
+ * (`'copy'` or `'move'`). Mirrors Python ops.fill_series(names=..., carry_uncompleted=..., carry_mode=...).
  */
 export function fillSeriesNames(
   ctx: OpContext,
   ids: number[],
   names: string[],
   carryUncompleted = false,
+  carryMode: CarryMode = 'copy',
 ): {
   ids: number[];
   parentId: number | null;
@@ -845,6 +968,7 @@ export function fillSeriesNames(
   typeId: number;
   tags: string[];
   carryFromId: number | null;
+  carryMode: CarryMode | null;
   carriedNodeIds: number[];
   carriedDefIds: number[];
 } {
@@ -868,12 +992,23 @@ export function fillSeriesNames(
   let carriedNodeIds: number[] = [];
   let carriedDefIds: number[] = [];
   const carryFromId = carryUncompleted ? last.id : null;
+  const modeOut: CarryMode | null = carryUncompleted ? carryMode : null;
   if (carryUncompleted) {
-    const carried = carryUncompletedInto(ctx, last.id, created[created.length - 1]);
+    const carried = carryUncompletedInto(ctx, last.id, created[created.length - 1], carryMode);
     carriedNodeIds = carried.nodeIds;
     carriedDefIds = carried.defIds;
   }
-  return { ids: created, parentId, position, typeId, tags, carryFromId, carriedNodeIds, carriedDefIds };
+  return {
+    ids: created,
+    parentId,
+    position,
+    typeId,
+    tags,
+    carryFromId,
+    carryMode: modeOut,
+    carriedNodeIds,
+    carriedDefIds,
+  };
 }
 
 export function renameNode(ctx: OpContext, nodeId: number, name: string): void {

@@ -1557,6 +1557,78 @@ def test_fill_dialog_step_today_up_to_today(tmp_path):
             pg.click("[data-fill-add]")
             wait_names([f"Day {d(-4)}", "Custom", f"Day {d(-3)}", f"Day {d(-2)}", f"Day {d(-1)}",
                         f"Day {d(0)}", "Other"])
+
+            # Mobile selection bar must stay capped at <= 28% of viewport height and scroll vertically
+            bar_box = pg.locator("#selection-bar").bounding_box()
+            assert bar_box is not None
+            assert bar_box["height"] <= 844 * 0.28 + 2, f"selection bar too tall on mobile: {bar_box}"
+            scroll_info = pg.evaluate("""() => {
+                const el = document.getElementById('selection-bar');
+                const cs = getComputedStyle(el);
+                return { overflowY: cs.overflowY, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight };
+            }""")
+            assert scroll_info["overflowY"] in ("auto", "scroll"), scroll_info
+            assert scroll_info["scrollHeight"] > scroll_info["clientHeight"], scroll_info
+
+            # Carry-over Move (default) vs Copy choice in FillSeriesDialog
+            st = Store.open(db)
+            task_t = ops.create_type(st, "Task")
+            t_comp = ops.add_field_def(st, "type", task_t, "completed", "checkbox")
+            open_id = ops.create_node(st, "Open task", day, type_id=task_t)
+            done_id = ops.create_node(st, "Done task", day, type_id=task_t)
+            ops.set_field_value(st, done_id, t_comp, True)
+            st.close()
+
+            pg.reload()
+            pg.click(f"#row-{day} input[aria-label=select]")
+            pg.click("#selection-fill-series-preview")
+            pg.wait_for_selector("[data-fill-dialog]")
+            # Move is selected by default
+            assert pg.get_attribute("[data-fill-carry-move]", "aria-pressed") == "true"
+            assert pg.get_attribute("[data-fill-carry-copy]", "aria-pressed") == "false"
+            # Switch to Copy (also checks carry-over) and add
+            pg.click("[data-fill-carry-copy]")
+            assert pg.is_checked("[data-fill-carry]")
+            assert pg.get_attribute("[data-fill-carry-copy]", "aria-pressed") == "true"
+            pg.fill("[data-fill-name]", "Day Copy")
+            pg.click("[data-fill-add]")
+            pg.wait_for_selector("[data-fill-dialog]", state="detached")
+            # Wait for sync: Copy kept Open task on original `day` AND copied into `Day Copy`
+            for _ in range(80):
+                st = Store.open(db)
+                copy_nodes = [i for i in st.index.roots() if st.index.get(i).name == "Day Copy"]
+                ok = (
+                    len(copy_nodes) == 1
+                    and [st.index.get(c).name for c in st.index.children(copy_nodes[0])] == ["Open task"]
+                    and [st.index.get(c).name for c in st.index.children(day)] == ["Open task", "Done task"]
+                )
+                st.close()
+                if ok:
+                    break
+                time.sleep(0.05)
+            assert ok, "Copy carry-over did not sync as expected"
+
+            # Now test default Move carry-over from `day` into `Day Move`
+            pg.click("#selection-fill-series-preview")
+            pg.wait_for_selector("[data-fill-dialog]")
+            assert pg.get_attribute("[data-fill-carry-move]", "aria-pressed") == "true"
+            pg.check("[data-fill-carry]")
+            pg.fill("[data-fill-name]", "Day Move")
+            pg.click("[data-fill-add]")
+            pg.wait_for_selector("[data-fill-dialog]", state="detached")
+            for _ in range(80):
+                st = Store.open(db)
+                move_nodes = [i for i in st.index.roots() if st.index.get(i).name == "Day Move"]
+                ok = (
+                    len(move_nodes) == 1
+                    and st.index.children(move_nodes[0]) == [open_id]
+                    and st.index.children(day) == [done_id]
+                )
+                st.close()
+                if ok:
+                    break
+                time.sleep(0.05)
+            assert ok, "Move carry-over did not move Open task with its original ID"
             browser.close()
     finally:
         srv.should_exit = True

@@ -530,11 +530,14 @@ def _completed_status(
     return False
 
 
+CARRY_MODES = ("copy", "move")
+
+
 def plan_carry_uncompleted(
     db: Store | Tx,
     source_id: int,
 ) -> tuple[list[int], dict[int, list[int]]]:
-    """Plan which descendants of `source_id` carry over as uncompleted.
+    """Plan which descendants of `source_id` carry over as uncompleted (copy mode).
 
     Starts from the direct children of `source_id`:
     - Nodes with a `completed` checkbox/boolean field set to true or cancelled
@@ -583,10 +586,100 @@ def plan_carry_uncompleted(
     return roots, kids
 
 
-def carry_uncompleted_preview(db: Store | Tx, source_id: int) -> list[tuple[int, int, str]]:
+def plan_carry_move(
+    db: Store | Tx,
+    source_id: int,
+) -> tuple[list[int], dict[int, list[int]], set[int]]:
+    """Plan which descendants of `source_id` carry over in `"move"` mode.
+
+    Starts from the direct children of `source_id`:
+    - Nodes with a `completed` checkbox/boolean field set to true or cancelled
+      are skipped along with their entire subtree.
+    - Nodes with an uncompleted (false/unset) `completed` field move whole
+      (with all live descendants intact, avoiding duplicate uncompleted tasks).
+    - Plain nodes without a `completed` field:
+      - Pruned if no descendant is carried.
+      - Moved whole if every direct child moves whole (no empty shell left).
+      - Split (cloned into destination, kept children carried into the clone)
+        when mixed with completed/pruned siblings.
+
+    Returns `(roots, split_kids, move_whole)` in sibling order.
+    """
+    if not db.index.is_live(source_id):
+        return [], {}, set()
+    type_cache: dict[int, list[FieldDef]] = {}
+    cand_kids: dict[int, list[int]] = {}
+    is_uncompleted: dict[int, bool] = {}
+    all_child_count: dict[int, int] = {}
+    order: list[int] = []
+    top_cands: list[int] = []
+    stack: list[tuple[int, int | None]] = [
+        (c, None) for c in reversed(db.index.children(source_id))
+    ]
+    while stack:
+        nid, par = stack.pop()
+        st = _completed_status(db, nid, type_cache)
+        if st is True:
+            continue
+        order.append(nid)
+        if par is None:
+            top_cands.append(nid)
+        else:
+            cand_kids.setdefault(par, []).append(nid)
+        if st is False:
+            is_uncompleted[nid] = True
+            continue
+        is_uncompleted[nid] = False
+        children = db.index.children(nid)
+        all_child_count[nid] = len(children)
+        for c in reversed(children):
+            stack.append((c, nid))
+
+    keep: set[int] = set()
+    move_whole: set[int] = set()
+    split_kids: dict[int, list[int]] = {}
+    for nid in reversed(order):
+        if is_uncompleted[nid]:
+            keep.add(nid)
+            move_whole.add(nid)
+            continue
+        kept_kids = [c for c in cand_kids.get(nid, ()) if c in keep]
+        if not kept_kids:
+            continue
+        keep.add(nid)
+        if len(kept_kids) == all_child_count[nid] and all(c in move_whole for c in kept_kids):
+            move_whole.add(nid)
+        else:
+            split_kids[nid] = kept_kids
+    roots = [c for c in top_cands if c in keep]
+    return roots, split_kids, move_whole
+
+
+def carry_uncompleted_preview(
+    db: Store | Tx,
+    source_id: int,
+    *,
+    mode: str = "copy",
+) -> list[tuple[int, int, str]]:
     """Pre-order list of `(node_id, depth, name)` that would carry over from `source_id`."""
+    if mode not in CARRY_MODES:
+        raise ValidationError(f"invalid carry_mode: {mode!r}")
+    if mode == "move":
+        roots, split_kids, move_whole = plan_carry_move(db, source_id)
+        out: list[tuple[int, int, str]] = []
+        stack_m: list[tuple[int, int, bool]] = [(r, 0, r in move_whole) for r in reversed(roots)]
+        while stack_m:
+            nid, depth, whole = stack_m.pop()
+            out.append((nid, depth, db.index.get(nid).name))
+            if whole:
+                for c in reversed(db.index.children(nid)):
+                    stack_m.append((c, depth + 1, True))
+            else:
+                for c in reversed(split_kids.get(nid, ())):
+                    stack_m.append((c, depth + 1, c in move_whole))
+        return out
     roots, kids = plan_carry_uncompleted(db, source_id)
-    out: list[tuple[int, int, str]] = []
+    out = []
     stack: list[tuple[int, int]] = [(r, 0) for r in reversed(roots)]
     while stack:
         nid, depth = stack.pop()
@@ -601,14 +694,45 @@ def _carry_uncompleted(
     source_id: int,
     dest_id: int,
     *,
+    mode: str = "copy",
     node_ids_out: list[int] | None = None,
     def_ids_out: list[int] | None = None,
 ) -> list[int]:
-    """Clone uncompleted children of `source_id` into `dest_id`. Returns top-level cloned ids."""
+    """Carry uncompleted children of `source_id` into `dest_id` (copy or move).
+    Returns top-level carried ids under `dest_id`."""
+    if mode not in CARRY_MODES:
+        raise ValidationError(f"invalid carry_mode: {mode!r}")
+    if mode == "move":
+        roots, split_kids, move_whole = plan_carry_move(tx, source_id)
+        if not roots:
+            return []
+        blocked = {dest_id, *tx.index.ancestors(dest_id)}
+        out: list[int] = []
+        stack: list[tuple[int, int, bool]] = [(r, dest_id, True) for r in reversed(roots)]
+        while stack:
+            src_id, par_id, is_root = stack.pop()
+            if src_id in move_whole:
+                if src_id in blocked:
+                    continue
+                _detach(tx, "node", src_id)
+                _attach(tx, "node", src_id, par_id, None)
+                _touch(tx, src_id)
+                nid = src_id
+            else:
+                nid = _clone_one(tx, src_id, par_id, None, def_ids_out=def_ids_out)
+                if node_ids_out is not None:
+                    node_ids_out.append(nid)
+                for c in reversed(split_kids.get(src_id, ())):
+                    stack.append((c, nid, False))
+            if is_root:
+                out.append(nid)
+        if out:
+            tx.update("node", dest_id, {"expanded": 1})
+        return out
     roots, kids = plan_carry_uncompleted(tx, source_id)
     if not roots:
         return []
-    out: list[int] = []
+    out = []
     for r in roots:
         out.append(_clone_tree(tx, r, kids, dest_id, None,
                                node_ids_out=node_ids_out, def_ids_out=def_ids_out))
@@ -622,16 +746,20 @@ def fill_series(
     names: list[str] | None = None,
     *,
     carry_uncompleted: bool = False,
+    carry_mode: str = "copy",
 ) -> list[int]:
     """Add siblings just below the last of ids (tree order): by default one
     whose name continues the pattern in their names (core/series.py), or the
     given names in order (the fill preview: stepped, today, up to today). Each
     new node gets the last node's type and manual tags; one undo step.
-    When `carry_uncompleted=True`, recursively clones uncompleted children of
-    `ids[-1]` into the last created node. Returns the new series node ids."""
+    When `carry_uncompleted=True`, carries uncompleted children of `ids[-1]`
+    into the last created node according to `carry_mode` (`"copy"` or `"move"`).
+    Returns the new series node ids."""
     ids = list(ids)
     if not ids:
         raise ValidationError("nothing selected")
+    if carry_mode not in CARRY_MODES:
+        raise ValidationError(f"invalid carry_mode: {carry_mode!r}")
     with store.action("Fill series") as tx:
         _require_all_live(tx, ids)
         if names is None:
@@ -652,13 +780,17 @@ def fill_series(
         c_nodes: list[int] = []
         c_defs: list[int] = []
         if carry_uncompleted:
-            _carry_uncompleted(tx, ids[-1], created[-1], node_ids_out=c_nodes, def_ids_out=c_defs)
+            _carry_uncompleted(
+                tx, ids[-1], created[-1], mode=carry_mode,
+                node_ids_out=c_nodes, def_ids_out=c_defs,
+            )
         payload: dict[str, Any] = {
             "names": names, "parent_id": last["parent_id"], "position": pos,
             "type_id": last["type_id"], "tags": tags, "temp_ids": created,
         }
         if carry_uncompleted:
             payload["carry_from_id"] = ids[-1]
+            payload["carry_mode"] = carry_mode
             payload["carry_temp_ids"] = c_nodes
             payload["carry_def_temp_ids"] = c_defs
         tx.emit_sync("node.fill_series", payload)
@@ -685,17 +817,20 @@ def create_series(
     tags: list[str],
     *,
     carry_from_id: int | None = None,
+    carry_mode: str = "copy",
     carried_nodes: list[int] | None = None,
     carried_defs: list[int] | None = None,
 ) -> list[int]:
     """Siblings named `names` at position (end if None), with a type and
     manual tags, as one undo step (sync op node.fill_series). When
-    `carry_from_id` is given and live, recursively clones its uncompleted
-    children into the last created sibling."""
+    `carry_from_id` is given and live, carries its uncompleted children into
+    the last created sibling according to `carry_mode` (`"copy"` or `"move"`)."""
     if not names:
         raise ValidationError("nothing to add")
     if len(names) > MAX_FILL:
         raise ValidationError(f"at most {MAX_FILL} nodes per fill")
+    if carry_mode not in CARRY_MODES:
+        raise ValidationError(f"invalid carry_mode: {carry_mode!r}")
     with store.action("Fill series") as tx:
         if parent_id is not None:
             _require_live(tx, parent_id)
@@ -706,7 +841,7 @@ def create_series(
         c_defs: list[int] = carried_defs if carried_defs is not None else []
         if carry_from_id is not None and tx.index.is_live(carry_from_id):
             _carry_uncompleted(
-                tx, carry_from_id, created[-1],
+                tx, carry_from_id, created[-1], mode=carry_mode,
                 node_ids_out=c_nodes, def_ids_out=c_defs,
             )
         payload: dict[str, Any] = {
@@ -715,6 +850,7 @@ def create_series(
         }
         if carry_from_id is not None:
             payload["carry_from_id"] = carry_from_id
+            payload["carry_mode"] = carry_mode
             payload["carry_temp_ids"] = list(c_nodes)
             payload["carry_def_temp_ids"] = list(c_defs)
         tx.emit_sync("node.fill_series", payload)

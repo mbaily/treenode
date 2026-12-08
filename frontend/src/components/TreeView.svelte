@@ -1732,7 +1732,7 @@
               {:else if movePickQuery.trim()}
                 <div id="pick-results" class="flex flex-col gap-1">
                   <ul
-                    class="bg-black border border-neutral-700 rounded-box p-1 max-h-60 overflow-y-auto overflow-x-hidden flex flex-col"
+                    class="bg-black border border-neutral-700 rounded-box p-1 max-h-36 sm:max-h-60 overflow-y-auto overflow-x-hidden flex flex-col"
                     role="listbox"
                     aria-label="Move target"
                   >

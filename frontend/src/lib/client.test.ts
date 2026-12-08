@@ -120,4 +120,34 @@ describe('TreenodeClient (headless editing API)', () => {
     ]);
     h.close();
   });
+
+  it('fillSeriesNames moves uncompleted children when carryMode is move and undoes in one step', async () => {
+    const h = await openHeadless({ mode: 'local', title: 'CarryMove' });
+    const c = h.client;
+    const taskT = await c.createType('Task');
+    const compDef = await c.addFieldDef('type', taskT, 'completed', 'checkbox');
+    const day1 = await c.createNode('Day 2026-12-01');
+    const openTask = await c.createNode('Open task', { parentId: day1, typeId: taskT });
+    const done = await c.createNode('Done parent', { parentId: day1, typeId: taskT });
+    await c.setFieldValue(done, compDef, true);
+    await c.createNode('Child of done', { parentId: done, typeId: taskT });
+
+    const created = await c.fillSeriesNames([day1], ['Day 2026-12-02', 'Day 2026-12-03'], {
+      carryUncompleted: true,
+      carryMode: 'move',
+    });
+    expect(created.length).toBe(2);
+    expect(c.index.children(created[0])).toEqual([]);
+    // Moved with its original ID and removed from day1
+    expect(c.index.children(created[1])).toEqual([openTask]);
+    expect(c.index.children(day1)).toEqual([done]);
+
+    await c.undo();
+    expect(c.index.children(null).map((i) => c.index.get(i)!.name)).toEqual(['Day 2026-12-01']);
+    expect(c.index.children(day1)).toEqual([openTask, done]);
+    await c.redo();
+    expect(c.index.children(created[1])).toEqual([openTask]);
+    expect(c.index.children(day1)).toEqual([done]);
+    h.close();
+  });
 });

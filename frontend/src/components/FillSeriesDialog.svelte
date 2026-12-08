@@ -29,7 +29,9 @@
   const hasToday = canJumpToToday(names);
   const upTo = hasToday ? seriesUpToToday(names, today) : [];
   // svelte-ignore state_referenced_locally
-  const carryItems = sourceId !== undefined ? ops.carryUncompletedPreview(ctrl.tables, ctrl.index, sourceId) : [];
+  const carryMoveItems = sourceId !== undefined ? ops.carryUncompletedPreview(ctrl.tables, ctrl.index, sourceId, 'move') : [];
+  // svelte-ignore state_referenced_locally
+  const carryCopyItems = sourceId !== undefined ? ops.carryUncompletedPreview(ctrl.tables, ctrl.index, sourceId, 'copy') : [];
 
   type Mode = 'next' | 'today' | 'upto';
   let mode = $state<Mode>('next');
@@ -38,6 +40,8 @@
   /** the name typed by hand (adds just that), or null */
   let edited = $state<string | null>(null);
   let carryUncompleted = $state(false);
+  let carryMode = $state<ops.CarryMode>('move');
+  let carryItems = $derived(carryMode === 'move' ? carryMoveItems : carryCopyItems);
   let inputEl = $state<HTMLInputElement | null>(null);
 
   let proposal = $derived.by((): string[] | null => {
@@ -67,7 +71,9 @@
     if (toAdd.length === 0 || ctrl.readonly) return;
     const list = [...toAdd];
     const carry = carryUncompleted && carryItems.length > 0;
-    const suffix = carry ? ` (+${carryItems.length} carried over)` : '';
+    const suffix = carry
+      ? ` (+${carryItems.length} ${carryMode === 'move' ? 'moved' : 'copied'})`
+      : '';
     const msg =
       (list.length === 1
         ? `added '${list[0]}'`
@@ -76,6 +82,7 @@
       () =>
         ctrl.client.fillSeriesNames(ids, list, {
           carryUncompleted: carry,
+          carryMode,
           onApplied: (created) => {
             const target = created[created.length - 1];
             ctrl.current = target;
@@ -205,21 +212,47 @@
       </label>
     </div>
 
-    <label
-      class="flex items-center gap-2 text-xs select-none {carryItems.length === 0 ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}"
-      title={carryItems.length === 0
-        ? 'No uncompleted children (completed field unchecked) under this node'
-        : `Copy ${carryItems.length} uncompleted child node(s) into the last created node`}
-    >
-      <input
-        type="checkbox"
-        class="checkbox checkbox-xs checkbox-primary"
-        bind:checked={carryUncompleted}
-        disabled={carryItems.length === 0}
-        data-fill-carry
-      />
-      <span>Carry over uncompleted children ({carryItems.length})</span>
-    </label>
+    <div class="flex flex-wrap items-center gap-2 text-xs">
+      <label
+        class="flex items-center gap-2 select-none {carryItems.length === 0 ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}"
+        title={carryItems.length === 0
+          ? 'No uncompleted children (completed field unchecked) under this node'
+          : `${carryMode === 'move' ? 'Move' : 'Copy'} ${carryItems.length} uncompleted child node(s) into the last created node`}
+      >
+        <input
+          type="checkbox"
+          class="checkbox checkbox-xs checkbox-primary"
+          bind:checked={carryUncompleted}
+          disabled={carryItems.length === 0}
+          data-fill-carry
+        />
+        <span>Carry over uncompleted children ({carryItems.length})</span>
+      </label>
+      {#if carryItems.length > 0}
+        <div
+          class="join ml-auto {carryUncompleted ? '' : 'opacity-50'}"
+          role="group"
+          aria-label="Carry over mode"
+        >
+          <button
+            type="button"
+            class="btn btn-xs join-item {carryMode === 'move' ? 'btn-primary' : 'btn-ghost border border-neutral-700'}"
+            onclick={() => { carryMode = 'move'; carryUncompleted = true; }}
+            aria-pressed={carryMode === 'move'}
+            title="Move uncompleted children into the last created node"
+            data-fill-carry-move
+          >Move</button>
+          <button
+            type="button"
+            class="btn btn-xs join-item {carryMode === 'copy' ? 'btn-primary' : 'btn-ghost border border-neutral-700'}"
+            onclick={() => { carryMode = 'copy'; carryUncompleted = true; }}
+            aria-pressed={carryMode === 'copy'}
+            title="Copy uncompleted children into the last created node (keep originals)"
+            data-fill-carry-copy
+          >Copy</button>
+        </div>
+      {/if}
+    </div>
 
     <div class="text-xs flex flex-col gap-0.5 min-w-0" data-fill-preview>
       {#if toAdd.length === 0}
@@ -234,11 +267,12 @@
         {/if}
         {#if carryUncompleted && carryItems.length > 0}
           <div class="mt-1 pl-2 border-l border-neutral-700 flex flex-col gap-0.5 text-info/90" data-fill-carry-preview>
+            <span class="opacity-60">{carryMode === 'move' ? 'Moves' : 'Copies'} into '{toAdd[toAdd.length - 1]}':</span>
             {#each carryItems.slice(0, 8) as item (item.id)}
               <span class="truncate font-mono" style="padding-left: {item.depth * 0.75}rem">↳ {item.name}</span>
             {/each}
             {#if carryItems.length > 8}
-              <span class="opacity-60">… {carryItems.length - 8} more carried over</span>
+              <span class="opacity-60">… {carryItems.length - 8} more {carryMode === 'move' ? 'moved' : 'copied'}</span>
             {/if}
           </div>
         {/if}
