@@ -1261,7 +1261,7 @@
 </script>
 
 {#snippet addNodeForm()}
-  <form class="flex gap-1 mt-2 w-full max-w-xl min-w-0" {...{ 'hx-post': 'node/new' }} onsubmit={handleAddBottom} data-bottom-add>
+  <form class="flex gap-1 {quickTodos ? '' : 'mt-2'} w-full max-w-xl min-w-0" {...{ 'hx-post': 'node/new' }} onsubmit={handleAddBottom} data-bottom-add>
     <input
       bind:this={bottomAddInputEl}
       bind:value={newNodeName}
@@ -1291,9 +1291,9 @@
 {/snippet}
 
 
-<div class="flex flex-col gap-2">
+<div class="flex flex-col gap-0.5">
   {#if !focusMode && (favouriteNodes.length || pinnedSearches.length || pinnedVoices.length)}
-    <div class="flex flex-wrap items-center gap-1" data-pinned-searches>
+    <div class="flex flex-wrap items-center gap-x-1 gap-y-0.5" data-pinned-searches>
       {#each favouriteNodes as n (n.id)}
         <a
           href="todos?hoist={n.id}"
@@ -1352,7 +1352,7 @@
     </div>
   {/if}
   {#if hoistInfo}
-    <div class="flex flex-wrap items-center gap-2 bg-neutral-950 border border-neutral-800 rounded px-2.5 py-1.5 text-sm">
+    <div class="flex flex-wrap items-center gap-2 bg-neutral-950 rounded px-2 py-0 text-sm">
       <span class="opacity-60"><Icons name="hoist" /></span>
       <div class="text-sm breadcrumbs py-0 flex-1 min-w-0">
         <ul>
@@ -1411,7 +1411,7 @@
   {#if !focusMode}
   <div
     data-tree-toolbar
-    class="sticky top-14 z-20 bg-black/95 backdrop-blur border-b border-neutral-800/70 py-1 px-0.5 flex gap-1 flex-wrap items-center text-xs"
+    class="sticky top-9 z-20 bg-black/95 backdrop-blur py-[1px] px-0.5 flex gap-x-1 gap-y-0.5 flex-wrap items-center text-xs"
   >
     <button type="button" class="btn btn-xs btn-ghost btn-square" onclick={() => ctrl.expandAll()} title="Expand all" aria-label="Expand all"><Icons name="expand_all" /></button>
     <button type="button" class="btn btn-xs btn-ghost btn-square" onclick={() => ctrl.collapseAll()} title="Collapse all" aria-label="Collapse all"><Icons name="collapse_all" /></button>

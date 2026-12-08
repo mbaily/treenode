@@ -428,8 +428,9 @@ def test_selection_bar_reachable_when_scrolled(page):
     assert row["y"] + row["height"] <= box["y"] + 1
     # use it without scrolling: add a child under the one selected node
     pg.wait_for_load_state("networkidle")
+    header = pg.query_selector("header").bounding_box()
     qa = pg.query_selector("#quick-add").bounding_box()
-    assert 40 <= qa["y"] <= 120                                       # pinned under the toolbar
+    assert header["y"] + header["height"] <= qa["y"] <= 120           # pinned under the header
     pg.fill("#quick-add input[name=name]", "added from the top")
     pg.press("#quick-add input[name=name]", "Enter")
     wait_tree(pg, "added from the top")

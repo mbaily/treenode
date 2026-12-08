@@ -958,8 +958,8 @@
   });
 </script>
 
-<header class="sticky top-0 z-30 bg-neutral-950 border-b border-neutral-800 relative">
-  <div class="navbar tn-navbar gap-1 px-2 min-h-0 h-14">
+<header class="sticky top-0 z-30 bg-neutral-950 relative">
+  <div class="navbar tn-navbar gap-1 px-2 py-0.5 min-h-0 h-9">
     <a
       class="btn btn-sm btn-ghost btn-square shrink-0"
       href="{rootPrefix.replace(/\/+$/, '')}/"
@@ -1245,7 +1245,7 @@
   </div>
 </header>
 
-<main class={focusMode ? 'px-2 py-1.5 w-full' : 'p-3 max-w-6xl mx-auto'} data-focus-mode={focusMode ? '1' : undefined}>
+<main class={focusMode ? 'px-2 py-0.5 w-full' : 'p-3 max-w-6xl mx-auto'} data-focus-mode={focusMode ? '1' : undefined}>
   <div id="panel">
     {#if !ctrl || !ctrl.ready}
       {#if showLoadingText}
@@ -1397,7 +1397,7 @@
   <ShortcutsModal onClose={() => { shortcutsOpen = false; }} />
 {/if}
 
-<div id="toast" class="toast toast-top toast-end z-50 mt-14 pointer-events-none">
+<div id="toast" class="toast toast-top toast-end z-50 mt-10 pointer-events-none">
   {#if ctrl && ctrl.toastMsg}
     <div role="alert" class="alert {ctrl.toastError ? 'alert-error' : 'alert-success'} py-2 text-sm shadow-lg">
       <span>{ctrl.toastMsg}</span>
