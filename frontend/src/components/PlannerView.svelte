@@ -83,6 +83,31 @@
     return map;
   });
 
+  let nodesWithNotes = $derived.by(() => {
+    const set = new Set<number>();
+    for (const n of ctrl.tables.node) {
+      if (n.deleted_at === null && n.notes.trim().length > 0) set.add(n.id);
+    }
+    return set;
+  });
+
+  function plannerNoteOrder(): number[] {
+    const seen = new Set<number>();
+    const out: number[] = [];
+    const add = (id: number) => {
+      if (!seen.has(id) && ctrl.index.isLive(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    };
+    for (const it of plan.needs_assignment) add(it.node_id);
+    for (const st of plan.stops) {
+      for (const it of st.items) add(it.node_id);
+    }
+    for (const it of plan.unmatched) add(it.node_id);
+    return out;
+  }
+
   // UI state
   let rearrange = $state(false);
   let setupOpen = $state(untrack(() => contexts.length === 0 && config.flexible_tags.length === 0));
@@ -564,6 +589,25 @@
   {/each}
 </datalist>
 
+{#snippet notesLink(nodeId: number)}
+  {@const hasNotes = nodesWithNotes.has(nodeId)}
+  {#if !ctrl.readonly || hasNotes}
+    <a
+      href="node/{nodeId}/edit"
+      class="btn btn-xs btn-ghost btn-square h-5 w-5 min-h-0 shrink-0 {hasNotes ? 'text-white opacity-100' : 'opacity-25 hover:opacity-70'}"
+      title={hasNotes ? 'Edit notes (full screen)' : 'Add notes (full screen)'}
+      aria-label="Edit notes"
+      data-has-notes={hasNotes ? '1' : '0'}
+      onclick={(e) => {
+        if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        ctrl.current = nodeId;
+        ctrl.openNotes(nodeId, { order: plannerNoteOrder });
+      }}
+    ><Icons name="notes" /></a>
+  {/if}
+{/snippet}
+
 <div class="flex flex-col gap-3" data-planner-view>
   <!-- Top header -->
   <div class="flex flex-wrap items-center gap-2">
@@ -760,6 +804,7 @@
             <button type="button" class="hover:underline text-left flex-1 min-w-0 truncate" onclick={() => onOpenNode(it.node_id)}>
               {it.display_name}
             </button>
+            {@render notesLink(it.node_id)}
             {#if it.flexible_tag}
               <span class="badge badge-xs badge-outline">#{it.flexible_tag}</span>
             {/if}
@@ -872,6 +917,7 @@
                           class="font-medium hover:underline text-left truncate"
                           onclick={() => onRevealInTree(grp.parent_id!)}
                         >{grp.parent_name ?? 'Group'}</button>
+                        {@render notesLink(grp.parent_id)}
                         <span class="text-xs opacity-60 truncate flex-1 min-w-0">{grp.preview}</span>
                       </div>
                       {#if open}
@@ -891,6 +937,7 @@
                               <button type="button" class="hover:underline text-left flex-1 min-w-0 truncate" onclick={() => onOpenNode(it.node_id)}>
                                 {it.display_name}
                               </button>
+                              {@render notesLink(it.node_id)}
                               {#if !ctrl.readonly}
                                 <button type="button" class="btn btn-xs btn-ghost px-1 min-h-0 h-5 opacity-60 hover:opacity-100" title="Pause item" onclick={() => handleTogglePauseNode(it.node_id, true)}>Pause</button>
                                 <button type="button" class="btn btn-xs btn-ghost btn-square min-h-0 h-5 w-5 opacity-60 hover:opacity-100" title="Hide until edited" aria-label="Hide until edited" onclick={() => handleDismissNode(it)}>×</button>
@@ -933,6 +980,7 @@
                         <button type="button" class="hover:underline text-left flex-1 min-w-0 truncate" onclick={() => onOpenNode(it.node_id)}>
                           {it.display_name}
                         </button>
+                        {@render notesLink(it.node_id)}
                         {#if wait}
                           <span class="badge badge-xs badge-ghost">{wait}</span>
                         {/if}
@@ -972,6 +1020,7 @@
             <button type="button" class="hover:underline text-left flex-1 min-w-0 truncate" onclick={() => onOpenNode(it.node_id)}>
               {it.display_name}
             </button>
+            {@render notesLink(it.node_id)}
             <span class="text-xs opacity-50">{it.tags.map((t) => `#${t}`).join(' ')}</span>
           </li>
         {/each}

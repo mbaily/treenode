@@ -1881,6 +1881,16 @@ def test_planner_view_weighted_set_cover_chains_and_session(page):
     pg.wait_for_selector("[data-planner-stop]:has-text('BigMall'):has-text('Milk')")
     pg.wait_for_selector("[data-planner-stop]:has-text('Pass 2')")
 
+    # Notes icon is dim when empty, opens full-screen notes editor, and turns bright after saving
+    milk_note_btn = pg.locator("[data-planner-stop]:has-text('BigMall') li:has-text('Milk') a[aria-label='Edit notes']")
+    assert milk_note_btn.get_attribute("data-has-notes") == "0"
+    milk_note_btn.click()
+    pg.wait_for_selector("[data-notes-editor] textarea")
+    pg.fill("[data-notes-editor] textarea", "Full cream 2L")
+    pg.click("[data-notes-editor] [aria-label='Save']")
+    pg.click("[data-notes-editor] [aria-label='Close']")
+    pg.wait_for_selector("[data-planner-stop]:has-text('BigMall') li:has-text('Milk') a[data-has-notes='1']")
+
 
 def test_planner_profiles_and_match_mode_all(page):
     """Creating/switching/renaming/deleting planner profiles and using match_mode='all'."""
