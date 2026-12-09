@@ -1880,3 +1880,32 @@ def test_planner_view_weighted_set_cover_chains_and_session(page):
     pg.reload()
     pg.wait_for_selector("[data-planner-stop]:has-text('BigMall'):has-text('Milk')")
     pg.wait_for_selector("[data-planner-stop]:has-text('Pass 2')")
+
+
+def test_db_title_button_returns_to_unhoisted_unfiltered_tree_root(page):
+    """Clicking the DB title in the top bar clears hoist and tree filter and returns to tree root."""
+    pg, store, tui, base = page
+    projects = nid(tui, "Projects")
+    ops.create_node(tui, "Inside #tag1", projects)
+    ops.create_node(tui, "TopOnly")
+
+    # Hoisted + filtered tree view -> clicking DB title returns to full unhoisted, unfiltered root
+    pg.goto(f"{base}/home?hoist={projects}&filter=%23tag1")
+    pg.wait_for_selector("#tree a:has-text('Inside')")
+    assert pg.query_selector("#tree a:has-text('TopOnly')") is None
+    assert pg.query_selector(".breadcrumbs") is not None
+    assert pg.query_selector("[data-tree-filter-bar]") is not None
+
+    pg.click("button[aria-label='Tree']")
+    pg.wait_for_selector("#tree a:has-text('TopOnly')")
+    assert pg.query_selector(".breadcrumbs") is None
+    assert pg.query_selector("[data-tree-filter-bar]") is None
+    assert "hoist=" not in pg.url and "filter=" not in pg.url
+
+    # Also works when leaving quick-todos (/todos?hoist=...)
+    pg.goto(f"{base}/todos?hoist={projects}")
+    pg.wait_for_selector("main[data-focus-mode='1'] .breadcrumbs")
+    pg.click("button[aria-label='Tree']")
+    pg.wait_for_selector("#tree a:has-text('TopOnly')")
+    assert pg.query_selector(".breadcrumbs") is None
+    assert "hoist=" not in pg.url

@@ -371,6 +371,21 @@
     }
   }
 
+  function goTreeRoot() {
+    if (ctrl) {
+      ctrl.hoist = null;
+      ctrl.treeFilter = '';
+    }
+    const wasTree = view.kind === 'home';
+    view = { kind: 'home' };
+    pushUrl(buildHomeUrl(false));
+    if (wasTree) {
+      window.scrollTo(0, 0);
+    } else if (ctrl) {
+      ctrl.shouldScrollCurrentIntoView = true;
+    }
+  }
+
   function goNode(id: number, revealAncestors = false) {
     if (ctrl && revealAncestors && ctrl.index.isLive(id)) {
       ctrl.ensureExpanded(ctrl.index.ancestors(id));
@@ -979,8 +994,8 @@
     <button
       type="button"
       class="btn btn-sm btn-ghost normal-case font-normal opacity-80 px-2 max-w-[10rem] sm:max-w-xs shrink-0"
-      onclick={() => goHome(true)}
-      title="Back to the tree"
+      onclick={goTreeRoot}
+      title="Back to the tree root"
       aria-label="Tree"
     ><span class="truncate">{ctrl ? ctrl.title : initialTitle}{#if ctrl ? ctrl.readonly : initialReadonly} · read-only{/if}</span></button>
 
