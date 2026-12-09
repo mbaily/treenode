@@ -7,9 +7,11 @@ from datetime import UTC, datetime, timedelta
 
 from treenode.errors import SchemaError
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 ROOT_TYPE_ID = 1
 ROOT_TYPE_NAME = "Node"
+DEFAULT_PLANNER_PROFILE_ID = 1
+DEFAULT_PLANNER_PROFILE_NAME = "Default"
 
 # Primary key columns for every table whose rows go through the undo log.
 TABLE_KEYS: dict[str, tuple[str, ...]] = {
@@ -22,6 +24,7 @@ TABLE_KEYS: dict[str, tuple[str, ...]] = {
     "bookmark": ("id",),
     "saved_search": ("id",),
     "voice_readout": ("id",),
+    "planner_profile": ("id",),
     "planner_context": ("id",),
     "planner_state": ("key",),
     "node_branch": ("id",),
@@ -142,14 +145,23 @@ CREATE TABLE voice_readout (
     pinned    INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE planner_context (
+CREATE TABLE planner_profile (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     name     TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    tags     TEXT NOT NULL DEFAULT '[]',
-    cost     REAL NOT NULL DEFAULT 1.0,
-    position INTEGER NOT NULL,
-    pinned   INTEGER NOT NULL DEFAULT 0
+    position INTEGER NOT NULL
 );
+
+CREATE TABLE planner_context (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES planner_profile(id),
+    name       TEXT NOT NULL,
+    tags       TEXT NOT NULL DEFAULT '[]',
+    cost       REAL NOT NULL DEFAULT 1.0,
+    position   INTEGER NOT NULL,
+    pinned     INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(profile_id, name COLLATE NOCASE)
+);
+CREATE INDEX planner_context_profile ON planner_context(profile_id, position);
 
 CREATE TABLE planner_state (
     key        TEXT PRIMARY KEY,
@@ -324,6 +336,10 @@ def initialize(conn: sqlite3.Connection) -> None:
         conn.execute(
             "INSERT INTO type(id, parent_id, position, name, builtin) VALUES (?, NULL, 0, ?, 1)",
             (ROOT_TYPE_ID, ROOT_TYPE_NAME),
+        )
+        conn.execute(
+            "INSERT INTO planner_profile(id, name, position) VALUES (?, ?, 0)",
+            (DEFAULT_PLANNER_PROFILE_ID, DEFAULT_PLANNER_PROFILE_NAME),
         )
         conn.execute("COMMIT")
     except BaseException:
@@ -719,6 +735,73 @@ def _migrate_15_to_16(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _migrate_16_to_17(conn: sqlite3.Connection) -> None:
+    """Add named planner profiles (`planner_profile`), per-profile `planner_context.profile_id`,
+    and per-profile `planner_state` keys (`config:<id>`, `session:<id>`)."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (get_version(conn) or 0) < 17:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS planner_profile (
+                    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name     TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    position INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO planner_profile(id, name, position) VALUES (?, ?, 0)",
+                (DEFAULT_PLANNER_PROFILE_ID, DEFAULT_PLANNER_PROFILE_NAME),
+            )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(planner_context)")}
+            if "profile_id" not in cols:
+                conn.execute(
+                    """
+                    CREATE TABLE planner_context_v17 (
+                        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES planner_profile(id),
+                        name       TEXT NOT NULL,
+                        tags       TEXT NOT NULL DEFAULT '[]',
+                        cost       REAL NOT NULL DEFAULT 1.0,
+                        position   INTEGER NOT NULL,
+                        pinned     INTEGER NOT NULL DEFAULT 0,
+                        UNIQUE(profile_id, name COLLATE NOCASE)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO planner_context_v17(id, profile_id, name, tags, cost, position, pinned)
+                    SELECT id, 1, name, tags, cost, position, pinned FROM planner_context
+                    """
+                )
+                conn.execute("DROP TABLE planner_context")
+                conn.execute("ALTER TABLE planner_context_v17 RENAME TO planner_context")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS planner_context_profile ON planner_context(profile_id, position)"
+            )
+            for old_key, new_key in (("config", "config:1"), ("session", "session:1")):
+                row = conn.execute(
+                    "SELECT value_json FROM planner_state WHERE key = ?", (old_key,)
+                ).fetchone()
+                if row is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO planner_state(key, value_json) VALUES (?, ?)",
+                        (new_key, row[0]),
+                    )
+                    conn.execute("DELETE FROM planner_state WHERE key = ?", (old_key,))
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) "
+                "SELECT 'remote_need_full_pull', '1' FROM meta WHERE key = 'remote_url'"
+            )
+            conn.execute("UPDATE meta SET value = '17' WHERE key = 'schema_version'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 MIGRATIONS: dict[int, object] = {
     1: _migrate_1_to_2,
     2: _migrate_2_to_3,
@@ -735,6 +818,7 @@ MIGRATIONS: dict[int, object] = {
     13: _migrate_13_to_14,
     14: _migrate_14_to_15,
     15: _migrate_15_to_16,
+    16: _migrate_16_to_17,
 }
 
 

@@ -1243,7 +1243,7 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
 _DB_TABLES = (
     "type", "type_default_tag", "node", "node_tag",
     "field_def", "field_value", "bookmark", "saved_search", "voice_readout",
-    "planner_context", "planner_state",
+    "planner_profile", "planner_context", "planner_state",
     "node_snapshot", "node_branch",
 )
 
@@ -1386,6 +1386,8 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
             tx.delete("voice_readout", r["id"])
         for r in tx.read("SELECT * FROM planner_context"):
             tx.delete("planner_context", r["id"])
+        for r in tx.read("SELECT * FROM planner_profile"):
+            tx.delete("planner_profile", r["id"])
         for r in tx.read("SELECT * FROM planner_state"):
             tx.delete("planner_state", r["key"])
         for r in tx.read("SELECT * FROM node_tag"):
@@ -1477,8 +1479,11 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
             tx.insert("saved_search", r)
         for r in tables.get("voice_readout", []):
             tx.insert("voice_readout", r)
+        snap_profiles = tables.get("planner_profile") or [{"id": 1, "name": "Default", "position": 0}]
+        for r in snap_profiles:
+            tx.insert("planner_profile", r)
         for r in tables.get("planner_context", []):
-            tx.insert("planner_context", r)
+            tx.insert("planner_context", {"profile_id": 1, **r})
         for r in tables.get("planner_state", []):
             tx.insert("planner_state", r)
 

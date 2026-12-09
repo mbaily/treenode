@@ -1882,6 +1882,70 @@ def test_planner_view_weighted_set_cover_chains_and_session(page):
     pg.wait_for_selector("[data-planner-stop]:has-text('Pass 2')")
 
 
+def test_planner_profiles_and_match_mode_all(page):
+    """Creating/switching/renaming/deleting planner profiles and using match_mode='all'."""
+    pg, store, tui, base = page
+    ops.create_node(tui, "Milk #coles")
+    ops.create_node(tui, "Picnic #sunny #park")
+    ops.create_node(tui, "Greenhouse #sunny #indoor")
+
+    pg.click("button[aria-label='Planner']")
+    pg.wait_for_selector("[data-planner-view]")
+
+    # Default profile: add Coles context
+    pg.fill("[data-planner-add-context] input[aria-label='New context name']", "Supermarket")
+    pg.fill("[data-planner-add-context] input[aria-label='New context tags']", "#coles")
+    pg.click("[data-planner-add-context] button[type='submit']")
+    pg.wait_for_selector("[data-planner-stop]:has-text('Supermarket'):has-text('Milk')")
+
+    # Create a second profile "Activities"
+    pg.click("[data-planner-new-profile]")
+    pg.fill("[data-planner-profile-form] input[aria-label='Planner profile name']", "Activities")
+    pg.click("[data-planner-profile-form] button[type='submit']")
+    pg.wait_for_selector("[data-planner-profile-select] option:has-text('Activities')", state="attached")
+
+    # Isolated: Supermarket is not in Activities; add Sunny Day & Rainy Home contexts
+    assert pg.locator("[data-planner-stop]:has-text('Supermarket')").count() == 0
+    pg.fill("[data-planner-add-context] input[aria-label='New context name']", "Sunny Day")
+    pg.fill("[data-planner-add-context] input[aria-label='New context tags']", "#sunny #park")
+    pg.click("[data-planner-add-context] button[type='submit']")
+    pg.fill("[data-planner-add-context] input[aria-label='New context name']", "Rainy Home")
+    pg.fill("[data-planner-add-context] input[aria-label='New context tags']", "#rainy #indoor")
+    pg.click("[data-planner-add-context] button[type='submit']")
+    pg.wait_for_selector("[data-planner-stop]:has-text('Sunny Day'):has-text('Picnic')")
+    pg.wait_for_selector("[data-planner-stop]:has-text('Sunny Day'):has-text('Greenhouse')")
+
+    # Switch to All tags (AND) -> Greenhouse (#sunny #indoor) moves to Unmatched, header badge shows match: ALL
+    pg.select_option("[data-planner-match-mode]", "all")
+    pg.wait_for_selector("[data-planner-match-badge]")
+    pg.wait_for_selector("[data-planner-unmatched]:has-text('Greenhouse')")
+    assert pg.locator("[data-planner-stop]:has-text('Greenhouse')").count() == 0
+
+    # Rename profile to "Weekend"
+    pg.click("[data-planner-rename-profile]")
+    pg.fill("[data-planner-profile-form] input[aria-label='Planner profile name']", "Weekend")
+    pg.click("[data-planner-profile-form] button[type='submit']")
+    pg.wait_for_selector("[data-planner-profile-select] option:has-text('Weekend')", state="attached")
+
+    # Reload persists selected profile & match_mode=all
+    pg.reload()
+    pg.wait_for_selector("[data-planner-match-badge]")
+    pg.wait_for_selector("[data-planner-stop]:has-text('Sunny Day'):has-text('Picnic')")
+
+    # Switch back to Default and confirm isolation
+    pg.select_option("[data-planner-profile-select]", label="Default")
+    pg.wait_for_selector("[data-planner-stop]:has-text('Supermarket'):has-text('Milk')")
+    assert pg.locator("[data-planner-match-badge]").count() == 0
+
+    # Switch to Weekend and delete it (accept confirm dialog)
+    pg.select_option("[data-planner-profile-select]", label="Weekend")
+    pg.wait_for_selector("[data-planner-match-badge]")
+    pg.once("dialog", lambda d: d.accept())
+    pg.click("[data-planner-delete-profile]")
+    pg.wait_for_selector("[data-planner-stop]:has-text('Supermarket'):has-text('Milk')")
+    assert pg.locator("[data-planner-profile-select] option").count() == 1
+
+
 def test_db_title_button_returns_to_unhoisted_unfiltered_tree_root(page):
     """Clicking the DB title in the top bar clears hoist and tree filter and returns to tree root."""
     pg, store, tui, base = page

@@ -16,6 +16,7 @@ const COMBINING_RE = /[\u0300-\u036f]+/g;
 const NON_ALNUM_RE = /[^\p{L}\p{N}]+/gu;
 const CTX_KEY_RE = /^ctx:(-?\d+)(~visit\d+)?$/;
 const ITEM_KEY_RE = /^node:(-?\d+)(~leg\d+)?$/;
+const STATE_KEY_RE = /^(config|session):(-?\d+)$/;
 
 // ---- Synchronous SHA-256 (exact match with Python hashlib.sha256) ----------
 
@@ -83,8 +84,15 @@ function sha256Hex(str: string): string {
 
 // ---- Data structures -------------------------------------------------------
 
+export interface PlannerProfile {
+  id: number;
+  name: string;
+  position: number;
+}
+
 export interface PlannerContext {
   id: number;
+  profile_id: number;
   name: string;
   tags: string[];
   cost: number;
@@ -92,9 +100,12 @@ export interface PlannerContext {
   pinned: boolean;
 }
 
+export type PlannerMatchMode = 'any' | 'all';
+
 export interface PlannerConfig {
   scope_query: string;
   tag_prefix: string;
+  match_mode: PlannerMatchMode;
   inherit_tags: boolean;
   group_inherited: boolean;
   aliases: Record<string, string>;
@@ -190,6 +201,7 @@ export function defaultPlannerConfig(): PlannerConfig {
   return {
     scope_query: '',
     tag_prefix: '',
+    match_mode: 'any',
     inherit_tags: true,
     group_inherited: true,
     aliases: {},
@@ -197,6 +209,18 @@ export function defaultPlannerConfig(): PlannerConfig {
     flexible_tags: [],
     muted_tags: [],
   };
+}
+
+export function plannerStateKey(kind: 'config' | 'session', profileId = 1): string {
+  return `${kind}:${Math.trunc(profileId)}`;
+}
+
+export function remapPlannerStateKey(key: string, profileMap?: Record<string, number>): string {
+  if (!profileMap) return key;
+  const m = STATE_KEY_RE.exec(key);
+  if (!m) return key;
+  const mapped = profileMap[m[2]];
+  return mapped !== undefined ? `${m[1]}:${mapped}` : key;
 }
 
 export function defaultPlannerSession(): PlannerSession {
@@ -281,6 +305,7 @@ export function normalizeConfig(raw: unknown): PlannerConfig {
   const obj = raw as Record<string, unknown>;
   const scope_query = pyStrip(String(obj.scope_query ?? ''));
   const tag_prefix = cleanTagPrefix(String(obj.tag_prefix ?? ''));
+  const match_mode: PlannerMatchMode = pyStrip(String(obj.match_mode ?? '')).toLowerCase() === 'all' ? 'all' : 'any';
   const inherit_tags = obj.inherit_tags === undefined ? true : Boolean(obj.inherit_tags);
   const group_inherited = obj.group_inherited === undefined ? true : Boolean(obj.group_inherited);
 
@@ -305,7 +330,7 @@ export function normalizeConfig(raw: unknown): PlannerConfig {
 
   const flexible_tags = normalizeContextTags(obj.flexible_tags ?? []);
   const muted_tags = normalizeContextTags(obj.muted_tags ?? []);
-  return { scope_query, tag_prefix, inherit_tags, group_inherited, aliases, implies, flexible_tags, muted_tags };
+  return { scope_query, tag_prefix, match_mode, inherit_tags, group_inherited, aliases, implies, flexible_tags, muted_tags };
 }
 
 export function configToDict(cfg: PlannerConfig): PlannerConfig {
@@ -316,6 +341,7 @@ export function configToDict(cfg: PlannerConfig): PlannerConfig {
   return {
     scope_query: cfg.scope_query,
     tag_prefix: cfg.tag_prefix,
+    match_mode: cfg.match_mode === 'all' ? 'all' : 'any',
     inherit_tags: cfg.inherit_tags,
     group_inherited: cfg.group_inherited,
     aliases,
@@ -957,10 +983,21 @@ function orderMoveLegs(
 
 // ---- Full Planner Evaluation -----------------------------------------------
 
-export function loadPlannerContexts(tables: DbTables): PlannerContext[] {
-  const rows = [...(tables.planner_context ?? [])].sort(
+export function loadPlannerProfiles(tables: DbTables): PlannerProfile[] {
+  const rows = [...(tables.planner_profile ?? [])].sort(
     (a, b) => a.position - b.position || a.id - b.id,
   );
+  if (rows.length === 0) {
+    return [{ id: 1, name: 'Default', position: 0 }];
+  }
+  return rows.map((r) => ({ id: r.id, name: r.name, position: r.position }));
+}
+
+export function loadPlannerContexts(tables: DbTables, profileId = 1): PlannerContext[] {
+  const pid = Math.trunc(profileId);
+  const rows = [...(tables.planner_context ?? [])]
+    .filter((r) => (r.profile_id ?? 1) === pid)
+    .sort((a, b) => a.position - b.position || a.id - b.id);
   return rows.map((r) => {
     let rawTags: unknown = [];
     try {
@@ -970,6 +1007,7 @@ export function loadPlannerContexts(tables: DbTables): PlannerContext[] {
     }
     return {
       id: r.id,
+      profile_id: r.profile_id ?? 1,
       name: r.name,
       tags: normalizeContextTags(rawTags),
       cost: sanitizeCost(r.cost),
@@ -979,8 +1017,12 @@ export function loadPlannerContexts(tables: DbTables): PlannerContext[] {
   });
 }
 
-export function loadPlannerConfig(tables: DbTables): PlannerConfig {
-  const row = (tables.planner_state ?? []).find((r) => r.key === 'config');
+export function loadPlannerConfig(tables: DbTables, profileId = 1): PlannerConfig {
+  const pid = Math.trunc(profileId);
+  const key = plannerStateKey('config', pid);
+  const row =
+    (tables.planner_state ?? []).find((r) => r.key === key) ??
+    (pid === 1 ? (tables.planner_state ?? []).find((r) => r.key === 'config') : undefined);
   if (!row) return defaultPlannerConfig();
   try {
     return normalizeConfig(JSON.parse(row.value_json));
@@ -989,8 +1031,12 @@ export function loadPlannerConfig(tables: DbTables): PlannerConfig {
   }
 }
 
-export function loadPlannerSession(tables: DbTables): PlannerSession {
-  const row = (tables.planner_state ?? []).find((r) => r.key === 'session');
+export function loadPlannerSession(tables: DbTables, profileId = 1): PlannerSession {
+  const pid = Math.trunc(profileId);
+  const key = plannerStateKey('session', pid);
+  const row =
+    (tables.planner_state ?? []).find((r) => r.key === key) ??
+    (pid === 1 ? (tables.planner_state ?? []).find((r) => r.key === 'session') : undefined);
   if (!row) return defaultPlannerSession();
   try {
     return normalizeSession(JSON.parse(row.value_json));
@@ -999,11 +1045,11 @@ export function loadPlannerSession(tables: DbTables): PlannerSession {
   }
 }
 
-export function evaluatePlanner(tables: DbTables, index?: NodeIndex): PlannerResult {
+export function evaluatePlanner(tables: DbTables, index?: NodeIndex, profileId = 1): PlannerResult {
   const idx = index ?? new NodeIndex(tables.node);
-  const contexts = loadPlannerContexts(tables);
-  const config = loadPlannerConfig(tables);
-  const session = loadPlannerSession(tables);
+  const contexts = loadPlannerContexts(tables, profileId);
+  const config = loadPlannerConfig(tables, profileId);
+  const session = loadPlannerSession(tables, profileId);
 
   // 1. Context tag support & recognised vocabulary K
   const ctxSupport = new Map<number, Set<string>>();
@@ -1229,9 +1275,12 @@ export function evaluatePlanner(tables: DbTables, index?: NodeIndex): PlannerRes
   const exhausted = (key: string, itemKey: string): boolean =>
     session.visits[key]?.exhausted_ids.includes(itemKey) ?? false;
 
+  const matchAll = config.match_mode === 'all';
   const rawCandidates: CandidateStop[] = contexts.map((c) => {
     const sup = ctxSupport.get(c.id)!;
-    const matched = activeItems.filter((it) => it.tags.some((t) => sup.has(t)));
+    const matched = matchAll
+      ? activeItems.filter((it) => it.tags.length > 0 && it.tags.every((t) => sup.has(t)))
+      : activeItems.filter((it) => it.tags.some((t) => sup.has(t)));
     return {
       key: `ctx:${c.id}`,
       name: c.name,

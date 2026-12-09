@@ -86,9 +86,14 @@ export default async function ({ client: c, settle }: { client: TreenodeClient; 
   await step(c.shiftVoiceReadout(v1, 1));
   await step(c.deleteVoiceReadout(v2));
 
-  // context / batch planner
-  const pc1 = real('planner_context', (await step(c.savePlannerContext('Shop', ['coles', 'kmart'], 1.5, false))).id);
-  const pc2 = real('planner_context', (await step(c.savePlannerContext('Desk', ['code'], 0.5, true))).id);
+  // context / batch planner (profiles + contexts + match_mode + config + session)
+  const pp2 = real('planner_profile', (await step(c.createPlannerProfile('Activities'))).id);
+  const ppTmp = real('planner_profile', (await step(c.createPlannerProfile('TempProf'))).id);
+  await step(c.renamePlannerProfile(pp2, 'Weekend Activities'));
+  await step(c.deletePlannerProfile(ppTmp));
+  const pc1 = real('planner_context', (await step(c.savePlannerContext('Shop', ['coles', 'kmart'], 1.5, false, 1))).id);
+  const pc2 = real('planner_context', (await step(c.savePlannerContext('Desk', ['code'], 0.5, true, 1))).id);
+  const pcAct = real('planner_context', (await step(c.savePlannerContext('Shop', ['sunny', 'beach'], 1.0, false, pp2))).id);
   await step(c.updatePlannerContext(pc1, { name: 'Supermarket', tags: ['coles', 'woolworths'], cost: 1.0 }));
   await step(c.setPlannerContextPinned(pc1, true));
   await step(c.shiftPlannerContext(pc1, 1));
@@ -96,13 +101,25 @@ export default async function ({ client: c, settle }: { client: TreenodeClient; 
   await step(c.setPlannerConfig({
     scope_query: 'has:tags',
     tag_prefix: '',
+    match_mode: 'any',
     inherit_tags: true,
     group_inherited: true,
     aliases: { woolies: 'woolworths' },
     implies: { coles: ['supermarket'] },
     flexible_tags: ['errand'],
     muted_tags: [],
-  }));
+  }, 1));
+  await step(c.setPlannerConfig({
+    scope_query: '',
+    tag_prefix: '',
+    match_mode: 'all',
+    inherit_tags: true,
+    group_inherited: false,
+    aliases: {},
+    implies: {},
+    flexible_tags: [],
+    muted_tags: [],
+  }, pp2));
   await step(c.setPlannerSession({
     order: [`ctx:${pc1}`],
     visits: {},
@@ -111,7 +128,16 @@ export default async function ({ client: c, settle }: { client: TreenodeClient; 
     legs_done: {},
     paused_nodes: [],
     dismissed: {},
-  }));
+  }, 1));
+  await step(c.setPlannerSession({
+    order: [`ctx:${pcAct}`],
+    visits: {},
+    assignments: {},
+    pinned_places: [],
+    legs_done: {},
+    paused_nodes: [],
+    dismissed: {},
+  }, pp2));
 
   // trash
   const oa = byName('Outline A');

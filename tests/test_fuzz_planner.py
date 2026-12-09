@@ -28,6 +28,7 @@ from treenode.core.planner import (
     evaluate_planner,
     load_planner_config,
     load_planner_contexts,
+    load_planner_profiles,
     load_planner_session,
     normalize_place_name,
     session_to_dict,
@@ -60,8 +61,15 @@ _PLACES = ("Northland", "Hawker St", "Hawker St.", "hawker st", "Corner", "Café
 
 
 def _assert_planner_invariants(store: Store, seed: int, step: int) -> None:
-    res = evaluate_planner(store)
-    cfg = load_planner_config(store)
+    profiles = load_planner_profiles(store)
+    assert len(profiles) >= 1, f"seed={seed} step={step}: no planner profiles"
+    for prof in profiles:
+        _assert_profile_invariants(store, prof.id, seed, step)
+
+
+def _assert_profile_invariants(store: Store, profile_id: int, seed: int, step: int) -> None:
+    res = evaluate_planner(store, profile_id=profile_id)
+    cfg = load_planner_config(store, profile_id=profile_id)
 
     # 1. Strict disjointness: no item_key appears more than once across stops, needs_assignment, unmatched
     seen_stop_keys: set[str] = set()
@@ -160,6 +168,7 @@ def test_fuzz_planner_state_machine(seed: int) -> None:
         ops.set_planner_config(s, {
             "scope_query": rnd.choice(["", "", "completed=false", "has:tags"]),
             "tag_prefix": "ctx/" if use_prefix else "",
+            "match_mode": rnd.choice(["any", "any", "all"]),
             "inherit_tags": rnd.random() < 0.85,
             "group_inherited": rnd.random() < 0.8,
             "aliases": {"woolies": "woolworths"} if (not use_prefix and rnd.random() < 0.6) else {},
@@ -192,13 +201,17 @@ def test_fuzz_planner_state_machine(seed: int) -> None:
 
         _assert_planner_invariants(s, seed, 0)
 
-        # Random walk of 18 stateful mutations
+        # Random walk of 18 stateful mutations across active profile(s)
+        active_pid = 1
         for step in range(1, 19):
+            profs = load_planner_profiles(s)
+            if not any(p.id == active_pid for p in profs):
+                active_pid = profs[0].id
             live = list(s.index.walk())
-            ctxs = load_planner_contexts(s)
-            res = evaluate_planner(s)
-            sess = session_to_dict(load_planner_session(s))
-            cfg = config_to_dict(load_planner_config(s))
+            ctxs = load_planner_contexts(s, profile_id=active_pid)
+            res = evaluate_planner(s, profile_id=active_pid)
+            sess = session_to_dict(load_planner_session(s, profile_id=active_pid))
+            cfg = config_to_dict(load_planner_config(s, profile_id=active_pid))
 
             action = rnd.choice([
                 "create_node", "rename_node", "move_node", "toggle_cb", "trash_node",
@@ -206,6 +219,7 @@ def test_fuzz_planner_state_machine(seed: int) -> None:
                 "mark_visited", "assign_flex", "advance_leg", "undo_leg",
                 "pause_node", "dismiss_node", "reorder_stops", "new_session",
                 "edit_config", "undo_redo", "sync_temp_push",
+                "create_profile", "switch_profile", "rename_profile", "delete_profile",
             ])
 
             try:
@@ -233,6 +247,7 @@ def test_fuzz_planner_state_machine(seed: int) -> None:
                     ops.save_planner_context(
                         s, cname, rnd.sample(tag_pool, rnd.randint(1, 2)),
                         rnd.choice([0.5, 1.0, 2.5]), pinned=rnd.random() < 0.3,
+                        profile_id=active_pid,
                     )
                 elif action == "edit_ctx" and ctxs:
                     c = rnd.choice(ctxs)
@@ -256,11 +271,11 @@ def test_fuzz_planner_state_machine(seed: int) -> None:
                     iids = list(dict.fromkeys(prev["item_ids"] + active_keys))
                     eids = list(dict.fromkeys(prev["exhausted_ids"] + (active_keys if st.return_visit else [])))
                     sess["visits"][bkey] = {"item_ids": iids, "exhausted_ids": eids}
-                    ops.set_planner_session(s, sess)
+                    ops.set_planner_session(s, sess, profile_id=active_pid)
                 elif action == "assign_flex" and res.needs_assignment:
                     it = rnd.choice(res.needs_assignment)
                     sess["assignments"][it.item_key] = rnd.choice(_PLACES)
-                    ops.set_planner_session(s, sess)
+                    ops.set_planner_session(s, sess, profile_id=active_pid)
                 elif action == "advance_leg":
                     active_legs = [
                         it for st in res.stops for it in st.items
@@ -270,74 +285,97 @@ def test_fuzz_planner_state_machine(seed: int) -> None:
                         it = rnd.choice(active_legs)
                         if it.leg.index + 1 < it.leg.count:
                             sess["legs_done"][str(it.leg.source_id)] = it.leg.index + 1
-                            ops.set_planner_session(s, sess)
+                            ops.set_planner_session(s, sess, profile_id=active_pid)
                 elif action == "undo_leg" and sess["legs_done"]:
                     k = rnd.choice(list(sess["legs_done"].keys()))
                     if sess["legs_done"][k] <= 1:
                         del sess["legs_done"][k]
                     else:
                         sess["legs_done"][k] -= 1
-                    ops.set_planner_session(s, sess)
+                    ops.set_planner_session(s, sess, profile_id=active_pid)
                 elif action == "pause_node" and live:
                     nid = rnd.choice(live)
                     if nid in sess["paused_nodes"]:
                         sess["paused_nodes"] = [x for x in sess["paused_nodes"] if x != nid]
                     else:
                         sess["paused_nodes"].append(nid)
-                    ops.set_planner_session(s, sess)
+                    ops.set_planner_session(s, sess, profile_id=active_pid)
                 elif action == "dismiss_node":
                     all_act = [it for st in res.stops for it in st.items]
                     if all_act:
                         it = rnd.choice(all_act)
                         sess["dismissed"][str(it.node_id)] = it.fingerprint
-                        ops.set_planner_session(s, sess)
+                        ops.set_planner_session(s, sess, profile_id=active_pid)
                 elif action == "reorder_stops" and len(res.stops) >= 2:
                     keys = [st.key for st in res.stops]
                     rnd.shuffle(keys)
                     sess["order"] = keys
-                    ops.set_planner_session(s, sess)
+                    ops.set_planner_session(s, sess, profile_id=active_pid)
                 elif action == "new_session":
                     ops.set_planner_session(s, {
                         "paused_nodes": sess["paused_nodes"],
                         "dismissed": sess["dismissed"],
-                    })
+                    }, profile_id=active_pid)
                 elif action == "edit_config":
+                    cfg["match_mode"] = rnd.choice(["any", "all"])
                     cfg["inherit_tags"] = rnd.random() < 0.8
                     cfg["group_inherited"] = rnd.random() < 0.8
                     cfg["scope_query"] = rnd.choice(["", "completed=false", "has:tags", "is:root"])
                     if rnd.random() < 0.3:
                         cfg["muted_tags"] = [rnd.choice(tag_pool)] if rnd.random() < 0.5 else []
-                    ops.set_planner_config(s, cfg)
+                    ops.set_planner_config(s, cfg, profile_id=active_pid)
+                elif action == "create_profile":
+                    if len(profs) < 4:
+                        active_pid = ops.create_planner_profile(s, f"Prof_{step}")
+                elif action == "switch_profile":
+                    active_pid = rnd.choice(profs).id
+                elif action == "rename_profile":
+                    ops.rename_planner_profile(s, active_pid, f"Renamed_{step}")
+                elif action == "delete_profile":
+                    if len(profs) > 1:
+                        ops.delete_planner_profile(s, active_pid)
+                        active_pid = load_planner_profiles(s)[0].id
                 elif action == "undo_redo":
-                    before = evaluate_planner(s)
+                    before_all = {p.id: evaluate_planner(s, profile_id=p.id) for p in profs}
                     if s.undo() is not None:
                         _assert_planner_invariants(s, seed, step)
                         assert s.redo() is not None
-                        assert evaluate_planner(s) == before, f"seed={seed} step={step}: redo changed planner output"
+                        after_all = {p.id: evaluate_planner(s, profile_id=p.id) for p in load_planner_profiles(s)}
+                        assert after_all == before_all, f"seed={seed} step={step}: redo changed planner output"
                 elif action == "sync_temp_push":
+                    t_pid = -(step * 10 + 3) if rnd.random() < 0.4 else active_pid
                     t_cid = -(step * 10 + 1)
                     t_nid = -(step * 10 + 2)
                     t_tag = rnd.choice(tag_pool)
-                    r = sync.apply_sync_ops(s, f"fuzz_{seed}", [
+                    batch = []
+                    if t_pid < 0:
+                        batch.append({
+                            "op_id": f"p_{step}",
+                            "type": "planner_profile.create",
+                            "ts": f"2099-01-01T01:{step:02d}:00.000000Z",
+                            "payload": {"temp_id": t_pid, "name": f"SyncProf_{step}"},
+                        })
+                    batch.extend([
                         {
                             "op_id": f"c_{step}",
                             "type": "planner_context.save",
-                            "ts": f"2026-12-09T01:{step:02d}:00.000001Z",
-                            "payload": {"temp_id": t_cid, "name": f"SyncCtx_{step}", "tags": [t_tag], "cost": 1.0},
+                            "ts": f"2099-01-01T01:{step:02d}:00.000001Z",
+                            "payload": {"temp_id": t_cid, "profile_id": t_pid, "name": f"SyncCtx_{step}", "tags": [t_tag], "cost": 1.0},
                         },
                         {
                             "op_id": f"n_{step}",
                             "type": "node.create",
-                            "ts": f"2026-12-09T01:{step:02d}:00.000002Z",
+                            "ts": f"2099-01-01T01:{step:02d}:00.000002Z",
                             "payload": {"temp_id": t_nid, "name": f"SyncTask_{step} #{t_tag}", "parent_id": None, "type_id": 1},
                         },
                         {
                             "op_id": f"s_{step}",
                             "type": "planner_state.set_session",
-                            "ts": f"2026-12-09T01:{step:02d}:00.000003Z",
-                            "payload": {"session": {"order": [f"ctx:{t_cid}"], "paused_nodes": [t_nid]}},
+                            "ts": f"2099-01-01T01:{step:02d}:00.000003Z",
+                            "payload": {"profile_id": t_pid, "session": {"order": [f"ctx:{t_cid}"], "paused_nodes": [t_nid]}},
                         },
                     ])
+                    r = sync.apply_sync_ops(s, f"fuzz_{seed}", batch)
                     assert r["ok"] is True
             except TreenodeError:
                 pass
@@ -349,11 +387,12 @@ def test_fuzz_planner_state_machine(seed: int) -> None:
         assert not issues, f"seed={seed}: integrity issues {issues}"
 
         if seed % 5 == 0:
-            before_eval = evaluate_planner(s)
+            before_eval = {p.id: evaluate_planner(s, profile_id=p.id) for p in load_planner_profiles(s)}
             snap_id = versioning.create_db_snapshot(s, f"s{seed}")
-            ops.set_planner_config(s, {"scope_query": "#nonexistent_tag_xyz"})
+            ops.set_planner_config(s, {"scope_query": "#nonexistent_tag_xyz"}, profile_id=load_planner_profiles(s)[0].id)
             versioning.restore_db_snapshot(s, snap_id, auto_snapshot=False)
-            assert evaluate_planner(s) == before_eval, f"seed={seed}: snapshot restore diverged"
+            after_eval = {p.id: evaluate_planner(s, profile_id=p.id) for p in load_planner_profiles(s)}
+            assert after_eval == before_eval, f"seed={seed}: snapshot restore diverged"
 
             exported = export_text(s, "json")
             s2 = _fresh_store()
@@ -361,6 +400,7 @@ def test_fuzz_planner_state_machine(seed: int) -> None:
                 import_text(s2, "json", exported)
                 d1 = json.loads(exported)
                 d2 = json.loads(export_text(s2, "json"))
+                assert d2.get("planner_profiles") == d1.get("planner_profiles")
                 assert d2.get("planner_contexts") == d1.get("planner_contexts")
                 assert d2.get("planner_config") == d1.get("planner_config")
             finally:

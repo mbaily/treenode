@@ -5,7 +5,7 @@
 
 import type { DbTables, IdMap, LwwMap, SyncOp, TableName } from './types';
 import { TABLE_PKS } from './types';
-import { remapPlannerSessionDict, stableJsonStringify } from './domain/planner';
+import { remapPlannerSessionDict, remapPlannerStateKey, stableJsonStringify } from './domain/planner';
 
 let _lastEpochMs = 0;
 let _subMsCounter = 0;
@@ -117,12 +117,13 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
   const bmap = idMap.bookmark;
   const smap = idMap.saved_search;
   const vmap = idMap.voice_readout;
+  const ppmap = idMap.planner_profile;
   const pcmap = idMap.planner_context;
   const brmap = idMap.node_branch;
   const nsmap = idMap.node_snapshot;
   const dsmap = idMap.db_snapshot;
 
-  const hasAny = Boolean(nmap || tmap || fmap || bmap || smap || vmap || brmap || nsmap || dsmap);
+  const hasAny = Boolean(nmap || tmap || fmap || bmap || smap || vmap || ppmap || pcmap || brmap || nsmap || dsmap);
   if (!hasAny) return tables;
 
   // Lookup field_def kinds before remapping so we know which field_values are node_link / text
@@ -193,21 +194,27 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
       ...v,
       id: mapReq(vmap, v.id),
     })),
+    planner_profile: (tables.planner_profile ?? []).map((p) => ({
+      ...p,
+      id: mapReq(ppmap, p.id),
+    })),
     planner_context: (tables.planner_context ?? []).map((c) => ({
       ...c,
       id: mapReq(pcmap, c.id),
+      profile_id: mapReq(ppmap, c.profile_id ?? 1),
     })),
     planner_state: (tables.planner_state ?? []).map((r) => {
-      if (r.key === 'session' && (nmap || pcmap)) {
+      const nextKey = remapPlannerStateKey(r.key, ppmap);
+      if ((nextKey === 'session' || nextKey.startsWith('session:')) && (nmap || pcmap)) {
         try {
           const parsed = JSON.parse(r.value_json);
           const remapped = remapPlannerSessionDict(parsed, nmap, pcmap);
-          return { ...r, value_json: stableJsonStringify(remapped) };
+          return { key: nextKey, value_json: stableJsonStringify(remapped) };
         } catch {
-          return r;
+          return { ...r, key: nextKey };
         }
       }
-      return r;
+      return nextKey === r.key ? r : { ...r, key: nextKey };
     }),
     node_branch: tables.node_branch.map((b) => ({
       ...b,
@@ -236,6 +243,7 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
   const bmap = idMap.bookmark;
   const smap = idMap.saved_search;
   const vmap = idMap.voice_readout;
+  const ppmap = idMap.planner_profile;
   const pcmap = idMap.planner_context;
   const brmap = idMap.node_branch;
   const nsmap = idMap.node_snapshot;
@@ -273,6 +281,7 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
     if ('bookmark_id' in p) p.bookmark_id = mapVal(bmap, p.bookmark_id);
     if ('search_id' in p) p.search_id = mapVal(smap, p.search_id);
     if ('readout_id' in p) p.readout_id = mapVal(vmap, p.readout_id);
+    if ('profile_id' in p) p.profile_id = mapVal(ppmap, p.profile_id);
     if ('context_id' in p) p.context_id = mapVal(pcmap, p.context_id);
     if (op.type === 'planner_state.set_session' && p.session && typeof p.session === 'object' && (nmap || pcmap)) {
       p.session = remapPlannerSessionDict(p.session, nmap, pcmap);

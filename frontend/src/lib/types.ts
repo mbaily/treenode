@@ -117,8 +117,15 @@ export interface VoiceReadoutRow {
   pinned?: number;
 }
 
+export interface PlannerProfileRow {
+  id: number;
+  name: string;
+  position: number;
+}
+
 export interface PlannerContextRow {
   id: number;
+  profile_id?: number;
   name: string;
   /** JSON array of normalised tag strings */
   tags: string;
@@ -173,6 +180,7 @@ export interface DbTables {
   bookmark: BookmarkRow[];
   saved_search: SavedSearchRow[];
   voice_readout: VoiceReadoutRow[];
+  planner_profile: PlannerProfileRow[];
   planner_context: PlannerContextRow[];
   planner_state: PlannerStateRow[];
   node_branch: NodeBranchRow[];
@@ -192,6 +200,7 @@ export const TABLE_NAMES: TableName[] = [
   'bookmark',
   'saved_search',
   'voice_readout',
+  'planner_profile',
   'planner_context',
   'planner_state',
   'node_branch',
@@ -210,6 +219,7 @@ export const TABLE_PKS: Record<TableName, string[]> = {
   bookmark: ['id'],
   saved_search: ['id'],
   voice_readout: ['id'],
+  planner_profile: ['id'],
   planner_context: ['id'],
   planner_state: ['key'],
   node_branch: ['id'],
@@ -382,6 +392,7 @@ export function emptyTables(): DbTables {
     bookmark: [],
     saved_search: [],
     voice_readout: [],
+    planner_profile: [{ id: 1, name: 'Default', position: 0 }],
     planner_context: [],
     planner_state: [],
     node_branch: [],

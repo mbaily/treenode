@@ -43,14 +43,23 @@ _COMBINING_RE = re.compile(r"[\u0300-\u036f]+")
 _NON_WORD_RE = re.compile(r"[\W_]+")
 _CTX_KEY_RE = re.compile(r"^ctx:(-?\d+)(~visit\d+)?$")
 _ITEM_KEY_RE = re.compile(r"^node:(-?\d+)(~leg\d+)?$")
+_STATE_KEY_RE = re.compile(r"^(config|session):(-?\d+)$")
 
 
 # ---- Data structures -------------------------------------------------------
 
 
 @dataclass(frozen=True)
+class PlannerProfile:
+    id: int
+    name: str
+    position: int
+
+
+@dataclass(frozen=True)
 class PlannerContext:
     id: int
+    profile_id: int
     name: str
     tags: tuple[str, ...]
     cost: float
@@ -62,6 +71,7 @@ class PlannerContext:
 class PlannerConfig:
     scope_query: str = ""
     tag_prefix: str = ""
+    match_mode: str = "any"  # "any" (OR) | "all" (AND)
     inherit_tags: bool = True
     group_inherited: bool = True
     aliases: dict[str, str] = field(default_factory=dict)
@@ -227,6 +237,7 @@ def normalize_config(raw: Any) -> PlannerConfig:
         return PlannerConfig()
     scope_query = str(raw.get("scope_query") or "").strip()
     tag_prefix = clean_tag_prefix(str(raw.get("tag_prefix") or ""))
+    match_mode = "all" if str(raw.get("match_mode") or "").strip().lower() == "all" else "any"
     inherit_tags = bool(raw.get("inherit_tags", True))
     group_inherited = bool(raw.get("group_inherited", True))
 
@@ -255,6 +266,7 @@ def normalize_config(raw: Any) -> PlannerConfig:
     return PlannerConfig(
         scope_query=scope_query,
         tag_prefix=tag_prefix,
+        match_mode=match_mode,
         inherit_tags=inherit_tags,
         group_inherited=group_inherited,
         aliases=aliases,
@@ -268,6 +280,7 @@ def config_to_dict(cfg: PlannerConfig) -> dict[str, Any]:
     return {
         "scope_query": cfg.scope_query,
         "tag_prefix": cfg.tag_prefix,
+        "match_mode": "all" if cfg.match_mode == "all" else "any",
         "inherit_tags": cfg.inherit_tags,
         "group_inherited": cfg.group_inherited,
         "aliases": dict(sorted(cfg.aliases.items())),
@@ -275,6 +288,20 @@ def config_to_dict(cfg: PlannerConfig) -> dict[str, Any]:
         "flexible_tags": list(cfg.flexible_tags),
         "muted_tags": list(cfg.muted_tags),
     }
+
+
+def planner_state_key(kind: str, profile_id: int = 1) -> str:
+    return f"{kind}:{int(profile_id)}"
+
+
+def remap_planner_state_key(key: str, profile_map: dict[int, int] | None = None) -> str:
+    if not profile_map:
+        return key
+    m = _STATE_KEY_RE.match(key)
+    if not m:
+        return key
+    pid = int(m.group(2))
+    return f"{m.group(1)}:{profile_map.get(pid, pid)}"
 
 
 def normalize_session(raw: Any) -> PlannerSession:
@@ -864,8 +891,21 @@ def _order_move_legs(
 # ---- Full Planner Evaluation -----------------------------------------------
 
 
-def load_planner_contexts(store: Store) -> list[PlannerContext]:
-    rows = store.read("SELECT * FROM planner_context ORDER BY position, id")
+def load_planner_profiles(store: Store) -> list[PlannerProfile]:
+    rows = store.read("SELECT * FROM planner_profile ORDER BY position, id")
+    if not rows:
+        return [PlannerProfile(id=1, name="Default", position=0)]
+    return [
+        PlannerProfile(id=int(r["id"]), name=str(r["name"]), position=int(r["position"]))
+        for r in rows
+    ]
+
+
+def load_planner_contexts(store: Store, profile_id: int = 1) -> list[PlannerContext]:
+    rows = store.read(
+        "SELECT * FROM planner_context WHERE profile_id = ? ORDER BY position, id",
+        (int(profile_id),),
+    )
     out: list[PlannerContext] = []
     for r in rows:
         try:
@@ -875,6 +915,7 @@ def load_planner_contexts(store: Store) -> list[PlannerContext]:
         out.append(
             PlannerContext(
                 id=int(r["id"]),
+                profile_id=int(r.get("profile_id", 1)),
                 name=str(r["name"]),
                 tags=tuple(normalize_context_tags(raw_tags)),
                 cost=sanitize_cost(r["cost"]),
@@ -885,8 +926,10 @@ def load_planner_contexts(store: Store) -> list[PlannerContext]:
     return out
 
 
-def load_planner_config(store: Store) -> PlannerConfig:
-    row = store.get("planner_state", "config")
+def load_planner_config(store: Store, profile_id: int = 1) -> PlannerConfig:
+    row = store.get("planner_state", planner_state_key("config", profile_id))
+    if row is None and int(profile_id) == 1:
+        row = store.get("planner_state", "config")
     if row is None:
         return PlannerConfig()
     try:
@@ -896,8 +939,10 @@ def load_planner_config(store: Store) -> PlannerConfig:
     return normalize_config(data)
 
 
-def load_planner_session(store: Store) -> PlannerSession:
-    row = store.get("planner_state", "session")
+def load_planner_session(store: Store, profile_id: int = 1) -> PlannerSession:
+    row = store.get("planner_state", planner_state_key("session", profile_id))
+    if row is None and int(profile_id) == 1:
+        row = store.get("planner_state", "session")
     if row is None:
         return PlannerSession()
     try:
@@ -907,11 +952,11 @@ def load_planner_session(store: Store) -> PlannerSession:
     return normalize_session(data)
 
 
-def evaluate_planner(store: Store) -> PlannerResult:
-    """Evaluate the full Context / Batch Planner over ``store``."""
-    contexts = load_planner_contexts(store)
-    config = load_planner_config(store)
-    session = load_planner_session(store)
+def evaluate_planner(store: Store, profile_id: int = 1) -> PlannerResult:
+    """Evaluate the full Context / Batch Planner over ``store`` for ``profile_id``."""
+    contexts = load_planner_contexts(store, profile_id)
+    config = load_planner_config(store, profile_id)
+    session = load_planner_session(store, profile_id)
 
     # 1. Context tag support (upward closure under aliases + implies) & recognised set K
     ctx_support: dict[int, set[str]] = {
@@ -1115,9 +1160,13 @@ def evaluate_planner(store: Store) -> PlannerResult:
         return bool(v and item_key in v.exhausted_ids)
 
     raw_candidates: list[CandidateStop] = []
+    match_all = config.match_mode == "all"
     for c in contexts:
         sup = ctx_support[c.id]
-        matched = tuple(it for it in active_items if any(t in sup for t in it.tags))
+        if match_all:
+            matched = tuple(it for it in active_items if it.tags and all(t in sup for t in it.tags))
+        else:
+            matched = tuple(it for it in active_items if any(t in sup for t in it.tags))
         raw_candidates.append(
             CandidateStop(
                 key=f"ctx:{c.id}",

@@ -209,29 +209,68 @@ def _export_in_snapshot(store: Store, roots: list[int] | None = None) -> str:
                 }
                 for v in voice_rows
             ]
-        ctx_rows = store.read("SELECT * FROM planner_context ORDER BY position, id")
-        if ctx_rows:
-            from treenode.core.planner import normalize_context_tags, sanitize_cost
+        from treenode.core.planner import (
+            config_to_dict,
+            load_planner_profiles,
+            normalize_config,
+            normalize_context_tags,
+            planner_state_key,
+            sanitize_cost,
+        )
 
-            doc["planner_contexts"] = [
-                {
-                    "name": c["name"],
-                    "tags": normalize_context_tags(json.loads(c["tags"] or "[]")),
-                    **({"cost": sanitize_cost(c["cost"])} if sanitize_cost(c["cost"]) != 1.0 else {}),
-                    **({"pinned": True} if c.get("pinned") else {}),
+        profiles = load_planner_profiles(store)
+        single_default = len(profiles) == 1 and profiles[0].id == 1 and profiles[0].name.casefold() == "default"
+        if single_default:
+            ctx_rows = store.read("SELECT * FROM planner_context WHERE profile_id = 1 ORDER BY position, id")
+            if ctx_rows:
+                doc["planner_contexts"] = [
+                    {
+                        "name": c["name"],
+                        "tags": normalize_context_tags(json.loads(c["tags"] or "[]")),
+                        **({"cost": sanitize_cost(c["cost"])} if sanitize_cost(c["cost"]) != 1.0 else {}),
+                        **({"pinned": True} if c.get("pinned") else {}),
+                    }
+                    for c in ctx_rows
+                ]
+            cfg_row = store.get("planner_state", planner_state_key("config", 1)) or store.get("planner_state", "config")
+            if cfg_row is not None:
+                try:
+                    parsed_cfg = json.loads(cfg_row["value_json"])
+                except (TypeError, ValueError):
+                    parsed_cfg = None
+                if isinstance(parsed_cfg, dict):
+                    doc["planner_config"] = config_to_dict(normalize_config(parsed_cfg))
+        else:
+            exp_profiles = []
+            for prof in profiles:
+                ctx_rows = store.read(
+                    "SELECT * FROM planner_context WHERE profile_id = ? ORDER BY position, id",
+                    (prof.id,),
+                )
+                entry: dict[str, Any] = {
+                    "name": prof.name,
+                    "contexts": [
+                        {
+                            "name": c["name"],
+                            "tags": normalize_context_tags(json.loads(c["tags"] or "[]")),
+                            **({"cost": sanitize_cost(c["cost"])} if sanitize_cost(c["cost"]) != 1.0 else {}),
+                            **({"pinned": True} if c.get("pinned") else {}),
+                        }
+                        for c in ctx_rows
+                    ],
                 }
-                for c in ctx_rows
-            ]
-        cfg_row = store.get("planner_state", "config")
-        if cfg_row is not None:
-            from treenode.core.planner import config_to_dict, normalize_config
-
-            try:
-                parsed_cfg = json.loads(cfg_row["value_json"])
-            except (TypeError, ValueError):
-                parsed_cfg = None
-            if isinstance(parsed_cfg, dict):
-                doc["planner_config"] = config_to_dict(normalize_config(parsed_cfg))
+                cfg_row = store.get("planner_state", planner_state_key("config", prof.id))
+                if cfg_row is None and prof.id == 1:
+                    cfg_row = store.get("planner_state", "config")
+                if cfg_row is not None:
+                    try:
+                        parsed_cfg = json.loads(cfg_row["value_json"])
+                    except (TypeError, ValueError):
+                        parsed_cfg = None
+                    if isinstance(parsed_cfg, dict):
+                        entry["config"] = config_to_dict(normalize_config(parsed_cfg))
+                exp_profiles.append(entry)
+            doc["planner_profiles"] = exp_profiles
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -297,7 +336,7 @@ def _normalize_doc(raw: Any) -> dict[str, Any]:
                 raise ValidationError("invalid JSON export version")
             if ver > VERSION:
                 raise ValidationError("JSON export is from a newer version")
-            for key in ("types", "nodes", "bookmarks", "saved_searches", "voice_readouts", "planner_contexts"):
+            for key in ("types", "nodes", "bookmarks", "saved_searches", "voice_readouts", "planner_contexts", "planner_profiles"):
                 if key in raw and raw[key] is not None and not isinstance(raw[key], list):
                     raise ValidationError(f"JSON export '{key}' must be a list")
             if "planner_config" in raw and raw["planner_config"] is not None and not isinstance(raw["planner_config"], dict):
@@ -741,22 +780,63 @@ def import_doc(
             vid = ops.save_voice_readout(store, v["name"], v["query"], mw, skip_tags=bool(v.get("skip_tags")))
             if v.get("pinned"):
                 ops.set_voice_readout_pinned(store, vid, True)
-    for pc in _check_opt_list(doc.get("planner_contexts"), "'planner_contexts'"):
-        if not isinstance(pc, dict) or not isinstance(pc.get("name"), str):
-            raise ValidationError("planner_context entries must have a string 'name'")
-        raw_tags = pc.get("tags", [])
-        if not isinstance(raw_tags, list) or not all(isinstance(x, str) for x in raw_tags):
-            raise ValidationError("planner_context 'tags' must be a list of strings")
-        raw_cost = pc.get("cost", 1.0)
-        if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)) or raw_cost <= 0:
-            raise ValidationError("planner_context 'cost' must be a positive number")
-        if not tx.read_one("SELECT 1 FROM planner_context WHERE name = ? COLLATE NOCASE", (pc["name"].strip(),)):
-            ops.save_planner_context(
-                store, pc["name"], raw_tags, float(raw_cost), pinned=bool(pc.get("pinned")),
+    def _import_planner_contexts(raw_list: list[Any], target_pid: int) -> None:
+        for pc in raw_list:
+            if not isinstance(pc, dict) or not isinstance(pc.get("name"), str):
+                raise ValidationError("planner_context entries must have a string 'name'")
+            raw_tags = pc.get("tags", [])
+            if not isinstance(raw_tags, list) or not all(isinstance(x, str) for x in raw_tags):
+                raise ValidationError("planner_context 'tags' must be a list of strings")
+            raw_cost = pc.get("cost", 1.0)
+            if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)) or raw_cost <= 0:
+                raise ValidationError("planner_context 'cost' must be a positive number")
+            if not tx.read_one(
+                "SELECT 1 FROM planner_context WHERE profile_id = ? AND name = ? COLLATE NOCASE",
+                (target_pid, pc["name"].strip()),
+            ):
+                ops.save_planner_context(
+                    store, pc["name"], raw_tags, float(raw_cost),
+                    pinned=bool(pc.get("pinned")), profile_id=target_pid,
+                )
+
+    raw_profiles = _check_opt_list(doc.get("planner_profiles"), "'planner_profiles'")
+    if raw_profiles:
+        # If the DB is fresh (only empty Default profile), reuse id=1 for the first imported profile
+        existing_profs = tx.read("SELECT * FROM planner_profile ORDER BY position, id")
+        fresh_default = (
+            len(existing_profs) == 1
+            and existing_profs[0]["id"] == 1
+            and existing_profs[0]["name"].casefold() == "default"
+            and not tx.read("SELECT 1 FROM planner_context WHERE profile_id = 1")
+            and tx.get("planner_state", "config:1") is None
+        )
+        for idx_p, pp in enumerate(raw_profiles):
+            if not isinstance(pp, dict) or not isinstance(pp.get("name"), str):
+                raise ValidationError("planner_profile entries must have a string 'name'")
+            pname = pp["name"].strip()
+            if not pname:
+                raise ValidationError("profile name cannot be empty")
+            existing = tx.read_one(
+                "SELECT id FROM planner_profile WHERE name = ? COLLATE NOCASE", (pname,)
             )
-    raw_pcfg = doc.get("planner_config")
-    if raw_pcfg is not None:
-        if not isinstance(raw_pcfg, dict):
-            raise ValidationError("JSON export 'planner_config' must be an object")
-        ops.set_planner_config(store, raw_pcfg)
+            if existing is not None:
+                tpid = existing["id"]
+            elif idx_p == 0 and fresh_default:
+                ops.rename_planner_profile(store, 1, pname)
+                tpid = 1
+            else:
+                tpid = ops.create_planner_profile(store, pname)
+            _import_planner_contexts(_check_opt_list(pp.get("contexts"), "'contexts'"), tpid)
+            pcfg = pp.get("config")
+            if pcfg is not None:
+                if not isinstance(pcfg, dict):
+                    raise ValidationError("planner_profile 'config' must be an object")
+                ops.set_planner_config(store, pcfg, profile_id=tpid)
+    else:
+        _import_planner_contexts(_check_opt_list(doc.get("planner_contexts"), "'planner_contexts'"), 1)
+        raw_pcfg = doc.get("planner_config")
+        if raw_pcfg is not None:
+            if not isinstance(raw_pcfg, dict):
+                raise ValidationError("JSON export 'planner_config' must be an object")
+            ops.set_planner_config(store, raw_pcfg, profile_id=1)
     return root_ids

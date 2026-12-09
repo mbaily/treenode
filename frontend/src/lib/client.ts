@@ -1112,16 +1112,42 @@ export class TreenodeClient {
 
   // -- context / batch planner --
 
+  createPlannerProfile(name: string, opts?: CmdOpts<{ id: number; name: string }>): Promise<{ id: number; name: string }> {
+    return this.cmd(`Create planner profile '${name}'`, opts, (ctx) => {
+      const r = ops.createPlannerProfile(ctx, name);
+      return [r, 'planner_profile.create', { temp_id: r.id, name: r.name }];
+    });
+  }
+
+  renamePlannerProfile(profileId: number, name: string, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd(`Rename planner profile to '${name}'`, opts, (ctx) => {
+      const clean = ops.renamePlannerProfile(ctx, profileId, name);
+      return [undefined, 'planner_profile.rename', { profile_id: profileId, name: clean }];
+    });
+  }
+
+  deletePlannerProfile(profileId: number, opts?: CmdOpts<void>): Promise<void> {
+    return this.cmd('Delete planner profile', opts, (ctx) => {
+      ops.deletePlannerProfile(ctx, profileId);
+      return [undefined, 'planner_profile.delete', { profile_id: profileId }];
+    });
+  }
+
   savePlannerContext(
     name: string,
     tags: string | string[],
     cost = 1.0,
     pinned = false,
+    profileId = 1,
     opts?: CmdOpts<{ id: number }>,
   ): Promise<{ id: number }> {
     return this.cmd(`Save planner context '${name}'`, opts, (ctx) => {
-      const r = ops.savePlannerContext(ctx, name, tags, cost, pinned);
-      return [{ id: r.id }, 'planner_context.save', { temp_id: r.id, name, tags: r.tags, cost: r.cost, pinned }];
+      const r = ops.savePlannerContext(ctx, name, tags, cost, pinned, profileId);
+      return [
+        { id: r.id },
+        'planner_context.save',
+        { temp_id: r.id, profile_id: r.profileId, name, tags: r.tags, cost: r.cost, pinned },
+      ];
     });
   }
 
@@ -1157,19 +1183,19 @@ export class TreenodeClient {
     });
   }
 
-  setPlannerConfig(config: planner.PlannerConfig, opts?: CmdOpts<void>): Promise<void> {
+  setPlannerConfig(config: planner.PlannerConfig, profileId = 1, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Update planner settings', opts, (ctx) => {
       const clean = planner.configToDict(planner.normalizeConfig(config));
-      ops.setPlannerState(ctx, 'config', clean as unknown as Record<string, unknown>);
-      return [undefined, 'planner_state.set_config', { config: clean }];
+      ops.setPlannerState(ctx, 'config', clean as unknown as Record<string, unknown>, profileId);
+      return [undefined, 'planner_state.set_config', { profile_id: profileId, config: clean }];
     });
   }
 
-  setPlannerSession(session: planner.PlannerSession, opts?: CmdOpts<void>): Promise<void> {
+  setPlannerSession(session: planner.PlannerSession, profileId = 1, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Update planner session', opts, (ctx) => {
       const clean = planner.sessionToDict(planner.normalizeSession(session));
-      ops.setPlannerState(ctx, 'session', clean as unknown as Record<string, unknown>);
-      return [undefined, 'planner_state.set_session', { session: clean }];
+      ops.setPlannerState(ctx, 'session', clean as unknown as Record<string, unknown>, profileId);
+      return [undefined, 'planner_state.set_session', { profile_id: profileId, session: clean }];
     });
   }
 

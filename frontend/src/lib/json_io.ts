@@ -20,7 +20,15 @@ import { Sheet } from './domain/sheet';
 import { normalizeTag, parseTags } from './domain/tags';
 import { effectiveTypeFields, ownFieldDefs } from './domain/typesys';
 import { NodeIndex } from './index';
-import { configToDict, normalizeConfig, normalizeContextTags, sanitizeCost, stableJsonStringify } from './domain/planner';
+import {
+  configToDict,
+  loadPlannerProfiles,
+  normalizeConfig,
+  normalizeContextTags,
+  plannerStateKey,
+  sanitizeCost,
+  stableJsonStringify,
+} from './domain/planner';
 import { monotonicUtcNow } from './lww';
 import {
   emptyTables,
@@ -41,6 +49,7 @@ export interface TreenodeJsonDoc {
   bookmarks: Record<string, unknown>[];
   saved_searches?: Record<string, unknown>[];
   voice_readouts?: Record<string, unknown>[];
+  planner_profiles?: Record<string, unknown>[];
   planner_contexts?: Record<string, unknown>[];
   planner_config?: Record<string, unknown>;
 }
@@ -394,37 +403,64 @@ export function exportTablesToJson(tables: DbTables, roots?: number[] | null): s
           ...(v.pinned ? { pinned: true } : {}),
         }));
     }
-    const pcs = tables.planner_context ?? [];
-    if (pcs.length > 0) {
-      doc.planner_contexts = pcs
-        .slice()
-        .sort((a, b) => a.position - b.position || a.id - b.id)
-        .map((c) => {
-          let rawTags: unknown = [];
-          try {
-            rawTags = JSON.parse(c.tags || '[]');
-          } catch {
-            rawTags = [];
-          }
-          const cost = sanitizeCost(c.cost);
-          return {
-            name: c.name,
-            tags: normalizeContextTags(rawTags),
-            ...(cost !== 1.0 ? { cost } : {}),
-            ...(c.pinned ? { pinned: true } : {}),
-          };
-        });
-    }
-    const cfgRow = (tables.planner_state ?? []).find((r) => r.key === 'config');
-    if (cfgRow) {
+    const profiles = loadPlannerProfiles(tables);
+    const singleDefault =
+      profiles.length === 1 && profiles[0].id === 1 && pyCasefold(profiles[0].name) === 'default';
+    const packCtx = (c: (typeof tables.planner_context)[number]) => {
+      let rawTags: unknown = [];
       try {
-        const parsed = JSON.parse(cfgRow.value_json);
+        rawTags = JSON.parse(c.tags || '[]');
+      } catch {
+        rawTags = [];
+      }
+      const cost = sanitizeCost(c.cost);
+      return {
+        name: c.name,
+        tags: normalizeContextTags(rawTags),
+        ...(cost !== 1.0 ? { cost } : {}),
+        ...(c.pinned ? { pinned: true } : {}),
+      };
+    };
+    const loadRawCfg = (pid: number): Record<string, unknown> | undefined => {
+      const skey = plannerStateKey('config', pid);
+      const row =
+        (tables.planner_state ?? []).find((r) => r.key === skey) ??
+        (pid === 1 ? (tables.planner_state ?? []).find((r) => r.key === 'config') : undefined);
+      if (!row) return undefined;
+      try {
+        const parsed = JSON.parse(row.value_json);
         if (isPlainObject(parsed)) {
-          doc.planner_config = configToDict(normalizeConfig(parsed)) as unknown as Record<string, unknown>;
+          return configToDict(normalizeConfig(parsed)) as unknown as Record<string, unknown>;
         }
       } catch {
         // ignore malformed stored config
       }
+      return undefined;
+    };
+    if (singleDefault) {
+      const pcs = (tables.planner_context ?? []).filter((c) => (c.profile_id ?? 1) === 1);
+      if (pcs.length > 0) {
+        doc.planner_contexts = pcs
+          .slice()
+          .sort((a, b) => a.position - b.position || a.id - b.id)
+          .map(packCtx);
+      }
+      const cfg = loadRawCfg(1);
+      if (cfg) doc.planner_config = cfg;
+    } else {
+      doc.planner_profiles = profiles.map((prof) => {
+        const pcs = (tables.planner_context ?? [])
+          .filter((c) => (c.profile_id ?? 1) === prof.id)
+          .slice()
+          .sort((a, b) => a.position - b.position || a.id - b.id)
+          .map(packCtx);
+        const cfg = loadRawCfg(prof.id);
+        return {
+          name: prof.name,
+          contexts: pcs,
+          ...(cfg ? { config: cfg } : {}),
+        };
+      });
     }
   }
   return JSON.stringify(doc, null, 2) + '\n';
@@ -573,7 +609,7 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
     }
   }
 
-  for (const key of ['types', 'nodes', 'bookmarks', 'saved_searches', 'voice_readouts', 'planner_contexts'] as const) {
+  for (const key of ['types', 'nodes', 'bookmarks', 'saved_searches', 'voice_readouts', 'planner_contexts', 'planner_profiles'] as const) {
     if (key in doc && doc[key] !== null && doc[key] !== undefined && !Array.isArray(doc[key])) {
       throw new Error(`JSON export '${key}' must be a list`);
     }
@@ -1095,45 +1131,91 @@ export function importJsonToTables(text: string): { tables: DbTables; nextId: nu
     });
   }
 
-  const rawPlannerCtx = checkOptList(doc.planner_contexts, "'planner_contexts'");
-  const seenPcNames = new Set<string>();
-  let pcPos = 0;
-  for (const pcItem of rawPlannerCtx) {
-    if (!isPlainObject(pcItem) || typeof pcItem.name !== 'string') {
-      throw new Error("planner_context entries must have a string 'name'");
+  const importPlannerContexts = (rawList: unknown[], targetPid: number) => {
+    const seenPcNames = new Set<string>(
+      tables.planner_context
+        .filter((c) => (c.profile_id ?? 1) === targetPid)
+        .map((c) => pyCasefold(c.name)),
+    );
+    let pcPos = tables.planner_context.filter((c) => (c.profile_id ?? 1) === targetPid).length;
+    for (const pcItem of rawList) {
+      if (!isPlainObject(pcItem) || typeof pcItem.name !== 'string') {
+        throw new Error("planner_context entries must have a string 'name'");
+      }
+      const cleanName = pyStrip(pcItem.name);
+      if (!cleanName) throw new Error('context name cannot be empty');
+      const rawTags = 'tags' in pcItem ? pcItem.tags : [];
+      if (!Array.isArray(rawTags) || !rawTags.every((x) => typeof x === 'string')) {
+        throw new Error("planner_context 'tags' must be a list of strings");
+      }
+      const rawCost = 'cost' in pcItem ? pcItem.cost : 1.0;
+      if (typeof rawCost !== 'number' || !Number.isFinite(rawCost) || rawCost <= 0) {
+        throw new Error("planner_context 'cost' must be a positive number");
+      }
+      const pcKey = pyCasefold(cleanName);
+      if (seenPcNames.has(pcKey)) continue;
+      seenPcNames.add(pcKey);
+      tables.planner_context.push({
+        id: alloc(),
+        profile_id: targetPid,
+        name: cleanName,
+        tags: JSON.stringify(normalizeContextTags(rawTags)),
+        cost: rawCost,
+        position: pcPos++,
+        pinned: pcItem.pinned ? 1 : 0,
+      });
     }
-    const cleanName = pyStrip(pcItem.name);
-    if (!cleanName) throw new Error('context name cannot be empty');
-    const rawTags = 'tags' in pcItem ? pcItem.tags : [];
-    if (!Array.isArray(rawTags) || !rawTags.every((x) => typeof x === 'string')) {
-      throw new Error("planner_context 'tags' must be a list of strings");
-    }
-    const rawCost = 'cost' in pcItem ? pcItem.cost : 1.0;
-    if (typeof rawCost !== 'number' || !Number.isFinite(rawCost) || rawCost <= 0) {
-      throw new Error("planner_context 'cost' must be a positive number");
-    }
-    const pcKey = pyCasefold(cleanName);
-    if (seenPcNames.has(pcKey)) continue;
-    seenPcNames.add(pcKey);
-    tables.planner_context.push({
-      id: alloc(),
-      name: cleanName,
-      tags: JSON.stringify(normalizeContextTags(rawTags)),
-      cost: rawCost,
-      position: pcPos++,
-      pinned: pcItem.pinned ? 1 : 0,
-    });
-  }
+  };
 
-  if (doc.planner_config !== undefined && doc.planner_config !== null) {
-    if (!isPlainObject(doc.planner_config)) {
-      throw new Error("JSON export 'planner_config' must be an object");
+  const writePlannerConfig = (rawCfg: unknown, targetPid: number, label: string) => {
+    if (!isPlainObject(rawCfg)) {
+      throw new Error(`${label} must be an object`);
     }
-    const cleanCfg = configToDict(normalizeConfig(doc.planner_config));
-    tables.planner_state.push({
-      key: 'config',
-      value_json: stableJsonStringify(cleanCfg),
-    });
+    const cleanCfg = configToDict(normalizeConfig(rawCfg));
+    const skey = plannerStateKey('config', targetPid);
+    const valJson = stableJsonStringify(cleanCfg);
+    const existing = tables.planner_state.find((r) => r.key === skey);
+    if (existing) existing.value_json = valJson;
+    else tables.planner_state.push({ key: skey, value_json: valJson });
+  };
+
+  const rawPlannerProfiles = checkOptList(doc.planner_profiles, "'planner_profiles'");
+  if (rawPlannerProfiles.length > 0) {
+    let usedFreshDefault = false;
+    for (let idxP = 0; idxP < rawPlannerProfiles.length; idxP++) {
+      const ppItem = rawPlannerProfiles[idxP];
+      if (!isPlainObject(ppItem) || typeof ppItem.name !== 'string') {
+        throw new Error("planner_profile entries must have a string 'name'");
+      }
+      const pname = pyStrip(ppItem.name);
+      if (!pname) throw new Error('profile name cannot be empty');
+      const pKey = pyCasefold(pname);
+      const existing = tables.planner_profile.find((p) => pyCasefold(p.name) === pKey);
+      let tpid: number;
+      if (existing) {
+        tpid = existing.id;
+      } else if (idxP === 0 && !usedFreshDefault && tables.planner_profile.length === 1 && tables.planner_profile[0].id === 1) {
+        tables.planner_profile[0].name = pname;
+        tpid = 1;
+        usedFreshDefault = true;
+      } else {
+        tpid = alloc();
+        tables.planner_profile.push({
+          id: tpid,
+          name: pname,
+          position: tables.planner_profile.length,
+        });
+      }
+      importPlannerContexts(checkOptList(ppItem.contexts, "'contexts'"), tpid);
+      if (ppItem.config !== undefined && ppItem.config !== null) {
+        writePlannerConfig(ppItem.config, tpid, "planner_profile 'config'");
+      }
+    }
+  } else {
+    importPlannerContexts(checkOptList(doc.planner_contexts, "'planner_contexts'"), 1);
+    if (doc.planner_config !== undefined && doc.planner_config !== null) {
+      writePlannerConfig(doc.planner_config, 1, "JSON export 'planner_config'");
+    }
   }
 
   return { tables, nextId };

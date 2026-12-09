@@ -124,10 +124,12 @@ function genScenario(seed: number): FuzzScenario {
   const flexible_tags = rnd() < 0.6 ? [usePrefix ? 'ctx/flex' : pick(['errand', 'bank'])] : [];
   const muted_tags = rnd() < 0.3 ? [pick(tagPool)] : [];
   const scope_query = pick(['', '', '', 'completed=false', 'has:tags', '#urgent OR has:tags']);
+  const match_mode: PlannerConfig['match_mode'] = rnd() < 0.35 ? 'all' : 'any';
 
   const config: PlannerConfig = {
     scope_query,
     tag_prefix: tagPrefix,
+    match_mode,
     inherit_tags: rnd() < 0.85,
     group_inherited: rnd() < 0.75,
     aliases,
@@ -221,13 +223,15 @@ function runJsScenario(sc: FuzzScenario) {
   let nextDefId = 1;
   let nextNodeId = 1;
   let nextCtxId = 1;
+  let nextProfId = 2;
   const idx = new NodeIndex(tables.node);
-  const makeCtx = (allocId: () => number): ops.OpContext => ({ tables, index: idx, allocId });
+  const makeCtx = (allocId: () => number): ops.OpContext => ({ tables, index: idx, allocId, defaultCurrency: 'AUD' });
 
   const taskTid = ops.createType(makeCtx(() => nextTypeId++), 'Task');
   const cbDefId = ops.addFieldDef(makeCtx(() => nextDefId++), 'type', taskTid, 'done', 'checkbox');
   const nodeCtx = makeCtx(() => nextNodeId++);
   const ctxCtx = makeCtx(() => nextCtxId++);
+  const profCtx = makeCtx(() => nextProfId++);
 
   const nodeIds: number[] = [];
   const stack: number[] = [];
@@ -312,7 +316,19 @@ function runJsScenario(sc: FuzzScenario) {
   });
   ops.setPlannerState(ctx, 'session', session as unknown as Record<string, unknown>);
 
-  const finalRes = evaluatePlanner(tables, idx);
+  const finalRes = evaluatePlanner(tables, idx, 1);
+
+  // Also test a 2nd profile with opposite match_mode & overlapping context names
+  const pid2 = ops.createPlannerProfile(profCtx, 'ProfileTwo').id;
+  for (const c of sc.contexts.slice(0, 2)) {
+    ops.savePlannerContext(ctxCtx, c.name, c.tags, c.cost, c.pinned, pid2);
+  }
+  const cfg2: PlannerConfig = {
+    ...sc.config,
+    match_mode: sc.config.match_mode === 'all' ? 'any' : 'all',
+  };
+  ops.setPlannerState(ctx, 'config', configToDict(cfg2) as unknown as Record<string, unknown>, pid2);
+  const finalRes2 = evaluatePlanner(tables, idx, pid2);
   const parentNames = new Map(tables.node.filter((n) => n.deleted_at === null).map((n) => [n.id, n.name]));
 
   // Verify core invariants on JS side too
@@ -358,6 +374,7 @@ function runJsScenario(sc: FuzzScenario) {
 
   return {
     result: serializeResult(finalRes, parentNames, sc.config.group_inherited),
+    result2: serializeResult(finalRes2, parentNames, cfg2.group_inherited),
     remapped,
     normPlaces: PLACE_POOL.map(normalizePlaceName),
   };
@@ -509,7 +526,14 @@ for sc in scenarios:
         "dismissed": dismissed,
     })
 
-    final_res = evaluate_planner(s)
+    final_res = evaluate_planner(s, profile_id=1)
+    pid2 = ops.create_planner_profile(s, "ProfileTwo")
+    for c in sc["contexts"][:2]:
+        ops.save_planner_context(s, c["name"], c["tags"], c["cost"], pinned=c["pinned"], profile_id=pid2)
+    cfg2 = dict(sc["config"])
+    cfg2["match_mode"] = "any" if sc["config"].get("match_mode") == "all" else "all"
+    ops.set_planner_config(s, cfg2, profile_id=pid2)
+    final_res2 = evaluate_planner(s, profile_id=pid2)
     parent_names = {r["id"]: r["name"] for r in s.read("SELECT id, name FROM node WHERE deleted_at IS NULL")}
     remapped = remap_planner_session_dict(
         {
@@ -525,6 +549,7 @@ for sc in scenarios:
     )
     out.append({
         "result": ser(final_res, parent_names, sc["config"]["group_inherited"]),
+        "result2": ser(final_res2, parent_names, cfg2["group_inherited"]),
         "remapped": remapped,
         "normPlaces": [normalize_place_name(p) for p in PLACE_POOL],
     })

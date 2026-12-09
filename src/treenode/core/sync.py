@@ -41,6 +41,7 @@ SYNC_TABLES: tuple[str, ...] = (
     "bookmark",
     "saved_search",
     "voice_readout",
+    "planner_profile",
     "planner_context",
     "planner_state",
     "node_branch",
@@ -196,6 +197,8 @@ def _get_changes_since_in_snapshot(
             lww_prefixes.add(f"ss:{pk['id']}")
         elif t == "voice_readout" and "id" in pk:
             lww_prefixes.add(f"vr:{pk['id']}")
+        elif t == "planner_profile" and "id" in pk:
+            lww_prefixes.add(f"pp:{pk['id']}")
         elif t == "planner_context" and "id" in pk:
             lww_prefixes.add(f"pc:{pk['id']}")
         elif t == "planner_state" and "key" in pk:
@@ -1443,13 +1446,47 @@ def _apply_one(
         return _res()
 
     # ---- Context / Batch Planner -------------------------------------------
+    if op_type == "planner_profile.create":
+        name = str(p.get("name") or "").strip()
+        with _action(f"Create planner profile {name!r}"):
+            pid = ops.create_planner_profile(store, name)
+            _rec("planner_profile", p.get("temp_id"), pid)
+        return _res(id=pid)
+
+    if op_type == "planner_profile.rename":
+        pid = mapper.resolve("planner_profile", p.get("profile_id"))
+        assert pid is not None
+        if store.get("planner_profile", pid) is None:
+            return _res("lww_skipped", reason="planner profile deleted")
+        if not lww_wins(store, f"pp:{pid}", ts, writer):
+            return _res("lww_skipped", reason="stale planner profile rename")
+        name = str(p.get("name") or "").strip()
+        with _action(f"Rename planner profile to {name!r}"):
+            ops.rename_planner_profile(store, pid, name)
+        return _res()
+
+    if op_type == "planner_profile.delete":
+        pid = mapper.resolve("planner_profile", p.get("profile_id"))
+        assert pid is not None
+        if store.get("planner_profile", pid) is None:
+            return _res("lww_skipped", reason="already deleted")
+        if not lww_wins(store, f"pp:{pid}", ts, writer):
+            return _res("lww_skipped", reason="stale planner profile delete")
+        with _action("Delete planner profile"):
+            ops.delete_planner_profile(store, pid)
+        return _res()
+
     if op_type == "planner_context.save":
+        pid = mapper.resolve("planner_profile", p.get("profile_id", 1))
+        assert pid is not None
+        if store.get("planner_profile", pid) is None:
+            return _res("lww_skipped", reason="planner profile deleted")
         name = str(p.get("name") or "").strip()
         tags = p.get("tags", [])
         cost = p.get("cost", 1.0)
         pinned = bool(p.get("pinned", False))
         with _action(f"Save planner context {name!r}"):
-            cid = ops.save_planner_context(store, name, tags, cost, pinned=pinned)
+            cid = ops.save_planner_context(store, name, tags, cost, pinned=pinned, profile_id=pid)
             _rec("planner_context", p.get("temp_id"), cid)
         return _res(id=cid)
 
@@ -1504,19 +1541,31 @@ def _apply_one(
         return _res()
 
     if op_type == "planner_state.set_config":
-        if not lww_wins(store, "ps:config", ts, writer):
+        from treenode.core.planner import planner_state_key
+
+        pid = mapper.resolve("planner_profile", p.get("profile_id", 1))
+        assert pid is not None
+        if store.get("planner_profile", pid) is None:
+            return _res("lww_skipped", reason="planner profile deleted")
+        skey = planner_state_key("config", pid)
+        if not lww_wins(store, f"ps:{skey}", ts, writer):
             return _res("lww_skipped", reason="stale planner config update")
         cfg = p.get("config")
         if not isinstance(cfg, dict):
             raise ValidationError("planner config must be an object")
         with _action("Update planner settings"):
-            ops.set_planner_config(store, cfg)
+            ops.set_planner_config(store, cfg, profile_id=pid)
         return _res()
 
     if op_type == "planner_state.set_session":
-        from treenode.core.planner import remap_planner_session_dict
+        from treenode.core.planner import planner_state_key, remap_planner_session_dict
 
-        if not lww_wins(store, "ps:session", ts, writer):
+        pid = mapper.resolve("planner_profile", p.get("profile_id", 1))
+        assert pid is not None
+        if store.get("planner_profile", pid) is None:
+            return _res("lww_skipped", reason="planner profile deleted")
+        skey = planner_state_key("session", pid)
+        if not lww_wins(store, f"ps:{skey}", ts, writer):
             return _res("lww_skipped", reason="stale planner session update")
         sess = p.get("session")
         if not isinstance(sess, dict):
@@ -1525,7 +1574,7 @@ def _apply_one(
         cmap = {int(k): v for k, v in mapper.maps.get("planner_context", {}).items()}
         remapped = remap_planner_session_dict(sess, nmap, cmap)
         with _action("Update planner session"):
-            ops.set_planner_session(store, remapped)
+            ops.set_planner_session(store, remapped, profile_id=pid)
         return _res()
 
     # ---- Tags ---------------------------------------------------------------

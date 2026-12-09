@@ -2517,6 +2517,80 @@ function validatePlannerContextName(name: string): string {
   return clean;
 }
 
+function validatePlannerProfileName(name: string): string {
+  const clean = pyStrip(name);
+  if (!clean) throw new Error('profile name cannot be empty');
+  return clean;
+}
+
+function ensurePlannerProfile(ctx: OpContext, profileId: number): number {
+  const pid = Math.trunc(profileId);
+  ctx.tables.planner_profile ??= [];
+  if (!ctx.tables.planner_profile.some((p) => p.id === pid)) {
+    if (pid === 1 && ctx.tables.planner_profile.length === 0) {
+      ctx.tables.planner_profile.push({ id: 1, name: 'Default', position: 0 });
+    } else {
+      throw new Error(`planner profile ${pid} not found`);
+    }
+  }
+  return pid;
+}
+
+function plannerStateKeyLocal(kind: 'config' | 'session', profileId: number): string {
+  return `${kind}:${Math.trunc(profileId)}`;
+}
+
+export function createPlannerProfile(ctx: OpContext, name: string): { id: number; name: string } {
+  const cleanName = validatePlannerProfileName(name);
+  ctx.tables.planner_profile ??= [];
+  const key = pyCasefold(cleanName);
+  if (ctx.tables.planner_profile.some((p) => pyCasefold(p.name) === key)) {
+    throw new Error(`a planner profile named ${JSON.stringify(cleanName)} exists`);
+  }
+  const pid = ctx.allocId();
+  ctx.tables.planner_profile.push({
+    id: pid,
+    name: cleanName,
+    position: ctx.tables.planner_profile.length,
+  });
+  return { id: pid, name: cleanName };
+}
+
+export function renamePlannerProfile(ctx: OpContext, profileId: number, name: string): string {
+  const cleanName = validatePlannerProfileName(name);
+  ctx.tables.planner_profile ??= [];
+  const row = ctx.tables.planner_profile.find((p) => p.id === profileId);
+  if (!row) throw new Error(`planner profile ${profileId} not found`);
+  const key = pyCasefold(cleanName);
+  const clash = ctx.tables.planner_profile.find((p) => pyCasefold(p.name) === key && p.id !== profileId);
+  if (clash) throw new Error(`a planner profile named ${JSON.stringify(cleanName)} exists`);
+  row.name = cleanName;
+  return cleanName;
+}
+
+export function deletePlannerProfile(ctx: OpContext, profileId: number): void {
+  ctx.tables.planner_profile ??= [];
+  if (!ctx.tables.planner_profile.some((p) => p.id === profileId)) {
+    throw new Error(`planner profile ${profileId} not found`);
+  }
+  if (ctx.tables.planner_profile.length <= 1) {
+    throw new Error('cannot delete the last planner profile');
+  }
+  ctx.tables.planner_context = (ctx.tables.planner_context ?? []).filter(
+    (c) => (c.profile_id ?? 1) !== profileId,
+  );
+  const dropKeys = new Set<string>([
+    plannerStateKeyLocal('config', profileId),
+    plannerStateKeyLocal('session', profileId),
+  ]);
+  if (profileId === 1) {
+    dropKeys.add('config');
+    dropKeys.add('session');
+  }
+  ctx.tables.planner_state = (ctx.tables.planner_state ?? []).filter((r) => !dropKeys.has(r.key));
+  ctx.tables.planner_profile = ctx.tables.planner_profile.filter((p) => p.id !== profileId);
+}
+
 function validatePlannerCost(cost: number): number {
   if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0) {
     throw new Error('context cost must be a positive number');
@@ -2557,32 +2631,38 @@ export function savePlannerContext(
   tags: unknown,
   cost = 1.0,
   pinned = false,
-): { id: number; tags: string[]; cost: number } {
+  profileId = 1,
+): { id: number; tags: string[]; cost: number; profileId: number } {
   const cleanName = validatePlannerContextName(name);
   const normTags = normalizePlannerTagsLocal(tags);
   const cleanCost = validatePlannerCost(cost);
   const pin = pinned ? 1 : 0;
   const tagsJson = JSON.stringify(normTags);
+  const pid = ensurePlannerProfile(ctx, profileId);
   ctx.tables.planner_context ??= [];
   const key = pyCasefold(cleanName);
-  const existing = ctx.tables.planner_context.find((c) => pyCasefold(c.name) === key);
+  const existing = ctx.tables.planner_context.find(
+    (c) => (c.profile_id ?? 1) === pid && pyCasefold(c.name) === key,
+  );
   if (existing) {
     existing.name = cleanName;
     existing.tags = tagsJson;
     existing.cost = cleanCost;
     existing.pinned = pin;
-    return { id: existing.id, tags: normTags, cost: cleanCost };
+    return { id: existing.id, tags: normTags, cost: cleanCost, profileId: pid };
   }
   const cid = ctx.allocId();
+  const pos = ctx.tables.planner_context.filter((c) => (c.profile_id ?? 1) === pid).length;
   ctx.tables.planner_context.push({
     id: cid,
+    profile_id: pid,
     name: cleanName,
     tags: tagsJson,
     cost: cleanCost,
-    position: ctx.tables.planner_context.length,
+    position: pos,
     pinned: pin,
   });
-  return { id: cid, tags: normTags, cost: cleanCost };
+  return { id: cid, tags: normTags, cost: cleanCost, profileId: pid };
 }
 
 export function updatePlannerContext(
@@ -2593,6 +2673,7 @@ export function updatePlannerContext(
   ctx.tables.planner_context ??= [];
   const row = ctx.tables.planner_context.find((c) => c.id === contextId);
   if (!row) throw new Error(`planner context ${contextId} not found`);
+  const pid = row.profile_id ?? 1;
   const newName = updates.name !== undefined ? validatePlannerContextName(updates.name) : row.name;
   let normTags: string[];
   if (updates.tags !== undefined) {
@@ -2607,7 +2688,9 @@ export function updatePlannerContext(
   const newCost = updates.cost !== undefined ? validatePlannerCost(updates.cost) : row.cost;
   const newPin = updates.pinned !== undefined ? (updates.pinned ? 1 : 0) : row.pinned;
   const key = pyCasefold(newName);
-  const clash = ctx.tables.planner_context.find((c) => pyCasefold(c.name) === key && c.id !== contextId);
+  const clash = ctx.tables.planner_context.find(
+    (c) => (c.profile_id ?? 1) === pid && pyCasefold(c.name) === key && c.id !== contextId,
+  );
   if (clash) throw new Error(`a planner context named ${JSON.stringify(newName)} exists`);
   row.name = newName;
   row.tags = JSON.stringify(normTags);
@@ -2618,8 +2701,11 @@ export function updatePlannerContext(
 
 export function shiftPlannerContext(ctx: OpContext, contextId: number, delta: number): boolean {
   ctx.tables.planner_context ??= [];
+  const target = ctx.tables.planner_context.find((c) => c.id === contextId);
+  if (!target) throw new Error(`planner context ${contextId} not found`);
+  const pid = target.profile_id ?? 1;
   const ordered = ctx.tables.planner_context
-    .slice()
+    .filter((c) => (c.profile_id ?? 1) === pid)
     .sort((a, b) => a.position - b.position || a.id - b.id);
   const i = ordered.findIndex((c) => c.id === contextId);
   if (i < 0) throw new Error(`planner context ${contextId} not found`);
@@ -2651,7 +2737,14 @@ function stableJsonStringify(obj: unknown): string {
   return '{' + keys.map((k) => `${JSON.stringify(k)}:${stableJsonStringify(rec[k])}`).join(',') + '}';
 }
 
-export function setPlannerState(ctx: OpContext, key: 'config' | 'session', value: Record<string, unknown>): void {
+export function setPlannerState(
+  ctx: OpContext,
+  kind: 'config' | 'session',
+  value: Record<string, unknown>,
+  profileId = 1,
+): void {
+  const pid = ensurePlannerProfile(ctx, profileId);
+  const key = plannerStateKeyLocal(kind, pid);
   ctx.tables.planner_state ??= [];
   const valueJson = stableJsonStringify(value);
   const existing = ctx.tables.planner_state.find((r) => r.key === key);

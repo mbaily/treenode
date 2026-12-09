@@ -11,7 +11,12 @@ from treenode.core import ops, sync, versioning
 from treenode.core.planner import (
     evaluate_planner,
     item_fingerprint,
+    load_planner_config,
+    load_planner_contexts,
+    load_planner_profiles,
+    load_planner_session,
     normalize_place_name,
+    planner_state_key,
     remap_planner_session_dict,
 )
 from treenode.core.store import Store
@@ -269,19 +274,19 @@ def test_schema_v15_to_v16_migration_json_export_snapshot_and_sync(tmp_path):
             {
                 "op_id": "p1",
                 "type": "planner_context.save",
-                "ts": "2026-12-09T01:00:00.000001Z",
+                "ts": "2099-01-01T01:00:00.000001Z",
                 "payload": {"temp_id": -10, "name": "Desk", "tags": ["code"], "cost": 0.5, "pinned": False},
             },
             {
                 "op_id": "p2",
                 "type": "node.create",
-                "ts": "2026-12-09T01:00:00.000002Z",
+                "ts": "2099-01-01T01:00:00.000002Z",
                 "payload": {"temp_id": -20, "name": "Ship #code", "parent_id": None, "type_id": 1},
             },
             {
                 "op_id": "p3",
                 "type": "planner_state.set_session",
-                "ts": "2026-12-09T01:00:00.000003Z",
+                "ts": "2099-01-01T01:00:00.000003Z",
                 "payload": {
                     "session": {
                         "order": ["ctx:-10"],
@@ -294,7 +299,7 @@ def test_schema_v15_to_v16_migration_json_export_snapshot_and_sync(tmp_path):
         assert res["ok"] is True
         new_cid = res["id_map"]["planner_context"]["-10"]
         new_nid = res["id_map"]["node"]["-20"]
-        sess_row = json.loads(s.get("planner_state", "session")["value_json"])
+        sess_row = json.loads(s.get("planner_state", "session:1")["value_json"])
         assert sess_row["order"] == [f"ctx:{new_cid}"]
         assert sess_row["paused_nodes"] == [new_nid]
         assert f"ctx:{new_cid}" in sess_row["visits"]
@@ -322,3 +327,171 @@ def test_remap_planner_session_dict_direct():
     assert remapped["legs_done"] == {"60": 1}
     assert remapped["paused_nodes"] == [50, 9]
     assert remapped["dismissed"] == {"50": "abc"}
+
+
+def test_match_mode_all_requires_all_tags_and_respects_implies():
+    """In match_mode='all', an item only matches a context if EVERY recognised tag is covered
+    (unrecognised unrelated tags like #fun are still ignored)."""
+    s = Store.memory()
+    ops.save_planner_context(s, "Rainy Indoor", ["rainy", "indoor"])
+    ops.save_planner_context(s, "Sunny Beach", ["sunny", "beach", "daylight"])
+    ops.set_planner_config(s, {
+        "match_mode": "all",
+        "implies": {"beach": ["outdoor"]},
+    })
+
+    ops.create_node(s, "Swim #sunny #outdoor #daylight #fun")  # all 3 recognised covered by Sunny Beach (#fun ignored)
+    ops.create_node(s, "Greenhouse #sunny #indoor")           # neither context covers BOTH #sunny and #indoor -> unmatched!
+    ops.create_node(s, "Read #rainy #indoor")                 # all 2 covered by Rainy Indoor
+
+    res = evaluate_planner(s)
+    by_stop = {st.name: [it.display_name for it in st.items] for st in res.stops}
+    assert by_stop == {
+        "Rainy Indoor": ["Read #rainy #indoor"],
+        "Sunny Beach": ["Swim #sunny #outdoor #daylight #fun"],
+    }
+    assert [it.display_name for it in res.unmatched] == ["Greenhouse #sunny #indoor"]
+
+    # Switching back to match_mode='any' lets Greenhouse match via #sunny or #indoor
+    ops.set_planner_config(s, {
+        "match_mode": "any",
+        "implies": {"beach": ["outdoor"]},
+    })
+    res_any = evaluate_planner(s)
+    assert res_any.unmatched == ()
+    all_planned = sorted(it.display_name for st in res_any.stops for it in st.items)
+    assert all_planned == [
+        "Greenhouse #sunny #indoor",
+        "Read #rainy #indoor",
+        "Swim #sunny #outdoor #daylight #fun",
+    ]
+
+
+def test_planner_profiles_isolation_crud_and_sync_remap():
+    """Profiles isolate contexts, config, and sessions; temp IDs remap cleanly in one sync batch."""
+    from treenode.errors import NameConflictError, ValidationError
+
+    s = Store.memory()
+    assert [p.name for p in load_planner_profiles(s)] == ["Default"]
+
+    # Cannot delete the last remaining profile
+    with pytest.raises(ValidationError):
+        ops.delete_planner_profile(s, 1)
+
+    pid2 = ops.create_planner_profile(s, "Activities")
+    with pytest.raises(NameConflictError):
+        ops.create_planner_profile(s, "activities")
+
+    # Same context name is allowed in different profiles
+    c1 = ops.save_planner_context(s, "Town", ["coles"], profile_id=1)
+    c2 = ops.save_planner_context(s, "Town", ["sunny", "park"], profile_id=pid2)
+    ops.save_planner_context(s, "Home", ["indoor"], profile_id=pid2)
+    assert c1 != c2
+
+    ops.set_planner_config(s, {"match_mode": "any"}, profile_id=1)
+    ops.set_planner_config(s, {"match_mode": "all"}, profile_id=pid2)
+
+    ops.create_node(s, "Milk #coles")
+    ops.create_node(s, "Picnic #sunny #park")
+    ops.create_node(s, "Conservatory #sunny #indoor")
+
+    r1 = evaluate_planner(s, profile_id=1)
+    r2 = evaluate_planner(s, profile_id=pid2)
+    assert [it.display_name for st in r1.stops for it in st.items] == ["Milk #coles"]
+    assert [it.display_name for st in r2.stops for it in st.items] == ["Picnic #sunny #park"]
+    assert [it.display_name for it in r2.unmatched] == ["Conservatory #sunny #indoor"]
+
+    # JSON export/import round-trip preserves multiple profiles & configs
+    exported = export_text(s, "json")
+    s_imp = Store.memory()
+    import_text(s_imp, "json", exported)
+    assert [p.name for p in load_planner_profiles(s_imp)] == ["Default", "Activities"]
+    p2_imp = [p.id for p in load_planner_profiles(s_imp) if p.name == "Activities"][0]
+    assert load_planner_config(s_imp, profile_id=p2_imp).match_mode == "all"
+    assert [c.tags for c in load_planner_contexts(s_imp, profile_id=p2_imp)] == [("sunny", "park"), ("indoor",)]
+
+    # DB snapshot restore preserves profiles
+    snap_id = versioning.create_db_snapshot(s, "with-profiles")
+    ops.rename_planner_profile(s, pid2, "Outdoor Fun")
+    ops.delete_planner_profile(s, pid2)
+    assert [p.name for p in load_planner_profiles(s)] == ["Default"]
+    assert s.get("planner_state", planner_state_key("config", pid2)) is None
+
+    versioning.restore_db_snapshot(s, snap_id, auto_snapshot=False)
+    assert [p.name for p in load_planner_profiles(s)] == ["Default", "Activities"]
+    assert load_planner_config(s, profile_id=pid2).match_mode == "all"
+
+    # Sync batch with negative temp IDs for profile + context + config + session
+    res = sync.apply_sync_ops(s, "phone", [
+        {
+            "op_id": "p1",
+            "type": "planner_profile.create",
+            "ts": "2099-01-01T02:00:00.000001Z",
+            "payload": {"temp_id": -10, "name": "Work"},
+        },
+        {
+            "op_id": "p2",
+            "type": "planner_context.save",
+            "ts": "2099-01-01T02:00:00.000002Z",
+            "payload": {"temp_id": -20, "profile_id": -10, "name": "Deep Focus", "tags": ["deep", "quiet"], "cost": 1.0},
+        },
+        {
+            "op_id": "p3",
+            "type": "planner_state.set_config",
+            "ts": "2099-01-01T02:00:00.000003Z",
+            "payload": {"profile_id": -10, "config": {"match_mode": "all"}},
+        },
+        {
+            "op_id": "p4",
+            "type": "planner_state.set_session",
+            "ts": "2099-01-01T02:00:00.000004Z",
+            "payload": {"profile_id": -10, "session": {"order": ["ctx:-20"]}},
+        },
+    ])
+    assert res["ok"] is True
+    real_pid = res["id_map"]["planner_profile"]["-10"]
+    real_cid = res["id_map"]["planner_context"]["-20"]
+    assert load_planner_config(s, profile_id=real_pid).match_mode == "all"
+    assert load_planner_session(s, profile_id=real_pid).order == (f"ctx:{real_cid}",)
+    assert [c.id for c in load_planner_contexts(s, profile_id=real_pid)] == [real_cid]
+
+
+def test_schema_v16_to_v17_migration(tmp_path):
+    """Opening a schema v16 DB migrates planner_context + planner_state to profile 1 cleanly."""
+    db = tmp_path / "v16.db"
+    s = Store.open(db)
+    s.close()
+
+    conn = sqlite3.connect(db)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("DROP TABLE planner_context")
+    conn.execute("DROP TABLE planner_profile")
+    conn.execute("""
+        CREATE TABLE planner_context (
+            id       INTEGER PRIMARY KEY,
+            name     TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            tags     TEXT NOT NULL DEFAULT '[]',
+            cost     REAL NOT NULL DEFAULT 1.0,
+            position INTEGER NOT NULL,
+            pinned   INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    conn.execute("INSERT INTO planner_context (id, name, tags, cost, position, pinned) VALUES (1, 'Shop', '[\"coles\"]', 1.5, 0, 1)")
+    conn.execute("INSERT INTO planner_state (key, value_json) VALUES ('config', '{\"tag_prefix\":\"\"}')")
+    conn.execute("INSERT INTO planner_state (key, value_json) VALUES ('session', '{\"order\":[\"ctx:1\"]}')")
+    conn.execute("UPDATE meta SET value = '16' WHERE key = 'schema_version'")
+    conn.commit()
+    conn.close()
+
+    s2 = Store.open(db)
+    try:
+        assert s2.conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == str(SCHEMA_VERSION)
+        ctxs = load_planner_contexts(s2, profile_id=1)
+        assert len(ctxs) == 1 and ctxs[0].name == "Shop" and ctxs[0].profile_id == 1
+        assert s2.get("planner_state", "config:1") is not None
+        assert s2.get("planner_state", "session:1") is not None
+        assert s2.get("planner_state", "config") is None
+        assert s2.get("planner_state", "session") is None
+        assert load_planner_session(s2, profile_id=1).order == ("ctx:1",)
+    finally:
+        s2.close()

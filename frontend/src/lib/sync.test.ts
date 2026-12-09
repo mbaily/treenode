@@ -295,7 +295,7 @@ describe('Per-row IndexedDB storage', () => {
     bundle.tables.node_tag.push({ node_id: 2, tag: 'daily', source: 'manual' });
     bundle.lww['node:2:name'] = ['2026-01-01T00:00:00.000000Z', 'c1'];
     await saveDbBundle(bundle);
-    expect(await rowCount(meta.dbKey)).toBe(54); // built-in Node type + 50 nodes + 1 tag + 1 lww entry + _state
+    expect(await rowCount(meta.dbKey)).toBe(55); // built-in Node type + Default planner profile + 50 nodes + 1 tag + 1 lww entry + _state
 
     const loaded = (await loadDbBundle(meta.dbKey))!;
     expect(loaded.tables.node).toHaveLength(50);

@@ -693,6 +693,9 @@ class Store(_Reader):
             elif table == "voice_readout":
                 vid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
                 lww_keys.add(f"vr:{vid}")
+            elif table == "planner_profile":
+                ppid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
+                lww_keys.add(f"pp:{ppid}")
             elif table == "planner_context":
                 cid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
                 lww_keys.add(f"pc:{cid}")

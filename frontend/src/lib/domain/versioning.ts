@@ -1274,6 +1274,7 @@ const DB_TABLES = [
   'bookmark',
   'saved_search',
   'voice_readout',
+  'planner_profile',
   'planner_context',
   'planner_state',
   'node_snapshot',
@@ -1360,6 +1361,13 @@ export function restoreDbSnapshot(
   for (const v of ctx.tables.voice_readout ?? []) {
     v.skip_tags ??= 0;
     v.pinned ??= 0;
+  }
+  // snapshots taken before schema v17 have no planner_profile / planner_context.profile_id
+  if (!ctx.tables.planner_profile || ctx.tables.planner_profile.length === 0) {
+    ctx.tables.planner_profile = [{ id: 1, name: 'Default', position: 0 }];
+  }
+  for (const c of ctx.tables.planner_context ?? []) {
+    c.profile_id ??= 1;
   }
   ctx.index.rebuild(ctx.tables.node);
   return safetyId;

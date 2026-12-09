@@ -9,14 +9,15 @@
     evaluatePlanner,
     loadPlannerConfig,
     loadPlannerContexts,
+    loadPlannerProfiles,
     loadPlannerSession,
     normalizeContextTags,
-    placeKey,
     sessionToDict,
     type PlannedStop,
     type PlannerConfig,
     type PlannerContext,
     type PlannerItem,
+    type PlannerMatchMode,
     type PlannerSession,
   } from '../lib/domain/planner';
   import { CANCELLED } from '../lib/domain/fields';
@@ -32,10 +33,47 @@
 
   let { ctrl, onHome, onOpenNode, onRevealInTree }: Props = $props();
 
-  let contexts = $derived(loadPlannerContexts(ctrl.tables));
-  let config = $derived(loadPlannerConfig(ctrl.tables));
-  let session = $derived(loadPlannerSession(ctrl.tables));
-  let plan = $derived(evaluatePlanner(ctrl.tables, ctrl.index));
+  const profileStorageKey = $derived(`tn:planner-profile:${ctrl.engine.dbKey}`);
+  function readSavedProfileId(key: string): number | null {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return null;
+      const n = Number.parseInt(raw, 10);
+      return Number.isFinite(n) ? n : null;
+    } catch {
+      return null;
+    }
+  }
+  function persistProfileId(key: string, id: number) {
+    try {
+      localStorage.setItem(key, String(id));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  let profiles = $derived(loadPlannerProfiles(ctrl.tables));
+  let selectedProfileId = $state<number | null>(untrack(() => readSavedProfileId(`tn:planner-profile:${ctrl.engine.dbKey}`)));
+  let selectedProfileName = $state<string | null>(null);
+
+  let activeProfile = $derived.by(() => {
+    if (selectedProfileId !== null) {
+      const byId = profiles.find((p) => p.id === selectedProfileId);
+      if (byId) return byId;
+    }
+    if (selectedProfileName) {
+      const want = selectedProfileName.toLowerCase();
+      const byName = profiles.find((p) => p.name.toLowerCase() === want);
+      if (byName) return byName;
+    }
+    return profiles[0];
+  });
+  let activeProfileId = $derived(activeProfile.id);
+
+  let contexts = $derived(loadPlannerContexts(ctrl.tables, activeProfileId));
+  let config = $derived(loadPlannerConfig(ctrl.tables, activeProfileId));
+  let session = $derived(loadPlannerSession(ctrl.tables, activeProfileId));
+  let plan = $derived(evaluatePlanner(ctrl.tables, ctrl.index, activeProfileId));
 
   let parentNames = $derived.by(() => {
     const map = new Map<number, string>();
@@ -52,20 +90,41 @@
   let addPlaceName = $state('');
   let assignDrafts = $state<Record<string, string>>({});
 
-  // Scope & namespace draft state (synced from stored config)
+  // Profile management inline form
+  let profileFormMode = $state<'create' | 'rename' | null>(null);
+  let profileNameDraft = $state('');
+
+  // Scope & namespace draft state (synced from stored config / active profile)
   let scopeDraft = $state('');
   let prefixDraft = $state('');
+  let syncedProfileId = Number.NaN;
   let syncedScope = '';
   let syncedPrefix = '';
   $effect(() => {
-    if (config.scope_query !== syncedScope) {
+    const pid = activeProfileId;
+    const switched = pid !== syncedProfileId;
+    if (switched) {
+      persistProfileId(profileStorageKey, pid);
+      selectedProfileId = pid;
+      selectedProfileName = activeProfile.name;
+      if (Number.isFinite(syncedProfileId)) {
+        editingCtxId = null;
+        rearrange = false;
+        profileFormMode = null;
+        if (contexts.length === 0 && config.flexible_tags.length === 0) {
+          setupOpen = true;
+        }
+      }
+    }
+    if (switched || config.scope_query !== syncedScope) {
       syncedScope = config.scope_query;
       scopeDraft = config.scope_query;
     }
-    if (config.tag_prefix !== syncedPrefix) {
+    if (switched || config.tag_prefix !== syncedPrefix) {
       syncedPrefix = config.tag_prefix;
       prefixDraft = config.tag_prefix;
     }
+    syncedProfileId = pid;
   });
 
   // Context CRUD form
@@ -107,16 +166,97 @@
     return { defId: def.id, name: def.name, state };
   }
 
-  async function saveConfig(patch: Partial<PlannerConfig>, msg = 'planner settings saved') {
+  async function saveConfig(
+    patch: Partial<PlannerConfig>,
+    msg = 'planner settings saved',
+    onApplied?: () => void,
+  ) {
+    const pid = activeProfileId;
     const next: PlannerConfig = { ...configToDict(config), ...patch };
-    await ctrl.run(() => ctrl.client.setPlannerConfig(next), ['planner.config_saved', msg]);
+    await ctrl.run(
+      () => ctrl.client.setPlannerConfig(next, pid, onApplied ? { onApplied } : undefined),
+      ['planner.config_saved', msg],
+    );
   }
 
-  async function saveSession(patch: Partial<PlannerSession>, msg?: string) {
+  async function saveSession(
+    patch: Partial<PlannerSession>,
+    msg?: string,
+    onApplied?: () => void,
+  ) {
+    const pid = activeProfileId;
     const next: PlannerSession = { ...sessionToDict(session), ...patch };
     await ctrl.run(
-      () => ctrl.client.setPlannerSession(next),
+      () => ctrl.client.setPlannerSession(next, pid, onApplied ? { onApplied } : undefined),
       msg ? ['planner.session_updated', msg] : undefined,
+    );
+  }
+
+  // ---- Profile CRUD --------------------------------------------------------
+
+  function selectProfile(pid: number) {
+    const target = profiles.find((p) => p.id === pid);
+    selectedProfileId = pid;
+    selectedProfileName = target?.name ?? null;
+    persistProfileId(profileStorageKey, pid);
+  }
+
+  async function handleProfileFormSubmit(e: SubmitEvent) {
+    e.preventDefault();
+    const clean = profileNameDraft.trim();
+    if (!clean) return;
+    if (profileFormMode === 'create') {
+      await ctrl.run(
+        () =>
+          ctrl.client.createPlannerProfile(clean, {
+            onApplied: (res) => {
+              selectedProfileId = res.id;
+              selectedProfileName = res.name;
+              persistProfileId(profileStorageKey, res.id);
+              profileFormMode = null;
+              profileNameDraft = '';
+              setupOpen = true;
+            },
+          }),
+        ['planner.profile_created', `created profile '${clean}'`],
+      );
+    } else if (profileFormMode === 'rename') {
+      const pid = activeProfileId;
+      await ctrl.run(
+        () =>
+          ctrl.client.renamePlannerProfile(pid, clean, {
+            onApplied: () => {
+              selectedProfileName = clean;
+              profileFormMode = null;
+              profileNameDraft = '';
+            },
+          }),
+        ['planner.profile_renamed', `renamed profile to '${clean}'`],
+      );
+    }
+  }
+
+  async function handleDeleteProfile() {
+    if (profiles.length <= 1) return;
+    const target = activeProfile;
+    const hasData =
+      contexts.length > 0 ||
+      Boolean(config.scope_query) ||
+      config.flexible_tags.length > 0 ||
+      Object.keys(config.aliases).length > 0 ||
+      Object.keys(config.implies).length > 0;
+    if (hasData && !confirm(`Delete planner profile '${target.name}' and its contexts & rules?`)) {
+      return;
+    }
+    const fallback = profiles.find((p) => p.id !== target.id) ?? profiles[0];
+    await ctrl.run(
+      () =>
+        ctrl.client.deletePlannerProfile(target.id, {
+          onApplied: () => {
+            selectProfile(fallback.id);
+          },
+        }),
+      ['planner.profile_deleted', `deleted profile '${target.name}'`],
     );
   }
 
@@ -129,15 +269,20 @@
       ctrl.showToast('op.failed', 'cost must be a positive number', true);
       return;
     }
-    const res = await ctrl.run(
-      () => ctrl.client.savePlannerContext(newCtxName, newCtxTags, cost),
-      ['planner.context_saved', `saved context '${newCtxName.trim()}'`],
+    const pid = activeProfileId;
+    const name = newCtxName;
+    const tags = newCtxTags;
+    await ctrl.run(
+      () =>
+        ctrl.client.savePlannerContext(name, tags, cost, false, pid, {
+          onApplied: () => {
+            newCtxName = '';
+            newCtxTags = '';
+            newCtxCost = '1';
+          },
+        }),
+      ['planner.context_saved', `saved context '${name.trim()}'`],
     );
-    if (res) {
-      newCtxName = '';
-      newCtxTags = '';
-      newCtxCost = '1';
-    }
   }
 
   function startEditContext(c: PlannerContext) {
@@ -154,11 +299,21 @@
       ctrl.showToast('op.failed', 'cost must be a positive number', true);
       return;
     }
+    const name = editCtxName;
+    const tags = editCtxTags;
     await ctrl.run(
-      () => ctrl.client.updatePlannerContext(cid, { name: editCtxName, tags: editCtxTags, cost }),
-      ['planner.context_updated', `updated context '${editCtxName.trim()}'`],
+      () =>
+        ctrl.client.updatePlannerContext(
+          cid,
+          { name, tags, cost },
+          {
+            onApplied: () => {
+              editingCtxId = null;
+            },
+          },
+        ),
+      ['planner.context_updated', `updated context '${name.trim()}'`],
     );
-    editingCtxId = null;
   }
 
   // ---- Tag rules -----------------------------------------------------------
@@ -171,9 +326,10 @@
       ctrl.showToast('op.failed', 'enter two different valid tags', true);
       return;
     }
-    await saveConfig({ aliases: { ...config.aliases, [from]: to } }, `alias #${from} → #${to}`);
-    aliasFrom = '';
-    aliasTo = '';
+    await saveConfig({ aliases: { ...config.aliases, [from]: to } }, `alias #${from} → #${to}`, () => {
+      aliasFrom = '';
+      aliasTo = '';
+    });
   }
 
   async function handleRemoveAlias(from: string) {
@@ -194,9 +350,11 @@
     await saveConfig(
       { implies: { ...config.implies, [child]: merged } },
       `#${child} implies ${merged.map((t) => `#${t}`).join(', ')}`,
+      () => {
+        impliesChild = '';
+        impliesParents = '';
+      },
     );
-    impliesChild = '';
-    impliesParents = '';
   }
 
   async function handleRemoveImplies(child: string) {
@@ -212,8 +370,10 @@
     await saveConfig(
       { flexible_tags: [...new Set([...config.flexible_tags, ...added])] },
       `added flexible tag ${added.map((t) => `#${t}`).join(', ')}`,
+      () => {
+        newFlexTag = '';
+      },
     );
-    newFlexTag = '';
   }
 
   async function handleRemoveFlexTag(tag: string) {
@@ -238,8 +398,10 @@
     await saveConfig(
       { muted_tags: [...new Set([...config.muted_tags, ...added])] },
       `muted ${added.map((t) => `#${t}`).join(', ')}`,
+      () => {
+        newMuteTag = '';
+      },
     );
-    newMuteTag = '';
   }
 
   // ---- Session actions -----------------------------------------------------
@@ -360,15 +522,19 @@
   }
 
   async function handleNewSession() {
-    // Keep paused_nodes & dismissed? Reset trip state (visits, order, pinned_places, legs_done) while preserving pauses/dismissals
+    // Reset session state (visits, order, pinned_places, legs_done) while preserving pauses/dismissals/assignments
+    const pid = activeProfileId;
     await ctrl.run(
       () =>
-        ctrl.client.setPlannerSession({
-          ...defaultPlannerSession(),
-          paused_nodes: session.paused_nodes,
-          dismissed: session.dismissed,
-          assignments: session.assignments,
-        }),
+        ctrl.client.setPlannerSession(
+          {
+            ...defaultPlannerSession(),
+            paused_nodes: session.paused_nodes,
+            dismissed: session.dismissed,
+            assignments: session.assignments,
+          },
+          pid,
+        ),
       ['planner.session_reset', 'started new planner session'],
     );
   }
@@ -408,9 +574,60 @@
       <Icons name="planner" />
       <span>Batch Planner</span>
     </h1>
+    <!-- Profile switcher -->
+    <div class="flex items-center gap-1" data-planner-profile-controls>
+      <select
+        class="select select-xs select-bordered bg-black max-w-[12rem]"
+        aria-label="Planner profile"
+        data-planner-profile-select
+        value={String(activeProfileId)}
+        onchange={(e) => selectProfile(Number((e.currentTarget as HTMLSelectElement).value))}
+      >
+        {#each profiles as prof (prof.id)}
+          <option value={String(prof.id)}>{prof.name}</option>
+        {/each}
+      </select>
+      {#if !ctrl.readonly}
+        <button
+          type="button"
+          class="btn btn-xs btn-ghost btn-square"
+          title="New profile"
+          aria-label="New planner profile"
+          data-planner-new-profile
+          onclick={() => {
+            profileFormMode = profileFormMode === 'create' ? null : 'create';
+            profileNameDraft = '';
+          }}
+        ><Icons name="plus" /></button>
+        <button
+          type="button"
+          class="btn btn-xs btn-ghost btn-square"
+          title="Rename profile"
+          aria-label="Rename planner profile"
+          data-planner-rename-profile
+          onclick={() => {
+            profileFormMode = profileFormMode === 'rename' ? null : 'rename';
+            profileNameDraft = activeProfile.name;
+          }}
+        ><Icons name="pencil" /></button>
+        {#if profiles.length > 1}
+          <button
+            type="button"
+            class="btn btn-xs btn-ghost btn-square text-error"
+            title="Delete profile"
+            aria-label="Delete planner profile"
+            data-planner-delete-profile
+            onclick={handleDeleteProfile}
+          ><Icons name="trash" /></button>
+        {/if}
+      {/if}
+    </div>
     <span class="badge badge-sm badge-outline" data-planner-summary>
       {plan.stops.length} context{plan.stops.length === 1 ? '' : 's'} · {plan.covered_count}/{plan.total_active} covered
     </span>
+    {#if config.match_mode === 'all'}
+      <span class="badge badge-xs badge-info badge-outline" title="Items must match all tags in a context" data-planner-match-badge>match: ALL</span>
+    {/if}
     <div class="ml-auto flex items-center gap-1">
       <button
         type="button"
@@ -429,6 +646,26 @@
       {/if}
     </div>
   </div>
+
+  <!-- Inline Create / Rename Profile form -->
+  {#if profileFormMode && !ctrl.readonly}
+    <form
+      class="flex flex-wrap items-center gap-1.5 bg-neutral-950 border border-neutral-800 rounded p-2 text-xs"
+      onsubmit={handleProfileFormSubmit}
+      data-planner-profile-form
+    >
+      <span class="opacity-70">{profileFormMode === 'create' ? 'New profile:' : `Rename '${activeProfile.name}':`}</span>
+      <input
+        bind:value={profileNameDraft}
+        required
+        class="input input-xs input-bordered bg-black w-48"
+        placeholder={profileFormMode === 'create' ? 'e.g. Activities, Errands, Work' : 'Profile name'}
+        aria-label="Planner profile name"
+      />
+      <button type="submit" class="btn btn-xs btn-primary">{profileFormMode === 'create' ? 'Create' : 'Save'}</button>
+      <button type="button" class="btn btn-xs btn-ghost" onclick={() => { profileFormMode = null; profileNameDraft = ''; }}>Cancel</button>
+    </form>
+  {/if}
 
   <!-- Scope query bar -->
   {#if !ctrl.readonly}
@@ -1029,10 +1266,29 @@
         {/if}
       </div>
 
-      <!-- Namespace prefix & inheritance options -->
+      <!-- Matching, Namespace & Inheritance options -->
       <div class="flex flex-col gap-2 border-t border-neutral-800 pt-2">
-        <div class="font-semibold opacity-80">Namespace &amp; Inheritance</div>
+        <div class="font-semibold opacity-80">Matching, Namespace &amp; Inheritance</div>
         {#if !ctrl.readonly}
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="opacity-70">Tag matching:</span>
+            <select
+              class="select select-xs select-bordered bg-black"
+              aria-label="Tag match mode"
+              data-planner-match-mode
+              value={config.match_mode}
+              onchange={(e) => {
+                const mode = (e.currentTarget as HTMLSelectElement).value as PlannerMatchMode;
+                void saveConfig(
+                  { match_mode: mode },
+                  mode === 'all' ? 'match mode: all tags (AND)' : 'match mode: any tag (OR)',
+                );
+              }}
+            >
+              <option value="any">Any tag (OR) — e.g. errands, stops</option>
+              <option value="all">All tags (AND) — e.g. activities with multiple conditions</option>
+            </select>
+          </div>
           <form
             class="flex flex-wrap items-center gap-1.5"
             onsubmit={(e) => {

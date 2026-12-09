@@ -1938,6 +1938,70 @@ def _validate_planner_cost(cost: float) -> float:
     return v
 
 
+def _validate_planner_profile_name(name: str) -> str:
+    clean = name.strip()
+    if not clean:
+        raise ValidationError("profile name cannot be empty")
+    return clean
+
+
+def _ensure_planner_profile(tx: Tx, profile_id: int) -> int:
+    pid = int(profile_id)
+    if tx.get("planner_profile", pid) is None:
+        if pid == 1 and _count(tx, "planner_profile") == 0:
+            tx.insert("planner_profile", {"id": 1, "name": "Default", "position": 0})
+        else:
+            raise NotFoundError(f"planner profile {pid} not found")
+    return pid
+
+
+def create_planner_profile(store: Store, name: str) -> int:
+    clean_name = _validate_planner_profile_name(name)
+    with store.action(f"Create planner profile {clean_name!r}") as tx:
+        if tx.read_one("SELECT id FROM planner_profile WHERE name = ? COLLATE NOCASE", (clean_name,)) is not None:
+            raise NameConflictError(f"a planner profile named {clean_name!r} exists")
+        pid = tx.insert("planner_profile", {
+            "name": clean_name,
+            "position": _count(tx, "planner_profile"),
+        })
+        tx.emit_sync("planner_profile.create", {"name": clean_name, "temp_id": pid})
+        return pid
+
+
+def rename_planner_profile(store: Store, profile_id: int, name: str) -> None:
+    clean_name = _validate_planner_profile_name(name)
+    with store.action(f"Rename planner profile to {clean_name!r}") as tx:
+        if tx.get("planner_profile", profile_id) is None:
+            raise NotFoundError(f"planner profile {profile_id} not found")
+        other = tx.read_one(
+            "SELECT id FROM planner_profile WHERE name = ? COLLATE NOCASE", (clean_name,)
+        )
+        if other is not None and other["id"] != profile_id:
+            raise NameConflictError(f"a planner profile named {clean_name!r} exists")
+        if tx.update("planner_profile", profile_id, {"name": clean_name}):
+            tx.emit_sync("planner_profile.rename", {"profile_id": profile_id, "name": clean_name})
+
+
+def delete_planner_profile(store: Store, profile_id: int) -> None:
+    from treenode.core.planner import planner_state_key
+
+    with store.action("Delete planner profile") as tx:
+        if tx.get("planner_profile", profile_id) is None:
+            raise NotFoundError(f"planner profile {profile_id} not found")
+        if _count(tx, "planner_profile") <= 1:
+            raise ValidationError("cannot delete the last planner profile")
+        for r in tx.read("SELECT id FROM planner_context WHERE profile_id = ?", (profile_id,)):
+            tx.delete("planner_context", r["id"])
+        for kind in ("config", "session"):
+            skey = planner_state_key(kind, profile_id)
+            if tx.get("planner_state", skey) is not None:
+                tx.delete("planner_state", skey)
+            if profile_id == 1 and tx.get("planner_state", kind) is not None:
+                tx.delete("planner_state", kind)
+        tx.delete("planner_profile", profile_id)
+        tx.emit_sync("planner_profile.delete", {"profile_id": profile_id})
+
+
 def save_planner_context(
     store: Store,
     name: str,
@@ -1945,6 +2009,7 @@ def save_planner_context(
     cost: float = 1.0,
     *,
     pinned: bool = False,
+    profile_id: int = 1,
 ) -> int:
     from treenode.core.planner import normalize_context_tags
 
@@ -1954,27 +2019,32 @@ def save_planner_context(
     pin = 1 if pinned else 0
     tags_json = json.dumps(norm_tags, separators=(",", ":"), ensure_ascii=False)
     with store.action(f"Save planner context {clean_name!r}") as tx:
+        pid = _ensure_planner_profile(tx, profile_id)
         old = tx.read_one(
-            "SELECT id FROM planner_context WHERE name = ? COLLATE NOCASE",
-            (clean_name,),
+            "SELECT id FROM planner_context WHERE profile_id = ? AND name = ? COLLATE NOCASE",
+            (pid, clean_name),
         )
         if old is not None:
             tx.update("planner_context", old["id"], {
                 "name": clean_name, "tags": tags_json, "cost": clean_cost, "pinned": pin,
             })
             tx.emit_sync("planner_context.save", {
-                "name": clean_name, "tags": norm_tags, "cost": clean_cost, "pinned": bool(pin), "temp_id": old["id"],
+                "profile_id": pid, "name": clean_name, "tags": norm_tags,
+                "cost": clean_cost, "pinned": bool(pin), "temp_id": old["id"],
             })
             return old["id"]
+        pos = len(tx.read("SELECT id FROM planner_context WHERE profile_id = ?", (pid,)))
         cid = tx.insert("planner_context", {
+            "profile_id": pid,
             "name": clean_name,
             "tags": tags_json,
             "cost": clean_cost,
-            "position": _count(tx, "planner_context"),
+            "position": pos,
             "pinned": pin,
         })
         tx.emit_sync("planner_context.save", {
-            "name": clean_name, "tags": norm_tags, "cost": clean_cost, "pinned": bool(pin), "temp_id": cid,
+            "profile_id": pid, "name": clean_name, "tags": norm_tags,
+            "cost": clean_cost, "pinned": bool(pin), "temp_id": cid,
         })
         return cid
 
@@ -1994,6 +2064,7 @@ def update_planner_context(
         row = tx.get("planner_context", context_id)
         if row is None:
             raise NotFoundError(f"planner context {context_id} not found")
+        pid = int(row.get("profile_id", 1))
         new_name = _validate_planner_context_name(name) if name is not None else row["name"]
         if tags is not None:
             norm_tags = normalize_context_tags(tags)
@@ -2007,8 +2078,8 @@ def update_planner_context(
         new_cost = _validate_planner_cost(cost) if cost is not None else float(row["cost"])
         new_pin = (1 if pinned else 0) if pinned is not None else int(row.get("pinned", 0))
         other = tx.read_one(
-            "SELECT id FROM planner_context WHERE name = ? COLLATE NOCASE",
-            (new_name,),
+            "SELECT id FROM planner_context WHERE profile_id = ? AND name = ? COLLATE NOCASE",
+            (pid, new_name),
         )
         if other is not None and other["id"] != context_id:
             raise NameConflictError(f"a planner context named {new_name!r} exists")
@@ -2026,7 +2097,17 @@ def update_planner_context(
 
 def shift_planner_context(store: Store, context_id: int, delta: int) -> bool:
     with store.action("Reorder planner context") as tx:
-        ids = [r["id"] for r in tx.read("SELECT id FROM planner_context ORDER BY position, id")]
+        row = tx.get("planner_context", context_id)
+        if row is None:
+            raise NotFoundError(f"planner context {context_id} not found")
+        pid = int(row.get("profile_id", 1))
+        ids = [
+            r["id"]
+            for r in tx.read(
+                "SELECT id FROM planner_context WHERE profile_id = ? ORDER BY position, id",
+                (pid,),
+            )
+        ]
         if context_id not in ids:
             raise NotFoundError(f"planner context {context_id} not found")
         i = ids.index(context_id)
@@ -2054,30 +2135,34 @@ def delete_planner_context(store: Store, context_id: int) -> None:
         tx.emit_sync("planner_context.delete", {"context_id": context_id})
 
 
-def set_planner_config(store: Store, config: dict[str, Any]) -> None:
-    from treenode.core.planner import config_to_dict, normalize_config
+def set_planner_config(store: Store, config: dict[str, Any], profile_id: int = 1) -> None:
+    from treenode.core.planner import config_to_dict, normalize_config, planner_state_key
 
     clean = config_to_dict(normalize_config(config))
     raw_json = json.dumps(clean, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     with store.action("Update planner settings") as tx:
-        if tx.get("planner_state", "config") is None:
-            tx.insert("planner_state", {"key": "config", "value_json": raw_json})
-            tx.emit_sync("planner_state.set_config", {"config": clean})
-        elif tx.update("planner_state", "config", {"value_json": raw_json}):
-            tx.emit_sync("planner_state.set_config", {"config": clean})
+        pid = _ensure_planner_profile(tx, profile_id)
+        skey = planner_state_key("config", pid)
+        if tx.get("planner_state", skey) is None:
+            tx.insert("planner_state", {"key": skey, "value_json": raw_json})
+            tx.emit_sync("planner_state.set_config", {"profile_id": pid, "config": clean})
+        elif tx.update("planner_state", skey, {"value_json": raw_json}):
+            tx.emit_sync("planner_state.set_config", {"profile_id": pid, "config": clean})
 
 
-def set_planner_session(store: Store, session: dict[str, Any]) -> None:
-    from treenode.core.planner import normalize_session, session_to_dict
+def set_planner_session(store: Store, session: dict[str, Any], profile_id: int = 1) -> None:
+    from treenode.core.planner import normalize_session, planner_state_key, session_to_dict
 
     clean = session_to_dict(normalize_session(session))
     raw_json = json.dumps(clean, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     with store.action("Update planner session") as tx:
-        if tx.get("planner_state", "session") is None:
-            tx.insert("planner_state", {"key": "session", "value_json": raw_json})
-            tx.emit_sync("planner_state.set_session", {"session": clean})
-        elif tx.update("planner_state", "session", {"value_json": raw_json}):
-            tx.emit_sync("planner_state.set_session", {"session": clean})
+        pid = _ensure_planner_profile(tx, profile_id)
+        skey = planner_state_key("session", pid)
+        if tx.get("planner_state", skey) is None:
+            tx.insert("planner_state", {"key": skey, "value_json": raw_json})
+            tx.emit_sync("planner_state.set_session", {"profile_id": pid, "session": clean})
+        elif tx.update("planner_state", skey, {"value_json": raw_json}):
+            tx.emit_sync("planner_state.set_session", {"profile_id": pid, "session": clean})
 
 
 # =============================================================================
