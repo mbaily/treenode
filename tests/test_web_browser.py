@@ -1891,6 +1891,24 @@ def test_planner_view_weighted_set_cover_chains_and_session(page):
     pg.click("[data-notes-editor] [aria-label='Close']")
     pg.wait_for_selector("[data-planner-stop]:has-text('BigMall') li:has-text('Milk') a[data-has-notes='1']")
 
+    # Reorder mode uses pointer drag handles (no arrow buttons) and persists order
+    pg.click("[data-planner-rearrange]")
+    coles_handle = pg.locator("[data-planner-stop]:has-text('ColesLocal') [data-planner-stop-handle]")
+    first_card = pg.locator("[data-planner-stop]").first
+    assert "ColesLocal" not in first_card.inner_text()
+    cb = coles_handle.bounding_box()
+    fb = first_card.bounding_box()
+    assert cb is not None and fb is not None
+    pg.mouse.move(cb["x"] + cb["width"] / 2, cb["y"] + cb["height"] / 2)
+    pg.mouse.down()
+    pg.mouse.move(fb["x"] + fb["width"] / 2, fb["y"] - 5, steps=8)
+    pg.mouse.up()
+    pg.wait_for_selector("[data-planner-stop]:first-child:has-text('ColesLocal')")
+    from treenode.core.planner import load_planner_session
+    wait_until(lambda: (store.sync(), bool(load_planner_session(store).order))[1])
+    pg.reload()
+    pg.wait_for_selector("[data-planner-stop]:first-child:has-text('ColesLocal')")
+
 
 def test_planner_profiles_and_match_mode_all(page):
     """Creating/switching/renaming/deleting planner profiles and using match_mode='all'."""

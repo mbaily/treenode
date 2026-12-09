@@ -115,6 +115,123 @@
   let addPlaceName = $state('');
   let assignDrafts = $state<Record<string, string>>({});
 
+  // Pointer-based drag-handle reorder state (works with mouse and iOS/mobile touch)
+  let stopsListEl = $state<HTMLElement | null>(null);
+  let dragStopFrom = $state<number | null>(null);
+  let dragStopTo = $state<number | null>(null);
+  let dragStopCenters: number[] = [];
+
+  let ctxListEl = $state<HTMLElement | null>(null);
+  let dragCtxFrom = $state<number | null>(null);
+  let dragCtxTo = $state<number | null>(null);
+  let dragCtxCenters: number[] = [];
+
+  function arrayMoved<T>(arr: readonly T[], from: number | null, to: number | null): T[] {
+    const out = [...arr];
+    if (from === null || to === null || from === to || from < 0 || from >= out.length || to < 0 || to >= out.length) {
+      return out;
+    }
+    const [item] = out.splice(from, 1);
+    out.splice(to, 0, item);
+    return out;
+  }
+
+  let displayStops = $derived(arrayMoved(plan.stops, dragStopFrom, dragStopTo));
+  let displayContexts = $derived(arrayMoved(contexts, dragCtxFrom, dragCtxTo));
+
+  function computeDragTarget(centers: number[], from: number, clientY: number): number {
+    let target = from;
+    if (clientY > centers[from]) {
+      for (let i = from + 1; i < centers.length; i++) {
+        if (clientY > centers[i]) target = i;
+      }
+    } else if (clientY < centers[from]) {
+      for (let i = from - 1; i >= 0; i--) {
+        if (clientY < centers[i]) target = i;
+      }
+    }
+    return target;
+  }
+
+  function startStopDrag(e: PointerEvent, idx: number) {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (!stopsListEl || plan.stops.length < 2) return;
+    e.preventDefault();
+    const cards = [...stopsListEl.querySelectorAll<HTMLElement>('[data-planner-stop]')];
+    if (cards.length !== plan.stops.length) return;
+    dragStopCenters = cards.map((el) => {
+      const r = el.getBoundingClientRect();
+      return r.top + r.height / 2;
+    });
+    dragStopFrom = idx;
+    dragStopTo = idx;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  }
+
+  function moveStopDrag(e: PointerEvent) {
+    if (dragStopFrom === null) return;
+    dragStopTo = computeDragTarget(dragStopCenters, dragStopFrom, e.clientY);
+  }
+
+  async function endStopDrag(e: PointerEvent, cancelled = false) {
+    if (dragStopFrom === null) return;
+    const from = dragStopFrom;
+    const to = dragStopTo ?? from;
+    dragStopFrom = null;
+    dragStopTo = null;
+    dragStopCenters = [];
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore if already released
+    }
+    if (!cancelled && to !== from) {
+      await handleMoveStop(from, to - from);
+    }
+  }
+
+  function startCtxDrag(e: PointerEvent, idx: number) {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (!ctxListEl || contexts.length < 2) return;
+    e.preventDefault();
+    const rows = [...ctxListEl.querySelectorAll<HTMLElement>('[data-planner-context-row]')];
+    if (rows.length !== contexts.length) return;
+    dragCtxCenters = rows.map((el) => {
+      const r = el.getBoundingClientRect();
+      return r.top + r.height / 2;
+    });
+    dragCtxFrom = idx;
+    dragCtxTo = idx;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  }
+
+  function moveCtxDrag(e: PointerEvent) {
+    if (dragCtxFrom === null) return;
+    dragCtxTo = computeDragTarget(dragCtxCenters, dragCtxFrom, e.clientY);
+  }
+
+  async function endCtxDrag(e: PointerEvent, cancelled = false) {
+    if (dragCtxFrom === null) return;
+    const from = dragCtxFrom;
+    const to = dragCtxTo ?? from;
+    const targetCtx = contexts[from];
+    dragCtxFrom = null;
+    dragCtxTo = null;
+    dragCtxCenters = [];
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore if already released
+    }
+    if (!cancelled && targetCtx && to !== from) {
+      const delta = to - from;
+      await ctrl.run(
+        () => ctrl.client.shiftPlannerContext(targetCtx.id, delta),
+        ['planner.context_shifted', delta < 0 ? 'moved context up' : 'moved context down'],
+      );
+    }
+  }
+
   // Profile management inline form
   let profileFormMode = $state<'create' | 'rename' | null>(null);
   let profileNameDraft = $state('');
@@ -834,7 +951,7 @@
   {/if}
 
   <!-- Suggested Plan (Context Cards) -->
-  <section class="flex flex-col gap-2" data-planner-stops>
+  <section class="flex flex-col gap-2" data-planner-stops bind:this={stopsListEl}>
     {#if plan.stops.length === 0}
       <div class="border border-neutral-800 rounded bg-neutral-950 p-3 text-sm opacity-70">
         {#if contexts.length === 0 && config.flexible_tags.length === 0}
@@ -846,10 +963,11 @@
         {/if}
       </div>
     {:else}
-      {#each plan.stops as stop, idx (stop.key)}
+      {#each displayStops as stop, idx (stop.key)}
         {@const groups = buildGroups(stop.items, parentNames, { groupInherited: config.group_inherited })}
+        {@const isDragging = dragStopFrom !== null && dragStopTo === idx}
         <div
-          class="border rounded bg-neutral-950 p-2.5 flex flex-col gap-1.5 {stop.return_visit ? 'border-warning/70' : 'border-neutral-800'}"
+          class="border rounded bg-neutral-950 p-2.5 flex flex-col gap-1.5 {isDragging ? 'border-primary ring-1 ring-primary/50 opacity-85' : stop.return_visit ? 'border-warning/70' : 'border-neutral-800'}"
           data-planner-stop={stop.key}
           data-return-visit={stop.return_visit ? '1' : undefined}
         >
@@ -857,20 +975,20 @@
             {#if rearrange && !ctrl.readonly}
               <button
                 type="button"
-                class="btn btn-xs btn-ghost btn-square"
-                disabled={idx === 0}
-                onclick={() => handleMoveStop(idx, -1)}
-                title="Move earlier"
-                aria-label="Move {stop.name} earlier"
-              ><Icons name="arrow_up" /></button>
-              <button
-                type="button"
-                class="btn btn-xs btn-ghost btn-square"
-                disabled={idx === plan.stops.length - 1}
-                onclick={() => handleMoveStop(idx, 1)}
-                title="Move later"
-                aria-label="Move {stop.name} later"
-              ><Icons name="arrow_down" /></button>
+                class="btn btn-xs btn-ghost btn-square touch-none cursor-grab active:cursor-grabbing select-none"
+                disabled={plan.stops.length < 2}
+                onpointerdown={(e) => startStopDrag(e, idx)}
+                onpointermove={moveStopDrag}
+                onpointerup={(e) => void endStopDrag(e, false)}
+                onpointercancel={(e) => void endStopDrag(e, true)}
+                onkeydown={(e) => {
+                  if (e.key === 'ArrowUp') { e.preventDefault(); void handleMoveStop(idx, -1); }
+                  else if (e.key === 'ArrowDown') { e.preventDefault(); void handleMoveStop(idx, 1); }
+                }}
+                title="Drag to reorder (or press ↑ / ↓)"
+                aria-label="Drag to reorder {stop.name}"
+                data-planner-stop-handle={stop.key}
+              ><Icons name="grip" /></button>
             {/if}
             <span class="font-bold text-sm">{stop.name}</span>
             {#if stop.visit_number && stop.visit_number > 1}
@@ -1150,9 +1268,13 @@
       <div class="flex flex-col gap-2">
         <div class="font-semibold opacity-80">Contexts (sets of tags + optional cost/weight)</div>
         {#if contexts.length > 0}
-          <ul class="flex flex-col gap-1.5">
-            {#each contexts as c, idx (c.id)}
-              <li class="border border-neutral-800 rounded p-2 bg-black flex flex-col gap-1.5" data-planner-context-row={c.id}>
+          <ul class="flex flex-col gap-1.5" bind:this={ctxListEl}>
+            {#each displayContexts as c, idx (c.id)}
+              {@const isDraggingCtx = dragCtxFrom !== null && dragCtxTo === idx}
+              <li
+                class="border rounded p-2 bg-black flex flex-col gap-1.5 {isDraggingCtx ? 'border-primary ring-1 ring-primary/50 opacity-85' : 'border-neutral-800'}"
+                data-planner-context-row={c.id}
+              >
                 {#if editingCtxId === c.id}
                   <form class="flex flex-wrap items-center gap-1.5" onsubmit={(e) => handleUpdateContext(e, c.id)}>
                     <input bind:value={editCtxName} required class="input input-xs input-bordered bg-black w-36" placeholder="Name" aria-label="Edit context name" />
@@ -1163,6 +1285,28 @@
                   </form>
                 {:else}
                   <div class="flex flex-wrap items-center gap-1.5">
+                    {#if !ctrl.readonly && contexts.length > 1}
+                      <button
+                        type="button"
+                        class="btn btn-xs btn-ghost btn-square touch-none cursor-grab active:cursor-grabbing select-none"
+                        onpointerdown={(e) => startCtxDrag(e, idx)}
+                        onpointermove={moveCtxDrag}
+                        onpointerup={(e) => void endCtxDrag(e, false)}
+                        onpointercancel={(e) => void endCtxDrag(e, true)}
+                        onkeydown={(e) => {
+                          if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            void ctrl.run(() => ctrl.client.shiftPlannerContext(c.id, -1), ['planner.context_shifted', 'moved context up']);
+                          } else if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            void ctrl.run(() => ctrl.client.shiftPlannerContext(c.id, 1), ['planner.context_shifted', 'moved context down']);
+                          }
+                        }}
+                        title="Drag to reorder (or press ↑ / ↓)"
+                        aria-label="Drag to reorder {c.name}"
+                        data-planner-context-handle={c.id}
+                      ><Icons name="grip" /></button>
+                    {/if}
                     <span class="font-semibold text-sm">{c.name}</span>
                     <span class="font-mono opacity-75">{c.tags.map((t) => `#${t}`).join(' ') || '(no tags)'}</span>
                     {#if c.cost !== 1}
@@ -1179,20 +1323,6 @@
                               ['planner.context_pinned', c.pinned ? `unpinned '${c.name}'` : `pinned '${c.name}'`],
                             )}
                         >{c.pinned ? 'Pinned' : 'Pin'}</button>
-                        <button
-                          type="button"
-                          class="btn btn-xs btn-ghost btn-square"
-                          disabled={idx === 0}
-                          onclick={() => ctrl.run(() => ctrl.client.shiftPlannerContext(c.id, -1), ['planner.context_shifted', 'moved context up'])}
-                          aria-label="Move {c.name} up"
-                        ><Icons name="arrow_up" /></button>
-                        <button
-                          type="button"
-                          class="btn btn-xs btn-ghost btn-square"
-                          disabled={idx === contexts.length - 1}
-                          onclick={() => ctrl.run(() => ctrl.client.shiftPlannerContext(c.id, 1), ['planner.context_shifted', 'moved context down'])}
-                          aria-label="Move {c.name} down"
-                        ><Icons name="arrow_down" /></button>
                         <button type="button" class="btn btn-xs btn-ghost btn-square" onclick={() => startEditContext(c)} aria-label="Edit {c.name}"><Icons name="pencil" /></button>
                         <button
                           type="button"
