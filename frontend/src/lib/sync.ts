@@ -105,6 +105,8 @@ export class SyncEngine {
   status: SyncStatus;
   lastError: string | null = null;
   generation: number | null = null;
+  /** Incremented whenever `tables` is modified outside local client ops (pull, remap, reload, multi-tab). */
+  externalEpoch = 0;
 
   private clientId = '';
   private listeners = new Set<Listener>();
@@ -210,6 +212,7 @@ export class SyncEngine {
     this.meta.lastSyncedAt = new Date().toISOString();
     if (snap.generation !== undefined) this.generation = snap.generation;
     this.tables = { ...emptyTables(), ...snap.tables };
+    this.externalEpoch += 1;
     this.lww = snap.lww || {};
     if (snap.undo_history) this.undoHistory = snap.undo_history;
     this.index.rebuild(this.tables.node);
@@ -320,6 +323,7 @@ export class SyncEngine {
   private applyBundle(bundle: CachedDbBundle): void {
     this.meta = bundle.meta;
     this.tables = { ...emptyTables(), ...bundle.tables };
+    this.externalEpoch += 1;
     this.outbox = bundle.outbox;
     this.lww = bundle.lww;
     this.idMap = bundle.idMap;
@@ -549,6 +553,7 @@ export class SyncEngine {
             this.idMap[kind] = { ...(this.idMap[kind] ?? {}), ...m };
           }
           this.tables = remapTables(this.tables, data.id_map);
+          this.externalEpoch += 1;
           this.outbox = remapOutbox(this.outbox, data.id_map);
           this.index.rebuild(this.tables.node);
           this.emit({ type: 'remapped', idMap: data.id_map });
@@ -639,6 +644,7 @@ export class SyncEngine {
         this.meta.defaultCurrency = pull.default_currency;
         if (this.outbox.length === 0) {
           this.tables = pull.tables;
+          this.externalEpoch += 1;
           this.lww = pull.lww;
           this.index.rebuild(this.tables.node);
           this.meta.seq = pull.seq;
@@ -648,6 +654,7 @@ export class SyncEngine {
       } else if (this.outbox.length === 0) {
         if (pull.changes.length > 0) {
           this.tables = applyServerChanges(this.tables, pull.changes);
+          this.externalEpoch += 1;
           this.lww = mergeLwwMaps(this.lww, pull.lww);
           this.index.rebuild(this.tables.node);
           changed = true;

@@ -218,20 +218,22 @@ def _export_in_snapshot(store: Store, roots: list[int] | None = None) -> str:
             sanitize_cost,
         )
 
+        def _pack_ctx(c: dict[str, Any]) -> dict[str, Any]:
+            cost = sanitize_cost(c["cost"])
+            cost_out: int | float = int(cost) if cost.is_integer() else cost
+            return {
+                "name": c["name"],
+                "tags": normalize_context_tags(json.loads(c["tags"] or "[]")),
+                **({"cost": cost_out} if cost != 1.0 else {}),
+                **({"pinned": True} if c.get("pinned") else {}),
+            }
+
         profiles = load_planner_profiles(store)
         single_default = len(profiles) == 1 and profiles[0].id == 1 and profiles[0].name.casefold() == "default"
         if single_default:
             ctx_rows = store.read("SELECT * FROM planner_context WHERE profile_id = 1 ORDER BY position, id")
             if ctx_rows:
-                doc["planner_contexts"] = [
-                    {
-                        "name": c["name"],
-                        "tags": normalize_context_tags(json.loads(c["tags"] or "[]")),
-                        **({"cost": sanitize_cost(c["cost"])} if sanitize_cost(c["cost"]) != 1.0 else {}),
-                        **({"pinned": True} if c.get("pinned") else {}),
-                    }
-                    for c in ctx_rows
-                ]
+                doc["planner_contexts"] = [_pack_ctx(c) for c in ctx_rows]
             cfg_row = store.get("planner_state", planner_state_key("config", 1)) or store.get("planner_state", "config")
             if cfg_row is not None:
                 try:
@@ -249,15 +251,7 @@ def _export_in_snapshot(store: Store, roots: list[int] | None = None) -> str:
                 )
                 entry: dict[str, Any] = {
                     "name": prof.name,
-                    "contexts": [
-                        {
-                            "name": c["name"],
-                            "tags": normalize_context_tags(json.loads(c["tags"] or "[]")),
-                            **({"cost": sanitize_cost(c["cost"])} if sanitize_cost(c["cost"]) != 1.0 else {}),
-                            **({"pinned": True} if c.get("pinned") else {}),
-                        }
-                        for c in ctx_rows
-                    ],
+                    "contexts": [_pack_ctx(c) for c in ctx_rows],
                 }
                 cfg_row = store.get("planner_state", planner_state_key("config", prof.id))
                 if cfg_row is None and prof.id == 1:

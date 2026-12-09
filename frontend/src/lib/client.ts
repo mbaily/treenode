@@ -35,6 +35,8 @@ export interface LocalUndoEntry {
   op?: SyncOp;
   /** Undone locally while still unsynced: its op was taken out of the outbox. */
   requeue?: boolean;
+  /** `engine.externalEpoch` when `before`/`after` were captured (guards against stale table restores after sync/remap). */
+  epoch?: number;
 }
 
 /** What a domain op returns to `mutate`: its result and the sync message to queue. */
@@ -207,6 +209,7 @@ export class TreenodeClient {
   ): Promise<T> {
     if (this.engine.meta.readonly) throw new Error('database is read-only');
     const before = JSON.parse(JSON.stringify(this.engine.tables)) as DbTables;
+    const epochBefore = this.engine.externalEpoch;
     // a rejected edit also gives back the temp ids it took (else memory's
     // counter runs ahead of the saved one with nothing to save)
     const tempIdBefore = this.engine.meta.nextTempId;
@@ -241,7 +244,7 @@ export class TreenodeClient {
       // Record in local undo stack (discarding redo branch)
       this.localUndo = [
         ...this.localUndo.filter((g) => g.undone === 0),
-        { id: this.nextUndoId++, label, created_at: ts, undone: 0, before, after, opId: op.op_id, op },
+        { id: this.nextUndoId++, label, created_at: ts, undone: 0, before, after, opId: op.op_id, op, epoch: epochBefore },
       ];
     }
     if (this.engine.mode === 'local') {
@@ -363,6 +366,13 @@ export class TreenodeClient {
    * redo only for edits undone that way. Returns why not, or null if allowed.
    */
   private localUndoBlocked(entries: LocalUndoEntry[], dir: 'undo' | 'redo'): HistoryResult | null {
+    const stale = entries.find((g) => g.epoch !== undefined && g.epoch !== this.engine.externalEpoch);
+    if (stale) {
+      return {
+        ok: false,
+        message: `can't ${dir} '${stale.label}' — newer changes have been synced since`,
+      };
+    }
     if (this.engine.mode === 'local') return null;
     const queued = new Set(this.engine.outbox.map((o) => o.op_id));
     const bad = entries.find((g) => (dir === 'undo' ? !g.opId || !queued.has(g.opId) : !g.requeue || !g.op));

@@ -930,6 +930,39 @@ describe('Sync convergence (bugs found by the headless fuzz test)', () => {
     expect(client.engine.outbox.map((o) => o.type)).toEqual(['node.rename']); // re-queued for the server
     client.engine.destroy();
   });
+
+  it('blocks stale offline redo after server changes have been synced (fuzz seed 3007)', async () => {
+    const srv = mockServer();
+    let online = true;
+    const f = vi.fn(async (i: RequestInfo | URL, init?: RequestInit) => {
+      if (!online) throw new TypeError('offline');
+      return srv.fetch(i, init);
+    });
+    const client = new TreenodeClient({ dbKey: 'mount:redo-stale', mode: 'synced', apiBase: '/c', fetchFn: f });
+    await client.engine.init();
+
+    // Offline: make edit, then undo it locally (marks entry.requeue = true with pre-sync snapshots)
+    online = false;
+    await client.renameNode(1, 'offline rename');
+    expect((await client.undo('offline')).ok).toBe(true);
+    expect(client.engine.outbox).toHaveLength(0);
+
+    // Meanwhile another device inserts node 99 on the server; we reconnect and pull it
+    srv.changes = [otherDeviceInsert(99, 6)];
+    srv.seq = 6;
+    online = true;
+    await client.engine.syncNow();
+    expect(client.tables.node.map((n) => n.id)).toContain(99);
+
+    // Going offline again and pressing Redo must NOT overwrite tables with the stale pre-sync snapshot
+    online = false;
+    const res = await client.redo('offline');
+    expect(res.ok).toBe(false);
+    expect(res.message).toContain('synced since');
+    expect(client.tables.node.map((n) => n.id)).toContain(99);
+    expect(client.engine.outbox).toHaveLength(0);
+    client.engine.destroy();
+  });
 });
 
 describe('SyncEngine', () => {
