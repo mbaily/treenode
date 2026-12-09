@@ -2001,3 +2001,77 @@ def test_db_title_button_returns_to_unhoisted_unfiltered_tree_root(page):
     pg.wait_for_selector("#tree a:has-text('TopOnly')")
     assert pg.query_selector(".breadcrumbs") is None
     assert "hoist=" not in pg.url
+
+
+def test_planner_offline_remap_preserves_profile_and_inline_edit(page):
+    """Offline-created profile & context survive reconnect ID remapping without losing UI state."""
+    pg, store, tui, base = page
+    ops.create_node(tui, "Buy bread #bakery")
+
+    pg.goto(f"{base}/planner")
+    pg.wait_for_selector("[data-planner-view]")
+
+    # Go offline via Playwright context
+    pg.context.set_offline(True)
+    try:
+        # Create a new profile offline (gets negative temp_id)
+        pg.click("[data-planner-new-profile]")
+        pg.fill("[data-planner-profile-form] input", "OfflineTrip")
+        pg.click("[data-planner-profile-form] button[type='submit']")
+        pg.wait_for_selector("[data-planner-profile-select]")
+        assert pg.locator("[data-planner-profile-select] option:checked").inner_text() == "OfflineTrip"
+
+        # Add a context offline inside OfflineTrip, then open its inline edit form and start typing
+        pg.fill("[data-planner-add-context] input[aria-label='New context name']", "CornerBakery")
+        pg.fill("[data-planner-add-context] input[aria-label='New context tags']", "#bakery")
+        pg.click("[data-planner-add-context] button[type='submit']")
+        pg.wait_for_selector("[data-planner-context-row]:has-text('CornerBakery')")
+
+        pg.locator("[data-planner-context-row]:has-text('CornerBakery') button[aria-label='Edit CornerBakery']").click()
+        edit_name_input = pg.locator("[data-planner-context-row] input[aria-label='Edit context name']")
+        edit_name_input.wait_for(state="visible")
+        edit_name_input.fill("CornerBakeryEdited")
+    finally:
+        # Reconnect while edit form is open -> temp IDs remap to positive server IDs
+        pg.context.set_offline(False)
+
+    # Trigger sync and wait for server to receive OfflineTrip & CornerBakery
+    pg.evaluate("window.dispatchEvent(new Event('online'))")
+    for _ in range(40):
+        tui.sync()
+        if any(r["name"] == "OfflineTrip" for r in tui.read("SELECT name FROM planner_profile")):
+            break
+        pg.wait_for_timeout(100)
+    assert any(r["name"] == "OfflineTrip" for r in tui.read("SELECT name FROM planner_profile"))
+
+    # Active profile is STILL OfflineTrip, and inline edit form stayed open with unsaved input intact!
+    assert pg.locator("[data-planner-profile-select] option:checked").inner_text() == "OfflineTrip"
+    edit_name_input = pg.locator("[data-planner-context-row] input[aria-label='Edit context name']")
+    assert edit_name_input.is_visible()
+    assert edit_name_input.input_value() == "CornerBakeryEdited"
+
+    # Now also test unmounted profile persistence: create another profile offline, leave to Tree, reconnect, return
+    pg.context.set_offline(True)
+    try:
+        pg.click("[data-planner-new-profile]")
+        pg.fill("[data-planner-profile-form] input", "UnmountedTrip")
+        pg.click("[data-planner-profile-form] button[type='submit']")
+        assert pg.locator("[data-planner-profile-select] option:checked").inner_text() == "UnmountedTrip"
+        # Leave /planner for Tree while still offline
+        pg.click("button[aria-label='Tree']")
+        pg.wait_for_selector("#tree")
+    finally:
+        pg.context.set_offline(False)
+
+    pg.evaluate("window.dispatchEvent(new Event('online'))")
+    for _ in range(40):
+        tui.sync()
+        if any(r["name"] == "UnmountedTrip" for r in tui.read("SELECT name FROM planner_profile")):
+            break
+        pg.wait_for_timeout(100)
+    assert any(r["name"] == "UnmountedTrip" for r in tui.read("SELECT name FROM planner_profile"))
+
+    # Return to /planner: localStorage was remapped by DbShell.onRemap so UnmountedTrip stays selected!
+    pg.goto(f"{base}/planner")
+    pg.wait_for_selector("[data-planner-view]")
+    assert pg.locator("[data-planner-profile-select] option:checked").inner_text() == "UnmountedTrip"

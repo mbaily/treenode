@@ -409,6 +409,15 @@ def apply_sync_ops(
     }
 
 
+def _is_temp_id(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    try:
+        return int(val) < 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _apply_one(
     store: Store,
     mapper: _IdMapper,
@@ -1448,9 +1457,19 @@ def _apply_one(
     # ---- Context / Batch Planner -------------------------------------------
     if op_type == "planner_profile.create":
         name = str(p.get("name") or "").strip()
+        if not name:
+            raise ValidationError("profile name cannot be empty")
+        existing = store.read_one(
+            "SELECT id FROM planner_profile WHERE name = ? COLLATE NOCASE", (name,)
+        )
+        temp_id = p.get("temp_id")
         with _action(f"Create planner profile {name!r}"):
-            pid = ops.create_planner_profile(store, name)
-            _rec("planner_profile", p.get("temp_id"), pid)
+            if existing is not None:
+                pid = int(existing["id"])
+            else:
+                pid = ops.create_planner_profile(store, name)
+            if _is_temp_id(temp_id):
+                _rec("planner_profile", temp_id, pid)
         return _res(id=pid)
 
     if op_type == "planner_profile.rename":
@@ -1482,12 +1501,27 @@ def _apply_one(
         if store.get("planner_profile", pid) is None:
             return _res("lww_skipped", reason="planner profile deleted")
         name = str(p.get("name") or "").strip()
+        if not name:
+            raise ValidationError("context name cannot be empty")
         tags = p.get("tags", [])
         cost = p.get("cost", 1.0)
         pinned = bool(p.get("pinned", False))
+        existing = store.read_one(
+            "SELECT id FROM planner_context WHERE profile_id = ? AND name = ? COLLATE NOCASE",
+            (pid, name),
+        )
+        temp_id = p.get("temp_id")
+        if existing is not None:
+            cid = int(existing["id"])
+            if not lww_wins(store, f"pc:{cid}", ts, writer):
+                if _is_temp_id(temp_id):
+                    with _action(f"Map planner context {name!r}"):
+                        _rec("planner_context", temp_id, cid)
+                return _res("lww_skipped", reason="stale planner context save", id=cid)
         with _action(f"Save planner context {name!r}"):
             cid = ops.save_planner_context(store, name, tags, cost, pinned=pinned, profile_id=pid)
-            _rec("planner_context", p.get("temp_id"), cid)
+            if _is_temp_id(temp_id):
+                _rec("planner_context", temp_id, cid)
         return _res(id=cid)
 
     if op_type == "planner_context.update":

@@ -107,6 +107,12 @@ function mapReq(map: Record<string, number> | undefined, val: number): number {
   return m !== undefined ? m : val;
 }
 
+function dedupByKey<T, K>(rows: T[], keyOf: (r: T) => K): T[] {
+  const byKey = new Map<K, T>();
+  for (const r of rows) byKey.set(keyOf(r), r);
+  return [...byKey.values()];
+}
+
 /**
  * Remap temporary negative IDs to server IDs across all tables in-place (returns new tables object).
  */
@@ -194,28 +200,37 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
       ...v,
       id: mapReq(vmap, v.id),
     })),
-    planner_profile: (tables.planner_profile ?? []).map((p) => ({
-      ...p,
-      id: mapReq(ppmap, p.id),
-    })),
-    planner_context: (tables.planner_context ?? []).map((c) => ({
-      ...c,
-      id: mapReq(pcmap, c.id),
-      profile_id: mapReq(ppmap, c.profile_id ?? 1),
-    })),
-    planner_state: (tables.planner_state ?? []).map((r) => {
-      const nextKey = remapPlannerStateKey(r.key, ppmap);
-      if ((nextKey === 'session' || nextKey.startsWith('session:')) && (nmap || pcmap)) {
-        try {
-          const parsed = JSON.parse(r.value_json);
-          const remapped = remapPlannerSessionDict(parsed, nmap, pcmap);
-          return { key: nextKey, value_json: stableJsonStringify(remapped) };
-        } catch {
-          return { ...r, key: nextKey };
+    planner_profile: dedupByKey(
+      (tables.planner_profile ?? []).map((p) => ({
+        ...p,
+        id: mapReq(ppmap, p.id),
+      })),
+      (p) => p.id,
+    ),
+    planner_context: dedupByKey(
+      (tables.planner_context ?? []).map((c) => ({
+        ...c,
+        id: mapReq(pcmap, c.id),
+        profile_id: mapReq(ppmap, c.profile_id ?? 1),
+      })),
+      (c) => c.id,
+    ),
+    planner_state: dedupByKey(
+      (tables.planner_state ?? []).map((r) => {
+        const nextKey = remapPlannerStateKey(r.key, ppmap);
+        if ((nextKey === 'session' || nextKey.startsWith('session:')) && (nmap || pcmap)) {
+          try {
+            const parsed = JSON.parse(r.value_json);
+            const remapped = remapPlannerSessionDict(parsed, nmap, pcmap);
+            return { key: nextKey, value_json: stableJsonStringify(remapped) };
+          } catch {
+            return { ...r, key: nextKey };
+          }
         }
-      }
-      return nextKey === r.key ? r : { ...r, key: nextKey };
-    }),
+        return nextKey === r.key ? r : { ...r, key: nextKey };
+      }),
+      (r) => r.key,
+    ),
     node_branch: tables.node_branch.map((b) => ({
       ...b,
       id: mapReq(brmap, b.id),

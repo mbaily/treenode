@@ -838,6 +838,17 @@
       readonly: initialReadonly,
       onRemap: (idMap) => {
         if (notesEdit && idMap.node?.[String(notesLastId)] !== undefined) notesLastId = idMap.node[String(notesLastId)];
+        if (idMap.planner_profile) {
+          try {
+            const pkey = `tn:planner-profile:${dbKey}`;
+            const saved = localStorage.getItem(pkey);
+            if (saved && idMap.planner_profile[saved] !== undefined) {
+              localStorage.setItem(pkey, String(idMap.planner_profile[saved]));
+            }
+          } catch {
+            // ignore storage errors
+          }
+        }
         const curUrl = window.location.pathname + window.location.search;
         const nextUrl = remapUrlPath(curUrl, idMap);
         if (nextUrl !== curUrl) {

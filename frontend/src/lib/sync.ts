@@ -56,15 +56,74 @@ export interface FetchLike {
 }
 
 /** Columns holding entity ids (temp ids are negative until the server maps them). */
-const ID_COLUMNS = ['id', 'node_id', 'field_def_id', 'type_id', 'owner_id', 'parent_id', 'branch_id'];
+const ID_COLUMNS = ['id', 'node_id', 'field_def_id', 'type_id', 'owner_id', 'parent_id', 'branch_id', 'profile_id'];
 
-function hasTempRows(tables: DbTables): boolean {
+const NEG_PLANNER_STATE_KEY_RE = /^(?:config|session):-\d+$/;
+const NEG_CTX_KEY_RE = /^ctx:-\d+(?:~visit\d+)?$/;
+const NEG_ITEM_KEY_RE = /^node:-\d+(?:~leg\d+)?$/;
+const NEG_INT_KEY_RE = /^-\d+$/;
+
+function sessionHasTempIds(valueJson: string): boolean {
+  if (!valueJson.includes('-')) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(valueJson);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const s = parsed as Record<string, unknown>;
+  if (Array.isArray(s.order) && s.order.some((k) => typeof k === 'string' && NEG_CTX_KEY_RE.test(k))) {
+    return true;
+  }
+  if (s.visits && typeof s.visits === 'object' && !Array.isArray(s.visits)) {
+    for (const [k, v] of Object.entries(s.visits as Record<string, unknown>)) {
+      if (NEG_CTX_KEY_RE.test(k)) return true;
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const rec = v as Record<string, unknown>;
+        if (Array.isArray(rec.item_ids) && rec.item_ids.some((x) => typeof x === 'string' && NEG_ITEM_KEY_RE.test(x))) {
+          return true;
+        }
+        if (Array.isArray(rec.exhausted_ids) && rec.exhausted_ids.some((x) => typeof x === 'string' && NEG_ITEM_KEY_RE.test(x))) {
+          return true;
+        }
+      }
+    }
+  }
+  if (s.assignments && typeof s.assignments === 'object' && !Array.isArray(s.assignments)) {
+    for (const k of Object.keys(s.assignments as Record<string, unknown>)) {
+      if (NEG_ITEM_KEY_RE.test(k)) return true;
+    }
+  }
+  if (s.legs_done && typeof s.legs_done === 'object' && !Array.isArray(s.legs_done)) {
+    for (const k of Object.keys(s.legs_done as Record<string, unknown>)) {
+      if (NEG_INT_KEY_RE.test(k)) return true;
+    }
+  }
+  if (Array.isArray(s.paused_nodes) && s.paused_nodes.some((x) => typeof x === 'number' && x < 0)) {
+    return true;
+  }
+  if (s.dismissed && typeof s.dismissed === 'object' && !Array.isArray(s.dismissed)) {
+    for (const k of Object.keys(s.dismissed as Record<string, unknown>)) {
+      if (NEG_INT_KEY_RE.test(k)) return true;
+    }
+  }
+  return false;
+}
+
+export function hasTempRows(tables: DbTables): boolean {
   for (const rows of Object.values(tables) as Record<string, unknown>[][]) {
     for (const r of rows) {
       for (const k of ID_COLUMNS) {
         const v = r[k];
         if (typeof v === 'number' && v < 0) return true;
       }
+    }
+  }
+  for (const r of tables.planner_state ?? []) {
+    if (NEG_PLANNER_STATE_KEY_RE.test(r.key)) return true;
+    if ((r.key === 'session' || r.key.startsWith('session:')) && sessionHasTempIds(r.value_json)) {
+      return true;
     }
   }
   return false;

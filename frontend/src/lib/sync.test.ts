@@ -35,9 +35,10 @@ import {
   remapUrlPath,
   remapWikilinksText,
 } from './lww';
+import * as ops from './domain/ops';
 import { TreenodeClient } from './client';
 import { StorageProbe } from './storage_probe';
-import { SyncEngine } from './sync';
+import { hasTempRows, SyncEngine } from './sync';
 import { emptyTables, type DbTables, type NodeRow, type SyncOp } from './types';
 
 function makeNode(overrides: Partial<NodeRow> & { id: number; name: string }): NodeRow {
@@ -1147,5 +1148,124 @@ describe('SyncEngine', () => {
     expect(engine.tables.node[0].name).toBe('ServerWinner');
 
     engine.destroy();
+  });
+
+  it('hasTempRows detects negative planner profile_id and planner_state temp IDs', () => {
+    const clean = emptyTables();
+    clean.planner_profile.push({ id: 1, name: 'Default', position: 0 });
+    clean.planner_context.push({ id: 1, profile_id: 1, name: 'Shop', tags: '["shop"]', cost: 1, position: 0, pinned: 0 });
+    clean.planner_state.push({ key: 'config:1', value_json: '{"match_mode":"any"}' });
+    clean.planner_state.push({ key: 'session:1', value_json: '{"order":["ctx:1"],"paused_nodes":[5],"legs_done":{"5":1},"dismissed":{"5":"abc"}}' });
+    expect(hasTempRows(clean)).toBe(false);
+
+    // Negative planner_context.profile_id
+    const negProf = structuredClone(clean);
+    negProf.planner_context[0].profile_id = -1;
+    expect(hasTempRows(negProf)).toBe(true);
+
+    // Negative planner_state key (config:-1 / session:-1)
+    const negCfgKey = structuredClone(clean);
+    negCfgKey.planner_state.push({ key: 'config:-2', value_json: '{}' });
+    expect(hasTempRows(negCfgKey)).toBe(true);
+
+    // Negative ctx:-N in session.order
+    const negOrder = structuredClone(clean);
+    negOrder.planner_state[1].value_json = '{"order":["ctx:-3"]}';
+    expect(hasTempRows(negOrder)).toBe(true);
+
+    // Negative node:-N in session.assignments
+    const negAssign = structuredClone(clean);
+    negAssign.planner_state[1].value_json = '{"assignments":{"node:-4":"Home"}}';
+    expect(hasTempRows(negAssign)).toBe(true);
+
+    // Negative node ID in session.paused_nodes
+    const negPaused = structuredClone(clean);
+    negPaused.planner_state[1].value_json = '{"paused_nodes":[-5]}';
+    expect(hasTempRows(negPaused)).toBe(true);
+
+    // Negative node ID in session.legs_done
+    const negLegs = structuredClone(clean);
+    negLegs.planner_state[1].value_json = '{"legs_done":{"-6":1}}';
+    expect(hasTempRows(negLegs)).toBe(true);
+
+    // Negative node ID in session.dismissed
+    const negDismissed = structuredClone(clean);
+    negDismissed.planner_state[1].value_json = '{"dismissed":{"-7":"fp"}}';
+    expect(hasTempRows(negDismissed)).toBe(true);
+  });
+
+  it('pre-v17 cache with empty planner_profile preserves Default on offline create and rename', () => {
+    const tables = emptyTables();
+    tables.planner_profile = [];
+    const index = new NodeIndex([]);
+    let nextId = -1;
+    const ctx = { tables, index, allocId: () => nextId--, defaultCurrency: 'AUD' };
+
+    // Creating a second profile on an unmigrated cache seeds Default (id=1) so it never vanishes
+    const created = ops.createPlannerProfile(ctx, 'Activities');
+    expect(created.id).toBe(-1);
+    expect(tables.planner_profile.map((p) => [p.id, p.name])).toEqual([
+      [1, 'Default'],
+      [-1, 'Activities'],
+    ]);
+
+    // Renaming Default on an unmigrated cache also seeds Default (id=1) instead of throwing
+    const tables2 = emptyTables();
+    tables2.planner_profile = [];
+    const ctx2 = { tables: tables2, index: new NodeIndex([]), allocId: () => -1, defaultCurrency: 'AUD' };
+    ops.renamePlannerProfile(ctx2, 1, 'Errands');
+    expect(tables2.planner_profile.map((p) => [p.id, p.name])).toEqual([[1, 'Errands']]);
+  });
+
+  it('savePlannerContext omits temp_id when updating an existing positive-ID context', async () => {
+    const engine = new SyncEngine({
+      dbKey: 'mount:ctx-tempid',
+      mode: 'synced',
+      apiBase: '/ctx',
+      fetchFn: vi.fn(async () => {
+        throw new TypeError('offline');
+      }),
+    });
+    engine.tables.planner_profile.push({ id: 1, name: 'Default', position: 0 });
+    engine.tables.planner_context.push({
+      id: 5,
+      profile_id: 1,
+      name: 'Shop',
+      tags: '["groceries"]',
+      cost: 1,
+      position: 0,
+      pinned: 0,
+    });
+    const client = new TreenodeClient(engine);
+
+    // Updating existing server context by name should NOT emit temp_id
+    await client.savePlannerContext('Shop', ['groceries', 'bakery'], 2, true, 1);
+    expect(engine.outbox[0].payload.temp_id).toBeUndefined();
+
+    // Creating a brand-new context offline SHOULD emit negative temp_id
+    await client.savePlannerContext('Pharmacy', ['chemist'], 1, false, 1);
+    expect(engine.outbox[1].payload.temp_id).toBe(-1);
+
+    engine.destroy();
+  });
+
+  it('remapTables deduplicates planner_profile, planner_context, and planner_state on collision', () => {
+    const tables = emptyTables();
+    tables.planner_profile.push(
+      { id: 2, name: 'Activities', position: 1 },
+      { id: -1, name: 'Activities', position: 1 },
+    );
+    tables.planner_context.push(
+      { id: 5, profile_id: 2, name: 'Shop', tags: '["a"]', cost: 1, position: 0, pinned: 0 },
+      { id: -2, profile_id: -1, name: 'Shop', tags: '["b"]', cost: 2, position: 0, pinned: 1 },
+    );
+    tables.planner_state.push(
+      { key: 'config:2', value_json: '{"match_mode":"any"}' },
+      { key: 'config:-1', value_json: '{"match_mode":"all"}' },
+    );
+    const remapped = remapTables(tables, { planner_profile: { '-1': 2 }, planner_context: { '-2': 5 } });
+    expect(remapped.planner_profile.map((p) => p.id)).toEqual([1, 2]);
+    expect(remapped.planner_context.map((c) => c.id)).toEqual([5]);
+    expect(remapped.planner_state.map((r) => r.key)).toEqual(['config:2']);
   });
 });

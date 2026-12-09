@@ -1125,7 +1125,7 @@ export class TreenodeClient {
   createPlannerProfile(name: string, opts?: CmdOpts<{ id: number; name: string }>): Promise<{ id: number; name: string }> {
     return this.cmd(`Create planner profile '${name}'`, opts, (ctx) => {
       const r = ops.createPlannerProfile(ctx, name);
-      return [r, 'planner_profile.create', { temp_id: r.id, name: r.name }];
+      return [r, 'planner_profile.create', { ...(r.id < 0 ? { temp_id: r.id } : {}), name: r.name }];
     });
   }
 
@@ -1156,7 +1156,7 @@ export class TreenodeClient {
       return [
         { id: r.id },
         'planner_context.save',
-        { temp_id: r.id, profile_id: r.profileId, name, tags: r.tags, cost: r.cost, pinned },
+        { ...(r.id < 0 ? { temp_id: r.id } : {}), profile_id: r.profileId, name, tags: r.tags, cost: r.cost, pinned },
       ];
     });
   }

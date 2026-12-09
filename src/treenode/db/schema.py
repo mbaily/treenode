@@ -755,7 +755,11 @@ def _migrate_16_to_17(conn: sqlite3.Connection) -> None:
                 (DEFAULT_PLANNER_PROFILE_ID, DEFAULT_PLANNER_PROFILE_NAME),
             )
             cols = {r[1] for r in conn.execute("PRAGMA table_info(planner_context)")}
+            migrated_planner = False
             if "profile_id" not in cols:
+                migrated_planner = (
+                    conn.execute("SELECT 1 FROM planner_context LIMIT 1").fetchone() is not None
+                )
                 conn.execute(
                     """
                     CREATE TABLE planner_context_v17 (
@@ -786,6 +790,7 @@ def _migrate_16_to_17(conn: sqlite3.Connection) -> None:
                     "SELECT value_json FROM planner_state WHERE key = ?", (old_key,)
                 ).fetchone()
                 if row is not None:
+                    migrated_planner = True
                     conn.execute(
                         "INSERT OR IGNORE INTO planner_state(key, value_json) VALUES (?, ?)",
                         (new_key, row[0]),
@@ -795,6 +800,17 @@ def _migrate_16_to_17(conn: sqlite3.Connection) -> None:
                 "INSERT OR REPLACE INTO meta(key, value) "
                 "SELECT 'remote_need_full_pull', '1' FROM meta WHERE key = 'remote_url'"
             )
+            # Tell already-cached browser clients to take a full v17 snapshot so they
+            # receive planner_profile(id=1), planner_context.profile_id, and config:1/session:1.
+            if (
+                migrated_planner
+                or conn.execute("SELECT 1 FROM sync_change LIMIT 1").fetchone() is not None
+            ):
+                conn.execute(
+                    "INSERT INTO sync_change(table_name, op, pk_json, row_json, client_id, ts) "
+                    "VALUES ('__full__', 'u', '{}', NULL, NULL, ?)",
+                    (utc_now(),),
+                )
             conn.execute("UPDATE meta SET value = '17' WHERE key = 'schema_version'")
         conn.execute("COMMIT")
     except BaseException:

@@ -493,5 +493,153 @@ def test_schema_v16_to_v17_migration(tmp_path):
         assert s2.get("planner_state", "config") is None
         assert s2.get("planner_state", "session") is None
         assert load_planner_session(s2, profile_id=1).order == ("ctx:1",)
+
+        # Already-cached pre-v17 browser pulling incrementally since seq=0 gets a full snapshot
+        # (because _migrate_16_to_17 wrote a '__full__' sentinel into sync_change).
+        pull = sync.get_changes_since(s2, since=0, file_uuid=s2.file_uuid())
+        assert pull["full"] is True
+        assert [p["id"] for p in pull["tables"]["planner_profile"]] == [1]
+        assert pull["tables"]["planner_context"][0]["profile_id"] == 1
+        assert {r["key"] for r in pull["tables"]["planner_state"]} == {"config:1", "session:1"}
     finally:
         s2.close()
+
+
+def test_sync_concurrent_offline_profile_create_deduplicates():
+    """Two offline clients creating the same profile name merge cleanly instead of losing edits."""
+    s = Store.memory()
+
+    # Client A syncs first and creates "Activities"
+    res_a = sync.apply_sync_ops(s, "client-a", [
+        {
+            "op_id": "a1",
+            "type": "planner_profile.create",
+            "ts": "2099-01-01T01:00:00.000001Z",
+            "payload": {"temp_id": -1, "name": "Activities"},
+        },
+        {
+            "op_id": "a2",
+            "type": "planner_context.save",
+            "ts": "2099-01-01T01:00:00.000002Z",
+            "payload": {"temp_id": -2, "profile_id": -1, "name": "Sunny", "tags": ["outdoor"], "cost": 1.0},
+        },
+    ])
+    assert res_a["ok"] is True
+    real_pid = res_a["id_map"]["planner_profile"]["-1"]
+
+    # Client B was offline and also created "activities" (case-insensitive) + its own context/config/session
+    res_b = sync.apply_sync_ops(s, "client-b", [
+        {
+            "op_id": "b1",
+            "type": "planner_profile.create",
+            "ts": "2099-01-01T01:05:00.000001Z",
+            "payload": {"temp_id": -10, "name": "activities"},
+        },
+        {
+            "op_id": "b2",
+            "type": "planner_context.save",
+            "ts": "2099-01-01T01:05:00.000002Z",
+            "payload": {"temp_id": -11, "profile_id": -10, "name": "Rainy", "tags": ["indoor"], "cost": 2.0},
+        },
+        {
+            "op_id": "b3",
+            "type": "planner_state.set_config",
+            "ts": "2099-01-01T01:05:00.000003Z",
+            "payload": {"profile_id": -10, "config": {"match_mode": "all"}},
+        },
+        {
+            "op_id": "b4",
+            "type": "planner_state.set_session",
+            "ts": "2099-01-01T01:05:00.000004Z",
+            "payload": {"profile_id": -10, "session": {"order": ["ctx:-11"]}},
+        },
+    ])
+    assert res_b["ok"] is True
+    assert all(r["status"] == "applied" for r in res_b["results"])
+    assert res_b["id_map"]["planner_profile"]["-10"] == real_pid
+    rainy_id = res_b["id_map"]["planner_context"]["-11"]
+    assert {c.name for c in load_planner_contexts(s, profile_id=real_pid)} == {"Sunny", "Rainy"}
+    assert load_planner_config(s, profile_id=real_pid).match_mode == "all"
+    assert load_planner_session(s, profile_id=real_pid).order == (f"ctx:{rainy_id}",)
+
+
+def test_sync_planner_context_save_respects_lww_and_ignores_positive_temp_id():
+    """Older offline planner_context.save must not clobber newer edits, and positive IDs must not enter sync_id_map."""
+    s = Store.memory()
+
+    # Client A creates and updates "Woolworths" at 10:05
+    res_a = sync.apply_sync_ops(s, "client-a", [
+        {
+            "op_id": "a1",
+            "type": "planner_context.save",
+            "ts": "2099-01-01T10:05:00.000001Z",
+            "payload": {
+                "temp_id": -1,
+                "profile_id": 1,
+                "name": "Woolworths",
+                "tags": ["groceries", "bakery"],
+                "cost": 2.0,
+                "pinned": True,
+            },
+        },
+    ])
+    assert res_a["ok"] is True
+    real_cid = res_a["id_map"]["planner_context"]["-1"]
+
+    # Client B had an older offline save (10:00) with temp_id=-5 AND a newer session referencing ctx:-5 (10:06)
+    res_b = sync.apply_sync_ops(s, "client-b", [
+        {
+            "op_id": "b1",
+            "type": "planner_context.save",
+            "ts": "2099-01-01T10:00:00.000001Z",
+            "payload": {
+                "temp_id": -5,
+                "profile_id": 1,
+                "name": "Woolworths",
+                "tags": ["groceries"],
+                "cost": 1.0,
+                "pinned": False,
+            },
+        },
+        {
+            "op_id": "b2",
+            "type": "planner_state.set_session",
+            "ts": "2099-01-01T10:06:00.000001Z",
+            "payload": {"profile_id": 1, "session": {"order": ["ctx:-5"]}},
+        },
+    ])
+    assert res_b["results"][0]["status"] == "lww_skipped"
+    assert res_b["results"][1]["status"] == "applied"
+    assert res_b["id_map"]["planner_context"]["-5"] == real_cid
+    # Server kept Client A's newer values
+    ctxs = load_planner_contexts(s, profile_id=1)
+    assert len(ctxs) == 1
+    assert ctxs[0].tags == ("groceries", "bakery")
+    assert ctxs[0].cost == 2.0
+    assert ctxs[0].pinned is True
+    # Client B's newer session still resolved ctx:-5 -> ctx:<real_cid>
+    assert load_planner_session(s, profile_id=1).order == (f"ctx:{real_cid}",)
+
+    # A newer upsert passing a positive server ID must update without polluting sync_id_map
+    res_c = sync.apply_sync_ops(s, "client-c", [
+        {
+            "op_id": "c1",
+            "type": "planner_context.save",
+            "ts": "2099-01-01T10:10:00.000001Z",
+            "payload": {
+                "temp_id": real_cid,
+                "profile_id": 1,
+                "name": "Woolworths",
+                "tags": ["groceries", "bakery", "deli"],
+                "cost": 3.0,
+                "pinned": False,
+            },
+        },
+    ])
+    assert res_c["results"][0]["status"] == "applied"
+    assert "planner_context" not in res_c["id_map"]
+    ctxs = load_planner_contexts(s, profile_id=1)
+    assert ctxs[0].tags == ("groceries", "bakery", "deli")
+    assert ctxs[0].cost == 3.0
+    assert ctxs[0].pinned is False
+    assert s.read("SELECT * FROM sync_id_map WHERE client_id = 'client-c'") == []

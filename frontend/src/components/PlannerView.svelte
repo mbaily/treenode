@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import type { DbController } from '../lib/controller.svelte';
   import * as ops from '../lib/domain/ops';
   import {
@@ -242,6 +242,48 @@
   let syncedProfileId = Number.NaN;
   let syncedScope = '';
   let syncedPrefix = '';
+
+  onMount(() => {
+    return ctrl.engine.subscribe((ev) => {
+      if (ev.type !== 'remapped' || !ev.idMap) return;
+      const ppmap = ev.idMap.planner_profile;
+      if (ppmap) {
+        const curPid = selectedProfileId ?? (Number.isFinite(syncedProfileId) ? syncedProfileId : null);
+        if (curPid !== null && ppmap[String(curPid)] !== undefined) {
+          const mapped = ppmap[String(curPid)];
+          syncedProfileId = mapped;
+          selectedProfileId = mapped;
+          persistProfileId(profileStorageKey, mapped);
+        }
+      }
+      const pcmap = ev.idMap.planner_context;
+      if (pcmap && editingCtxId !== null && pcmap[String(editingCtxId)] !== undefined) {
+        editingCtxId = pcmap[String(editingCtxId)];
+      }
+      const nmap = ev.idMap.node;
+      if ((pcmap || nmap) && expandedGroups.size > 0) {
+        let changed = false;
+        const next = new Set<string>();
+        for (const k of expandedGroups) {
+          let nk = k;
+          if (pcmap) {
+            nk = nk.replace(/^ctx:(-\d+)(?=:|$)/, (m, tid: string) =>
+              pcmap[tid] !== undefined ? `ctx:${pcmap[tid]}` : m,
+            );
+          }
+          if (nmap) {
+            nk = nk.replace(/:parent:(-\d+)$/, (m, tid: string) =>
+              nmap[tid] !== undefined ? `:parent:${nmap[tid]}` : m,
+            );
+          }
+          if (nk !== k) changed = true;
+          next.add(nk);
+        }
+        if (changed) expandedGroups = next;
+      }
+    });
+  });
+
   $effect(() => {
     const pid = activeProfileId;
     const switched = pid !== syncedProfileId;
@@ -643,8 +685,10 @@
       if (cb && !cb.state) {
         await ctrl.run(() => ctrl.client.toggleFieldValue(source_id, cb.defId));
       }
+      const resolvedId = ctrl.client.resolveId('node', source_id);
       const nextLegs = { ...session.legs_done };
       delete nextLegs[String(source_id)];
+      delete nextLegs[String(resolvedId)];
       await saveSession({ legs_done: nextLegs }, 'all steps done');
     } else {
       await saveSession(

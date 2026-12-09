@@ -2543,6 +2543,9 @@ function plannerStateKeyLocal(kind: 'config' | 'session', profileId: number): st
 export function createPlannerProfile(ctx: OpContext, name: string): { id: number; name: string } {
   const cleanName = validatePlannerProfileName(name);
   ctx.tables.planner_profile ??= [];
+  if (ctx.tables.planner_profile.length === 0) {
+    ensurePlannerProfile(ctx, 1);
+  }
   const key = pyCasefold(cleanName);
   if (ctx.tables.planner_profile.some((p) => pyCasefold(p.name) === key)) {
     throw new Error(`a planner profile named ${JSON.stringify(cleanName)} exists`);
@@ -2559,6 +2562,9 @@ export function createPlannerProfile(ctx: OpContext, name: string): { id: number
 export function renamePlannerProfile(ctx: OpContext, profileId: number, name: string): string {
   const cleanName = validatePlannerProfileName(name);
   ctx.tables.planner_profile ??= [];
+  if (profileId === 1 && ctx.tables.planner_profile.length === 0) {
+    ensurePlannerProfile(ctx, 1);
+  }
   const row = ctx.tables.planner_profile.find((p) => p.id === profileId);
   if (!row) throw new Error(`planner profile ${profileId} not found`);
   const key = pyCasefold(cleanName);
