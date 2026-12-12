@@ -90,6 +90,13 @@ class SyncServerError(SyncError):
     """Remote server returned an unexpected error (400/404/500/503)."""
 
 
+class SyncReadOnlyError(SyncServerError):
+    """The server rejected a write. Keep the entire local queue intact."""
+
+    def __init__(self) -> None:
+        super().__init__("remote database is read-only — pending edits kept locally until writable")
+
+
 class SyncNotFoundError(SyncServerError):
     """Remote endpoint returned HTTP 404."""
 
@@ -383,7 +390,7 @@ def _http_json(
     if status == 403:
         err = (parsed or {}).get("error") or ""
         if "read-only" in err.lower() or "readonly" in err.lower():
-            raise SyncServerError(f"remote database is read-only: {err}")
+            raise SyncReadOnlyError()
         raise SyncAuthError(f"access forbidden (HTTP 403){': ' + err if err else ''}")
     if status in (404, 503):
         err = (parsed or {}).get("error") or "database not found or unmounted"
@@ -1121,6 +1128,25 @@ def _apply_changes_tx(
 # Public API: clone_remote & sync_once
 # =============================================================================
 
+def fetch_remote_events(
+    remote_url: str, *, node_id: int | None = None, source: str = "all", query: str = "",
+    before_id: int | None = None, limit: int = 200, auth: tuple[str, str] | None = None,
+    ca_cert: str | Path | None = None, transport: Transport | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch one server history page without changing the replica's local log."""
+    params = {"node_id": node_id, "source": source, "q": query, "before_id": before_id, "limit": limit}
+    qs = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None and v != ""})
+    result = _http_json("GET", f"{remote_url}/api/events?{qs}",
+                        auth=auth or load_auth(remote_url), ca_cert=ca_cert or load_ca_cert(remote_url),
+                        transport=transport)
+    rows = result.get("events")
+    if not result.get("ok") or not isinstance(rows, list) or not all(
+        isinstance(row, dict) and {"id", "label", "source", "created_at"} <= row.keys() for row in rows
+    ):
+        raise SyncServerError("server returned invalid event history")
+    return rows, bool(rows and result.get("has_more"))
+
+
 def list_remote_mounts(
     url: str,
     *,
@@ -1273,6 +1299,14 @@ def sync_once(
 
     result = SyncResult(seq=info["seq"], readonly=info["readonly"])
 
+    if info["pending"] and info["readonly"]:
+        # A pull would replace pending edits. Only check for restored access
+        # until we can push the original operations and then pull safely.
+        meta = _http_json("GET", f"{remote_url}/api/meta", auth=auth, ca_cert=eff_ca,
+                          timeout=timeout, transport=transport)
+        if meta.get("readonly", True):
+            raise SyncReadOnlyError()
+
     # Mark the exact batch before I/O so another connection cannot undo it as unsent.
     outbox_rows = []
     if info["pending"]:
@@ -1302,19 +1336,25 @@ def sync_once(
         if any(o["type"].startswith(_STRUCTURAL_PREFIXES) for o in batch):
             need_full_pull = True
 
-        push_resp = _http_json(
-            "POST",
-            f"{remote_url}/api/sync/push",
-            auth=auth,
-            ca_cert=eff_ca,
-            body_obj={
-                "client_id": client_id,
-                "ops": batch,
-                "base_seq": info["seq"],
-            },
-            timeout=timeout,
-            transport=transport,
-        )
+        try:
+            push_resp = _http_json(
+                "POST",
+                f"{remote_url}/api/sync/push",
+                auth=auth,
+                ca_cert=eff_ca,
+                body_obj={
+                    "client_id": client_id,
+                    "ops": batch,
+                    "base_seq": info["seq"],
+                },
+                timeout=timeout,
+                transport=transport,
+            )
+        except SyncReadOnlyError:
+            # The mount can switch to read-only between two sync passes.
+            # Do not clear or replay the outbox on a refused write.
+            store._meta_set("remote_readonly", "1")
+            raise
         if not push_resp.get("ok"):
             raise SyncServerError(str(push_resp.get("error") or "sync push failed"))
 
@@ -1427,6 +1467,10 @@ def sync_once(
                 result.pulled_changes = n
                 if n > 0:
                     result.changed = True
+        else:
+            # Concurrent edits prevented applying this pull, but the mount's
+            # access mode is still authoritative for further local edits.
+            store._meta_set("remote_readonly", "1" if pull.get("readonly") else "0")
         result.seq = int(store.meta_get("remote_seq", "0") or "0")
         result.pending = pending
         result.readonly = bool(pull.get("readonly"))

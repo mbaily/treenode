@@ -4,7 +4,7 @@ This review describes v0.1.43 (`6ca157a`, SQLite schema 17) before the fixes, fo
 
 **Implementation status** — The three priority desktop sync fixes below are implemented, along with [Batch Planner, pinned searches and favourite lists](USER_GUIDE.md). The changes also cover open screens following remapped IDs, live query results, event jumps, queued full syncs and Planner recovery. Upgrade both the desktop and the Python server for the import and conflict fixes.
 
-**Still open** — Remote read-only handling, compatibility for older desktops, server event history, spoken-text preview and query completion remain follow-up work. The new import mappings apply to desktop-originated imports. Browser paste behaviour is unchanged.
+**Follow-up changes** — Replicas now respect server read-only mode, keep refused writes queued, and offer server history with `R` in `:log`. Older desktops get an upgrade message for Planner databases. Enter in `:voices` previews spoken text, and Tab cycles query completions. The new import mappings apply to desktop-originated imports. Browser paste behaviour is unchanged.
 
 ## Sync defects to fix first
 
@@ -56,6 +56,6 @@ While a push creating node `-1` was in flight, set a separate string field to th
 
 **Already covered** — date templates and child selectors, incomplete-item shortcuts, sibling clipboard placement and checkbox parsing, Fill move/copy, favourites, voice configuration, manual and automatic sync, conflict inspection, and undo/redo. A redo after another writer changed the same name correctly raised a conflict. Browser storage, service workers, touch controls and the Markdown toolbar are platform-specific. The TUI uses an external editor and has a Markdown reader.
 
-**Review coverage** — add the failing scenarios above to [desktop sync tests](../tests/test_remote_sync.py). Include Planner profiles, sessions and voice readouts in the replica random walk. The [Planner tests](../tests/test_planner.py) exercise server operations directly, which skips the desktop outbox and UI refresh. The schema summary in [AGENTS.md](../AGENTS.md) still lists v15. [The current schema](../src/treenode/db/schema.py#L10) is v17.
+## Regression coverage
 
-**Verification limits** — small Python 3.14 and Textual examples, plus source and history review. The remote dev host timed out, so the full pytest, browser and fuzz suites were not run. Examples used disposable databases. No live databases were accessed.
+The [desktop sync tests](../tests/test_remote_sync.py) now exercise lost responses, ID remapping, queued sync requests, read-only transitions, server history and old-client compatibility. The replica random walk includes Planner profiles, contexts and sessions, voice readouts and imports followed by edits. The [Planner and shortcut tests](../tests/test_ui_planner.py), [query completion tests](../tests/test_ui_query_complete.py) and [voice tests](../tests/test_voice.py) cover the Textual workflows. The review and tests used disposable databases.

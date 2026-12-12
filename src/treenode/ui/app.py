@@ -17,6 +17,7 @@ from treenode.core.remote_sync import (
     SyncAuthError,
     SyncError,
     SyncOfflineError,
+    SyncReadOnlyError,
     SyncResult,
     Transport,
     sync_once,
@@ -136,6 +137,8 @@ class TreenodeApp(App[None]):
             parts.append("sync err")
         elif pending == 0:
             parts.append("synced" if self.auto_sync else "synced·manual")
+        if self.store.remote_readonly:
+            parts.append("remote read-only")
         if pending > 0:
             parts.append(f"{pending} pending")
         if conflicts > 0:
@@ -236,7 +239,10 @@ class TreenodeApp(App[None]):
             self._queued_full = self._queued_manual = False
 
         if err is not None:
-            if isinstance(err, SyncOfflineError):
+            if isinstance(err, SyncReadOnlyError):
+                self.sync_state = "readonly"
+                self.sync_error = str(err)
+            elif isinstance(err, SyncOfflineError):
                 self.sync_state = "offline"
                 self.sync_error = str(err)
             else:
@@ -281,6 +287,8 @@ class TreenodeApp(App[None]):
                     f"sync: {n} conflict{'s' if n != 1 else ''} logged (:conflicts to view)",
                     error=True,
                 )
+            elif manual and res.readonly and res.pending:
+                flash("remote read-only — pending edits kept locally")
             elif manual:
                 parts: list[str] = []
                 if res.pushed:
@@ -292,7 +300,7 @@ class TreenodeApp(App[None]):
                 summary = ", ".join(parts) if parts else "up to date"
                 flash(f"synced: {summary} (seq {res.seq})")
 
-        if rerun or (self.auto_sync and res.pending > 0):
+        if rerun or (self.auto_sync and res.pending > 0 and not res.readonly):
             self.trigger_sync(force_full=queued_full, manual=queued_manual)
 
     # ---- navigation ------------------------------------------------------------

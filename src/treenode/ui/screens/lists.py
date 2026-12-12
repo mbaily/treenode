@@ -1,6 +1,7 @@
 """List screens: help, trash, tags, bookmarks, saved searches, search
 results, undo history, check results."""
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,7 @@ from treenode.core.query import (
 )
 from treenode.core.tagops import all_tags, rename_tag
 from treenode.core.tags import normalize_tag
-from treenode.errors import ValidationError
+from treenode.errors import TreenodeError, ValidationError
 from treenode.ui.base import BaseScreen
 from treenode.ui.keymap import LIST_KEYS, TREE_DESCRIPTIONS, Keymap
 from treenode.ui.widgets import RowList
@@ -188,9 +189,10 @@ class HelpScreen(ListScreen):
                 t = Text.assemble((f"  :{c.name} {c.args}".ljust(46), "bold cyan"))
                 t.append(c.help)
                 out.append((c.name, t))
-        if scr is not None and scr.SCREEN_NAME in ("tree", "tags", "searches", "results", "voice"):
+        if scr is not None and scr.SCREEN_NAME in ("tree", "tags", "searches", "results", "voice", "planner_setup"):
             out.append((None, Text("")))
             out.append((None, Text("Query syntax (:search, :select, :tags, Tags filter)", style="bold underline")))
+            out.append((None, Text("  Tab / Shift+Tab    Cycle query completions at the cursor", "cyan")))
             for syntax, desc in QUERY_HELP_LINES:
                 t = Text.assemble((f"  {syntax:<56}", "bold cyan"))
                 t.append(desc)
@@ -340,7 +342,7 @@ class TagBrowserScreen(ListScreen):
             self.reload()
 
     async def do_query_filter(self) -> None:
-        v = await self.ask("Node query filter (blank to clear):", self.node_query)
+        v = await self.ask("Node query filter (blank to clear):", self.node_query, query=True)
         if v is None:
             return
         q = strip_query_prefix(v)
@@ -554,7 +556,7 @@ class SavedSearchesScreen(ListScreen):
         name = await self.ask("Search name:")
         if not name:
             return
-        q = await self.ask("Query:")
+        q = await self.ask("Query:", query=True)
         if not q:
             return
         q = strip_query_prefix(q)
@@ -567,7 +569,7 @@ class SavedSearchesScreen(ListScreen):
     async def do_edit(self) -> None:
         s = self.current
         if s:
-            q = await self.ask("Query:", s["query"])
+            q = await self.ask("Query:", s["query"], query=True)
             if q:
                 q = strip_query_prefix(q)
                 if not q:
@@ -617,9 +619,44 @@ def _parse_nonneg_int(raw: str) -> int:
     return int(s)
 
 
+class VoicePreviewScreen(ListScreen):
+    KEYMAP = LIST_KEYS | {"open": ["enter"]}
+    SCREEN_NAME = "voice_preview"
+
+    def __init__(self, readout_id: int):
+        super().__init__()
+        self.readout_id = readout_id
+
+    def load(self):
+        from treenode.core.voice import evaluate_voice_readout, format_voice_text
+
+        self.readout_id = self.store.resolve_entity_id("voice_readout", self.readout_id)
+        readout = self.store.get("voice_readout", self.readout_id)
+        if readout is None:
+            self.set_title("Readout removed · q back")
+            return []
+        self.set_title(f"Spoken text · {readout['name']} · enter jump · q back")
+        try:
+            result = evaluate_voice_readout(self.store, readout)
+        except QueryError as exc:
+            return [(None, Text(str(exc), "red"))]
+        phrases = [(item.id, format_voice_text(result.name, [item.spoken])) for item in result.items]
+        width = max(10, self.size.width - 5)
+        return [(nid, line) for nid, phrase in phrases or [(None, result.text)]
+                for line in Text(phrase).wrap(self.app.console, width)]
+
+    def on_resize(self):
+        if self.is_mounted and self.items:
+            self.reload()
+
+    def do_open(self):
+        if self.current is not None:
+            self.tapp.goto_node(self.current)
+
+
 class VoiceReadoutsScreen(ListScreen):
     KEYMAP = LIST_KEYS | UNDO_KEYS | {
-        "open": ["enter"],
+        "open": ["enter"], "matches": ["f"],
         "add": ["a", "o"],
         "edit": ["e", "i"],
         "words": ["w"],
@@ -632,7 +669,7 @@ class VoiceReadoutsScreen(ListScreen):
     }
     SCREEN_NAME = "voice"
     TITLE_TEXT = "Voice readouts"
-    HELP = "(enter: preview · a: add · e: edit · w: words · t: #tags · p: favourite · r: rename · J/K: reorder · dd: delete · q: back)"
+    HELP = "(enter: spoken text · f: matches · a: add · e: edit · w: words · t: #tags · p: favourite · r: rename · J/K: reorder · dd: delete · q: back)"
 
     def empty_text(self) -> str:
         return "(no voice readouts — press a to add one)"
@@ -654,6 +691,10 @@ class VoiceReadoutsScreen(ListScreen):
         return out
 
     def do_open(self) -> None:
+        if v := self.current:
+            self.app.push_screen(VoicePreviewScreen(v["id"]))
+
+    def do_matches(self) -> None:
         v = self.current
         if v:
             self.app.push_screen(
@@ -668,7 +709,7 @@ class VoiceReadoutsScreen(ListScreen):
         name = await self.ask("Voice readout name:")
         if not name or not name.strip():
             return
-        q = await self.ask("Filter query:")
+        q = await self.ask("Filter query:", query=True)
         if not q or not q.strip():
             return
         raw_mw = await self.ask("First N words per item (0 = all):", "10")
@@ -683,10 +724,10 @@ class VoiceReadoutsScreen(ListScreen):
         v = self.current
         if not v:
             return
-        q = await self.ask("Filter query:", v["query"])
+        q = await self.ask("Filter query:", v["query"], query=True)
         if q is None or not q.strip():
             return
-        ops.update_voice_readout(self.store, v["id"], query=q)
+        ops.update_voice_readout(self.store, self.store.resolve_entity_id("voice_readout", v["id"]), query=q)
         self.reload()
 
     async def do_words(self) -> None:
@@ -697,7 +738,7 @@ class VoiceReadoutsScreen(ListScreen):
         if raw_mw is None:
             return
         mw = _parse_nonneg_int(raw_mw)
-        ops.update_voice_readout(self.store, v["id"], max_words=mw)
+        ops.update_voice_readout(self.store, self.store.resolve_entity_id("voice_readout", v["id"]), max_words=mw)
         self.reload()
 
     def do_toggle_tags(self) -> None:
@@ -724,7 +765,7 @@ class VoiceReadoutsScreen(ListScreen):
             return
         new_name = await self.ask("Name:", v["name"])
         if new_name and new_name.strip() != v["name"]:
-            ops.update_voice_readout(self.store, v["id"], name=new_name)
+            ops.update_voice_readout(self.store, self.store.resolve_entity_id("voice_readout", v["id"]), name=new_name)
             self.reload()
 
     def do_delete(self) -> None:
@@ -893,7 +934,7 @@ class SearchResultsScreen(ListScreen):
             self.flash(f"saved {name!r}")
 
     async def do_refine_query(self) -> None:
-        v = await self.ask("Query:", self.query_text)
+        v = await self.ask("Query:", self.query_text, query=True)
         if v is None:
             return
         q = strip_query_prefix(v)
@@ -970,6 +1011,7 @@ class EventLogScreen(ListScreen):
         "open": ["enter"],
         "filter": ["/"],
         "cycle_source": ["s"],
+        "toggle_server": ["R"],
         "toggle_node_scope": ["a"],
         "refresh": ["r"],
         "load_more": ["m"],
@@ -986,6 +1028,53 @@ class EventLogScreen(ListScreen):
         self.search_text = ""
         self.limit = 200
         self.has_more = False
+        self.server = False
+        self._page_key = None
+        self._events: list[dict] = []
+        self._loading = False
+        self._error = ""
+
+    def do_toggle_server(self) -> None:
+        if not self.store.is_replica:
+            self.flash("no remote server for this database")
+            return
+        self.server = not self.server
+        self._page_key = None
+        self.reload(0)
+
+    def _fetch(self, key: tuple[str, int | None, str, str], before_id: int | None = None) -> None:
+        from treenode.core.remote_sync import fetch_remote_events
+
+        self._page_key = key
+        self._loading = True
+        self._error = ""
+        if before_id is None:
+            self._events = []
+            self.has_more = False
+        url, node_id, source, query = key
+        app = self.tapp
+
+        async def request():
+            try:
+                rows, more = await asyncio.to_thread(
+                    fetch_remote_events, url, node_id=node_id, source=source, query=query,
+                    before_id=before_id, auth=app.sync_auth, ca_cert=app.sync_ca_cert,
+                    transport=app.sync_transport,
+                )
+            except (TreenodeError, OSError) as exc:
+                if key != self._page_key:
+                    return
+                self._error = str(exc)
+                self.flash(self._error, error=True)
+            else:
+                if key != self._page_key:
+                    return
+                self._events.extend(rows)
+                self.has_more = more
+            self._loading = False
+            self.reload()
+
+        self.run_worker(request(), group="history", exclusive=True)
 
     def empty_text(self) -> str:
         if self.search_text or self.source_filter != "all" or self.node_id is not None:
@@ -994,6 +1083,10 @@ class EventLogScreen(ListScreen):
 
     def _update_title(self) -> None:
         parts = [self.TITLE_TEXT]
+        if self.store.is_replica:
+            parts.append("[server · R local]" if self.server else "[local · R server]")
+        if self.server and self._loading:
+            parts.append("loading…")
         if self.node_id is not None:
             row = self.store.get("node", self.node_id)
             nlabel = row["name"] if row is not None else f"#{self.node_id}"
@@ -1010,14 +1103,29 @@ class EventLogScreen(ListScreen):
         self.store.sync()
         if self.node_id is not None:
             self.node_id, = self.store.resolve_node_ids([self.node_id])
-        rows = self.store.event_log(
-            node_id=self.node_id,
-            source=self.source_filter,
-            query=self.search_text or None,
-            limit=self.limit + 1,
-        )
-        self.has_more = len(rows) > self.limit
-        rows = rows[:self.limit]
+        url = self.store.remote_url()
+        if self.server and url:
+            key = (url, self.node_id, self.source_filter, self.search_text)
+            if self.node_id is not None and self.node_id < 0:
+                self._page_key = None
+                self.has_more = self._loading = False
+                self._update_title()
+                return [(None, Text("Sync this new node before viewing server history."))]
+            if key != self._page_key:
+                self._fetch(key)
+            rows = self._events
+            if not rows and self._error:
+                self._update_title()
+                return [(None, Text(f"{self._error} · r retry · R local", "red"))]
+        else:
+            rows = self.store.event_log(
+                node_id=self.node_id,
+                source=self.source_filter,
+                query=self.search_text or None,
+                limit=self.limit + 1,
+            )
+            self.has_more = len(rows) > self.limit
+            rows = rows[:self.limit]
         self._update_title()
         out = []
         for ev in rows:
@@ -1083,12 +1191,21 @@ class EventLogScreen(ListScreen):
                 self.flash("this event has no node to filter on")
 
     def do_refresh(self) -> None:
-        self.reload(self.lst.cursor)
-        self.flash("refreshed")
+        if self.server:
+            self._page_key = None
+            self.reload(0)
+        else:
+            self.reload(self.lst.cursor)
+            self.flash("refreshed")
 
     def do_load_more(self) -> None:
         if not self.has_more:
             self.flash("end of event log")
+            return
+        if self.server:
+            if not self._loading and self._events and self._page_key:
+                self._fetch(self._page_key, self._events[-1]["id"])
+                self._update_title()
             return
         self.limit += 200
         self.reload(self.lst.cursor)

@@ -472,3 +472,22 @@ def test_tui_voice_command_and_screen(tmp_path: Path) -> None:
             s.close()
 
     asyncio.run(_run())
+
+
+def test_tui_voice_preview_and_full_matches(store):
+    from uihelp import run_ui
+
+    nid = ops.create_node(store, "Buy #shop milk today")
+    ops.save_voice_readout(store, "Errands", "#shop", 2, skip_tags=True)
+
+    async def scenario(ui):
+        await ui.cmd("voices")
+        await ui.press("enter")
+        assert ui.screen.lst.get_row(0).plain == "Buy milk."
+        await ui.press("enter")
+        assert ui.cursor_name == "Buy #shop milk today"
+        await ui.cmd("voices")
+        await ui.press("f")
+        assert ui.screen.ids == [nid]
+
+    run_ui(store, scenario)

@@ -39,6 +39,8 @@ includes the commands and the query syntax.
 14. [List screens](#14-list-screens)
     - [Batch Planner](#149-batch-planner)
     - [Favourite lists and pinned searches](#1410-favourite-lists-and-pinned-searches)
+    - [Replica history and read-only servers](#1411-replica-history-and-read-only-servers)
+    - [Voice readouts](#1412-voice-readouts)
 15. [Pickers](#15-pickers)
 16. [Import, export and clipboard](#16-import-export-and-clipboard)
 17. [Integrity check, backups and safety](#17-integrity-check-backups-and-safety)
@@ -81,6 +83,11 @@ Every screen has three parts:
 - **Prompts:** type your answer and press `Enter`. `Esc` cancels. Some prompts
   autocomplete the last word (for example, tag names); press `→` to accept
   the suggestion.
+- **Query completion** works in the live tree filter, query prompts and the
+  arguments to `:search`, `:filter`, `:select`, `:select!`, `:grep` and `:tags`.
+  Press `Tab` after a partial term such as `#sho`, `under:Work` or `sort:-mod`.
+  Press it again to cycle through matches, or `Shift+Tab` to cycle backwards.
+  Completion preserves the other terms, including negation and parentheses.
 - **Confirmations** end in `[y/N]`. Press `y` to confirm; any other key cancels.
 - **Mouse:** clicking a row moves the cursor, and double-clicking a list row
   does the same as `Enter`. In spreadsheets, clicking selects a cell.
@@ -322,7 +329,7 @@ list holds the last 100 positions.
 | `u` | Undo. The status line shows what was undone. |
 | `ctrl+r` | Redo. |
 | `:undolist` | Open the [Undo history](#146-undo-history) screen. |
-| `:log [here]` / `g l` | Open the append-only cross-session **event log** (all TUI and web edits; never auto-pruned). `:log here` (or `L` on Details) filters to the current node. |
+| `:log [here]` / `g l` | Open the append-only **event log** for this database file. `:log here` (or `L` on Details) filters to the current node. On replicas, `R` switches between local and server history. |
 | `:undo clear` | Clear all undo history (asks to confirm). |
 
 - Undo is **persistent**: it survives restarts.
@@ -406,6 +413,9 @@ Press `:` to open the palette. Type a command and its arguments, then press
 | `:favourite [on\|off]` | Star or unstar the cursor node. |
 | `:favourites` | Pick a starred node and open its children. |
 | `:planner [PROFILE]` | Plan tagged tasks, optionally opening a profile by name. |
+| `:voices` | Manage voice readouts. Press Enter to preview spoken text or `f` to list matching nodes. |
+| `:sync [full \| auto [on\|off] \| status]` | Sync a replica, request a full pull, control automatic sync or check status. |
+| `:conflicts` | Inspect edits that could not be applied on the server. |
 | `:search QUERY` | Run a query and show the results. |
 | `:search save NAME QUERY` | Save a query under `NAME`. The query is checked first, and it may be wrapped in quotes. |
 | `:filter [QUERY]` | Apply the live tree filter (blank clears it). |
@@ -1102,6 +1112,33 @@ In `:searches`, press `p` to pin a search and `v` to set its shortcut view.
 From the tree, `g F` opens the pinned search picker. List opens results.
 Tree applies a filter within the current hoist. Choose the same filter again
 to clear it. Pins, view choices and stars sync across devices.
+
+### 14.11 Replica history and read-only servers
+
+Open `:log` or press `g l`. A replica starts with its own history, available
+offline. Press `R` to fetch server history, including changes made on other
+devices. Press `R` again to return to the local log. Server events stay on
+the server. Use `/` to filter, `s` to cycle sources, `a` to toggle node scope,
+`m` for older events and `r` to refresh or retry. Enter jumps to a live node
+in your local tree. Sync first if that node hasn't reached this device yet.
+
+When the status bar shows **remote read-only**, you can browse and sync
+changes from the server. Edits, undo and redo are blocked. If the server
+refused a push, the replica keeps those edits and defers incoming changes
+until it can send them safely. Automatic sync checks for restored write
+access, or use `:sync` to retry manually. Opening the local file with
+`--readonly` also disables sync because pulls need to update the file.
+
+Desktops using schema 16 or earlier need an upgrade before syncing a
+database with Planner data.
+
+### 14.12 Voice readouts
+
+Open `:voices` and press Enter to see what the web app would speak. Each
+item uses the configured word limit and tag handling. Enter on a phrase
+jumps to its node. From the readout list, `f` shows the full matching nodes,
+`w` changes the word limit (zero means all words), `t` toggles skipping tags
+and `p` toggles a favourite. Audio playback remains in the browser.
 
 ## 15. Pickers
 

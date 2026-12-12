@@ -169,7 +169,7 @@ class PlannerSetupScreen(ListScreen):
             value = "all" if old == "any" else "any"
         else:
             prompt = {"aliases": "Aliases (a=b, c=d)", "implies": "Parent tags (a=b c, d=e)"}
-            raw = await self.ask(prompt.get(key, self.SETTINGS[key]) + ":", default)
+            raw = await self.ask(prompt.get(key, self.SETTINGS[key]) + ":", default, query=key == "scope_query")
             if raw is None:
                 return
             value = raw.strip()

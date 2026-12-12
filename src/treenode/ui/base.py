@@ -19,6 +19,7 @@ from textual.widgets import Input, Label, Static
 from treenode import __version__
 from treenode.errors import TreenodeError
 from treenode.ui.keymap import LIST_KEYS, Keymap, Match, key_token
+from treenode.ui.query_complete import QueryCompletion
 from treenode.ui.widgets import RowList, StatusBar
 
 if TYPE_CHECKING:
@@ -112,6 +113,7 @@ class BaseScreen(Screen[Any]):
         self._count_buf: str = ""
         self._action_count: int | None = None
         self._prompt_future: asyncio.Future[str | None] | None = None
+        self._query_completion: QueryCompletion | None = None
         self._prompt_on_change: Callable[[str], None] | None = None
         self._confirm_future: asyncio.Future[str] | None = None
         self.keymap = Keymap(self.KEYMAP)
@@ -232,7 +234,13 @@ class BaseScreen(Screen[Any]):
                 fut.set_result(key_token(event))
             return
         if self.prompting:
-            if event.key == "escape":
+            if self._query_completion and event.key in ("tab", "shift+tab"):
+                event.stop()
+                event.prevent_default()
+                inp = self.query_one("#prompt-input", Input)
+                if not self._query_completion.cycle(self.store, inp, event.key == "shift+tab"):
+                    self.flash("no query completions")
+            elif event.key == "escape":
                 event.stop()
                 event.prevent_default()
                 self._finish_prompt(None)
@@ -340,13 +348,14 @@ class BaseScreen(Screen[Any]):
 
     async def ask(self, label: str, default: str = "", *,
                   on_change: Callable[[str], None] | None = None,
-                  suggestions: list[str] | None = None) -> str | None:
+                  query: bool = False, suggestions: list[str] | None = None) -> str | None:
         """Prompt on the bottom line. Returns the text, or None on Escape."""
         if self._prompt_future is not None:
             self._finish_prompt(None)
         bar = self.query_one(PromptBar)
         self.query_one("#prompt-label", Label).update(Text(label))
         inp = self.query_one("#prompt-input", Input)
+        self._query_completion = QueryCompletion() if query else None
         inp.suggester = WordSuggester(suggestions) if suggestions else None
         inp.value = default
         inp.cursor_position = len(default)
@@ -368,6 +377,7 @@ class BaseScreen(Screen[Any]):
             return await fut
         finally:
             self._prompt_on_change = None
+            self._query_completion = None
             bar.remove_class("-active")
             for w in suppressed:
                 w.can_focus = True

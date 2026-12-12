@@ -11,6 +11,7 @@ from textual.widgets import Input
 from treenode.core.fuzzy import fuzzy_score
 from treenode.core.store import Store
 from treenode.ui.base import BaseScreen
+from treenode.ui.query_complete import QueryCompletion
 from treenode.ui.widgets import RowList
 
 MAX_ROWS = 500
@@ -258,12 +259,22 @@ class CommandPalette(PickerScreen):
         super().__init__("Command", items, allow_fuzzy=False, initial=initial,
                          placeholder="command [args]")
         self._navigated = False
+        self.completion = QueryCompletion()
 
     def refilter(self, text: str) -> None:
         self._navigated = False
         super().refilter(text)
 
     async def on_key(self, event: events.Key) -> None:
+        if event.key in ("tab", "shift+tab"):
+            inp = self.query_one("#filter", Input)
+            cmd, sep, _ = inp.value[:inp.cursor_position].lstrip().partition(" ")
+            if sep and not self._navigated and cmd in {"filter", "search", "select", "select!", "tags", "grep"}:
+                event.stop()
+                event.prevent_default()
+                if not self.completion.cycle(self.store, inp, event.key == "shift+tab"):
+                    self.flash("no query completions")
+                return
         nav = event.key in ("down", "ctrl+n", "ctrl+j", "up", "ctrl+p", "ctrl+k", "pagedown", "pageup")
         before = self.results.cursor if nav else -1
         await super().on_key(event)

@@ -326,6 +326,14 @@ class Store(_Reader):
     def _meta_del(self, key: str) -> None:
         self.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
 
+    @property
+    def remote_readonly(self) -> bool:
+        return self.is_replica and self.meta_get("remote_readonly") == "1"
+
+    def _check_remote_writable(self) -> None:
+        if self.remote_readonly:
+            raise ReadOnlyError("remote database is read-only — sync again when writable")
+
     def remote_url(self) -> str | None:
         val = self.meta_get("remote_url")
         return val.strip() if val and val.strip() else None
@@ -545,6 +553,7 @@ class Store(_Reader):
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             self._sync()  # we hold the write lock: now see everyone's commits
+            self._check_remote_writable()
             yield tx
             if tx.ops:
                 gid = self._record(label, tx.ops)
@@ -860,6 +869,7 @@ class Store(_Reader):
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             self._sync()
+            self._check_remote_writable()
             g = self._last_active() if reverse else self._first_undone()
             if g is None:
                 self.conn.execute("COMMIT")
@@ -976,6 +986,7 @@ class Store(_Reader):
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             self._sync()
+            self._check_remote_writable()
             for op in reversed(ops) if reverse else ops:
                 if self._check(op, reverse, ignore=ignore):
                     self._apply(op, reverse, stamp_now=stamp)

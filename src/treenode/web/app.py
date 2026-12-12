@@ -35,7 +35,7 @@ from treenode.core import sync as S
 from treenode.core import voice as V
 from treenode.core.store import Store
 from treenode.db.connection import backup as db_backup
-from treenode.db.schema import SCHEMA_VERSION
+from treenode.db.schema import DEFAULT_PLANNER_PROFILE_NAME, SCHEMA_VERSION
 from treenode.errors import ReadOnlyError, TreenodeError, ValidationError
 from treenode.io import FORMATS as IO_FORMATS, export_text as io_export_text, import_text as io_import_text
 from treenode.web.pwa import asset_version, manifest_response, sw_response
@@ -285,7 +285,36 @@ def build_routes(state: WebState) -> list[Route]:
 
     api_meta.no_db_ok = True  # type: ignore[attr-defined]
 
+    def check_desktop_schema(ctx: Ctx, data: dict | None = None) -> None:
+        """Older replicas cannot insert profile-scoped Planner rows into SQLite."""
+        headers = ctx.request.headers
+        raw = headers.get("x-treenode-schema")
+        if raw is None and not headers.get("user-agent", "").startswith("treenode/"):
+            return
+        try:
+            version = int(raw) if raw is not None else 14
+        except ValueError:
+            raise ValidationError("invalid X-Treenode-Schema") from None
+        if version >= 17:
+            return
+        assert ctx.store is not None
+        # Keep old desktops working on databases with only the default profile.
+        if data is not None and data["full"]:
+            tables = data["tables"]
+            used = tables["planner_context"] or tables["planner_state"] or any(
+                p["id"] != 1 or p["name"] != DEFAULT_PLANNER_PROFILE_NAME for p in tables["planner_profile"]
+            )
+        else:
+            used = ctx.store.scalar(
+                "SELECT EXISTS(SELECT 1 FROM planner_context) OR EXISTS(SELECT 1 FROM planner_state) "
+                "OR EXISTS(SELECT 1 FROM planner_profile WHERE id != 1 OR name COLLATE BINARY != ?)",
+                (DEFAULT_PLANNER_PROFILE_NAME,),
+            ) or (data and any(c["table"].startswith("planner_") for c in data["changes"]))
+        if used:
+            raise ValidationError("Upgrade treenode desktop to schema 17 or newer to sync this Planner database")
+
     def sync_read_response(ctx: Ctx, data: dict) -> Response:
+        check_desktop_schema(ctx, data)
         # Desktop replicas insert rows directly into SQLite. Clients through v14
         # identify themselves by User-Agent and do not send a schema header.
         headers = ctx.request.headers
@@ -325,6 +354,7 @@ def build_routes(state: WebState) -> list[Route]:
 
     async def api_sync_push(ctx: Ctx) -> Response:
         assert ctx.store is not None
+        check_desktop_schema(ctx)
         try:
             body = await ctx.request.json()
         except ValueError as e:

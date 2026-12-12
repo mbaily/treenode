@@ -454,10 +454,14 @@ def _apply_one(
     def _action(label: str):
         return store.action(label, lww_ts=ts, lww_writer=writer, client_id=client_id)
 
-    def _check_named_save(table: str, prefix: str, name: str) -> dict[str, Any] | None:
+    def _check_named_save(table: str, prefix: str, name: str, profile_id: int | None = None) -> dict[str, Any] | None:
         # Called under the write lock, using the same name comparison as the op.
-        collate = " COLLATE NOCASE" if table == "voice_readout" else ""
-        row = store.read_one(f"SELECT id FROM {table} WHERE name = ?{collate}", (name,))
+        if profile_id is not None:
+            row = store.read_one("SELECT id FROM planner_context WHERE profile_id = ? AND name = ? COLLATE NOCASE",
+                                 (profile_id, name))
+        else:
+            collate = " COLLATE NOCASE" if table == "voice_readout" else ""
+            row = store.read_one(f"SELECT id FROM {table} WHERE name = ?{collate}", (name,))
         temp = p.get("temp_id")
         if temp is not None and not _is_temp_id(temp):
             # Old clients also send their permanent ID on edit. Never recreate
@@ -1527,36 +1531,25 @@ def _apply_one(
         tags = p.get("tags", [])
         cost = p.get("cost", 1.0)
         pinned = bool(p.get("pinned", False))
-        existing = store.read_one(
-            "SELECT id FROM planner_context WHERE profile_id = ? AND name = ? COLLATE NOCASE",
-            (pid, name),
-        )
-        temp_id = p.get("temp_id")
-        if existing is not None:
-            cid = int(existing["id"])
-            if not lww_wins(store, f"pc:{cid}", ts, writer):
-                if _is_temp_id(temp_id):
-                    with _action(f"Map planner context {name!r}"):
-                        _rec("planner_context", temp_id, cid)
-                return _res("lww_skipped", reason="stale planner context save", id=cid)
         with _action(f"Save planner context {name!r}"):
+            if skipped := _check_named_save("planner_context", "pc", name, pid):
+                return skipped
             cid = ops.save_planner_context(store, name, tags, cost, pinned=pinned, profile_id=pid)
-            if _is_temp_id(temp_id):
-                _rec("planner_context", temp_id, cid)
+            _rec("planner_context", p.get("temp_id"), cid)
         return _res(id=cid)
 
     if op_type == "planner_context.update":
         cid = mapper.resolve("planner_context", p.get("context_id"))
         assert cid is not None
-        if store.get("planner_context", cid) is None:
-            return _res("lww_skipped", reason="planner context deleted")
-        if not lww_wins(store, f"pc:{cid}", ts, writer):
-            return _res("lww_skipped", reason="stale planner context update")
         name = str(p["name"]).strip() if p.get("name") is not None else None
         tags = p["tags"] if "tags" in p and p["tags"] is not None else None
         cost = p["cost"] if "cost" in p and p["cost"] is not None else None
         pinned = bool(p["pinned"]) if "pinned" in p and p["pinned"] is not None else None
         with _action("Edit planner context"):
+            if store.get("planner_context", cid) is None:
+                return _res("lww_skipped", reason="planner context deleted")
+            if not lww_wins(store, f"pc:{cid}", ts, writer):
+                return _res("lww_skipped", reason="stale planner context update")
             ops.update_planner_context(store, cid, name=name, tags=tags, cost=cost, pinned=pinned)
         return _res()
 

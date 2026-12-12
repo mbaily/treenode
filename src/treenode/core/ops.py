@@ -2031,13 +2031,8 @@ def save_planner_context(
             (pid, clean_name),
         )
         if old is not None:
-            tx.update("planner_context", old["id"], {
-                "name": clean_name, "tags": tags_json, "cost": clean_cost, "pinned": pin,
-            })
-            tx.emit_sync("planner_context.save", {
-                "profile_id": pid, "name": clean_name, "tags": norm_tags,
-                "cost": clean_cost, "pinned": bool(pin), "temp_id": old["id"],
-            })
+            update_planner_context(store, old["id"], name=clean_name, tags=norm_tags,
+                                   cost=clean_cost, pinned=bool(pin))
             return old["id"]
         pos = len(tx.read("SELECT id FROM planner_context WHERE profile_id = ?", (pid,)))
         cid = tx.insert("planner_context", {

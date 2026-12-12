@@ -348,7 +348,7 @@ def _run_clone(args: argparse.Namespace) -> int:
     if mounts is not None:
         auth = (user, pwd or "") if user is not None else None
         return _open_tui(
-            dest, config, readonly=res.readonly, backup_existing=False,
+            dest, config, readonly=False, backup_existing=False,
             sync_auth=auth, sync_ca_cert=ca_cert,
         )
     return 0
@@ -399,6 +399,10 @@ def _run_sync(args: argparse.Namespace) -> int:
         parts.append(f"pulled {res.pulled_changes}")
     summary = ", ".join(parts) if parts else "up to date"
     extra = f" — {len(res.conflicts)} conflict(s), inspect with :conflicts" if res.conflicts else ""
+    if res.readonly:
+        extra += " [remote read-only]"
+    if res.pending:
+        extra += f" [{res.pending} pending locally]"
     print(f"synced: {summary} (seq {res.seq}){extra}")
     return 0
 

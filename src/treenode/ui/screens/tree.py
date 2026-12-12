@@ -357,7 +357,7 @@ class TreeScreen(BaseScreen):
             self.goto(nid)
 
     async def do_grep(self) -> None:
-        text = await self.ask("Full-text search:")
+        text = await self.ask("Full-text search:", query=True)
         if not text or not text.strip():
             return
         q = build_grep_query(text)
@@ -385,7 +385,7 @@ class TreeScreen(BaseScreen):
             except QueryError as e:
                 self.status.set(str(e), error=True)
 
-        v = await self.ask("Filter tree (blank to clear):", prev_query, on_change=on_change)
+        v = await self.ask("Filter tree (blank to clear):", prev_query, on_change=on_change, query=True)
         if v is None:
             # Cancelled: restore previous filter
             if prev_query:
@@ -1694,7 +1694,8 @@ class TreeScreen(BaseScreen):
                 return
             auto = "on" if self.tapp.auto_sync else "off"
             self.flash(
-                f"{info['url']} · seq {info['seq']} · {info['pending']} pending"
+                ("remote read-only · " if info["readonly"] else "")
+                + f"{info['url']} · seq {info['seq']} · {info['pending']} pending"
                 f" · {info['conflicts']} conflict(s) · auto {auto}"
             )
             return

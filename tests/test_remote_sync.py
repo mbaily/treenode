@@ -1075,7 +1075,7 @@ def _random_mutation(store: Store, rng: random.Random, step: int) -> None:
     live = list(store.index.walk())
     trashed = [r["id"] for r in ops.trash_items(store)]
     types = [t.id for t in T.all_types(store)]
-    choice = rng.randrange(23)
+    choice = rng.randrange(28)
 
     try:
         if choice in (0, 1, 2) or not live:
@@ -1199,6 +1199,30 @@ def _random_mutation(store: Store, rng: random.Random, step: int) -> None:
         elif choice == 22:
             nid = rng.choice(live)
             ops.set_node_favourite(store, nid, not store.get("node", nid)["favourite"])
+
+        elif choice == 23:
+            ops.save_voice_readout(store, f"Voice{rng.randrange(3)}", "is:leaf", rng.randrange(10),
+                                   skip_tags=rng.choice([True, False]))
+
+        elif choice == 24:
+            ops.create_planner_profile(store, f"Profile{step}")
+
+        elif choice in (25, 26):
+            pid = rng.choice(store.read("SELECT id FROM planner_profile ORDER BY id"))["id"]
+            if choice == 25:
+                ops.save_planner_context(store, f"Stop{step}", ["auto"], profile_id=pid)
+            else:
+                contexts = store.read("SELECT id FROM planner_context WHERE profile_id=? ORDER BY id", (pid,))
+                ops.set_planner_session(store, {
+                    "order": [f"ctx:{c['id']}" for c in contexts],
+                    "paused_nodes": [rng.choice(live)],
+                }, pid)
+
+        elif choice == 27:
+            from treenode.io import import_text
+
+            root, = import_text(store, "txt", f"List{step}\n  [ ] Item{step}")
+            ops.set_notes(store, store.index.children(root)[0], "pasted")
     except (TreenodeError, ConflictError, ValueError):
         pass
 
@@ -1345,6 +1369,7 @@ def test_replica_same_name_save_does_not_redirect_or_clobber(tmp_path):
     server = Store.open(tmp_path / "server.db")
     sid = ops.save_search(server, "Work", "Milk")
     vid = ops.save_voice_readout(server, "Today", "Milk")
+    cid = ops.save_planner_context(server, "Desk", ["work"])
     transport = make_web_transport(server)
     path = tmp_path / "replica.db"
     clone_remote("https://example.test", path, transport=transport)
@@ -1352,11 +1377,14 @@ def test_replica_same_name_save_does_not_redirect_or_clobber(tmp_path):
     try:
         ops.update_search_query(replica, sid, "Tea")
         ops.save_voice_readout(replica, "Today", "Tea")
+        ops.save_planner_context(replica, "Desk", ["home"])
         ops.rename_search(server, sid, "Renamed")
         ops.save_voice_readout(server, "Today", "Coffee")
+        ops.update_planner_context(server, cid, name="Office")
         res = sync_once(replica, transport=transport)
-        assert len(res.conflicts) == 2
+        assert len(res.conflicts) == 3
         assert not res.remapped
+        assert replica.read("SELECT name FROM planner_context") == [{"name": "Office"}]
         assert replica.get("voice_readout", vid)["query"] == "Coffee"
         assert replica.read("SELECT name, query FROM saved_search") == [{"name": "Renamed", "query": "Milk"}]
         other = ops.save_search(server, "Work", "Coffee")
@@ -1437,3 +1465,214 @@ def test_replica_planner_profile_session_remap_and_replay(tmp_path):
     finally:
         replica.close()
         server.close()
+
+
+def test_readonly_remote_allows_pulls_and_resumes_writes(tmp_path):
+    from treenode.errors import ReadOnlyError
+    from treenode.ui.app import TreenodeApp
+
+    server = Store.open(tmp_path / "remote.db")
+    transport = make_web_transport(server)
+    path = tmp_path / "local.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.create_node(replica, "First")
+        sync_once(replica, transport=transport)
+        second = ops.create_node(server, "Second")
+        server.readonly = True
+        assert sync_once(replica, transport=transport).readonly
+        assert replica.get("node", second)["name"] == "Second"
+        assert "remote read-only" in TreenodeApp(replica, Config(DEFAULTS)).sync_badge()
+        with pytest.raises(ReadOnlyError):
+            ops.create_node(replica, "Blocked")
+        with pytest.raises(ReadOnlyError):
+            replica.undo()
+        assert replica.outbox_count() == 0
+        server.readonly = False
+        assert not sync_once(replica, transport=transport).readonly
+        ops.create_node(replica, "Third")
+        assert sync_once(replica, transport=transport).pushed == 1
+    finally:
+        replica.close()
+        server.close()
+
+
+def test_readonly_rejected_push_preserves_edits_until_writable(tmp_path):
+    from treenode.core.remote_sync import SyncReadOnlyError
+    from treenode.errors import ReadOnlyError
+
+    server = Store.open(tmp_path / "remote.db")
+    transport = make_web_transport(server)
+    path = tmp_path / "local.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        nid = ops.create_node(replica, "Waiting")
+        oid = replica.scalar("SELECT op_id FROM sync_outbox")
+        server.readonly = True
+        with pytest.raises(SyncReadOnlyError):
+            sync_once(replica, transport=transport)
+        replica.close()
+        replica = Store.open(path)
+        assert replica.remote_readonly
+        with pytest.raises(ReadOnlyError):
+            ops.rename_node(replica, nid, "Blocked")
+        with pytest.raises(SyncReadOnlyError):
+            sync_once(replica, transport=transport, force_full=True)
+        assert replica.scalar("SELECT op_id FROM sync_outbox") == oid
+        assert replica.get("node", nid)["name"] == "Waiting"
+        server.readonly = False
+        assert sync_once(replica, transport=transport).pushed == 1
+        assert not replica.remote_readonly
+        assert canonical_tables(server) == canonical_tables(replica)
+    finally:
+        replica.close()
+        server.close()
+
+
+def test_old_desktop_gets_upgrade_message_before_syncing_planner(store):
+    ops.save_planner_context(store, "Office", ["office"])
+    with TestClient(create_app(store)) as client:
+        for path in ("/api/sync/full", "/api/sync/pull?since=0"):
+            assert client.get(path).status_code == 200
+            resp = client.get(path, headers={"X-Treenode-Schema": "16"})
+            assert resp.status_code == 400
+            assert "Upgrade treenode desktop" in resp.json()["error"]
+        resp = client.post("/api/sync/push", headers={
+            "X-Treenode-Schema": "16", "X-Requested-With": "treenode",
+        }, json={"client_id": "old", "ops": []})
+        assert resp.status_code == 400
+        assert "schema 17" in resp.json()["error"]
+
+
+def test_replica_event_log_server_filter_and_retry(tmp_path):
+    from uihelp import run_ui
+
+    server = Store.open(tmp_path / "server.db")
+    nid = ops.create_node(server, "First")
+    offline = [False]
+    transport = make_web_transport(server, offline=offline)
+    path = tmp_path / "local.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+
+    async def scenario(ui):
+        ui.app.sync_transport = transport
+        await ui.cmd("log")
+        log = ui.screen
+        assert not log.items
+        await ui.press("R")
+        await ui.app.workers.wait_for_complete()
+        assert [r["label"] for r in log.items] == ["Rename to 'Second'", "Create 'First'"]
+        await ui.press("/")
+        await ui.enter_text("Second")
+        await ui.app.workers.wait_for_complete()
+        assert len(log.items) == 1
+        offline[0] = True
+        await ui.press("r")
+        await ui.app.workers.wait_for_complete()
+        assert "offline" in log.lst.get_row(0).plain
+        await ui.press("R")
+        assert not log.items
+        offline[0] = False
+        await ui.press("R")
+        await ui.app.workers.wait_for_complete()
+        await ui.press("enter")
+        assert ui.cursor_name == "Second"
+        assert not replica.event_log()
+
+    try:
+        ops.rename_node(server, nid, "Second")
+        sync_once(replica, transport=transport)
+        run_ui(replica, scenario, config={"sync": {"auto": False}})
+    finally:
+        replica.close()
+        server.close()
+
+
+def test_replica_write_during_readonly_pull_stays_queued(tmp_path):
+    server = Store.open(tmp_path / "server.db")
+    transport = make_web_transport(server)
+    path = tmp_path / "local.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.create_node(server, "Remote")
+        server.readonly = True
+
+        def write_during_pull(method, *args):
+            result = transport(method, *args)
+            ops.create_node(replica, "Local")
+            return result
+
+        result = sync_once(replica, transport=write_during_pull)
+        assert result.pending == 1 and result.readonly and replica.remote_readonly
+        assert replica.read("SELECT name FROM node") == [{"name": "Local"}]
+        server.readonly = False
+        assert sync_once(replica, transport=transport).pushed == 1
+        assert canonical_tables(replica) == canonical_tables(server)
+        assert replica.scalar("SELECT COUNT(*) FROM node") == 2
+    finally:
+        replica.close()
+        server.close()
+
+
+def test_tui_queued_sync_full_keeps_manual_feedback(tmp_path):
+    import asyncio
+    from threading import Event
+    from uihelp import run_ui
+
+    server = Store.open(tmp_path / "server.db")
+    transport = make_web_transport(server)
+    path = tmp_path / "local.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    started, release = Event(), Event()
+    requests = []
+
+    def pause_pull(method, url, *args):
+        requests.append(url.split("?")[0].rsplit("/", 1)[1])
+        if len(requests) == 1:
+            started.set()
+            assert release.wait(10)
+        return transport(method, url, *args)
+
+    async def scenario(ui):
+        ui.app.sync_transport = pause_pull
+        ui.app.trigger_sync()
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            await ui.app.tree_screen.run_command("sync full")
+            ui.app.trigger_sync()
+        finally:
+            release.set()
+        async with asyncio.timeout(5):
+            while ui.app._sync_running:
+                await asyncio.sleep(0.01)
+        assert requests == ["pull", "full"]
+        assert "pulled full" in ui.status
+
+    try:
+        run_ui(replica, scenario, config={"sync": {"auto": False}})
+    finally:
+        replica.close()
+        server.close()
+
+
+def test_remote_history_uses_mount_auth_and_page_cursor(store):
+    from treenode.core.remote_sync import fetch_remote_events
+
+    nid = ops.create_node(store, "One")
+    with store.as_session("web:browser"):
+        ops.rename_node(store, nid, "Two & three")
+        ops.rename_node(store, nid, "Four")
+    ops.create_node(store, "Other")
+    auth = ("user", "password")
+    transport = make_web_transport(store, prefix="/prefix/work", basic_auth=auth)
+    url = "https://example.test/prefix/work"
+    page, more = fetch_remote_events(url, auth=auth, transport=transport, limit=1, node_id=nid, source="web")
+    assert more and page[0]["label"] == "Rename to 'Four'"
+    older, more = fetch_remote_events(url, auth=auth, transport=transport, before_id=page[0]["id"],
+                                      node_id=nid, source="web", query="Two & three")
+    assert not more and [e["label"] for e in older] == ["Rename to 'Two & three'"]

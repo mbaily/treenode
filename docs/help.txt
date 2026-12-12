@@ -86,7 +86,7 @@ Keys for this screen (tree)  —  numeric count prefixes supported (e.g. 5j, 10G
   g b                   node branches (switch/create/diff/promote)
   g s                   node snapshots (take/diff/restore)
   g S                   whole-database snapshots
-  g l                   event log (all sessions)
+  g l                   event log (R switches local/server on replicas)
   g r                   batch planner
   g f                   open a favourite list
   g F                   open a pinned search
@@ -111,6 +111,7 @@ Commands (press : )
   :favourite [on|off]                          star or unstar cursor node
   :favourites                                 open a favourite list
   :planner [PROFILE]                          batch planner (c setup, P profiles)
+  :voices                                     voice readouts (Enter spoken text, f matches)
   :sync [full | auto [on|off] | status]       sync a desktop replica
   :conflicts                                  inspect or dismiss sync conflicts
   :search QUERY | save NAME QUERY             run a query / save it
@@ -145,6 +146,7 @@ Commands (press : )
   :help                                       key help
 
 Query syntax (:search, :select, :tags, Tags filter)
+  Tab / Shift+Tab                                         Cycle completions in query prompts and query arguments
   #tag  #a/*  #*  #*sub*                                  Exact tag, nested prefix, any tag, or wildcard glob
   OR  AND  NOT  -  (...)                                  Boolean logic (uppercase OR/AND/NOT; lowercase matches names)
   completed=false  amt>100                                Field compare (= != < <= > >= ~); unset checkboxes count as false
