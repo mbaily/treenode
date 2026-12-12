@@ -19,3 +19,14 @@ PATH="/tmp/treenode-caddy.axzbAk7t:$HOME/.nvm/versions/node/v24.14.1/bin:$PATH" 
 ```
 
 Leave the pre-existing untracked `docs/web-ui-labels.md` alone.
+
+## Handoff to the next AI agent
+
+Your first task is to finish verification of the committed TUI and sync changes. The audit describes the original gaps at `6ca157a`. Use the commit list above to see which fixes are already in place.
+
+1. Read `AGENTS.md` and `DEV_HOST.md`, then check `git status --short` and `git log -5 --oneline`. Preserve unrelated work. The user approved local tests in this conversation because the laptop cannot reach the dev host.
+2. Check the log above before starting another suite. The original run reached 90% and showed two more skips. Use the final pytest summary to identify them. If the log is gone, rerun on the appropriate host.
+3. Reproduce any remaining failures on current HEAD with disposable databases. For sync failures, start in `tests/test_remote_sync.py` and trace the desktop outbox in `core/remote_sync.py` through the server handlers in `core/sync.py` under `src/treenode/`. For keyboard regressions, use the Textual scenarios in `tests/test_ui_planner.py` and `tests/test_ui_query_complete.py`.
+4. Add a regression test for each new fix and run the full suite against the final tree. Record the final counts, reasons for skips and any unresolved issues here. Keep the earlier run and later reruns distinct when reporting results.
+
+No push or deployment was requested. If verification is clean, report that outcome and flag any newly confirmed parity gaps for the user.
