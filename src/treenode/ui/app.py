@@ -60,6 +60,7 @@ class TreenodeApp(App[None]):
         super().__init__()
         self.store = store
         self.config = config
+        self.planner_profile_id = 1
         self.selection = OrderedIdSet()  # remembers the order nodes were selected in
         self.register: tuple[str, list[int]] | None = None
         self.last_search: tuple[str, bool] | None = None
@@ -78,6 +79,7 @@ class TreenodeApp(App[None]):
         self._sync_lock = threading.Lock()
         self._sync_running = False
         self._sync_again = False
+        self._queued_full = self._queued_manual = False
         self._last_pushed_version = store.version
         self.url_opener: Callable[[str], None] = lambda url: threading.Thread(
             target=webbrowser.open, args=(url,), daemon=True).start()
@@ -160,6 +162,8 @@ class TreenodeApp(App[None]):
             with self._sync_lock:
                 if self._sync_running:
                     self._sync_again = True
+                    self._queued_full |= force_full
+                    self._queued_manual |= manual
                     return
                 self._sync_running = True
 
@@ -228,6 +232,8 @@ class TreenodeApp(App[None]):
             self._sync_running = False
             rerun = self._sync_again
             self._sync_again = False
+            queued_full, queued_manual = self._queued_full, self._queued_manual
+            self._queued_full = self._queued_manual = False
 
         if err is not None:
             if isinstance(err, SyncOfflineError):
@@ -241,6 +247,8 @@ class TreenodeApp(App[None]):
                 flash = getattr(self.screen, "flash", None)
                 if callable(flash):
                     flash(str(err), error=True)
+            if queued_manual or queued_full:
+                self.trigger_sync(force_full=queued_full, manual=queued_manual)
             return
 
         assert res is not None
@@ -285,7 +293,7 @@ class TreenodeApp(App[None]):
                 flash(f"synced: {summary} (seq {res.seq})")
 
         if rerun or (self.auto_sync and res.pending > 0):
-            self.trigger_sync(manual=False)
+            self.trigger_sync(force_full=queued_full, manual=queued_manual)
 
     # ---- navigation ------------------------------------------------------------
 

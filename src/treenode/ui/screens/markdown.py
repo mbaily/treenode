@@ -349,6 +349,9 @@ class MarkdownScreen(BaseScreen):
     def _load_content(self) -> tuple[str, str] | None:
         """Return (title, raw_markdown), or None if the node/field no longer exists."""
         store = self.store
+        self.node_id = store.resolve_entity_id("node", self.node_id)
+        if self.field_def_id is not None:
+            self.field_def_id = store.resolve_entity_id("field_def", self.field_def_id)
         if not store.index.is_live(self.node_id):
             return None
         node = store.get("node", self.node_id)

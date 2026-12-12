@@ -87,6 +87,7 @@ class DetailsScreen(BaseScreen):
 
     def reload(self) -> None:
         store = self.store
+        self.node_id = store.resolve_entity_id("node", self.node_id)
         if not store.index.is_live(self.node_id):
             self.dismiss(None)
             return
@@ -110,7 +111,7 @@ class DetailsScreen(BaseScreen):
             tt.append(f"({mark}) ", style="dim")
         add(Row("tags", self._line("Tags", tt if tags else Text("—", style="dim"))))
         fav = bool(node.get("favourite"))
-        add(Row("favourite", self._line("Favourite", "★ yes (quick todos chip on the web)" if fav else "—",
+        add(Row("favourite", self._line("Favourite", "★ yes (open with g f from tree)" if fav else "—",
                                         "bold yellow" if fav else "dim")))
         add(Row("created", self._line("Created", _local(node["created_at"]), "dim")))
         add(Row("modified", self._line("Modified", _local(node["modified_at"]), "dim")))

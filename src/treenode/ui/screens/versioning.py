@@ -54,6 +54,7 @@ class NodeBranchesScreen(ListScreen):
         return "(only 'main' — press a to create a branch)"
 
     def reload(self, cursor: int | None = None) -> None:
+        self.node_id = self.store.resolve_entity_id("node", self.node_id)
         if not self.store.index.is_live(self.node_id):
             self.dismiss(None)
             return
@@ -195,6 +196,7 @@ class NodeSnapshotsScreen(ListScreen):
         return "(no snapshots for this node — press a to take one)"
 
     def reload(self, cursor: int | None = None) -> None:
+        self.node_id = self.store.resolve_entity_id("node", self.node_id)
         if not self.store.index.is_live(self.node_id):
             self.dismiss(None)
             return

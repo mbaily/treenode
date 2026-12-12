@@ -37,6 +37,8 @@ includes the commands and the query syntax.
 12. [Spreadsheets](#12-spreadsheets)
 13. [Branches and snapshots](#13-branches-and-snapshots)
 14. [List screens](#14-list-screens)
+    - [Batch Planner](#149-batch-planner)
+    - [Favourite lists and pinned searches](#1410-favourite-lists-and-pinned-searches)
 15. [Pickers](#15-pickers)
 16. [Import, export and clipboard](#16-import-export-and-clipboard)
 17. [Integrity check, backups and safety](#17-integrity-check-backups-and-safety)
@@ -348,6 +350,9 @@ list holds the last 100 positions.
 | `:tags [QUERY]` | [Tags browser](#142-tags-browser) |
 | `:bookmarks` | [Bookmarks](#143-bookmarks) |
 | `:searches` | [Saved searches](#144-saved-searches) |
+| `g f` / `:favourites` | Hoist a favourite list |
+| `g F` / `:pinned` | Open a pinned search |
+| `g r` / `:planner [PROFILE]` | [Batch Planner](#149-batch-planner) |
 | `:search QUERY` | [Search results](#145-search-results) |
 | `:undolist` | [Undo history](#146-undo-history) |
 | `:check` | [Integrity check](#147-integrity-check) |
@@ -397,6 +402,10 @@ Press `:` to open the palette. Type a command and its arguments, then press
 | `:bookmarks` | Open Bookmarks. |
 | `:bookmark [NAME]` | Bookmark the cursor node. |
 | `:searches` | Open Saved searches. |
+| `:pinned` | Pick a pinned search and use its List or Tree view. |
+| `:favourite [on\|off]` | Star or unstar the cursor node. |
+| `:favourites` | Pick a starred node and open its children. |
+| `:planner [PROFILE]` | Plan tagged tasks, optionally opening a profile by name. |
 | `:search QUERY` | Run a query and show the results. |
 | `:search save NAME QUERY` | Save a query under `NAME`. The query is checked first, and it may be wrapped in quotes. |
 | `:filter [QUERY]` | Apply the live tree filter (blank clears it). |
@@ -976,6 +985,8 @@ node's path (or `(in trash)` / `(in branch …)`).
 | Key | Action |
 |-----|--------|
 | `Enter` | run the search and show the results |
+| `p` | pin or unpin this search for `g F` and the web shortcuts |
+| `v` | switch the shortcut between a results list and a tree filter |
 | `f` | apply the search as the **tree filter** and return to the tree |
 | `s` | add the matches to the selection |
 | `t` | open the Tags browser limited to the search |
@@ -1045,6 +1056,52 @@ syntax.
 | `/` | search the help, as you type |
 | `n` / `N` | next / previous match |
 | `w` | write the help to a text file |
+
+### 14.9 Batch Planner
+
+Try a grocery run. Paste `[ ] Buy milk #shop` as an outline, then press `g r`
+to open the Planner. Press `c` for setup and `a` to add a context. Enter
+`Grocer`, `shop`, then accept cost `1`. Press `q` to return to the plan.
+Move to the task and press Space to check it off in the tree. Press `u`
+to undo the change.
+
+The Planner uses the same profiles, contexts, settings and session data as
+the web app. Press `P` to choose a profile. In the profile list, use `a` to
+add, `r` to rename and `d d` to delete. Each profile has its own session.
+The TUI remembers your choice while it is running.
+
+| Key in the plan | Action |
+|---|---|
+| `Enter` | Jump to a task in the tree or fold and unfold a group. |
+| `e`, `v`, `E` | Open details, read notes or edit notes in your editor. A ¶ marks tasks with notes. |
+| Space, `b` | Complete or reopen a task with a checkbox. For an ordered chain, advance the active step or go back one step. |
+| `J`, `K` | Move the current stop down or up. Ordered steps still take precedence. |
+| `V` | Mark a stop visited. Use on a row under Visited to undo a visit. A second visit can exhaust a stop for remaining tasks. |
+| `p`, `x` | Pause or resume a task, or hide it until edited. Use `x` on a hidden task to restore it. |
+| `a` | Assign a flexible task to a place. Clear the input to remove its assignment. |
+| `+`, `*` | Pin a place by name, or toggle the pin on a stop or alternative. |
+| `N` | Reset visits, stop order, pinned places and step progress. Keep paused and hidden items and place assignments. |
+| `u`, `ctrl+r` | Undo and redo. |
+
+In setup, use `Enter` to edit a context or change a setting, `p` to pin a
+context, `J` and `K` to reorder contexts, and `d d` to delete one. Settings
+include the scope query, tag prefix, Any/All matching, inheritance and
+grouping. Separate tags with spaces. Enter aliases as `grocer=shop, hw=hardware`
+and parent rules as `shop=food errands, hardware=errands`. Clear a setting
+to remove its rules. To resume a task muted by a tag, remove that tag from
+Muted tags. See the [errands guide](PLANNER_ERRANDS_GUIDE.md) for examples.
+
+### 14.10 Favourite lists and pinned searches
+
+Press `*` in Details or run `:favourite` on the tree. From anywhere in the
+tree, `g f` opens a picker of live favourites. Choosing one clears the filter
+and selection and shows its children. Press `o` to add an item, including in
+an empty list. Press `g u` to go up one level.
+
+In `:searches`, press `p` to pin a search and `v` to set its shortcut view.
+From the tree, `g F` opens the pinned search picker. List opens results.
+Tree applies a filter within the current hoist. Choose the same filter again
+to clear it. Pins, view choices and stars sync across devices.
 
 ## 15. Pickers
 

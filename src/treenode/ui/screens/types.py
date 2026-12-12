@@ -206,7 +206,7 @@ class TypeTreeScreen(BaseScreen):
         if '"' in t.name:
             sub = set(T.type_subtree(self.store, t.id))
             ids = [nid for nid in self.store.index.walk() if self.store.index.get(nid).type_id in sub]
-            self.app.push_screen(SearchResultsScreen(t.name, ids, title="Type"))
+            self.app.push_screen(SearchResultsScreen(t.name, ids, title="Type", fixed=True))
         else:
             q = f'type:"{t.name}"'
             self.app.push_screen(SearchResultsScreen(q, run_query(self.store, q)))

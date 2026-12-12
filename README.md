@@ -21,6 +21,11 @@ time** — as can several terminals and browsers. Each sees the others' edits
 within a second or two, and undo only undoes your own actions (it is refused,
 with a message, if someone else has changed the same thing since).
 
+From the tree, use `g r` for the [Batch Planner](docs/USER_GUIDE.md#149-batch-planner),
+`g f` for favourite lists, and `g F` for pinned searches. In `:searches`, press
+`p` to pin and `v` to choose List or Tree. Upgrade both the desktop client and
+the web server for offline edits to newly imported nodes to sync correctly.
+
 ## Linux client with a private TLS server
 
 For a fresh checkout on a Linux machine, install Git,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import stat
 import sys
@@ -12,7 +14,7 @@ from pathlib import Path
 
 from treenode.core import ops
 from treenode.core.query import resolve_node_ref
-from treenode.core.store import Store
+from treenode.core.store import Store, Tx
 from treenode.errors import NotFoundError, ValidationError
 from treenode.io import csv_io, json_io, jsonl_io, markdown, opml, text
 
@@ -121,6 +123,27 @@ def export_text(store: Store, fmt: str, roots: list[int] | None = None) -> str:
         return mod.export(store, roots)
 
 
+def import_inventory(tx: Tx, start: int = 0) -> tuple[dict[str, list[int]], str]:
+    """Pair new IDs in parser order. Detect divergent merges even at equal counts."""
+    ids: dict[str, list[int]] = {}
+    ordinal: dict[tuple[str, int], int] = {}
+    digest = hashlib.sha256()
+    for op in tx.ops[start:]:
+        if op["op"] != "i" or "id" not in op["row"]:
+            continue
+        kind, row = op["t"], op["row"]
+        entries = ids.setdefault(kind, [])
+        ordinal[kind, row["id"]] = len(entries)
+        entries.append(row["id"])
+        # Local and server IDs differ. Encode references within the import
+        # by insertion order instead, including the owner of each checkbox.
+        parent = ordinal.get((kind, row.get("parent_id")))
+        owner = ordinal.get((row.get("owner_kind"), row.get("owner_id")))
+        shape = (kind, row.get("name"), row.get("kind"), parent, owner)
+        digest.update(json.dumps(shape, ensure_ascii=False).encode("utf-8"))
+    return ids, digest.hexdigest()
+
+
 def import_text(
     store: Store,
     fmt: str,
@@ -142,6 +165,7 @@ def import_text(
     data = data.removeprefix("\ufeff")  # byte-order mark (e.g. Excel CSV)
     label = f"Merge {fmt}" if (merge or merge_key) else f"Import {fmt}"
     with _headroom(), store.action(label) as tx:
+        start = len(tx.ops)
         dst_parent, dst_pos = _placement_target(store, parent_id, position, where, target_id)
         with tx.suppress_sync():
             if fmt in ("json", "jsonl"):
@@ -172,6 +196,8 @@ def import_text(
             payload["merge"] = True
         if merge_key is not None:
             payload["merge_key"] = merge_key
+        if store.is_replica:
+            payload["import_ids"], payload["import_digest"] = import_inventory(tx, start)
         tx.emit_sync("node.import_text", payload)
         return new_ids
 

@@ -365,7 +365,7 @@ class TreeScreen(BaseScreen):
             return
         ids = run_query(self.store, q, root=self.tree.root)
         from treenode.ui.screens.lists import SearchResultsScreen
-        self.app.push_screen(SearchResultsScreen(q, ids, title="Grep"))
+        self.app.push_screen(SearchResultsScreen(q, ids, title="Grep", root=self.tree.root))
 
     async def do_tree_filter(self) -> None:
         src = self.node_source
@@ -1326,6 +1326,81 @@ class TreeScreen(BaseScreen):
         ops.set_node_favourite(self.store, nid, fav)
         self.flash("added to favourites" if fav else "removed from favourites")
 
+    def do_favourites(self) -> None:
+        if self.store.readonly and int(self.store.meta_get("schema_version")) < 15:
+            raise ValidationError("open this file writable once to enable favourites")
+        idx = self.store.index
+        items = [PickItem(n["id"], n["name"], idx.path(n["id"], " / "))
+                 for n in self.store.read("SELECT id, name FROM node WHERE favourite ORDER BY name COLLATE NOCASE, id")
+                 if idx.is_live(n["id"])]
+        if not items:
+            self.flash("no favourites — star a node with :favourite or * in Details")
+            return
+        self.app.push_screen(PickerScreen("Favourite lists", items), self._open_favourite)
+
+    def _open_favourite(self, nid: int | None) -> None:
+        if nid is None:
+            return
+        self.store.sync()
+        nid, = self.store.resolve_node_ids([nid])
+        if not self.store.index.is_live(nid):
+            self.flash("favourite no longer available", error=True)
+            return
+        if self.cursor is not None:
+            self.tapp.record_jump(self.cursor)
+        self.visual_anchor = None
+        self.tapp.selection.clear()
+        self.node_source.clear_filter()
+        self.tree.root = nid
+        self.refresh_tree()
+        self.tree.move_cursor(0)
+        self.flash("o: add item · g u: zoom out")
+
+    def cmd_favourites(self, args: list[str], rest: str) -> None:
+        self.do_favourites()
+
+    def do_pinned_searches(self) -> None:
+        items = [PickItem(s["id"], s["name"], note=f"{s.get('view_mode', 'list')} · {s['query']}")
+                 for s in self.store.read("SELECT * FROM saved_search WHERE pinned ORDER BY position, id")]
+        if not items:
+            self.flash("no pinned searches — press p in :searches")
+            return
+        self.app.push_screen(PickerScreen("Pinned searches", items, allow_fuzzy=False), self._open_pinned)
+
+    def _open_pinned(self, sid: int | None) -> None:
+        if sid is None:
+            return
+        self.store.sync()
+        s = self.store.get("saved_search", self.store.resolve_entity_id("saved_search", sid))
+        if not s:
+            self.flash("search no longer available", error=True)
+            return
+        try:
+            if s.get("view_mode") == "tree":
+                self.apply_tree_filter("" if self.node_source.filter_query == s["query"] else s["query"])
+            else:
+                self.show_results(s["query"], title=s["name"])
+        except QueryError as e:
+            self.flash(str(e), error=True)
+
+    def cmd_pinned(self, args: list[str], rest: str) -> None:
+        self.do_pinned_searches()
+
+    def do_planner(self) -> None:
+        self.cmd_planner([], "")
+
+    def cmd_planner(self, args: list[str], rest: str) -> None:
+        from treenode.ui.screens.planner import PlannerScreen
+        if self.store.readonly and int(self.store.meta_get("schema_version")) < 17:
+            raise ValidationError("open this file writable once to enable Planner")
+        pid = self.tapp.planner_profile_id
+        if args:
+            pid = self.store.scalar("SELECT id FROM planner_profile WHERE name = ? COLLATE NOCASE",
+                                    (" ".join(args),))
+            if pid is None:
+                raise ValidationError("unknown profile — use P in :planner to add one")
+        self.app.push_screen(PlannerScreen(pid))
+
     def cmd_searches(self, args: list[str], rest: str) -> None:
         from treenode.ui.screens.lists import SavedSearchesScreen
         self.app.push_screen(SavedSearchesScreen())
@@ -1395,7 +1470,7 @@ class TreeScreen(BaseScreen):
         from treenode.ui.screens.lists import SearchResultsScreen
         q = strip_query_prefix(query)
         ids = run_query(self.store, q, root=self.tree.root)
-        self.app.push_screen(SearchResultsScreen(q, ids, title))
+        self.app.push_screen(SearchResultsScreen(q, ids, title, root=self.tree.root))
 
     def cmd_grep(self, args: list[str], rest: str) -> None:
         q = build_grep_query(rest)

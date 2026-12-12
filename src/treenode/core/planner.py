@@ -422,6 +422,21 @@ def _remap_item_key(key: str, node_map: dict[int, int]) -> str:
     return f"node:{mapped}{m.group(2) or ''}"
 
 
+def session_has_temp_ids(raw: Any) -> bool:
+    """Only examine references. A place name such as 'Shop -1' is ordinary text."""
+    session = normalize_session(raw)
+    if any(n < 0 for n in (*session.paused_nodes, *session.legs_done, *session.dismissed)):
+        return True
+    for key in (*session.order, *session.visits):
+        if (m := _CTX_KEY_RE.fullmatch(key)) and int(m[1]) < 0:
+            return True
+    items = set(session.assignments)
+    for visit in session.visits.values():
+        items.update(visit.item_ids)
+        items.update(visit.exhausted_ids)
+    return any((m := _ITEM_KEY_RE.fullmatch(key)) and int(m[1]) < 0 for key in items)
+
+
 def remap_planner_session_dict(
     raw: Any,
     node_map: dict[int, int] | None = None,

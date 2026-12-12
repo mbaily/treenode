@@ -1300,3 +1300,140 @@ def test_legacy_replica_can_sync_then_upgrade_with_favourites(tmp_path):
     finally:
         replica.close()
         server.close()
+
+
+def test_replica_import_then_edit_retry_and_undo(tmp_path):
+    from treenode.io import import_text
+
+    server = Store.open(tmp_path / "server.db")
+    drop = [True]
+    transport = make_web_transport(server, drop_after_post=drop)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        root, = import_text(replica, "txt", "Errands\n  [ ] Milk")
+        child, = replica.index.children(root)
+        field = ops.checkbox_states(replica, child)[0][0]
+        ops.set_node_favourite(replica, root, True)
+        ops.set_notes(replica, child, "oat")
+        ops.toggle_checkbox(replica, [child], field.name)
+        with pytest.raises(SyncOfflineError):
+            sync_once(replica, transport=transport)
+        res = sync_once(replica, transport=transport)
+        assert not res.conflicts
+        assert res.remapped["field_def"][str(field.id)] > 0
+        real_root, real_child = replica.resolve_node_ids([root, child])
+        assert server.get("node", real_root)["favourite"]
+        assert server.get("node", real_child)["notes"] == "oat"
+        assert ops.checkbox_states(server, real_child)[0][1] is True
+        assert canonical_tables(server) == canonical_tables(replica)
+        for _ in range(4):
+            assert replica.undo()
+        assert not sync_once(replica, transport=transport).conflicts
+        assert not server.read("SELECT * FROM node")
+        for _ in range(4):
+            assert replica.redo()
+        assert not sync_once(replica, transport=transport).conflicts
+        assert canonical_tables(server) == canonical_tables(replica)
+    finally:
+        replica.close()
+        server.close()
+
+
+def test_replica_same_name_save_does_not_redirect_or_clobber(tmp_path):
+    server = Store.open(tmp_path / "server.db")
+    sid = ops.save_search(server, "Work", "Milk")
+    vid = ops.save_voice_readout(server, "Today", "Milk")
+    transport = make_web_transport(server)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.update_search_query(replica, sid, "Tea")
+        ops.save_voice_readout(replica, "Today", "Tea")
+        ops.rename_search(server, sid, "Renamed")
+        ops.save_voice_readout(server, "Today", "Coffee")
+        res = sync_once(replica, transport=transport)
+        assert len(res.conflicts) == 2
+        assert not res.remapped
+        assert replica.get("voice_readout", vid)["query"] == "Coffee"
+        assert replica.read("SELECT name, query FROM saved_search") == [{"name": "Renamed", "query": "Milk"}]
+        other = ops.save_search(server, "Work", "Coffee")
+        # Simulate a mapping left by an older server.
+        server.conn.execute(
+            "INSERT INTO sync_id_map(client_id, entity_kind, client_uid, server_id) "
+            "VALUES (?, 'saved_search', ?, ?)",
+            (replica.remote_info()["client_id"], str(sid), other),
+        )
+        ops.delete_search(replica, sid)
+        assert not sync_once(replica, transport=transport).conflicts
+        assert server.get("saved_search", other)["query"] == "Coffee"
+        assert server.get("saved_search", sid) is None
+        assert canonical_tables(server) == canonical_tables(replica)
+    finally:
+        replica.close()
+        server.close()
+
+
+def test_replica_pending_field_remap_uses_field_kind(tmp_path):
+    server = Store.open(tmp_path / "server.db")
+    nid = ops.create_node(server, "Owner")
+    fields = {kind: ops.add_field_def(server, "node", nid, kind, kind)
+              for kind in ("string", "text", "node_link")}
+    transport = make_web_transport(server)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        temp = ops.create_node(replica, "New")
+
+        def during_push(method, *args):
+            result = transport(method, *args)
+            if method == "POST":
+                ops.set_field_value(replica, nid, fields["string"], f"#{temp}")
+                ops.set_field_value(replica, nid, fields["text"], f"See [[#{temp}]]")
+                ops.set_field_value(replica, nid, fields["node_link"], temp)
+            return result
+
+        first = sync_once(replica, transport=during_push)
+        real = first.remapped["node"][str(temp)]
+        assert first.pending == 3
+        assert not sync_once(replica, transport=transport).conflicts
+        values = ops.node_values(server, nid)
+        assert values[fields["string"]] == f"#{temp}"
+        assert values[fields["text"]] == f"See [[#{real}]]"
+        assert values[fields["node_link"]] == real
+    finally:
+        replica.close()
+        server.close()
+
+
+def test_replica_planner_profile_session_remap_and_replay(tmp_path):
+    from treenode.core import planner
+
+    server = Store.open(tmp_path / "server.db")
+    transport = make_web_transport(server)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        pid = ops.create_planner_profile(replica, "Work")
+        cid = ops.save_planner_context(replica, "Office", ["office"], profile_id=pid)
+        nid = ops.create_node(replica, "Report #office")
+        ops.set_planner_session(replica, {"order": [f"ctx:{cid}"]}, pid)
+        ops.set_planner_session(replica, {"order": [f"ctx:{cid}"], "paused_nodes": [nid]}, pid)
+        result = sync_once(replica, transport=transport)
+        assert not result.conflicts
+        real = replica.resolve_entity_id("planner_profile", pid)
+        assert real > 0
+        session = planner.load_planner_session(server, real)
+        assert session.order == (f"ctx:{result.remapped['planner_context'][str(cid)]}",)
+        assert session.paused_nodes == (result.remapped["node"][str(nid)],)
+        for replay in (replica.undo, replica.redo):
+            assert replay()
+            assert not sync_once(replica, transport=transport).conflicts
+            assert canonical_tables(replica) == canonical_tables(server)
+    finally:
+        replica.close()
+        server.close()

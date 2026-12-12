@@ -87,6 +87,10 @@ Keys for this screen (tree)  —  numeric count prefixes supported (e.g. 5j, 10G
   g s                   node snapshots (take/diff/restore)
   g S                   whole-database snapshots
   g l                   event log (all sessions)
+  g r                   batch planner
+  g f                   open a favourite list
+  g F                   open a pinned search
+  g y                   sync with remote server
   u                     undo
   ctrl+r                redo
   f1                    help
@@ -102,7 +106,13 @@ Commands (press : )
   :trash                                      trash
   :bookmarks                                  bookmarks
   :bookmark NAME                              bookmark cursor node with a name
-  :searches                                   saved searches
+  :searches                                   saved searches (p pin, v shortcut view)
+  :pinned                                     open a pinned search
+  :favourite [on|off]                          star or unstar cursor node
+  :favourites                                 open a favourite list
+  :planner [PROFILE]                          batch planner (c setup, P profiles)
+  :sync [full | auto [on|off] | status]       sync a desktop replica
+  :conflicts                                  inspect or dismiss sync conflicts
   :search QUERY | save NAME QUERY             run a query / save it
   :grep TEXT [QUERY]                          full-text search across names, notes & text fields
   :filter [QUERY]                             live hierarchical tree filter (blank clears)

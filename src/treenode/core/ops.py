@@ -762,6 +762,7 @@ def fill_series(
     if carry_mode not in CARRY_MODES:
         raise ValidationError(f"invalid carry_mode: {carry_mode!r}")
     with store.action("Fill series") as tx:
+        ids = store.resolve_node_ids(ids)
         _require_all_live(tx, ids)
         if names is None:
             src = [_node(tx, i)["name"] for i in ids]
@@ -1687,12 +1688,12 @@ def save_search(store: Store, name: str, query: str, *, view_mode: str | None = 
         old = tx.read_one("SELECT id FROM saved_search WHERE name = ?", (name,))
         if old is not None:
             patch: dict[str, Any] = {"query": q}
-            payload: dict[str, Any] = {"name": name, "query": q, "temp_id": old["id"]}
+            payload: dict[str, Any] = {"name": name, "query": q, "search_id": old["id"]}
             if vm is not None:
                 patch["view_mode"] = vm
                 payload["view_mode"] = vm
-            tx.update("saved_search", old["id"], patch)
-            tx.emit_sync("saved_search.save", payload)
+            if tx.update("saved_search", old["id"], patch):
+                tx.emit_sync("saved_search.update", payload)
             return old["id"]
         insert_vm = vm or "list"
         sid = tx.insert("saved_search", {"name": name, "query": q,
@@ -1703,6 +1704,16 @@ def save_search(store: Store, name: str, query: str, *, view_mode: str | None = 
             payload["view_mode"] = insert_vm
         tx.emit_sync("saved_search.save", payload)
         return sid
+
+
+def update_search_query(store: Store, search_id: int, query: str) -> None:
+    """Edit a known search without recreating it under a stale name."""
+    from treenode.core.query import strip_query_prefix
+
+    q = strip_query_prefix(query)
+    with store.action("Edit saved search") as tx:
+        if tx.update("saved_search", search_id, {"query": q}):
+            tx.emit_sync("saved_search.update", {"search_id": search_id, "query": q})
 
 
 def delete_search(store: Store, search_id: int) -> None:
@@ -1827,12 +1838,7 @@ def save_voice_readout(
     with store.action(f"Save voice readout {clean_name!r}") as tx:
         old = tx.read_one("SELECT id FROM voice_readout WHERE name = ? COLLATE NOCASE", (clean_name,))
         if old is not None:
-            tx.update("voice_readout", old["id"], {
-                "name": clean_name, "query": q, "max_words": mw, "skip_tags": st,
-            })
-            tx.emit_sync("voice_readout.save", {
-                "name": clean_name, "query": q, "max_words": mw, "skip_tags": bool(st), "temp_id": old["id"],
-            })
+            update_voice_readout(store, old["id"], name=clean_name, query=q, max_words=mw, skip_tags=bool(st))
             return old["id"]
         vid = tx.insert("voice_readout", {
             "name": clean_name,

@@ -259,7 +259,10 @@ class _IdMapper:
             "SELECT entity_kind, client_uid, server_id FROM sync_id_map WHERE client_id = ?",
             (client_id,),
         ):
-            self.maps.setdefault(r["entity_kind"], {})[r["client_uid"]] = r["server_id"]
+            # Older upserts recorded permanent IDs, sometimes redirecting
+            # later edits to another row after a concurrent rename.
+            if _is_temp_id(r["client_uid"]):
+                self.maps.setdefault(r["entity_kind"], {})[r["client_uid"]] = r["server_id"]
 
     def resolve(self, kind: str, val: Any) -> int | None:
         if val is None or val == "":
@@ -370,7 +373,8 @@ def apply_sync_ops(
                     for k, mapping in cached["created"].items():
                         if isinstance(mapping, dict):
                             for uid, sid in mapping.items():
-                                mapper.new_mappings.setdefault(k, {})[uid] = sid
+                                if _is_temp_id(uid):
+                                    mapper.new_mappings.setdefault(k, {})[uid] = sid
                 results.append(cached)
                 continue
 
@@ -434,7 +438,7 @@ def _apply_one(
     notes_warn: list[str] = []
 
     def _rec(kind: str, temp_id: Any, server_id: int) -> None:
-        if temp_id is not None:
+        if _is_temp_id(temp_id):
             mapper.record(kind, temp_id, server_id)
             created.setdefault(kind, {})[str(temp_id)] = server_id
 
@@ -449,6 +453,21 @@ def _apply_one(
 
     def _action(label: str):
         return store.action(label, lww_ts=ts, lww_writer=writer, client_id=client_id)
+
+    def _check_named_save(table: str, prefix: str, name: str) -> dict[str, Any] | None:
+        # Called under the write lock, using the same name comparison as the op.
+        collate = " COLLATE NOCASE" if table == "voice_readout" else ""
+        row = store.read_one(f"SELECT id FROM {table} WHERE name = ?{collate}", (name,))
+        temp = p.get("temp_id")
+        if temp is not None and not _is_temp_id(temp):
+            # Old clients also send their permanent ID on edit. Never recreate
+            # a deleted/renamed row or overwrite a replacement with that name.
+            if row is None or str(row["id"]) != str(temp):
+                return _res("lww_skipped", reason=f"{table} renamed or deleted")
+        if row and not lww_wins(store, f"{prefix}:{row['id']}", ts, writer):
+            _rec(table, temp, row["id"])
+            return _res("lww_skipped", reason=f"stale {table} save", id=row["id"])
+        return None
 
     # ---- Nodes --------------------------------------------------------------
     if op_type == "node.create":
@@ -661,30 +680,10 @@ def _apply_one(
             return _res("lww_skipped", reason="stale tags")
         return _res()
 
-    if op_type == "node.paste_outline":
-        from treenode.io import import_text
-        parent_id = mapper.resolve("node", p.get("parent_id"))
-        if parent_id is not None and not store.index.is_live(parent_id):
-            parent_id = None
-        target_id = mapper.resolve("node", p.get("target_id"))
-        if target_id is not None and not store.index.is_live(target_id):
-            target_id = None
-        where = p.get("where")
-        if where in ("below", "above", "child") and target_id is None and parent_id is None:
-            where = "top"
-        text = str(p.get("text") or "")
-        if not text.strip():
-            return _res("lww_skipped", reason="empty outline")
-        with _action("Import txt"):
-            new_ids = import_text(
-                store, "txt", text, parent_id=parent_id,
-                where=where, target_id=target_id,
-            )
-        return _res(ids=new_ids)
-
-    if op_type == "node.import_text":
-        from treenode.io import FORMATS as IO_FORMATS, import_text
-        fmt = str(p.get("fmt") or "").lower().strip()
+    if op_type in ("node.paste_outline", "node.import_text"):
+        from treenode.io import FORMATS as IO_FORMATS, import_inventory, import_text
+        outline = op_type == "node.paste_outline"
+        fmt = "txt" if outline else str(p.get("fmt") or "").lower().strip()
         if fmt not in IO_FORMATS:
             raise ValidationError(f"unknown import format {fmt!r}")
         parent_id = mapper.resolve("node", p.get("parent_id"))
@@ -696,19 +695,36 @@ def _apply_one(
         where = p.get("where")
         if where in ("below", "above", "child") and target_id is None and parent_id is None:
             where = "top"
-        pos = int(p["position"]) if p.get("position") is not None else None
-        merge = bool(p.get("merge", False))
-        merge_key = p.get("merge_key")
+        pos = int(p["position"]) if not outline and p.get("position") is not None else None
+        merge = not outline and bool(p.get("merge", False))
+        merge_key = None if outline else p.get("merge_key")
         text = str(p.get("text") or "")
         if not text.strip():
-            return _res("lww_skipped", reason="empty import")
+            return _res("lww_skipped", reason="empty outline" if outline else "empty import")
         label = f"Merge {fmt}" if (merge or merge_key) else f"Import {fmt}"
-        with _action(label):
+        with _action(label) as tx:
             new_ids = import_text(
                 store, fmt, text, parent_id=parent_id,
                 position=pos, where=where, target_id=target_id,
                 merge=merge, merge_key=merge_key,
             )
+            # Old clients omit import_ids. Refuse ambiguous matches if a
+            # concurrent merge or schema change altered which rows got created.
+            temps = p.get("import_ids")
+            if temps is not None:
+                actual, digest = import_inventory(tx)
+                if (not isinstance(temps, dict) or temps.keys() != actual.keys()
+                        or digest != p.get("import_digest")):
+                    raise ValidationError("import created different rows on the server")
+                for kind, ids in actual.items():
+                    values = temps[kind]
+                    if (not isinstance(values, list) or len(values) != len(ids)
+                            or not all(isinstance(v, int) and v < 0 for v in values)
+                            or len(set(values)) != len(values)):
+                        raise ValidationError("invalid temporary IDs for import")
+                for kind, ids in actual.items():
+                    for temp, real in zip(temps[kind], ids, strict=True):
+                        _rec(kind, temp, real)
         return _res(ids=new_ids)
 
     if op_type == "node.change_type":
@@ -1303,6 +1319,8 @@ def _apply_one(
         vm = str(raw_vm) if raw_vm is not None else None
         run_query(store, query)
         with _action(f"Save search {name!r}"):
+            if skipped := _check_named_save("saved_search", "ss", name):
+                return skipped
             sid = ops.save_search(store, name, query, view_mode=vm)
             _rec("saved_search", p.get("temp_id"), sid)
         return _res(id=sid)
@@ -1310,11 +1328,6 @@ def _apply_one(
     if op_type == "saved_search.update":
         sid = mapper.resolve("saved_search", p.get("search_id"))
         assert sid is not None
-        row = store.get("saved_search", sid)
-        if row is None:
-            return _res("lww_skipped", reason="saved search deleted")
-        if not lww_wins(store, f"ss:{sid}", ts, writer):
-            return _res("lww_skipped", reason="stale saved search update")
         name = str(p.get("name") or "").strip()
         query = str(p.get("query") or "").strip()
         if query.startswith("?"):
@@ -1323,9 +1336,16 @@ def _apply_one(
             raise ValidationError("query cannot be empty")
         run_query(store, query)
         with _action("Edit saved search"):
+            row = store.get("saved_search", sid)
+            if row is None:
+                return _res("lww_skipped", reason="saved search deleted")
+            if not lww_wins(store, f"ss:{sid}", ts, writer):
+                return _res("lww_skipped", reason="stale saved search update")
             if name and name != row["name"]:
                 ops.rename_search(store, sid, name)
-            ops.save_search(store, name or row["name"], query)
+            ops.update_search_query(store, sid, query)
+            if "view_mode" in p:
+                ops.set_search_view_mode(store, sid, p["view_mode"])
         return _res()
 
     if op_type == "saved_search.shift":
@@ -1391,6 +1411,8 @@ def _apply_one(
             mw = raw_mw
         skip_tags = bool(p.get("skip_tags", False))
         with _action(f"Save voice readout {name!r}"):
+            if skipped := _check_named_save("voice_readout", "vr", name):
+                return skipped
             vid = ops.save_voice_readout(store, name, query, mw, skip_tags=skip_tags)
             _rec("voice_readout", p.get("temp_id"), vid)
         return _res(id=vid)
@@ -1398,11 +1420,6 @@ def _apply_one(
     if op_type == "voice_readout.update":
         vid = mapper.resolve("voice_readout", p.get("readout_id"))
         assert vid is not None
-        row = store.get("voice_readout", vid)
-        if row is None:
-            return _res("lww_skipped", reason="voice readout deleted")
-        if not lww_wins(store, f"vr:{vid}", ts, writer):
-            return _res("lww_skipped", reason="stale voice readout update")
         name = str(p["name"]).strip() if p.get("name") is not None else None
         query = str(p["query"]).strip() if p.get("query") is not None else None
         mw: int | None = None
@@ -1416,6 +1433,10 @@ def _apply_one(
                 raise ValidationError("max_words must be a non-negative integer") from None
         skip_tags = bool(p["skip_tags"]) if p.get("skip_tags") is not None else None
         with _action("Edit voice readout"):
+            if store.get("voice_readout", vid) is None:
+                return _res("lww_skipped", reason="voice readout deleted")
+            if not lww_wins(store, f"vr:{vid}", ts, writer):
+                return _res("lww_skipped", reason="stale voice readout update")
             ops.update_voice_readout(store, vid, name=name, query=query, max_words=mw, skip_tags=skip_tags)
         return _res()
 
@@ -1848,6 +1869,22 @@ def _remap_replay_dict(
     elif table == "voice_readout":
         if "id" in out and out["id"] is not None:
             out["id"] = mapper.resolve("voice_readout", out["id"])
+    elif table in ("planner_profile", "planner_context"):
+        if "id" in out:
+            out["id"] = mapper.resolve(table, out["id"])
+        if "profile_id" in out:
+            out["profile_id"] = mapper.resolve("planner_profile", out["profile_id"])
+    elif table == "planner_state" and "key" in out:
+        from treenode.core.planner import remap_planner_session_dict, remap_planner_state_key
+
+        key = remap_planner_state_key(out["key"], {int(k): v for k, v in mapper.maps.get("planner_profile", {}).items()})
+        out["key"] = key
+        if (key == "session" or key.startswith("session:")) and "value_json" in out:
+            session = remap_planner_session_dict(
+                json.loads(out["value_json"]), {int(k): v for k, v in nmap.items()},
+                {int(k): v for k, v in mapper.maps.get("planner_context", {}).items()},
+            )
+            out["value_json"] = json.dumps(session, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     elif table == "node_branch":
         if "id" in out and out["id"] is not None:
             out["id"] = mapper.resolve("node_branch", out["id"])
@@ -1882,9 +1919,11 @@ def _remap_replay_ops(store: Store, mapper: _IdMapper, raw_ops: list[dict[str, A
         kind = str(op.get("op") or "")
         if kind == "u":
             pk = _remap_replay_dict(store, mapper, t, op["pk"], def_kinds)
-            old = _remap_replay_dict(store, mapper, t, op["old"], def_kinds)
-            new = _remap_replay_dict(store, mapper, t, op["new"], def_kinds)
-            out.append({"t": t, "op": "u", "pk": pk, "old": old, "new": new})
+            update = {"t": t, "op": "u", "pk": pk}
+            for side in ("old", "new"):
+                mapped = _remap_replay_dict(store, mapper, t, op["pk"] | op[side], def_kinds)
+                update[side] = {k: mapped[k] for k in op[side]}
+            out.append(update)
         else:
             row = _remap_replay_dict(store, mapper, t, op["row"], def_kinds)
             out.append({"t": t, "op": kind, "row": row})
@@ -1946,6 +1985,10 @@ def _replay_lww_ok(
         elif t == "voice_readout":
             vid = op["pk"]["id"] if kind == "u" else op["row"]["id"]
             keys.add(f"vr:{vid}")
+        elif t in ("planner_profile", "planner_context", "planner_state"):
+            d = op["pk"] if kind == "u" else op["row"]
+            prefix = {"planner_profile": "pp", "planner_context": "pc", "planner_state": "ps"}[t]
+            keys.add(f"{prefix}:{d['key'] if t == 'planner_state' else d['id']}")
     return all(lww_wins(store, k, ts, writer) for k in keys)
 
 

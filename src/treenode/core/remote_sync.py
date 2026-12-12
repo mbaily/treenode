@@ -408,7 +408,10 @@ def _map_id(mapping: dict[str, int] | None, val: Any) -> Any:
     return mapped if mapped is not None else val
 
 
-def _remap_outbox_payload(op_type: str, payload: dict[str, Any], id_map: dict[str, dict[str, int]]) -> dict[str, Any]:
+def _remap_outbox_payload(
+    op_type: str, payload: dict[str, Any], id_map: dict[str, dict[str, int]],
+    def_kinds: dict[int, str],
+) -> dict[str, Any]:
     """Remap temp IDs inside a pending outbox op payload (matches `frontend/src/lib/lww.ts:remapOutbox`)."""
     nmap = id_map.get("node")
     tmap = id_map.get("type")
@@ -504,19 +507,22 @@ def _remap_outbox_payload(op_type: str, payload: dict[str, Any], id_map: dict[st
             p["creates"] = new_creates
 
     if op_type == "tx.replay" and isinstance(p.get("ops"), list):
-        p["ops"] = [_remap_undo_op_dict(o, id_map) for o in p["ops"]]
+        p["ops"] = [_remap_undo_op_dict(o, id_map, def_kinds) for o in p["ops"]]
 
     if isinstance(p.get("notes"), str) and nmap:
         p["notes"] = remap_wikilinks_text(p["notes"], nmap)
 
-    if isinstance(p.get("value"), str) and nmap:
-        m = _NEG_HASH_RE.match(p["value"].strip())
-        if m and m.group(1) in nmap:
-            p["value"] = f"#{nmap[m.group(1)]}"
-        else:
-            p["value"] = remap_wikilinks_text(p["value"], nmap)
-    elif isinstance(p.get("value"), int) and nmap and op_type == "field_value.set":
-        p["value"] = _map_id(nmap, p["value"])
+    if op_type == "field_value.set" and nmap:
+        kind = def_kinds.get(p.get("def_id"))
+        value = p.get("value")
+        if kind == "node_link":
+            m = _NEG_HASH_RE.fullmatch(str(value).strip())
+            if m and m[1] in nmap:
+                p["value"] = f"#{nmap[m[1]]}"
+            else:
+                p["value"] = _map_id(nmap, value)
+        elif kind == "text" and isinstance(value, str):
+            p["value"] = remap_wikilinks_text(value, nmap)
 
     return p
 
@@ -645,13 +651,14 @@ def _remap_undo_op_dict(
     t = op["t"]
     kind = op["op"]
     if kind == "u":
-        return {
-            "t": t,
-            "op": "u",
-            "pk": _remap_row_dict(t, op["pk"], id_map, dk),
-            "old": _remap_row_dict(t, op["old"], id_map, dk),
-            "new": _remap_row_dict(t, op["new"], id_map, dk),
-        }
+        # Patches omit primary keys, but field kinds and Planner state
+        # decoding depend on them. Keep the original sparse patch shape.
+        def patch(data: dict) -> dict:
+            mapped = _remap_row_dict(t, op["pk"] | data, id_map, dk)
+            return {k: mapped[k] for k in data}
+
+        return {"t": t, "op": "u", "pk": patch(op["pk"]),
+                "old": patch(op["old"]), "new": patch(op["new"])}
     return {"t": t, "op": kind, "row": _remap_row_dict(t, op["row"], id_map, dk)}
 
 
@@ -917,7 +924,7 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
     # 6. Remaining sync_outbox ops
     for r in conn.execute("SELECT seq, op_type, payload_json FROM sync_outbox"):
         payload = json.loads(r["payload_json"])
-        remapped = _remap_outbox_payload(r["op_type"], payload, id_map)
+        remapped = _remap_outbox_payload(r["op_type"], payload, id_map, def_kinds)
         new_json = json.dumps(remapped, ensure_ascii=False, separators=(",", ":"))
         if new_json != r["payload_json"]:
             conn.execute("UPDATE sync_outbox SET payload_json = ? WHERE seq = ?", (new_json, r["seq"]))
@@ -935,7 +942,7 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
     for r in conn.execute("SELECT id, sync_ops_json FROM undo_group WHERE sync_ops_json IS NOT NULL"):
         items = json.loads(r["sync_ops_json"])
         new_items = [
-            {"type": it["type"], "payload": _remap_outbox_payload(it["type"], it["payload"], id_map)}
+            {"type": it["type"], "payload": _remap_outbox_payload(it["type"], it["payload"], id_map, def_kinds)}
             for it in items
         ]
         new_json = json.dumps(new_items, ensure_ascii=False, separators=(",", ":"))
@@ -966,6 +973,18 @@ def _has_temp_rows(conn: sqlite3.Connection) -> bool:
         cond = " OR ".join(f"{_q(c)} < 0" for c in cols)
         if conn.execute(f"SELECT 1 FROM {_q(table)} WHERE {cond} LIMIT 1").fetchone() is not None:
             return True
+    from treenode.core.planner import session_has_temp_ids
+
+    for row in conn.execute("SELECT key, value_json FROM planner_state"):
+        key = row["key"]
+        if re.fullmatch(r"(?:config|session):-\d+", key):
+            return True
+        if (key == "session" or key.startswith("session:")) and "-" in row["value_json"]:
+            try:
+                if session_has_temp_ids(json.loads(row["value_json"])):
+                    return True
+            except (ValueError, TypeError):
+                continue
     return False
 
 
@@ -1303,7 +1322,13 @@ def sync_once(
             need_full_pull = True
 
         pushed_ids = [o["op_id"] for o in batch]
-        id_map: dict[str, dict[str, int]] = push_resp.get("id_map") or {}
+        # Legacy servers can return permanent IDs as mapping sources.
+        # Never merge or delete a real local row on such a response.
+        id_map: dict[str, dict[str, int]] = {}
+        for kind, entries in (push_resp.get("id_map") or {}).items():
+            for old, new in entries.items():
+                if int(old) < 0 < int(new):
+                    id_map.setdefault(kind, {})[old] = new
         op_results: list[dict[str, Any]] = push_resp.get("results") or []
         by_id = {o["op_id"]: o for o in batch}
 
@@ -1340,8 +1365,9 @@ def sync_once(
                 # The UI or another process can see the remap before the pull finishes.
                 store.conn.executemany(
                     "INSERT OR REPLACE INTO sync_id_map(client_id, entity_kind, client_uid, server_id) "
-                    "VALUES (?, 'node', ?, ?)",
-                    [(client_id, old, new) for old, new in id_map.get("node", {}).items()],
+                    "VALUES (?, ?, ?, ?)",
+                    [(client_id, kind, old, new) for kind, entries in id_map.items()
+                     for old, new in entries.items()],
                 )
             for c in new_conflicts:
                 store.conn.execute(

@@ -330,6 +330,16 @@ class Store(_Reader):
         val = self.meta_get("remote_url")
         return val.strip() if val and val.strip() else None
 
+    def resolve_entity_id(self, kind: str, entity_id: int) -> int:
+        """Follow a replica ID change across a prompt or a suspended screen."""
+        if not self.is_replica or entity_id >= 0:
+            return entity_id
+        return self.scalar(
+            "SELECT server_id FROM sync_id_map WHERE client_id = "
+            "(SELECT value FROM meta WHERE key = 'remote_client_id') "
+            "AND entity_kind = ? AND client_uid = ?", (kind, str(entity_id))
+        ) or entity_id
+
     def remapped_node_ids(self, ids: Iterable[int]) -> dict[int, int]:
         """Resolve replaced temporary IDs against this connection's current index."""
         if not self.is_replica:

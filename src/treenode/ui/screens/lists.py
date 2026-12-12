@@ -498,10 +498,10 @@ class BookmarksScreen(ListScreen):
 class SavedSearchesScreen(ListScreen):
     KEYMAP = LIST_KEYS | UNDO_KEYS | {"open": ["enter"], "filter_tree": ["f"], "add": ["a", "o"], "edit": ["e", "i"],
                                       "rename": ["r"], "delete": ["d d", "x"], "select": ["s"],
-                                      "open_tags": ["t"], "move_down": ["J"], "move_up": ["K"]}
+                                      "pin": ["p"], "view_mode": ["v"], "open_tags": ["t"], "move_down": ["J"], "move_up": ["K"]}
     SCREEN_NAME = "searches"
     TITLE_TEXT = "Saved searches"
-    HELP = "(enter: run · f: filter tree · s: select · t: tags · a: add · e: edit · r: rename · J/K: reorder · dd: delete · q: back)"
+    HELP = "(enter: list · f: tree · p: pin · v: shortcut view · s: select · t: tags · a: add · e: edit · r: rename · J/K: reorder · dd: delete · q: back)"
 
     def empty_text(self) -> str:
         return "(no saved searches — press a to add one)"
@@ -509,10 +509,24 @@ class SavedSearchesScreen(ListScreen):
     def load(self) -> list[tuple[Any, Text]]:
         out = []
         for s in self.store.read("SELECT * FROM saved_search ORDER BY position, id"):
-            t = Text.assemble((s["name"], "bold"))
-            t.append(f"   {s['query']}", style="cyan")
+            t = Text.assemble(("★ " if s["pinned"] else "  ", "bold yellow"), (s["name"], "bold"))
+            t.append(f"  [{s.get('view_mode', 'list')}] ", style="dim")
+            t.append(s["query"], style="cyan")
             out.append((s, t))
         return out
+
+    def do_pin(self) -> None:
+        if s := self.current:
+            ops.set_search_pinned(self.store, s["id"], not s["pinned"])
+            self.reload()
+            self.flash("unpinned" if s["pinned"] else "pinned (g F from tree)")
+
+    def do_view_mode(self) -> None:
+        if s := self.current:
+            mode = "list" if s.get("view_mode") == "tree" else "tree"
+            ops.set_search_view_mode(self.store, s["id"], mode)
+            self.reload()
+            self.flash(f"shortcut opens in {mode} view")
 
     def do_open(self) -> None:
         s = self.current
@@ -559,7 +573,8 @@ class SavedSearchesScreen(ListScreen):
                 if not q:
                     return
                 run_query(self.store, q)
-                ops.save_search(self.store, s["name"], q)
+                sid = self.store.resolve_entity_id("saved_search", s["id"])
+                ops.update_search_query(self.store, sid, q)
                 self.reload()
 
     async def do_rename(self) -> None:
@@ -567,7 +582,7 @@ class SavedSearchesScreen(ListScreen):
         if s:
             v = await self.ask("Name:", s["name"])
             if v and v != s["name"]:
-                ops.rename_search(self.store, s["id"], v)
+                ops.rename_search(self.store, self.store.resolve_entity_id("saved_search", s["id"]), v)
                 self.reload()
 
     def do_delete(self) -> None:
@@ -754,8 +769,12 @@ class SearchResultsScreen(ListScreen):
     SCREEN_NAME = "results"
     HELP = "(enter: jump · v: notes · space: select · a: select all · e: details · f: edit · F: filter tree · T: tags · S: save · q: back)"
 
-    def __init__(self, query: str, ids: list[int], title: str | None = None):
+    def __init__(self, query: str, ids: list[int], title: str | None = None, *,
+                 root: int | None = None, fixed: bool = False):
         super().__init__()
+        self.query_root = root
+        self.fixed = fixed
+        self._results_version: int | None = None
         self.query_text = query
         self.ids = ids
         self._base_title = title
@@ -766,6 +785,19 @@ class SearchResultsScreen(ListScreen):
         return "(no matches)"
 
     def load(self) -> list[tuple[Any, Text]]:
+        if self.query_root is not None:
+            self.query_root, = self.store.resolve_node_ids([self.query_root])
+        if self.fixed:
+            self.ids = self.store.resolve_node_ids(self.ids)
+        elif self._results_version is not None and self._results_version != self.store.version:
+            try:
+                self.ids = run_query(self.store, self.query_text, root=self.query_root)
+            except QueryError as e:
+                self.ids = []
+                self.flash(str(e), error=True)
+            self.TITLE_TEXT = f"{self._base_title or 'Results'}: {self.query_text}  — {len(self.ids)} match(es)"
+            self.set_title(f"{self.TITLE_TEXT}   {self.HELP}")
+        self._results_version = self.store.version
         try:
             parsed = parse_query(strip_query_prefix(self.query_text))
         except QueryError:
@@ -867,7 +899,8 @@ class SearchResultsScreen(ListScreen):
         q = strip_query_prefix(v)
         if not q:
             return
-        ids = run_query(self.store, q)
+        ids = run_query(self.store, q, root=self.query_root)
+        self.fixed = False
         self.query_text = q
         self.ids = ids
         self.TITLE_TEXT = f"{self._base_title or 'Results'}: {q}  — {len(ids)} match(es)"
@@ -975,6 +1008,8 @@ class EventLogScreen(ListScreen):
 
     def load(self) -> list[tuple[Any, Text]]:
         self.store.sync()
+        if self.node_id is not None:
+            self.node_id, = self.store.resolve_node_ids([self.node_id])
         rows = self.store.event_log(
             node_id=self.node_id,
             source=self.source_filter,
@@ -1008,7 +1043,10 @@ class EventLogScreen(ListScreen):
             return
         for n in ev.get("nodes") or []:
             nid = n.get("id")
-            if isinstance(nid, int) and self.store.index.is_live(nid):
+            if not isinstance(nid, int):
+                continue
+            nid, = self.store.resolve_node_ids([nid])
+            if self.store.index.is_live(nid):
                 self.tapp.goto_node(nid)
                 return
         self.flash("no live node for this event")
@@ -1085,7 +1123,7 @@ class CheckScreen(ListScreen):
         live = [n for n in i.ids if self.store.index.is_live(n)]
         if not live:
             raise ValidationError("no live nodes to show for this issue")
-        self.app.push_screen(SearchResultsScreen(i.kind, live, title="Affected"))
+        self.app.push_screen(SearchResultsScreen(i.kind, live, title="Affected", fixed=True))
 
     def do_repair(self) -> None:
         from treenode.core.check import check, repair

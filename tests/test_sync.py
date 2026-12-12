@@ -28,6 +28,29 @@ def _op(op_id: str, op_type: str, payload: dict, ts: str) -> dict:
     return {"op_id": op_id, "type": op_type, "ts": ts, "payload": payload}
 
 
+def test_legacy_named_saves_respect_conflicts_and_permanent_ids(store):
+    sid = ops.save_search(store, "Shop", "Tea")
+    vid = ops.save_voice_readout(store, "List", "Tea")
+    stale = "2020-01-01T00:00:00Z"
+    result = S.apply_sync_ops(store, "legacy", [
+        _op("s", "saved_search.save", {"temp_id": sid, "name": "Shop", "query": "Oats"}, stale),
+        _op("v", "voice_readout.save", {"temp_id": vid, "name": "list", "query": "Oats"}, stale),
+    ])
+    assert [r["status"] for r in result["results"]] == ["lww_skipped", "lww_skipped"]
+    assert not result["id_map"]
+    assert store.get("saved_search", sid)["query"] == "Tea"
+    assert store.get("voice_readout", vid)["query"] == "Tea"
+
+    ops.rename_search(store, sid, "Shopping")
+    result = S.apply_sync_ops(store, "legacy", [
+        _op("r", "saved_search.save", {"temp_id": sid, "name": "Shop", "query": "Oats"},
+            "2040-01-01T00:00:00Z"),
+    ])
+    assert result["results"][0]["status"] == "lww_skipped"
+    assert not result["id_map"]
+    assert not store.scalar("SELECT id FROM saved_search WHERE name='Shop'")
+
+
 # =============================================================================
 # Schema v5 -> v6 migration
 # =============================================================================

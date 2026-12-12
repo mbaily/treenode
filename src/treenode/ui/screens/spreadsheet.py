@@ -488,6 +488,8 @@ class SpreadsheetScreen(BaseScreen):
 
     def _load(self) -> tuple[str, Sheet] | None:
         store = self.store
+        self.node_id = store.resolve_entity_id("node", self.node_id)
+        self.field_def_id = store.resolve_entity_id("field_def", self.field_def_id)
         if not store.index.is_live(self.node_id):
             return None
         node = store.get("node", self.node_id)
