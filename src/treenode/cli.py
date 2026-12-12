@@ -236,7 +236,12 @@ def _run_import(args: argparse.Namespace) -> int:
         fmt = args.fmt or ("json" if inp == "-" else guess_format(inp))
         if inp == "-":
             try:
-                data = sys.stdin.read()
+                # Unix stdin often uses surrogateescape, which would pass
+                # malformed bytes through to the parser or SQLite.
+                if hasattr(sys.stdin, "buffer"):
+                    data = sys.stdin.buffer.read().decode("utf-8-sig")
+                else:
+                    data = sys.stdin.read()
             except UnicodeDecodeError as e:
                 raise ValidationError("stdin is not valid UTF-8") from e
         else:
