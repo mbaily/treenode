@@ -1863,7 +1863,7 @@ describe('SyncEngine', () => {
     engine.destroy();
   });
 
-  it('S27: create, move and outdent queue the sibling anchor and remap it', async () => {
+  it('S27/S29: create, move, outdent and clone queue the sibling anchor and remap it', async () => {
     const engine = new SyncEngine({
       dbKey: 'mount:s27',
       mode: 'synced',
@@ -1885,6 +1885,9 @@ describe('SyncEngine', () => {
     expect(engine.outbox[5].payload).toEqual({ ids: [d], parent_ids: [null], before_ids: [null] });
     const [m] = remapOutbox([engine.outbox[2]], { node: { [String(c)]: 51 } }, []);
     expect(m.payload.before_id).toBe(51);
+    // S29: clones carry the same anchor.
+    await client.cloneNodes([a], null, 1); // C, copy of A, A, B, D
+    expect(engine.outbox[6].payload).toMatchObject({ position: 1, before_id: a });
     engine.destroy();
   });
 

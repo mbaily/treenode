@@ -405,7 +405,7 @@ wheels = [
 
 [[package]]
 name = "treenode"
-version = "0.1.54"
+version = "0.1.55"
 source = { editable = "." }
 dependencies = [
     { name = "jinja2" },

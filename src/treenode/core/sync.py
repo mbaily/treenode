@@ -525,6 +525,23 @@ def apply_sync_ops(
     }
 
 
+def _lww_newer(store: Store, keys: list[str], ts: str, writer: str) -> bool:
+    """Does any of these LWW keys carry a write newer than (ts, writer)?"""
+    return any(not lww_wins(store, k, ts, writer) for k in keys)
+
+
+def _lww_newer_prefixes(store: Store, prefixes: list[str], ts: str, writer: str) -> bool:
+    """Like `_lww_newer` for every key under each prefix (ending in ':')."""
+    for pfx in prefixes:
+        if store.scalar(
+            "SELECT 1 FROM sync_lww WHERE entity_key >= ? AND entity_key < ? "
+            "AND (ts > ? OR (ts = ? AND writer > ?)) LIMIT 1",
+            (pfx, pfx[:-1] + ";", ts, ts, writer),
+        ) is not None:
+            return True
+    return False
+
+
 def _is_temp_id(val: Any) -> bool:
     if val is None or isinstance(val, bool):
         return False
@@ -1119,6 +1136,8 @@ def _apply_one(
         if "parent_id" in p:
             parent_id = mapper.resolve("node", p.get("parent_id"))
             pos = int(p["position"]) if p.get("position") is not None else None
+            if pos is not None:
+                pos = _anchor_position(parent_id, pos)
             if parent_id is not None and not store.index.is_live(parent_id):
                 parent_id = None
                 pos = None
@@ -1213,6 +1232,8 @@ def _apply_one(
         ]
         if not win:
             return _res("lww_skipped", reason="nothing to restore")
+        if pos is not None:
+            pos = _anchor_position(parent_id, pos, tuple(win))
         with _action(f"Paste {len(win)} node(s)"):
             ops.restore_nodes_to(store, win, parent_id, pos)
         return _res()
@@ -1366,6 +1387,11 @@ def _apply_one(
             return _res("lww_skipped", reason="already deleted")
         if not lww_wins(store, f"fdef:{did}", ts, writer):
             return _res("lww_skipped", reason="stale field_def delete")
+        # Deleting a field deletes every value of it, including values
+        # another writer set after the delete was made.
+        if _lww_newer(store, [f"fv:{r['node_id']}:{did}" for r in store.read(
+                "SELECT node_id FROM field_value WHERE field_def_id = ?", (did,))], ts, writer):
+            return _res("lww_skipped", reason="field has newer values")
         with _action("Delete field"):
             ops.delete_field_def(store, did)
         return _res()
@@ -2244,6 +2270,16 @@ def _apply_one(
         if store.get("node_snapshot", sid) is None:
             return _res("lww_skipped", reason="snapshot missing")
         mode = str(p.get("mode") or "inplace").strip()
+        if mode != "copy":
+            # In place (or onto a new branch) replaces the node's subtree:
+            # never over edits made there after the restore.
+            snap_node = store.get("node_snapshot", sid)["node_id"]
+            if store.get("node", snap_node) is not None and _lww_newer_prefixes(store, [
+                f"{kind}:{nid}:"
+                for nid in [snap_node, *store.index.descendants(snap_node)]
+                for kind in ("node", "fv", "ntag")
+            ], ts, writer):
+                return _res("lww_skipped", reason="node changed since restore")
         bname = p.get("branch_name")
         cname = p.get("copy_name")
         cur = str(p.get("default_currency") or default_currency)
@@ -2297,6 +2333,12 @@ def _apply_one(
         assert sid is not None
         if store.read_one("SELECT 1 FROM db_snapshot WHERE id = ?", (sid,)) is None:
             return _res("lww_skipped", reason="DB snapshot missing")
+        # Restoring replaces everything: a stale restore would silently
+        # discard all edits other writers made after it.
+        if store.scalar(
+            "SELECT 1 FROM sync_lww WHERE ts > ? OR (ts = ? AND writer > ?) LIMIT 1", (ts, ts, writer),
+        ) is not None:
+            return _res("lww_skipped", reason="database changed since restore")
         auto_snap = bool(p.get("auto_snapshot", True))
         safety_id = V.restore_db_snapshot(store, sid, auto_snapshot=auto_snap, ts=ts)
         if safety_id is not None:

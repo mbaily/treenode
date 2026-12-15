@@ -6,12 +6,28 @@ Record each reproducible failure with a stable ID, date or release, affected cli
 
 | Pattern | Examples | Next test to try |
 | --- | --- | --- |
-| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25, S27 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling", "after its parent", "at index 2") pick their target on the server at replay: add, remove or move a sibling first. Send an anchor (`parent_ids`, `before_id`) and keep the old form as fallback. |
-| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash) rather than on named fields: each row they touch needs its own LWW check. Also check tables with no LWW key at all (S26: `node_branch`). |
+| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25, S27, S29 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling", "after its parent", "at index 2") pick their target on the server at replay: add, remove or move a sibling first. Send an anchor (`parent_ids`, `before_id`) and keep the old form as fallback. |
+| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26, S28 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash, snapshot restore, field delete) rather than on named fields: each row they touch needs its own LWW check. Also check tables with no LWW key at all (S26: `node_branch`). |
 | Representation | S07, S11, S12, S20, S21 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. |
 | Poison op | S23 | Send a payload with a missing ID, `null` number or wrong type. One bad op must fail alone; the rest of the batch and later pushes must still apply. |
 
 A client and server can agree on the wrong result. For example, both can finish with a link to the replacement node in S08. Assert what the user selected before disconnecting.
+
+## 2026-12-16 · v0.1.55
+
+### S28 · Ordering · Stale snapshot restores and field deletes wiped newer edits
+
+Three more ops replace many rows at once and checked LWW for at most one key. A `node_snapshot.restore` made offline (in place, or onto a new branch) reverted names, notes, tags and values that another writer had changed in that subtree after the restore. A `db_snapshot.restore` discarded every edit made anywhere after it. A `field_def.delete` checked `fdef:{id}` but also deleted values that another writer had set after it.
+
+`node_snapshot.restore` (except `copy`, which only adds rows) is now skipped if any `node:`, `fv:` or `ntag:` key of the node or a descendant is newer than the op. `db_snapshot.restore` is skipped if any `sync_lww` entry is newer, and `field_def.delete` if any `fv:{node}:{field}` value of that field is. Newer restores and deletes still apply.
+
+Regression coverage is `test_stale_restores_and_field_delete_keep_newer_edits` in [test_sync.py](../tests/test_sync.py).
+
+### S29 · Identity · Offline clone and paste from trash landed beside the wrong sibling
+
+The S27 cause in two more ops. `node.clone` (both clients) and `node.restore_to` (TUI paste from trash) sent a bare sibling index. They now send `before_id` too, and the server uses the same anchor rule as S27.
+
+Regression coverage is `test_clone_and_restore_to_replay_at_the_clients_anchor` in [test_sync.py](../tests/test_sync.py) and “S27/S29: create, move, outdent and clone queue the sibling anchor…” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
 
 ## 2026-12-16 · v0.1.54
 

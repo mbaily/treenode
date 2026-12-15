@@ -434,7 +434,10 @@ def restore_nodes_to(store: Store, ids: Iterable[int], parent_id: int | None,
             if pos is not None:
                 pos += 1
             restored.append(r["id"])
-        tx.emit_sync("node.restore_to", {"ids": restored, "parent_id": parent_id, "position": position})
+        payload: dict[str, Any] = {"ids": restored, "parent_id": parent_id, "position": position}
+        if position is not None and restored:
+            payload["before_id"] = _next_sibling(tx, restored[-1])
+        tx.emit_sync("node.restore_to", payload)
         return restored
 
 
@@ -505,6 +508,7 @@ def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
             _, clone_digest = import_inventory(tx, start)
             tx.emit_sync("node.clone", {
                 "ids": roots, "parent_id": parent_id, "position": position,
+                **({"before_id": _next_sibling(tx, out[-1])} if position is not None else {}),
                 "deep": deep, "temp_ids": out,
                 "temp_node_ids": list(all_nodes),
                 "temp_def_ids": list(all_defs),

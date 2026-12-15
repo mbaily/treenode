@@ -758,6 +758,7 @@ export class TreenodeClient {
         ids,
         parent_id: parentId,
         position,
+        before_id: created.length > 0 ? nextSibling(ctx.tables, created[created.length - 1]) : null,
         deep,
         temp_ids: created,
         temp_node_ids: nodeIds,

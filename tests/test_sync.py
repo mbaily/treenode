@@ -1527,3 +1527,84 @@ def test_create_move_and_outdent_replay_at_the_clients_anchor(store, tmp_path):
     assert rows[4][0] == "node.move" and rows[4][1]["before_id"] == ra
     assert rows[5] == ("node.outdent", {"ids": [rd], "parent_ids": [None], "before_ids": [None]})
     rep.close()
+
+
+# =============================================================================
+# S28–S29 (v0.1.55)
+# =============================================================================
+
+_S28 = [f"2036-01-01T00:00:0{i}Z" for i in range(8)]
+
+
+def test_stale_restores_and_field_delete_keep_newer_edits(store):
+    """S28: snapshot restores and field deletes replace many rows at once
+    with no per-row LWW check, so a stale offline op wiped newer edits."""
+    n = ops.create_node(store, "N")
+    k = ops.create_node(store, "K", parent_id=n)
+    sid = V.create_node_snapshot(store, n, "s")
+    S.apply_sync_ops(store, "c2", [_op("r", "node.rename", {"node_id": k, "name": "K-new"}, _S28[3])])
+    for i, mode in enumerate(("inplace", "branch")):
+        res = S.apply_sync_ops(store, "c1", [_op(f"x{i}", "node_snapshot.restore", {
+            "snapshot_id": sid, "mode": mode, "branch_name": "old",
+        }, _S28[2])])
+        assert res["results"][0]["status"] == "lww_skipped"
+    assert _child_names(store, n) == ["K-new"]
+    # A copy only adds rows; a newer restore applies.
+    res = S.apply_sync_ops(store, "c1", [
+        _op("xc", "node_snapshot.restore", {"snapshot_id": sid, "mode": "copy", "temp_id": -1}, _S28[2]),
+        _op("x4", "node_snapshot.restore", {"snapshot_id": sid, "mode": "inplace"}, _S28[4]),
+    ])
+    assert [r["status"] for r in res["results"]] == ["applied", "applied"]
+    assert _child_names(store, n) == ["K"]
+
+    dsid = V.create_db_snapshot(store, "db")
+    S.apply_sync_ops(store, "c2", [_op("r6", "node.rename", {"node_id": n, "name": "N-new"}, _S28[6])])
+    res = S.apply_sync_ops(store, "c1", [_op("d5", "db_snapshot.restore", {"snapshot_id": dsid}, _S28[5])])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert store.get("node", n)["name"] == "N-new"
+    res = S.apply_sync_ops(store, "c1", [_op("d7", "db_snapshot.restore", {"snapshot_id": dsid}, _S28[7])])
+    assert res["results"][0]["status"] == "applied"
+    assert store.get("node", n)["name"] == "N"
+
+    tid = ops.create_type(store, "Task")
+    t = ops.create_node(store, "T", type_id=tid)
+    did = ops.add_field_def(store, "type", tid, "Score", Kind.INTEGER)
+    S.apply_sync_ops(store, "c2", [_op("v", "field_value.set", {"node_id": t, "def_id": did, "value": "5"}, "2040-01-01T00:00:03Z")])
+    res = S.apply_sync_ops(store, "c1", [_op("fd", "field_def.delete", {"def_id": did}, "2040-01-01T00:00:02Z")])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert store.get("field_value", {"node_id": t, "field_def_id": did}) is not None
+    res = S.apply_sync_ops(store, "c1", [_op("fd4", "field_def.delete", {"def_id": did}, "2040-01-01T00:00:04Z")])
+    assert res["results"][0]["status"] == "applied"
+
+
+def test_clone_and_restore_to_replay_at_the_clients_anchor(store, tmp_path):
+    """S29: S27 for node.clone and node.restore_to (TUI paste from trash)."""
+    p = ops.create_node(store, "P")
+    a = ops.create_node(store, "A", parent_id=p)
+    b = ops.create_node(store, "B", parent_id=p)
+    c = ops.create_node(store, "C", parent_id=p)
+    z = ops.create_node(store, "Z")
+    ops.trash_nodes(store, [z])
+    S.apply_sync_ops(store, "c2", [_op("t", "node.trash", {"ids": [a]}, _S28[3])])
+    res = S.apply_sync_ops(store, "c1", [
+        _op("cl", "node.clone", {"ids": [b], "parent_id": p, "position": 2, "before_id": c, "temp_ids": [-1]}, _S28[4]),
+        _op("rt", "node.restore_to", {"ids": [z], "parent_id": p, "position": 3, "before_id": c}, _S28[4]),
+    ])
+    assert [r["status"] for r in res["results"]] == ["applied", "applied"]
+    assert _child_names(store, p) == ["B", "B", "Z", "C"]
+
+    rep = Store.open(tmp_path / "rep.db")
+    rep.set_remote("https://example.test")
+    ra = ops.create_node(rep, "A")
+    rb = ops.create_node(rep, "B")
+    out = ops.clone_nodes(rep, [ra], None, 1)
+    rz = ops.create_node(rep, "Z")
+    ops.trash_nodes(rep, [rz])
+    ops.restore_nodes_to(rep, [rz], None, 0)
+    rows = [(r["op_type"], json.loads(r["payload_json"]))
+            for r in rep.read("SELECT op_type, payload_json FROM sync_outbox ORDER BY seq")]
+    clone = next(pl for t, pl in rows if t == "node.clone")
+    assert clone["temp_ids"] == out and clone["before_id"] == rb
+    restore = next(pl for t, pl in rows if t == "node.restore_to")
+    assert restore["before_id"] == ra
+    rep.close()
