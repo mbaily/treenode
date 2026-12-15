@@ -2290,3 +2290,127 @@ def test_first_push_cannot_retarget_existing_permanent_ids(tmp_path, store):
         assert replica.get("node", local)["name"] == "Offline"
     finally:
         replica.close()
+
+
+def test_replica_remap_snapshot_payload_and_deleted_field_undo_and_spaced_wikilinks(tmp_path, store):
+    """S15: Remap node_snapshot.payload, deleted field_def undo entries, and spaced/escaped wikilinks."""
+    from treenode.core import versioning as V
+
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        t_offline = ops.create_type(replica, "NoteType")
+        target = ops.create_node(replica, "Target", type_id=t_offline)
+        host = ops.create_node(
+            replica, "Host", type_id=t_offline,
+            notes=rf"See [[ #{target} \| Alias ]] and [[ #{target} ]]",
+        )
+        link_def = ops.add_field_def(replica, "node", host, "Rel", "node_link")
+        ops.set_field_value(replica, host, link_def, target)
+        snap_id = V.create_node_snapshot(replica, host, "v1")
+        # Delete the node_link field offline so its kind only exists in undo_op!
+        ops.delete_field_def(replica, link_def)
+
+        res = sync_once(replica, transport=transport)
+        assert res.pushed > 0
+        assert canonical_tables(replica) == canonical_tables(store)
+
+        # Verify snapshot payload on replica has remapped positive orig_id, type_id, wikilinks, and node_link!
+        real_target = res.remapped["node"][str(target)]
+        real_type = res.remapped["type"][str(t_offline)]
+        real_snap = res.remapped["node_snapshot"][str(snap_id)]
+        snap_payload = json.loads(replica.get("node_snapshot", real_snap)["payload"])
+        assert snap_payload["type_id"] == real_type
+        assert snap_payload["notes"] == rf"See [[ #{real_target} \| Alias ]] and [[ #{real_target} ]]"
+        assert snap_payload["values"][0]["value_text"] == str(real_target)
+        assert snap_payload["values"][0]["value_num"] == real_target
+
+        # Undo the field_def delete on replica after sync -> tx.replay must restore the remapped positive target!
+        replica.undo()
+        sync_once(replica, transport=transport)
+        assert canonical_tables(replica) == canonical_tables(store)
+        real_host = res.remapped["node"][str(host)]
+        restored_vals = ops.node_values(store, real_host)
+        assert real_target in restored_vals.values()
+    finally:
+        replica.close()
+
+
+def test_replica_concurrent_phase2_push_aborts_stale_phase3_pull(tmp_path, store):
+    """S19: If a second TUI process pushes in Phase 2 while Process 1's Phase 3 pull is in flight,
+    Process 1 must abort its stale pull instead of overwriting Process 2's committed push."""
+    ops.create_node(store, "Base")
+    transport = make_web_transport(store)
+    path = tmp_path / "shared.db"
+    clone_remote("https://example.test", path, transport=transport)
+    first = Store.open(path)
+    second = Store.open(path)
+    try:
+        interleaved = False
+
+        def race_transport(method, url, headers, body, timeout):
+            nonlocal interleaved
+            resp = transport(method, url, headers, body, timeout)
+            if method == "GET" and "/api/sync/pull" in url and not interleaved:
+                interleaved = True
+                # While Process 1's GET pull (at seq=1, before B's edit) is returning,
+                # Process 2 makes a local edit and completes Phase 2 push (bumping remote_sync_epoch)
+                # without advancing remote_seq yet (or advancing it).
+                ops.create_node(second, "FromProcess2")
+                # Run Phase 2 push only on Process 2 by stopping before Phase 3's commit:
+                # even a full sync_once on Process 2 works if Process 2's pull hadn't run yet,
+                # so simulate Phase 2 commit with a transport whose GET fails!
+                def push_only(m, u, h, b, t):
+                    if m == "GET":
+                        raise SyncOfflineError("stop after phase 2")
+                    return transport(m, u, h, b, t)
+
+                with pytest.raises(SyncOfflineError):
+                    sync_once(second, transport=push_only)
+            return resp
+
+        sync_once(first, transport=race_transport)
+        # Process 1's stale pull (which did NOT contain FromProcess2) must NOT have wiped FromProcess2!
+        assert any(r["name"] == "FromProcess2" for r in first.read("SELECT name FROM node"))
+        # A clean follow-up sync converges both replicas to server.
+        sync_once(first, transport=transport)
+        assert canonical_tables(first) == canonical_tables(store)
+    finally:
+        second.close()
+        first.close()
+
+
+def test_replica_promote_field_keeps_original_type_and_datetime_kind_change_sends_utc(tmp_path, store):
+    """S13 & S21: promote_field queues concrete type_id; kind change to datetime sends UTC default/bounds."""
+    t_orig = ops.create_type(store, "OriginalType")
+    t_other = ops.create_type(store, "OtherType")
+    nid = ops.create_node(store, "N", type_id=t_orig)
+    adhoc = ops.add_field_def(store, "node", nid, "Tagline", "string")
+    date_def = ops.add_field_def(store, "node", nid, "When", "date", default_value="2026-06-15")
+
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        # Offline replica promotes adhoc field on OriginalType and changes date -> datetime
+        ops.promote_field(replica, adhoc)
+        ops.update_field_def(replica, date_def, kind="datetime")
+        outbox = [
+            (r["op_type"], json.loads(r["payload_json"]))
+            for r in replica.read("SELECT op_type, payload_json FROM sync_outbox ORDER BY seq")
+        ]
+        assert outbox[0][0] == "field_def.promote"
+        assert outbox[0][1]["type_id"] == t_orig
+        assert outbox[1][0] == "field_def.update"
+        assert outbox[1][1]["default_value"].endswith("Z")
+
+        # Meanwhile server moves node N to OtherType!
+        ops.change_node_type(store, [nid], t_other)
+        sync_once(replica, transport=transport)
+        # Promote must have failed cleanly (not promoted onto OtherType!).
+        assert not any(d.name == "Tagline" for d in ops.T.own_field_defs(store, "type", t_other))
+    finally:
+        replica.close()

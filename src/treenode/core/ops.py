@@ -12,7 +12,7 @@ from treenode.core import fields as F
 from treenode.core import typesys as T
 from treenode.core.fields import FieldDef, Kind
 from treenode.core.series import MAX_FILL, next_in_series
-from treenode.core.store import Store, Tx
+from treenode.core.store import Store, Tx, import_inventory
 from treenode.core.tags import normalize_tag, parse_tags
 from treenode.db.schema import ROOT_TYPE_ID
 from treenode.errors import (MoveError, NameConflictError, NotFoundError, TypeInUseError,
@@ -468,6 +468,7 @@ def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
                 kids[n] = list(tx.index.children(n))
                 stack.extend(kids[n])
         base_pos = None if position is None else max(position, 0)
+        start = len(tx.ops)
         all_nodes: list[int] = node_ids_out if node_ids_out is not None else []
         all_defs: list[int] = def_ids_out if def_ids_out is not None else []
         out = []
@@ -476,11 +477,13 @@ def clone_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
             out.append(_clone_tree(tx, r, kids, parent_id, pos,
                                    node_ids_out=all_nodes, def_ids_out=all_defs))
         if out:
+            _, clone_digest = import_inventory(tx, start)
             tx.emit_sync("node.clone", {
                 "ids": roots, "parent_id": parent_id, "position": position,
                 "deep": deep, "temp_ids": out,
                 "temp_node_ids": list(all_nodes),
                 "temp_def_ids": list(all_defs),
+                "clone_digest": clone_digest,
             })
         return out
 
@@ -778,6 +781,7 @@ def fill_series(
         tags = [t["tag"] for t in tx.read(
             "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual'", (ids[-1],))]
         pos = last["position"] + 1
+        start = len(tx.ops)
         created = _create_series(tx, names, last["parent_id"], pos, last["type_id"], tags)
         c_nodes: list[int] = []
         c_defs: list[int] = []
@@ -791,10 +795,12 @@ def fill_series(
             "type_id": last["type_id"], "tags": tags, "temp_ids": created,
         }
         if carry_uncompleted:
+            _, carry_digest = import_inventory(tx, start)
             payload["carry_from_id"] = ids[-1]
             payload["carry_mode"] = carry_mode
             payload["carry_temp_ids"] = c_nodes
             payload["carry_def_temp_ids"] = c_defs
+            payload["carry_digest"] = carry_digest
         tx.emit_sync("node.fill_series", payload)
         return created
 
@@ -1128,12 +1134,17 @@ def _prepare_def(kind: Kind | str, opts: dict, default_currency: str) -> tuple[K
     return kind, opts
 
 
-def _sync_field_opts(tx: Tx, did: int, opts: dict) -> dict:
-    """Send only requested options, using the replica's resolved UTC instants."""
+def _sync_field_opts(tx: Tx, did: int, opts: dict, *, kind_changed: bool = False) -> dict:
+    """Send requested options, using the replica's resolved UTC instants.
+    When a field's kind changed to `datetime`, include any existing resolved
+    bounds/default too so a server in another time zone writes the same UTC instants."""
     keys = {"default_value", "min_value", "max_value"} & opts.keys()
-    if keys and tx.store.is_replica:
+    if tx.store.is_replica and (keys or kind_changed):
         row = tx.get("field_def", did)
         if row["kind"] == "datetime":
+            if kind_changed:
+                extra = {k: row[k] for k in ("default_value", "min_value", "max_value") if row[k] is not None}
+                return opts | {k: row[k] for k in keys} | extra
             return opts | {k: row[k] for k in keys}
     return opts
 
@@ -1243,7 +1254,9 @@ def update_field_def(store: Store, def_id: int, *, name: str | None = None,
         for nid in affected:
             _recompute_parsed_tags(tx, nid)
         payload: dict[str, Any] = {
-            "def_id": def_id, "default_currency": default_currency, **_sync_field_opts(tx, def_id, opts),
+            "def_id": def_id,
+            "default_currency": default_currency,
+            **_sync_field_opts(tx, def_id, opts, kind_changed=new_kind is not d.kind),
         }
         if name is not None:
             payload["name"] = name
@@ -1276,7 +1289,8 @@ def _delete_def(tx: Tx, def_id: int) -> None:
             _recompute_parsed_tags(tx, nid)
 
 
-def set_field_override(store: Store, type_id: int, base_def_id: int,
+def set_field_override(store: Store, type_id: int, base_def_id: int, *,
+                       default_currency: str = DEFAULT_CURRENCY,
                        **opts: Any) -> None:
     """Override options of an inherited field on a subtype. Pass no options to
     remove the override."""
@@ -1293,22 +1307,25 @@ def set_field_override(store: Store, type_id: int, base_def_id: int,
         if not opts:
             tx.emit_sync("field_def.override", {
                 "type_id": type_id, "base_def_id": base_def_id, "reset": True,
+                "default_currency": default_currency,
             })
             return
         merged = {k: getattr(base, k) for k in F.OPTION_KEYS} | opts
-        _, merged = _prepare_def(base.kind, merged, DEFAULT_CURRENCY)
+        _, merged = _prepare_def(base.kind, merged, default_currency)
         did = tx.insert("field_def", {
             "owner_kind": "type", "owner_id": type_id, "name": base.name,
             "kind": base.kind.value, "position": -1, "overrides_def_id": base_def_id,
             **T.def_options_row(merged),
         })
-        _reconcile_type_subtree(tx, type_id, DEFAULT_CURRENCY)
+        _reconcile_type_subtree(tx, type_id, default_currency)
         tx.emit_sync("field_def.override", {
-            "type_id": type_id, "base_def_id": base_def_id, "temp_id": did, **_sync_field_opts(tx, did, opts),
+            "type_id": type_id, "base_def_id": base_def_id, "temp_id": did,
+            "default_currency": default_currency, **_sync_field_opts(tx, did, opts),
         })
 
 
-def promote_field(store: Store, adhoc_def_id: int, type_id: int | None = None) -> int:
+def promote_field(store: Store, adhoc_def_id: int, type_id: int | None = None, *,
+                  default_currency: str = DEFAULT_CURRENCY) -> int:
     """Turn an ad-hoc field into a type field on the node's type (or an
     ancestor), absorbing same-named convertible ad-hoc fields on all nodes of
     that type subtree. Returns the new def id."""
@@ -1321,9 +1338,10 @@ def promote_field(store: Store, adhoc_def_id: int, type_id: int | None = None) -
         if target not in [t.id for t in T.type_chain(tx, node_type)]:
             raise ValidationError("target type must be the node's type or an ancestor")
         opts = {k: getattr(a, k) for k in F.OPTION_KEYS}
-        new_did = _add_field_def(tx, "type", target, a.name, a.kind, DEFAULT_CURRENCY, opts)
+        new_did = _add_field_def(tx, "type", target, a.name, a.kind, default_currency, opts)
         tx.emit_sync("field_def.promote", {
-            "adhoc_def_id": adhoc_def_id, "type_id": type_id, "temp_id": new_did,
+            "adhoc_def_id": adhoc_def_id, "type_id": target, "temp_id": new_did,
+            "default_currency": default_currency,
         })
         return new_did
 
@@ -1349,6 +1367,7 @@ def move_field_to_node(store: Store, src_node_id: int, def_id: int, dst_node_id:
 
         dst_defs = {x.name.casefold(): x for x in node_fields(tx, dst_node_id)}
         existing = dst_defs.get(d.name.casefold())
+        created_new_def = False
         if existing is not None:
             if existing.kind is not d.kind:
                 raise NameConflictError(
@@ -1367,6 +1386,7 @@ def move_field_to_node(store: Store, src_node_id: int, def_id: int, dst_node_id:
                 "kind": d.kind.value, "position": pos, **T.def_options_row(opts),
             })
             dst_def = _get_def(tx, new_did)
+            created_new_def = True
 
         if val_row is not None:
             parsed = F.from_storage(d.kind, val_row["value_text"], val_row["currency_code"])
@@ -1382,10 +1402,12 @@ def move_field_to_node(store: Store, src_node_id: int, def_id: int, dst_node_id:
         if d.kind in F.TAG_PARSED_KINDS:
             _recompute_parsed_tags(tx, src_node_id)
             _recompute_parsed_tags(tx, dst_node_id)
-        tx.emit_sync("field_def.move_to_node", {
+        move_payload: dict[str, Any] = {
             "src_node_id": src_node_id, "def_id": def_id, "dst_node_id": dst_node_id,
-            "temp_id": dst_def.id,
-        })
+        }
+        if created_new_def:
+            move_payload["temp_id"] = dst_def.id
+        tx.emit_sync("field_def.move_to_node", move_payload)
         return dst_def.id
 
 
@@ -1578,7 +1600,8 @@ def set_type_default_tags(store: Store, type_id: int, tags: Iterable[str]) -> No
             })
 
 
-def move_type(store: Store, type_id: int, parent_id: int, position: int | None = None) -> None:
+def move_type(store: Store, type_id: int, parent_id: int, position: int | None = None, *,
+              default_currency: str = DEFAULT_CURRENCY) -> None:
     with store.action("Move type") as tx:
         t = T.get_type(tx, type_id)
         if t.builtin:
@@ -1603,13 +1626,15 @@ def move_type(store: Store, type_id: int, parent_id: int, position: int | None =
                 for o in T.own_field_defs(tx, "type", s):
                     if o.overrides_def_id is not None and o.overrides_def_id not in inherited:
                         tx.delete("field_def", o.id)
-            _reconcile_type_subtree(tx, type_id, DEFAULT_CURRENCY, defaults_for=None)
+            _reconcile_type_subtree(tx, type_id, default_currency, defaults_for=None)
         tx.emit_sync("type.move", {
             "type_id": type_id, "parent_id": parent_id, "position": position,
+            "default_currency": default_currency,
         })
 
 
-def change_node_type(store: Store, ids: Iterable[int], type_id: int) -> None:
+def change_node_type(store: Store, ids: Iterable[int], type_id: int, *,
+                     default_currency: str = DEFAULT_CURRENCY) -> None:
     ids = list(ids)
     with store.action(f"Change type of {_plural(len(ids), 'node')}") as tx:
         T.get_type(tx, type_id)
@@ -1618,11 +1643,13 @@ def change_node_type(store: Store, ids: Iterable[int], type_id: int) -> None:
             _require_live(tx, nid)
             if tx.update("node", nid, {"type_id": type_id}):
                 _touch(tx, nid)
-                _reconcile_fields(tx, nid)
+                _reconcile_fields(tx, nid, default_currency)
                 _recompute_parsed_tags(tx, nid)
                 changed.append(nid)
         if changed:
-            tx.emit_sync("node.change_type", {"ids": changed, "type_id": type_id})
+            tx.emit_sync("node.change_type", {
+                "ids": changed, "type_id": type_id, "default_currency": default_currency,
+            })
 
 
 def delete_type(store: Store, type_id: int, reassign: bool = False) -> None:

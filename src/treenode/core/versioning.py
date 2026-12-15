@@ -30,7 +30,7 @@ from treenode.core import typesys as T
 from treenode.core.fields import FieldDef, Kind
 from treenode.core.ops import DEFAULT_CURRENCY
 from treenode.core.sheet import Sheet
-from treenode.core.store import Store, Tx, row_stamp
+from treenode.core.store import Store, Tx, import_inventory, row_stamp
 from treenode.db.schema import ROOT_TYPE_ID, utc_now
 from treenode.errors import NameConflictError, NotFoundError, ReadOnlyError, ValidationError
 
@@ -859,7 +859,8 @@ def _switch_branch_tx(tx: Tx, node_id: int, target_branch_id: int) -> str:
 
 def create_branch(store: Store, node_id: int, name: str, *,
                   from_snapshot_id: int | None = None,
-                  switch: bool = True) -> int:
+                  switch: bool = True,
+                  default_currency: str = DEFAULT_CURRENCY) -> int:
     """Create a new branch on `node_id` (forking its current subtree or a snapshot).
     If `switch=True`, immediately checks out the new branch as one undoable step."""
     name = _check_branch_name(name)
@@ -921,7 +922,10 @@ def create_branch(store: Store, node_id: int, name: str, *,
                 "modified_at": tx.now,
                 "branch_id": new_bid,
             })
-            _apply_subtree_payload(tx, stash_id, snap_payload, branch_id=new_bid, reuse_ids=False)
+            _apply_subtree_payload(
+                tx, stash_id, snap_payload, branch_id=new_bid, reuse_ids=False,
+                default_currency=default_currency,
+            )
         else:
             stash_id = _clone_subtree_into_stash(tx, node_id, new_bid)
 
@@ -1064,7 +1068,8 @@ def promote_branch(store: Store, branch_id: int) -> int:
         return safety_snap_id
 
 
-def fork_branch_to_sibling(store: Store, branch_id: int, name: str | None = None) -> int:
+def fork_branch_to_sibling(store: Store, branch_id: int, name: str | None = None, *,
+                           default_currency: str = DEFAULT_CURRENCY) -> int:
     """Copy a branch's subtree into a new standalone sibling node right after its owner."""
     br0 = store.get("node_branch", branch_id)
     label = f"Fork branch {br0['name']!r} to sibling" if br0 else "Fork branch to sibling"
@@ -1103,12 +1108,17 @@ def fork_branch_to_sibling(store: Store, branch_id: int, name: str | None = None
             "branch_id": None,
         })
         ops._attach(tx, "node", new_id, owner["parent_id"], owner["position"] + 1)
-        _apply_subtree_payload(tx, new_id, payload, branch_id=None, reuse_ids=False)
+        _apply_subtree_payload(
+            tx, new_id, payload, branch_id=None, reuse_ids=False,
+            default_currency=default_currency,
+        )
         all_nodes = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "node"]
         all_defs = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "field_def"]
+        _, fork_digest = import_inventory(tx, start)
         tx.emit_sync("branch.fork", {
             "branch_id": branch_id, "name": name, "temp_id": new_id,
             "temp_node_ids": all_nodes, "temp_def_ids": all_defs,
+            "fork_digest": fork_digest, "default_currency": default_currency,
         })
         return new_id
 
@@ -1173,7 +1183,8 @@ def delete_node_snapshot(store: Store, snapshot_id: int) -> None:
 def restore_node_snapshot(store: Store, snapshot_id: int, *,
                           mode: str = "inplace",
                           branch_name: str | None = None,
-                          copy_name: str | None = None) -> int:
+                          copy_name: str | None = None,
+                          default_currency: str = DEFAULT_CURRENCY) -> int:
     """Restore a node snapshot:
     - `mode='inplace'`: overwrites the node's active subtree (undoable). Returns `node_id`.
     - `mode='branch'`: creates a new branch from the snapshot and switches to it. Returns `branch_id`.
@@ -1195,7 +1206,10 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
             while bname.casefold() in existing:
                 bname = f"{base}-{n_try}"
                 n_try += 1
-        return create_branch(store, nid, bname, from_snapshot_id=snapshot_id, switch=True)
+        return create_branch(
+            store, nid, bname, from_snapshot_id=snapshot_id, switch=True,
+            default_currency=default_currency,
+        )
 
     if mode == "copy":
         with store.action(f"Restore snapshot {srow['label']!r} as copy") as tx:
@@ -1229,13 +1243,17 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
                 "branch_id": None,
             })
             ops._attach(tx, "node", new_id, owner["parent_id"], owner["position"] + 1)
-            _apply_subtree_payload(tx, new_id, payload, branch_id=None, reuse_ids=False)
+            _apply_subtree_payload(
+                tx, new_id, payload, branch_id=None, reuse_ids=False,
+                default_currency=default_currency,
+            )
             all_nodes = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "node"]
             all_defs = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "field_def"]
             tx.emit_sync("node_snapshot.restore", {
                 "snapshot_id": snapshot_id, "mode": "copy",
                 "copy_name": copy_name, "temp_id": new_id,
                 "temp_node_ids": all_nodes, "temp_def_ids": all_defs,
+                "default_currency": default_currency,
             })
             return new_id
 
@@ -1247,9 +1265,12 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
             nid = cur_srow["node_id"]
             payload = json.loads(cur_srow["payload"])
             ops._require_live(tx, nid)
-            _apply_subtree_payload(tx, nid, payload, reuse_ids=True)
+            _apply_subtree_payload(
+                tx, nid, payload, reuse_ids=True, default_currency=default_currency,
+            )
             tx.emit_sync("node_snapshot.restore", {
                 "snapshot_id": snapshot_id, "mode": "inplace",
+                "default_currency": default_currency,
             })
             return nid
 

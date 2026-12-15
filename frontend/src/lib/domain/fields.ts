@@ -5,7 +5,7 @@
 
 import Decimal from 'decimal.js';
 import type { FieldDefRow, FieldKind } from '../types';
-import { pySplit, pyStrip } from './pystr';
+import { PY_WS, pySplit, pyStrip } from './pystr';
 import { Sheet } from './sheet';
 
 export const ALL_KINDS: FieldKind[] = [
@@ -188,10 +188,85 @@ function parseIsoDatetime(text: string): Date {
 }
 
 const DECIMAL_NUM_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const HAS_PY_WS_RE = new RegExp(`[${PY_WS}]`);
 
-function formatMoneyAmountString(dec: Decimal): string {
-  // Preserve Python Decimal string semantics (fixed, no scientific notation unless very small)
-  return dec.toFixed();
+/** Format a valid decimal string matching Python `str(Decimal)` after `quantize(Decimal(1))` for exp > 0. */
+function formatPythonDecimal(raw: string): string {
+  const neg = raw.startsWith('-');
+  const sign = neg ? '-' : '';
+  const body = raw.replace(/^[+-]/, '');
+  const [mant, expStr] = body.split(/[eE]/);
+  let e = expStr !== undefined ? Number(expStr) : 0;
+  const dot = mant.indexOf('.');
+  let digits: string;
+  if (dot >= 0) {
+    const fracLen = mant.length - dot - 1;
+    e -= fracLen;
+    digits = mant.slice(0, dot) + mant.slice(dot + 1);
+  } else {
+    digits = mant;
+  }
+  let c = digits.replace(/^0+/, '') || '0';
+  if (e > 0) {
+    c = c === '0' ? '0' : c + '0'.repeat(e);
+    e = 0;
+  }
+  const adj = e + c.length - 1;
+  if (e <= 0 && adj >= -6) {
+    if (e === 0) return sign + c;
+    if (-e < c.length) return `${sign}${c.slice(0, c.length + e)}.${c.slice(c.length + e)}`;
+    return `${sign}0.${'0'.repeat(-e - c.length)}${c}`;
+  }
+  const sciMant = c.length === 1 ? c : `${c[0]}.${c.slice(1)}`;
+  const eSign = adj < 0 ? '' : '+';
+  return `${sign}${sciMant}E${eSign}${adj}`;
+}
+
+/** Match Python `repr(float(n))` (scientific notation at < 1e-4 or >= 1e16, 2-digit exponent). */
+function pyFloatRepr(n: number): string {
+  if (Object.is(n, -0)) return '-0.0';
+  if (n === 0) return '0.0';
+  const sign = n < 0 ? '-' : '';
+  const raw = String(Math.abs(n));
+  let digits: string;
+  let exp: number;
+  const eIdx = raw.indexOf('e');
+  if (eIdx >= 0) {
+    const mant = raw.slice(0, eIdx);
+    exp = Number(raw.slice(eIdx + 1));
+    digits = mant.replace('.', '');
+  } else {
+    const dot = raw.indexOf('.');
+    if (dot < 0) {
+      digits = raw.replace(/0+$/, '');
+      exp = raw.length - 1;
+    } else {
+      const intPart = raw.slice(0, dot);
+      const fracPart = raw.slice(dot + 1);
+      if (intPart !== '0') {
+        digits = (intPart + fracPart).replace(/0+$/, '');
+        exp = intPart.length - 1;
+      } else {
+        const nz = fracPart.search(/[1-9]/);
+        digits = fracPart.slice(nz).replace(/0+$/, '');
+        exp = -(nz + 1);
+      }
+    }
+  }
+  if (exp < -4 || exp >= 16) {
+    const mant = digits.length === 1 ? digits : `${digits[0]}.${digits.slice(1)}`;
+    const eSign = exp < 0 ? '-' : '+';
+    const eAbs = String(Math.abs(exp)).padStart(2, '0');
+    return `${sign}${mant}e${eSign}${eAbs}`;
+  }
+  if (exp < 0) {
+    return `${sign}0.${'0'.repeat(-exp - 1)}${digits}`;
+  }
+  const intLen = exp + 1;
+  if (digits.length <= intLen) {
+    return `${sign}${digits}${'0'.repeat(intLen - digits.length)}.0`;
+  }
+  return `${sign}${digits.slice(0, intLen)}.${digits.slice(intLen)}`;
 }
 
 export function parseMoney(text: string, defaultCurrency = DEFAULT_CURRENCY): Money {
@@ -218,20 +293,7 @@ export function parseMoney(text: string, defaultCurrency = DEFAULT_CURRENCY): Mo
   if (!dec.isFinite() || dec.abs().gte('1e30')) {
     throw new Error(`not a valid currency: ${JSON.stringify(text)}`);
   }
-  // Preserve explicit decimal places from user input like "12.50" or ".50" (just like Python Decimal)
-  let amountStr: string;
-  if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(nums[0])) {
-    const neg = nums[0].startsWith('-');
-    let body = nums[0].replace(/^[+-]/, '');
-    if (body.startsWith('.')) body = '0' + body;
-    if (body.startsWith('0') && body.length > 1 && body[1] !== '.') {
-      amountStr = dec.toFixed(body.includes('.') ? body.split('.')[1].length : 0);
-    } else {
-      amountStr = neg ? `-${body}` : body;
-    }
-  } else {
-    amountStr = formatMoneyAmountString(dec);
-  }
+  const amountStr = formatPythonDecimal(nums[0]);
   return { kind: 'money', amount: amountStr, code: code ?? defaultCurrency.toUpperCase() };
 }
 
@@ -245,12 +307,12 @@ export function parseFieldValue(
       if (text.includes('\n')) throw new Error('string fields are single-line');
       return text;
     case 'text':
-      return text;
+      return text.replace(/\r\n/g, '\n');
     case 'enum':
-      return text.trim();
+      return pyStrip(text);
     case 'url': {
-      const t = text.trim();
-      if (!t || /\s/.test(t)) throw new Error(`not a valid url: ${JSON.stringify(text)}`);
+      const t = pyStrip(text);
+      if (!t || HAS_PY_WS_RE.test(t)) throw new Error(`not a valid url: ${JSON.stringify(text)}`);
       return t;
     }
     case 'integer': {
@@ -272,20 +334,20 @@ export function parseFieldValue(
     case 'currency':
       return parseMoney(text, defaultCurrency);
     case 'boolean': {
-      const t = text.trim().toLowerCase();
+      const t = pyStrip(text).toLowerCase();
       if (TRUE_SET.has(t)) return true;
       if (FALSE_SET.has(t)) return false;
       throw new Error(`not a valid boolean: ${JSON.stringify(text)}`);
     }
     case 'checkbox': {
-      const t = text.trim().toLowerCase();
+      const t = pyStrip(text).toLowerCase();
       if (TRUE_SET.has(t)) return true;
       if (FALSE_SET.has(t)) return false;
       if (CANCELLED_SET.has(t)) return CANCELLED;
       throw new Error(`not a valid checkbox: ${JSON.stringify(text)}`);
     }
     case 'date': {
-      const t = text.trim();
+      const t = pyStrip(text);
       if (!isValidIsoDate(t)) throw new Error(`not a valid date: ${JSON.stringify(text)}`);
       return t;
     }
@@ -327,8 +389,7 @@ export function toStorage(
     }
     case 'float': {
       const n = Number(value);
-      const s = Object.is(n, -0) ? '-0.0' : String(n);
-      return [Number.isInteger(n) && !s.includes('.') && !s.includes('e') && !s.includes('E') ? `${s}.0` : s, n, null];
+      return [pyFloatRepr(n), n, null];
     }
     case 'currency': {
       const m = value as Money;
@@ -441,8 +502,9 @@ function parseBound(kind: FieldKind, text: string): unknown {
   }
   if (kind === 'datetime') return isoMicros(parseIsoDatetime(text));
   if (LENGTH_KINDS.has(kind)) {
-    if (!INT_RE.test(text.trim())) throw new Error(`invalid length bound: ${text}`);
-    return Number(text.trim());
+    const t = pyStrip(text);
+    if (!INT_RE.test(t)) throw new Error(`invalid length bound: ${text}`);
+    return Number(t);
   }
   throw new Error(`min/max not supported for ${kind} fields`);
 }

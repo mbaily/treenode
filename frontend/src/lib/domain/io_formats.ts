@@ -7,7 +7,7 @@ import type { NodeIndex } from '../index';
 import { ROOT_TYPE_ID, type DbTables, type FieldKind } from '../types';
 import { canonicalText } from './fields';
 import * as ops from './ops';
-import { pyCasefold } from './pystr';
+import { pyCasefold, sqliteNocase } from './pystr';
 import { normalizeTag } from './tags';
 import { allTypes } from './typesys';
 
@@ -50,9 +50,10 @@ function resolveOrCreateType(
 ): number | null {
   const clean = ops.pyStrip(name ?? '');
   if (!clean) return null;
-  const key = pyCasefold(clean);
+  // SQLite `WHERE name = ? COLLATE NOCASE` folds only ASCII A-Z (io/common.py).
+  const key = sqliteNocase(clean);
   if (cache.has(key)) return cache.get(key)!;
-  const existing = allTypes(ctx.tables).find((t) => pyCasefold(t.name) === key);
+  const existing = allTypes(ctx.tables).find((t) => sqliteNocase(t.name) === key);
   const tid = existing ? existing.id : ops.createType(ctx, clean, ROOT_TYPE_ID);
   cache.set(key, tid);
   return tid;

@@ -743,6 +743,8 @@ export interface DbWritePlan {
   state: DbState | null;
   /** Any rows/LWW/outbox/id-map record changed (meta/state-only saves don't make other tabs reload). */
   dataChanged: boolean;
+  /** When set, abort the write without mutating IDB if another tab has queued entries in `_outbox`. */
+  requireEmptyOutbox?: boolean;
 }
 
 function fingerprints(bundle: CachedDbBundle, outboxSeq: Map<string, number>): Map<string, string> {
@@ -863,12 +865,29 @@ export function planIsEmpty(plan: DbWritePlan): boolean {
   return !plan.dataChanged && plan.meta === null && plan.state === null;
 }
 
-/** Apply a write plan atomically in one WebKit-safe transaction. */
-export async function applyDbWrite(plan: DbWritePlan): Promise<void> {
-  if (planIsEmpty(plan)) return;
-  await runTx<void>([STORE_META, STORE_ROWS], 'readwrite', (tx) => {
+/** Apply a write plan atomically in one WebKit-safe transaction. Returns false if skipped by `requireEmptyOutbox`. */
+export async function applyDbWrite(plan: DbWritePlan): Promise<boolean> {
+  if (planIsEmpty(plan)) return true;
+  return runTx<boolean>([STORE_META, STORE_ROWS], 'readwrite', (tx, set) => {
     const append = plan.append;
-    if (!append) return writePlan(tx, plan);
+    if (plan.requireEmptyOutbox) {
+      const rows = tx.objectStore(STORE_ROWS);
+      const countReq = rows.count(tableRange(plan.dbKey, OUTBOX_TABLE));
+      countReq.onsuccess = () => {
+        if (countReq.result > 0) {
+          set(false);
+          return;
+        }
+        writePlan(tx, plan, rows);
+        set(true);
+      };
+      return;
+    }
+    if (!append) {
+      writePlan(tx, plan);
+      set(true);
+      return;
+    }
     // Allocate queue positions inside the same write transaction as the rows.
     // A second tab may have appended since we last loaded this database.
     const rows = tx.objectStore(STORE_ROWS);
@@ -889,6 +908,7 @@ export async function applyDbWrite(plan: DbWritePlan): Promise<void> {
         }
       }
       writePlan(tx, plan, rows);
+      set(true);
     };
   });
 }

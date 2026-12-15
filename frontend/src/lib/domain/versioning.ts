@@ -24,7 +24,7 @@ import {
   type ParsedFieldDef,
 } from './fields';
 import * as ops from './ops';
-import { pyCasefold, pyStrip } from './pystr';
+import { pyCasefold, pyStrip, sqliteNocase } from './pystr';
 import { Sheet } from './sheet';
 import { effectiveTypeFields, getType, ownFieldDefs } from './typesys';
 
@@ -366,7 +366,8 @@ function resolveTypeId(tables: DbTables, nodeData: SerializedNode): number {
     }
   }
   if (tname) {
-    const r = tables.type.find((t) => pyCasefold(t.name) === pyCasefold(tname));
+    const key = sqliteNocase(tname);
+    const r = tables.type.find((t) => sqliteNocase(t.name) === key);
     if (r) return r.id;
   }
   return ROOT_TYPE_ID;

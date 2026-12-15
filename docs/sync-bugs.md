@@ -6,11 +6,77 @@ Record each reproducible failure with a stable ID, date or release, affected cli
 
 | Pattern | Examples | Next test to try |
 | --- | --- | --- |
-| Identity | S01, S05, S07, S08, S09, S10 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. |
-| Ordering | S02, S03, S04, S06 | Pause at a read, write or response. Let a second writer finish, then resume the first. |
-| Representation | S07, S11, S12 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. |
+| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. |
+| Ordering | S02, S03, S04, S06, S16, S17, S18, S19 | Pause at a read, write or response. Let a second writer finish, then resume the first. |
+| Representation | S07, S11, S12, S20, S21 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. |
 
 A client and server can agree on the wrong result. For example, both can finish with a link to the replacement node in S08. Assert what the user selected before disconnecting.
+
+## 2026-12-16 · v0.1.51
+
+### S13 · Identity · Field collision, field promotion and browser named saves could retarget another row
+
+Adding an ad-hoc field (`field_def.add`) or moving a field (`field_def.move_to_node`) onto a node that already inherited a same-named type field bound the client's temporary ID to the existing type field, so a follow-up edit or delete mutated or deleted the global type field across all nodes. Both `field_def.promote` emitters also omitted or nulled `type_id`, allowing a concurrent `node.change_type` to promote the field onto the wrong type. In the browser, `saveSearch`, `saveVoiceReadout` and `savePlannerContext` emitted `*.save` instead of `*.update` when editing an existing row (bypassing the server's permanent-ID check and resurrecting deleted rows), and `remapTables` did not deduplicate `type`, `field_def`, `bookmark`, `saved_search` or `voice_readout` on colliding ID maps.
+
+The server now skips `field_def.add` when a field with that name already exists on the owner or its inherited chain, only records `field_def.move_to_node` `temp_id` when a new `field_def` row was inserted (and checks LWW on the moved field and value), both clients emit the resolved target `type_id` on `field_def.promote` and omit `temp_id` on `moveFieldToNode` when reusing a field, the browser emits `*.update` by ID when saving over an existing search/readout/context, and `remapTables` deduplicates all entity tables by primary key.
+
+Regression coverage includes `test_field_def_add_and_move_do_not_bind_temp_id_to_inherited_or_existing_field` in [test_sync.py](../tests/test_sync.py), `test_replica_promote_field_keeps_original_type_and_datetime_kind_change_sends_utc` in [test_remote_sync.py](../tests/test_remote_sync.py), and “S13/S16: emptyTrash queues node.purge…” and “S13/S15: remaps snapshot payload…” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S14 · Identity · Positional temp-ID misbinding on concurrent clone, series carry-over and branch fork
+
+When cloning `[A, B]` after another writer trashed `A`, `node.clone`'s fallback `zip(temp_ids, new_ids)` lacked a length check and mapped `A`'s clone temp ID onto `B`'s clone. Equal-count child swaps in `node.clone`, `node.fill_series` carry-over and `branch.fork` could also pass length checks and bind descendant or field temp IDs onto swapped rows. Both TUI and browser now attach an insertion-order structure digest (`clone_digest`, `carry_digest`, `fork_digest`, reusing `import_inventory`) and the server verifies both counts and digests before recording multi-row temporary ID mappings.
+
+Regression coverage is `test_clone_fill_series_and_fork_refuse_misbound_temp_ids_on_divergent_source` in [test_sync.py](../tests/test_sync.py).
+
+### S15 · Identity · Unremapped temp IDs in kind-changed field values, snapshot payloads, imports, deleted-field undo and spaced wikilinks
+
+Converting a `string` or `integer` field to `node_link` or `text` remapped `default_value` (S07) but left existing `field_value` rows holding `-1` or `[[#-1]]`. Snapshot payloads (`node_snapshot.payload`), imported outlines/documents (`node.import_text` / `node.paste_outline`), deleted `field_def` rows in TUI `undo_op`, and valid spaced or Markdown-table-escaped wikilinks (`[[ #-1 ]]`, `[[#-1\|Alias]]`) were also missed during remapping, while historical `string` undo patches could be misread as `node_link` rows after a kind change.
+
+The server now remaps converted `field_value` rows on `field_def.update` and newly inserted rows after `node.import_text`/`node.paste_outline`; Python and browser both remap `node_snapshot.payload` recursively and match spaced and `\|`-escaped wikilinks; TUI `_remap_local_sqlite` scans `undo_op` for deleted `field_def` kinds and skips `node_link` rewriting when `value_num` is explicitly `None`.
+
+Regression coverage includes `test_field_def_kind_change_remaps_existing_field_values_and_import_text_wikilinks` in [test_sync.py](../tests/test_sync.py), `test_replica_remap_snapshot_payload_and_deleted_field_undo_and_spaced_wikilinks` in [test_remote_sync.py](../tests/test_remote_sync.py), and “S13/S15: remaps snapshot payload…” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S16 · Ordering · `trash.empty` purged newer trashed nodes and server LWW gaps let stale edits win
+
+The browser emitted `trash.empty {}` instead of explicit `node.purge { ids }`, and the server purged all trashed items without checking `node:{id}:deleted_at` LWW, permanently deleting nodes trashed later by another device. Several other server handlers also missed LWW guards or claims: duplicate `node.trash`/`node.restore` did not claim LWW, `field_def.update` did not claim LWW on same-value writes, `type.delete` and `field_def.override` skipped LWW checks, `node.move`/`type.move` ignored `position` LWW, and `tx.replay` ignored `:purged` and pure-reorder `position` keys.
+
+The browser now emits `node.purge` with explicit trashed root IDs, and the server checks LWW on `trash.empty`, `type.delete`, `field_def.override`, `node.move`/`type.move` position, and `tx.replay` (`:purged` and pure-reorder `position`), while claiming LWW on `field_def.update` and duplicate `node.trash`/`node.restore`.
+
+Regression coverage is `test_trash_empty_lww_and_server_lww_guards` in [test_sync.py](../tests/test_sync.py) and “S13/S16: emptyTrash queues node.purge…” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S17 · Ordering · Browser local undo could drop an in-flight pushed op
+
+Undoing an offline-queued edit locally while `POST /api/sync/push` for that op was already in flight removed the op from `engine.outbox` and restored the pre-edit snapshot, after which the server-committed op resurrected on the next pull. `SyncEngine._doSync()` now tracks active push op IDs in `inFlightPushIds` while `/api/sync/push` is in flight, and `TreenodeClient.localUndoBlocked()` refuses local undo for any op currently being pushed.
+
+Regression coverage is “S17: blocks local undo for ops whose push is in flight” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S18 · Ordering · Multi-tab empty-outbox saves could overwrite another tab's queue and shared `client_id` hid `stale_base`
+
+An idle or bootstrapping browser tab with an empty local outbox could write its IndexedDB bundle (`plan.replace` or updated `_state.seq`) over another tab's concurrently queued `_outbox` entries. On the server, two browser tabs sharing the same `localStorage` `client_id` bypassed `stale_base` because `sync_change.client_id IS NOT ?` excluded the sibling tab's changes.
+
+`applyDbWrite()` now atomically checks `_outbox` count inside the single `readwrite` transaction when `requireEmptyOutbox` is set, aborting and reloading from IndexedDB if another tab queued ops. On the server, `apply_sync_ops` captures `pre_seq` before applying the batch and sets `stale_base` whenever `pre_seq > base_seq`.
+
+Regression coverage is `test_stale_base_flags_same_client_id_concurrent_push` in [test_sync.py](../tests/test_sync.py) and “S18: empty-outbox persist does not wipe another tab concurrent IDB outbox” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S19 · Ordering · Concurrent TUI Phase 2 push could be overwritten by an in-flight Phase 3 pull
+
+Two TUI processes sharing a replica file could race when Process 1 issued a Phase 3 `GET /api/sync/pull` before Process 2 committed a local edit and Phase 2 push. Because Phase 2 does not advance `remote_seq`, Process 1 saw `pending == 0` and an unchanged `remote_seq` and applied its pre-push pull over Process 2's remapped rows. Phase 2 now increments a `remote_sync_epoch` metadata counter inside its `BEGIN IMMEDIATE` transaction, and Phase 3 aborts if `remote_sync_epoch` changed while the pull was in flight.
+
+Regression coverage is `test_replica_concurrent_phase2_push_aborts_stale_phase3_pull` in [test_remote_sync.py](../tests/test_remote_sync.py).
+
+### S20 · Representation · Non-idempotent tag normalization rejected Turkish `#İstanbul` on push
+
+Lowering `U+0130` (`İ`) produces `i\u0307` (containing combining mark `U+0307`, category `Mn`). Clients accepted `#İstanbul` locally and queued `i\u0307stanbul`, which the server then rejected because `\w` (Python) and `[\p{L}\p{N}_@/-]` (JS) excluded Unicode combining marks. Both `core/tags.py` and `domain/tags.ts` now allow Unicode combining marks (`Mn`/`Mc`/`Me` and `\p{M}`) in tag bodies, patterns and parsing so `normalize_tag` is idempotent and identical across Python and JavaScript.
+
+Regression coverage is `test_turkish_dotted_i_tag_sync_roundtrip` in [test_sync.py](../tests/test_sync.py) and “S20/S21: matches Python on Turkish dotted I tags…” in [parity.test.ts](../frontend/src/lib/domain/parity.test.ts).
+
+### S21 · Representation · Non-AUD default currency, datetime kind-change UTC, CRLF text, float/currency/whitespace and CSV/OPML parity
+
+Six server operations (`field_def.override`, `node.change_type`, `type.move`, `field_def.promote`, `node_snapshot.restore` and CSV `node.import_text`) hardcoded `AUD` instead of respecting the op's or mount's `default_currency`, and converting an existing `date`/`string` field to `datetime` without re-specifying its bounds/default did not emit UTC-canonicalized options across time zones. In addition, `Kind.TEXT` did not normalize `\r\n`, Python CSV import lacked `resolve_node_ref` fallback for `node_link` columns, browser `resolveOrCreateType`/`resolveTypeId` used Unicode `casefold` instead of SQLite ASCII `COLLATE NOCASE`, and browser `fields.ts` diverged from Python on `repr(float)`, `Decimal` currency formatting (`-0`, `1E-7`) and `PY_WS` stripping.
+
+All six operations now accept and propagate `default_currency` from client to server, kind changes to `datetime` emit UTC-canonicalized options, both engines normalize `\r\n` in `Kind.TEXT`, CSV import supports `resolve_node_ref` on both sides, browser type resolution uses `sqliteNocase`, and `fields.ts` matches Python `repr(float)`, `Decimal` and `PY_WS` semantics.
+
+Regression coverage includes `test_default_currency_propagates_across_sync_ops_and_csv_node_link_name` in [test_sync.py](../tests/test_sync.py), `test_replica_promote_field_keeps_original_type_and_datetime_kind_change_sends_utc` in [test_remote_sync.py](../tests/test_remote_sync.py), and “S20/S21: matches Python on Turkish dotted I tags…” in [parity.test.ts](../frontend/src/lib/domain/parity.test.ts).
 
 ## 2026-12-16 · v0.1.50
 

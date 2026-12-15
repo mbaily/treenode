@@ -9,7 +9,7 @@ import { execFileSync } from 'child_process';
 import { resolve } from 'path';
 import { describe, expect, it } from 'vitest';
 import { NodeIndex } from '../index';
-import type { DbTables, FieldKind } from '../types';
+import { emptyTables, type DbTables, type FieldKind } from '../types';
 import { checkTables, repairTables } from './check';
 import {
   canonicalText,
@@ -719,5 +719,42 @@ describe('Python-vs-JS Cross-Engine Parity', () => {
     expect(iss.some((i) => i.kind === 'type_positions')).toBe(true);
     const repaired = repairTables(ctx);
     expect(repaired.remaining.some((i) => i.kind === 'type_cycle' || i.kind === 'type_positions')).toBe(false);
+  });
+
+  it('S20/S21: matches Python on Turkish dotted I tags, float repr, currency decimal, CRLF text, and ASCII NOCASE types', () => {
+    // S20: Turkish dotted İ ('\u0130'.toLowerCase() === 'i\u0307') is idempotent
+    const norm = normalizeTag('#İstanbul');
+    expect(norm).toBe('i\u0307stanbul');
+    expect(normalizeTag(norm)).toBe(norm);
+    expect(parseTags(`Trip #İstanbul and #${norm}`)).toEqual([norm]);
+
+    // S21: Python repr(float) parity
+    expect(toStorage('float', parseFieldValue('float', '1e-5'))[0]).toBe('1e-05');
+    expect(toStorage('float', parseFieldValue('float', '1e-4'))[0]).toBe('0.0001');
+    expect(toStorage('float', parseFieldValue('float', '1e-7'))[0]).toBe('1e-07');
+    expect(toStorage('float', parseFieldValue('float', '1e16'))[0]).toBe('1e+16');
+    expect(toStorage('float', parseFieldValue('float', '-0'))[0]).toBe('-0.0');
+
+    // S21: Python Decimal currency parity
+    expect(toStorage('currency', parseFieldValue('currency', '-0 USD'))[0]).toBe('-0');
+    expect(toStorage('currency', parseFieldValue('currency', '-00.00 USD'))[0]).toBe('-0.00');
+    expect(toStorage('currency', parseFieldValue('currency', '1e-7 USD'))[0]).toBe('1E-7');
+    expect(toStorage('currency', parseFieldValue('currency', '1e+2 USD'))[0]).toBe('100');
+
+    // S21: CRLF normalization in Kind.TEXT
+    expect(parseFieldValue('text', 'line1\r\nline2')).toBe('line1\nline2');
+
+    // S21: Python whitespace parity on url / enum / boolean (BOM U+FEFF is NOT Python whitespace!)
+    expect(parseFieldValue('enum', '\ufeffval')).toBe('\ufeffval');
+    expect(() => parseFieldValue('url', 'https://a.test/\x85bad')).toThrow();
+
+    // S21: CSV/OPML resolveOrCreateType uses SQLite ASCII COLLATE NOCASE (Café != CAFÉ)
+    const tables = emptyTables();
+    const idx = new NodeIndex(tables.node);
+    let nextId = -1;
+    const ctx: ops.OpContext = { tables, index: idx, allocId: () => nextId--, defaultCurrency: 'AUD' };
+    importCsv(ctx, 'name,type\nA,Café\nB,CAFÉ\n', null);
+    const customTypes = tables.type.filter((t) => t.id !== 1).map((t) => t.name);
+    expect(customTypes).toEqual(['Café', 'CAFÉ']);
   });
 });

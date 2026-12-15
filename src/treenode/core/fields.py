@@ -126,7 +126,7 @@ def _parse(kind: Kind, text: str, default_currency: str) -> Any:
                 raise ValidationError("string fields are single-line")
             return text
         case Kind.TEXT:
-            return text
+            return text.replace("\r\n", "\n")
         case Kind.ENUM:
             return text.strip()
         case Kind.URL:

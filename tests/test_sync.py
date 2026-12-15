@@ -1001,3 +1001,235 @@ def test_planner_session_strips_unmapped_temp_ids_on_server(store):
     assert stored["legs_done"] == {"2": 1}
     assert stored["paused_nodes"] == [2]
     assert stored["dismissed"] == {"2": "fp2"}
+
+
+def test_field_def_add_and_move_do_not_bind_temp_id_to_inherited_or_existing_field(store):
+    t = ops.create_type(store, "Task")
+    t_def = ops.add_field_def(store, "type", t, "Priority", Kind.STRING)
+    src = ops.create_node(store, "Src", type_id=1)
+    dst = ops.create_node(store, "Dst", type_id=t)
+
+    # S13: offline ad-hoc field_def.add colliding with inherited type field must not
+    # bind temp_id -> t_def, so a follow-up delete(-10) cannot delete the global type field.
+    res = S.apply_sync_ops(store, "c1", [
+        _op("a1", "field_def.add", {
+            "temp_id": -10, "owner_kind": "node", "owner_id": dst,
+            "name": "Priority", "kind": "string",
+        }, "2032-01-01T00:00:01Z"),
+        _op("a2", "field_def.delete", {"def_id": -10}, "2032-01-01T00:00:02Z"),
+    ])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert res["results"][1]["status"] == "error"
+    assert "-10" not in res["id_map"].get("field_def", {})
+    assert store.get("field_def", t_def) is not None
+
+    # S13: field_def.move_to_node reusing inherited type field on dst must not bind temp_id -> t_def.
+    adhoc = ops.add_field_def(store, "node", src, "Priority", Kind.STRING)
+    ops.set_field_value(store, src, adhoc, "high")
+    res2 = S.apply_sync_ops(store, "c2", [
+        _op("m1", "field_def.move_to_node", {
+            "src_node_id": src, "def_id": adhoc, "dst_node_id": dst, "temp_id": -20,
+        }, "2032-01-01T00:00:03Z"),
+        _op("m2", "field_def.delete", {"def_id": -20}, "2032-01-01T00:00:04Z"),
+    ])
+    assert res2["results"][0]["status"] == "applied"
+    assert res2["results"][1]["status"] == "error"
+    assert "-20" not in res2["id_map"].get("field_def", {})
+    assert store.get("field_def", t_def) is not None
+
+
+def test_clone_fill_series_and_fork_refuse_misbound_temp_ids_on_divergent_source(store):
+    a = ops.create_node(store, "A")
+    b = ops.create_node(store, "B")
+    ops.trash_nodes(store, [a])
+
+    # S14: A was trashed concurrently; cloning [a, b] creates only 1 root (B's clone).
+    # Fallback temp_ids=[-10, -11] must NOT bind -10 (A's clone) to B's clone!
+    res = S.apply_sync_ops(store, "c1", [
+        _op("cl1", "node.clone", {
+            "ids": [a, b], "parent_id": None, "position": 0, "deep": True,
+            "temp_ids": [-10, -11],
+        }, "2032-01-01T00:00:01Z"),
+        _op("cl2", "node.rename", {"node_id": -10, "name": "Wrong"}, "2032-01-01T00:00:02Z"),
+    ])
+    assert res["results"][0]["status"] == "applied"
+    assert "-10" not in res["id_map"].get("node", {})
+    assert res["results"][1]["status"] == "error"
+    b_clone_id = res["results"][0]["ids"][0]
+    assert store.get("node", b_clone_id)["name"] == "B"
+
+    # S14: Equal-count child swap detected by clone_digest / carry_digest / fork_digest.
+    parent = ops.create_node(store, "Parent")
+    ops.create_node(store, "ReplacedChild", parent_id=parent)
+    res_swap = S.apply_sync_ops(store, "c2", [
+        _op("cl3", "node.clone", {
+            "ids": [parent], "parent_id": None, "position": 0, "deep": True,
+            "temp_ids": [-30], "temp_node_ids": [-30, -31], "clone_digest": "0" * 64,
+        }, "2032-01-01T00:00:03Z"),
+    ])
+    assert res_swap["results"][0]["status"] == "applied"
+    assert "-31" not in res_swap["id_map"].get("node", {})
+    assert "-30" in res_swap["id_map"].get("node", {})
+
+    # S14: fill_series with stale carry_digest skips carry_temp_ids mapping.
+    day1 = ops.create_node(store, "Day 1")
+    c_child = ops.create_node(store, "Task B", parent_id=day1)
+    c_def = ops.add_field_def(store, "node", c_child, "completed", Kind.CHECKBOX)
+    ops.set_field_value(store, c_child, c_def, "false")
+    res_fs = S.apply_sync_ops(store, "c3", [
+        _op("fs1", "node.fill_series", {
+            "names": ["Day 2"], "parent_id": None, "position": 0, "type_id": 1,
+            "temp_ids": [-40], "carry_from_id": day1, "carry_mode": "copy",
+            "carry_temp_ids": [-41], "carry_def_temp_ids": [-42],
+            "carry_digest": "f" * 64,
+        }, "2032-01-01T00:00:04Z"),
+    ])
+    assert res_fs["results"][0]["status"] == "applied"
+    assert "-40" in res_fs["id_map"].get("node", {})
+    assert "-41" not in res_fs["id_map"].get("node", {})
+    assert "-42" not in res_fs["id_map"].get("field_def", {})
+
+
+def test_field_def_kind_change_remaps_existing_field_values_and_import_text_wikilinks(store):
+    host = ops.create_node(store, "Host")
+    link_def = ops.add_field_def(store, "node", host, "Ref", Kind.STRING)
+    text_def = ops.add_field_def(store, "node", host, "Body", Kind.STRING)
+
+    # S15: Offline client creates node -1, writes "-1" and "[[ #-1 \| Alias ]]" into string
+    # fields, then converts them to node_link / text, plus imports an outline with [[#-1]].
+    res = S.apply_sync_ops(store, "c1", [
+        _op("1", "node.create", {"temp_id": -1, "name": "Target", "parent_id": None}, "2032-01-01T00:00:01Z"),
+        _op("2", "field_value.set", {"node_id": host, "def_id": link_def, "value": "-1"}, "2032-01-01T00:00:02Z"),
+        _op("3", "field_value.set", {"node_id": host, "def_id": text_def, "value": r"See [[ #-1 \| Alias ]]"}, "2032-01-01T00:00:03Z"),
+        _op("4", "field_def.update", {"def_id": link_def, "kind": "node_link"}, "2032-01-01T00:00:04Z"),
+        _op("5", "field_def.update", {"def_id": text_def, "kind": "text"}, "2032-01-01T00:00:05Z"),
+        _op("6", "node.import_text", {
+            "fmt": "md", "parent_id": None, "text": "# Imported\nLink [[#-1|go]] and [[ #-1 ]]\n",
+        }, "2032-01-01T00:00:06Z"),
+    ])
+    assert all(r["status"] == "applied" for r in res["results"])
+    real_id = res["id_map"]["node"]["-1"]
+    fv_link = store.get("field_value", {"node_id": host, "field_def_id": link_def})
+    assert fv_link["value_text"] == str(real_id)
+    assert fv_link["value_num"] == real_id
+    fv_text = store.get("field_value", {"node_id": host, "field_def_id": text_def})
+    assert fv_text["value_text"] == rf"See [[ #{real_id} \| Alias ]]"
+    imp_id = res["results"][5]["ids"][0]
+    assert store.get("node", imp_id)["notes"] == f"Link [[#{real_id}|go]] and [[ #{real_id} ]]"
+
+
+def test_trash_empty_lww_and_server_lww_guards(store):
+    old_n = ops.create_node(store, "OldTrash")
+    new_n = ops.create_node(store, "NewTrash")
+    # Trash old_n at T1, new_n at T3.
+    S.apply_sync_ops(store, "c1", [_op("t1", "node.trash", {"ids": [old_n]}, "2032-01-01T00:00:01Z")])
+    S.apply_sync_ops(store, "c2", [_op("t3", "node.trash", {"ids": [new_n]}, "2032-01-01T00:00:03Z")])
+    # S16: trash.empty at T2 purges old_n but MUST NOT purge new_n (trashed at T3 > T2).
+    res = S.apply_sync_ops(store, "c1", [_op("e2", "trash.empty", {}, "2032-01-01T00:00:02Z")])
+    assert res["results"][0]["status"] == "applied"
+    assert res["results"][0]["purged"] == 1
+    assert store.get("node", old_n) is None
+    assert store.get("node", new_n) is not None
+
+    # S16: Duplicate node.trash at T5 claims LWW so an older node.restore at T4 cannot undo it.
+    res_dup = S.apply_sync_ops(store, "c3", [_op("t5", "node.trash", {"ids": [new_n]}, "2032-01-01T00:00:05Z")])
+    assert res_dup["results"][0]["status"] == "applied"
+    res_old_restore = S.apply_sync_ops(store, "c4", [_op("r4", "node.restore", {"ids": [new_n]}, "2032-01-01T00:00:04Z")])
+    assert res_old_restore["results"][0]["status"] == "lww_skipped"
+    assert store.get("node", new_n)["deleted_at"] is not None
+
+    # S16: type.delete respects LWW against newer type.rename.
+    tid = ops.create_type(store, "TempType")
+    S.apply_sync_ops(store, "c1", [_op("tr5", "type.rename", {"type_id": tid, "name": "Kept"}, "2032-01-01T00:00:05Z")])
+    res_td = S.apply_sync_ops(store, "c2", [_op("td4", "type.delete", {"type_id": tid}, "2032-01-01T00:00:04Z")])
+    assert res_td["results"][0]["status"] == "lww_skipped"
+    assert store.get("type", tid)["name"] == "Kept"
+
+    # S16: field_def.override respects LWW on existing override.
+    sub = ops.create_type(store, "Sub", parent_id=tid)
+    base_d = ops.add_field_def(store, "type", tid, "Score", Kind.INTEGER)
+    S.apply_sync_ops(store, "c1", [_op("ov5", "field_def.override", {
+        "type_id": sub, "base_def_id": base_d, "default_value": "5",
+    }, "2032-01-01T00:00:05Z")])
+    res_ov4 = S.apply_sync_ops(store, "c2", [_op("ov4", "field_def.override", {
+        "type_id": sub, "base_def_id": base_d, "reset": True,
+    }, "2032-01-01T00:00:04Z")])
+    assert res_ov4["results"][0]["status"] == "lww_skipped"
+    assert store.read_one(
+        "SELECT default_value FROM field_def WHERE owner_id = ? AND overrides_def_id = ?", (sub, base_d)
+    )["default_value"] == "5"
+
+    # S16: stale node.move with explicit position does not clobber newer node.shift.
+    p = ops.create_node(store, "P")
+    n1 = ops.create_node(store, "N1", parent_id=p)
+    n2 = ops.create_node(store, "N2", parent_id=p)
+    S.apply_sync_ops(store, "c1", [_op("sh5", "node.shift", {"ids": [n1], "delta": 1}, "2032-01-01T00:00:05Z")])
+    res_mv4 = S.apply_sync_ops(store, "c2", [_op("mv4", "node.move", {
+        "ids": [n1], "parent_id": p, "position": 0,
+    }, "2032-01-01T00:00:04Z")])
+    assert res_mv4["results"][0]["status"] == "lww_skipped"
+    assert store.index.children(p) == [n2, n1]
+
+    # S16: tx.replay pure reorder undo respects node:position LWW.
+    res_rep = S.apply_sync_ops(store, "c2", [_op("rp4", "tx.replay", {
+        "label": "Undo shift", "reverse": True,
+        "ops": [{"t": "node", "op": "u", "pk": {"id": n1}, "old": {"position": 0}, "new": {"position": 1}}],
+    }, "2032-01-01T00:00:04Z")])
+    assert res_rep["results"][0]["status"] == "lww_skipped"
+
+
+def test_stale_base_flags_same_client_id_concurrent_push(store):
+    base = store.sync_seq()
+    r1 = S.apply_sync_ops(store, "shared-tab-id", [
+        _op("tab1-op", "node.create", {"temp_id": -1, "name": "FromTab1"}, "2032-01-01T00:00:01Z"),
+    ], base_seq=base)
+    assert r1["stale_base"] is False
+    # S18: Second tab sharing the same client_id pushes against the same old base_seq.
+    r2 = S.apply_sync_ops(store, "shared-tab-id", [
+        _op("tab2-op", "node.create", {"temp_id": -10, "name": "FromTab2"}, "2032-01-01T00:00:02Z"),
+    ], base_seq=base)
+    assert r2["stale_base"] is True
+
+
+def test_turkish_dotted_i_tag_sync_roundtrip(store):
+    from treenode.core.tags import normalize_tag, parse_tags
+
+    # S20: 'İ'.lower() == 'i\u0307' must be idempotent through normalize_tag & sync push.
+    norm = normalize_tag("#İstanbul")
+    assert normalize_tag(norm) == norm
+    assert parse_tags("Trip to #İstanbul and #" + norm) == [norm]
+    nid = ops.create_node(store, "Trip")
+    res = S.apply_sync_ops(store, "c1", [
+        _op("ti1", "node.set_tags", {"node_id": nid, "add": [norm]}, "2032-01-01T00:00:01Z"),
+    ])
+    assert res["results"][0]["status"] == "applied"
+    assert norm in ops.effective_tags(store, nid)
+
+
+def test_default_currency_propagates_across_sync_ops_and_csv_node_link_name(store):
+    # S21: Non-AUD default_currency propagates through node.change_type, field_def.override,
+    # field_def.promote, type.move, node_snapshot.restore, and CSV node.import_text.
+    target = ops.create_node(store, "LinkTarget")
+    t = ops.create_type(store, "Expense")
+    ops.add_field_def(store, "type", t, "Price", Kind.CURRENCY, default_currency="USD")
+    ops.add_field_def(store, "type", t, "Ref", Kind.NODE_LINK)
+    n = ops.create_node(store, "Item")
+    raw_d = ops.add_field_def(store, "node", n, "Price", Kind.STRING)
+    ops.set_field_value(store, n, raw_d, "42")
+
+    res = S.apply_sync_ops(store, "c1", [
+        _op("dc1", "node.change_type", {
+            "ids": [n], "type_id": t, "default_currency": "EUR",
+        }, "2032-01-01T00:00:01Z"),
+        _op("dc2", "node.import_text", {
+            "fmt": "csv", "parent_id": None, "default_currency": "GBP",
+            "text": "name,type,Price,Ref\nRow1,Expense,19.50,LinkTarget\n",
+        }, "2032-01-01T00:00:02Z"),
+    ], default_currency="AUD")
+    assert all(r["status"] == "applied" for r in res["results"])
+    price_def = next(d for d in ops.node_fields(store, n) if d.name == "Price")
+    assert store.get("field_value", {"node_id": n, "field_def_id": price_def.id})["currency_code"] == "EUR"
+    imp_id = res["results"][1]["ids"][0]
+    assert store.get("field_value", {"node_id": imp_id, "field_def_id": price_def.id})["currency_code"] == "GBP"
+    ref_def = next(d for d in ops.node_fields(store, imp_id) if d.name == "Ref")
+    assert store.get("field_value", {"node_id": imp_id, "field_def_id": ref_def.id})["value_num"] == target

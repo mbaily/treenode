@@ -9,6 +9,7 @@ from collections.abc import Iterator
 
 from treenode.core import fields as F
 from treenode.core import ops
+from treenode.core.query import resolve_node_ref
 from treenode.core.store import Store, Tx
 from treenode.errors import ValidationError
 from treenode.io.common import Snapshot, add_manual, export_roots, resolve_type, walk_with_depth
@@ -76,7 +77,13 @@ def _rows(reader: csv.DictReader) -> Iterator[tuple[int, dict]]:
         raise ValidationError(f"CSV line {reader.line_num}: {e}") from None
 
 
-def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
+def import_(
+    tx: Tx,
+    text: str,
+    parent_id: int | None,
+    *,
+    default_currency: str = ops.DEFAULT_CURRENCY,
+) -> list[int]:
     # CRLF/CR -> LF first, also inside quoted notes (like the web client's
     # parseCsvRows in frontend/src/lib/domain/io_formats.ts, which must read
     # every input the same way: the server re-parses the client's import text)
@@ -134,10 +141,21 @@ def import_(tx: Tx, text: str, parent_id: int | None) -> list[int]:
             d = defs.get(c.casefold())
             if d is None:
                 kind = F.Kind.TEXT if "\n" in raw else F.Kind.STRING
-                did = ops._add_field_def(tx, "node", nid, c, kind, ops.DEFAULT_CURRENCY, {})
+                did = ops._add_field_def(tx, "node", nid, c, kind, default_currency, {})
                 d = defs[c.casefold()] = ops._get_def(tx, did)  # a repeated column reuses it
             try:
-                value = F.parse(d.kind, raw)
+                if d.kind is F.Kind.NODE_LINK:
+                    try:
+                        value = F.parse(d.kind, raw)
+                    except ValidationError:
+                        hits = resolve_node_ref(tx.store, raw)
+                        if len(hits) != 1:
+                            raise ValidationError(
+                                f"ambiguous node link {raw!r}" if hits else f"no node matching {raw!r}"
+                            ) from None
+                        value = hits[0]
+                else:
+                    value = F.parse(d.kind, raw, default_currency=default_currency)
                 F.validate(d, value)
                 if d.kind is F.Kind.NODE_LINK and value not in tx.index:
                     raise ValidationError(f"no node #{value}")

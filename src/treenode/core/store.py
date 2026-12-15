@@ -7,6 +7,7 @@ in the same SQLite transaction as the data change, so the two can never
 diverge. Undo/redo simply replay the inverse/forward ops.
 """
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -1401,3 +1402,24 @@ class Store(_Reader):
                 "node_count": r["node_count"],
             })
         return out
+
+
+def import_inventory(tx: Tx, start: int = 0) -> tuple[dict[str, list[int]], str]:
+    """Pair new IDs in insertion order. Detect divergent trees even at equal counts."""
+    ids: dict[str, list[int]] = {}
+    ordinal: dict[tuple[str, int], int] = {}
+    digest = hashlib.sha256()
+    for op in tx.ops[start:]:
+        if op["op"] != "i" or "id" not in op["row"]:
+            continue
+        kind, row = op["t"], op["row"]
+        entries = ids.setdefault(kind, [])
+        ordinal[kind, row["id"]] = len(entries)
+        entries.append(row["id"])
+        # Local and server IDs differ. Encode references within the batch
+        # by insertion order instead, including the owner of each field_def.
+        parent = ordinal.get((kind, row.get("parent_id")))
+        owner = ordinal.get((row.get("owner_kind"), row.get("owner_id")))
+        shape = (kind, row.get("name"), row.get("kind"), parent, owner)
+        digest.update(json.dumps(shape, ensure_ascii=False).encode("utf-8"))
+    return ids, digest.hexdigest()

@@ -93,12 +93,17 @@ function fieldInput(ctx: ops.OpContext, nodeId: number, defId: number, raw: stri
   return ctx.tables.field_value.find((v) => v.node_id === nodeId && v.field_def_id === defId)!.value_text;
 }
 
-function fieldOptions(ctx: ops.OpContext, defId: number, opts: Record<string, unknown>) {
+function fieldOptions(
+  ctx: ops.OpContext,
+  defId: number,
+  opts: Record<string, unknown>,
+  includeConvertedDatetime = false,
+) {
   const def = ctx.tables.field_def.find((d) => d.id === defId);
   if (def?.kind !== 'datetime') return opts;
   const out = { ...opts };
   for (const key of ['default_value', 'min_value', 'max_value'] as const) {
-    if (opts[key] != null) out[key] = def[key];
+    if (opts[key] != null || (includeConvertedDatetime && def[key] != null)) out[key] = def[key];
   }
   return out;
 }
@@ -402,6 +407,15 @@ export class TreenodeClient {
       };
     }
     if (this.engine.mode === 'local') return null;
+    if (dir === 'undo') {
+      const syncing = entries.find((g) => g.opId && this.engine.inFlightPushIds.has(g.opId));
+      if (syncing) {
+        return {
+          ok: false,
+          message: `can't undo '${syncing.label}' while it is syncing — try again in a moment`,
+        };
+      }
+    }
     const queued = new Set(this.engine.outbox.map((o) => o.op_id));
     const bad = entries.find((g) => (dir === 'undo' ? !g.opId || !queued.has(g.opId) : !g.requeue || !g.op));
     if (!bad) return null;
@@ -658,7 +672,7 @@ export class TreenodeClient {
   changeNodeType(ids: number[], typeId: number, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd(`Change type of ${plural(ids.length, 'node')}`, opts, (ctx) => {
       ops.changeNodeType(ctx, ids, typeId);
-      return [undefined, 'node.change_type', { ids, type_id: typeId }];
+      return [undefined, 'node.change_type', { ids, type_id: typeId, default_currency: ctx.defaultCurrency }];
     });
   }
 
@@ -705,9 +719,21 @@ export class TreenodeClient {
     opts?: CmdOpts<number[]>,
   ): Promise<number[]> {
     return this.cmd(`Clone ${ids.length} node(s)`, opts, (ctx) => {
+      const beforeInv = snapshotInventoryLengths(ctx.tables);
+      const allocOrder = new Map<number, number>();
+      let allocSeq = 0;
+      const trackedCtx: ops.OpContext = {
+        ...ctx,
+        allocId: () => {
+          const id = ctx.allocId();
+          allocOrder.set(id, allocSeq++);
+          return id;
+        },
+      };
       const nodeIds: number[] = [];
       const defIds: number[] = [];
-      const created = ops.cloneNodes(ctx, ids, parentId, position, deep, { nodeIds, defIds });
+      const created = ops.cloneNodes(trackedCtx, ids, parentId, position, deep, { nodeIds, defIds });
+      const { import_digest: cloneDigest } = buildImportInventory(ctx.tables, beforeInv, allocOrder);
       return [created, 'node.clone', {
         ids,
         parent_id: parentId,
@@ -716,6 +742,7 @@ export class TreenodeClient {
         temp_ids: created,
         temp_node_ids: nodeIds,
         temp_def_ids: defIds,
+        clone_digest: cloneDigest,
       }];
     });
   }
@@ -778,7 +805,12 @@ export class TreenodeClient {
       };
       const created =
         fmt === 'opml' ? importOpml(trackedCtx, text, parentId) : fmt === 'md' ? importMarkdown(trackedCtx, text, parentId) : importCsv(trackedCtx, text, parentId);
-      const payload: Record<string, unknown> = { fmt, parent_id: parentId, text };
+      const payload: Record<string, unknown> = {
+        fmt,
+        parent_id: parentId,
+        text,
+        ...(fmt === 'csv' ? { default_currency: ctx.defaultCurrency } : {}),
+      };
       if (this.engine.mode !== 'local') {
         Object.assign(payload, buildImportInventory(ctx.tables, beforeInv, allocOrder));
       }
@@ -810,7 +842,21 @@ export class TreenodeClient {
     const carry = Boolean(opts?.carryUncompleted);
     const carryMode: ops.CarryMode = opts?.carryMode ?? 'copy';
     return this.cmd('Fill series', opts, (ctx) => {
-      const r = ops.fillSeriesNames(ctx, ids, names, carry, carryMode);
+      const beforeInv = snapshotInventoryLengths(ctx.tables);
+      const allocOrder = new Map<number, number>();
+      let allocSeq = 0;
+      const trackedCtx: ops.OpContext = carry ? {
+        ...ctx,
+        allocId: () => {
+          const id = ctx.allocId();
+          allocOrder.set(id, allocSeq++);
+          return id;
+        },
+      } : ctx;
+      const r = ops.fillSeriesNames(trackedCtx, ids, names, carry, carryMode);
+      const carryDigest = r.carryFromId !== null
+        ? buildImportInventory(ctx.tables, beforeInv, allocOrder).import_digest
+        : undefined;
       return [r.ids, 'node.fill_series', {
         temp_ids: r.ids,
         names,
@@ -823,6 +869,7 @@ export class TreenodeClient {
           carry_mode: r.carryMode ?? carryMode,
           carry_temp_ids: r.carriedNodeIds,
           carry_def_temp_ids: r.carriedDefIds,
+          ...(carryDigest ? { carry_digest: carryDigest } : {}),
         } : {}),
       }];
     });
@@ -861,7 +908,12 @@ export class TreenodeClient {
 
   /** Resolves to the number of items purged. */
   emptyTrash(opts?: CmdOpts<number>): Promise<number> {
-    return this.cmd('Empty trash', opts, (ctx) => [ops.emptyTrash(ctx), 'trash.empty', {}]);
+    if (ops.trashItems(this.tables).length === 0) return Promise.resolve(0);
+    return this.cmd('Empty trash', opts, (ctx) => {
+      const ids = ops.trashItems(ctx.tables).map((r) => r.id);
+      if (ids.length > 0) ops.purgeNodes(ctx, ids);
+      return [ids.length, 'node.purge', { ids }];
+    });
   }
 
   // -- field values --
@@ -869,7 +921,12 @@ export class TreenodeClient {
   setFieldValue(nodeId: number, defId: number, raw: string, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Set field', opts, (ctx) => {
       ops.setFieldValue(ctx, nodeId, defId, raw);
-      return [undefined, 'field_value.set', { node_id: nodeId, def_id: defId, value: fieldInput(ctx, nodeId, defId, raw) }];
+      return [undefined, 'field_value.set', {
+        node_id: nodeId,
+        def_id: defId,
+        value: fieldInput(ctx, nodeId, defId, raw),
+        default_currency: ctx.defaultCurrency,
+      }];
     });
   }
 
@@ -918,6 +975,7 @@ export class TreenodeClient {
         owner_id: ownerId,
         name,
         kind,
+        default_currency: ctx.defaultCurrency,
         ...(hasValue && ownerKind === 'node' ? { value: fieldInput(ctx, ownerId, id, value) } : {}),
         ...fieldOptions(ctx, id, fieldOpts),
       }];
@@ -926,8 +984,15 @@ export class TreenodeClient {
 
   updateFieldDef(defId: number, name: string, kind: FieldKind, fieldOpts: Record<string, unknown>, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Edit field', opts, (ctx) => {
+      const prevKind = ctx.tables.field_def.find((d) => d.id === defId)?.kind;
       ops.updateFieldDef(ctx, defId, { name, kind, opts: fieldOpts });
-      return [undefined, 'field_def.update', { def_id: defId, name, kind, ...fieldOptions(ctx, defId, fieldOpts) }];
+      return [undefined, 'field_def.update', {
+        def_id: defId,
+        name,
+        kind,
+        default_currency: ctx.defaultCurrency,
+        ...fieldOptions(ctx, defId, fieldOpts, prevKind !== kind),
+      }];
     });
   }
 
@@ -949,6 +1014,7 @@ export class TreenodeClient {
       return [undefined, 'field_def.override', {
         type_id: typeId,
         base_def_id: baseDefId,
+        default_currency: ctx.defaultCurrency,
         ...(created ? { temp_id: created.id } : {}),
         ...(fieldOpts === null ? { reset: true } : fieldOptions(ctx, created?.id ?? baseDefId, fieldOpts)),
       }];
@@ -958,16 +1024,29 @@ export class TreenodeClient {
   /** Turn a node's ad-hoc field into a field of a type; resolves to the new def id. */
   promoteField(adhocDefId: number, typeId?: number, opts?: CmdOpts<number>): Promise<number> {
     return this.cmd('Promote field', opts, (ctx) => {
+      const adhoc = ctx.tables.field_def.find((d) => d.id === adhocDefId);
+      const resolvedTypeId = typeId ?? ctx.tables.node.find((n) => n.id === adhoc?.owner_id)?.type_id;
       const id = ops.promoteField(ctx, adhocDefId, typeId);
-      return [id, 'field_def.promote', { temp_id: id, adhoc_def_id: adhocDefId, ...(typeId !== undefined ? { type_id: typeId } : {}) }];
+      return [id, 'field_def.promote', {
+        temp_id: id,
+        adhoc_def_id: adhocDefId,
+        default_currency: ctx.defaultCurrency,
+        ...(resolvedTypeId !== undefined ? { type_id: resolvedTypeId } : {}),
+      }];
     });
   }
 
   /** Move a field (with its value) to another node; resolves to the new def id. */
   moveFieldToNode(srcNodeId: number, defId: number, dstNodeId: number, opts?: CmdOpts<number>): Promise<number> {
     return this.cmd('Move field', opts, (ctx) => {
+      const beforeDefs = new Set(ctx.tables.field_def.map((d) => d.id));
       const id = ops.moveFieldToNode(ctx, srcNodeId, defId, dstNodeId);
-      return [id, 'field_def.move_to_node', { src_node_id: srcNodeId, def_id: defId, dst_node_id: dstNodeId, temp_id: id }];
+      return [id, 'field_def.move_to_node', {
+        src_node_id: srcNodeId,
+        def_id: defId,
+        dst_node_id: dstNodeId,
+        ...(!beforeDefs.has(id) ? { temp_id: id } : {}),
+      }];
     });
   }
 
@@ -985,6 +1064,7 @@ export class TreenodeClient {
       const input = value && pyStrip(value) ? fieldInput(ctx, Number(owner), defId, value) : value;
       return [r, 'field_def.bulk_add', {
         ids: ids.filter((id) => Object.hasOwn(r.tempIds, id)), name, kind, value: input,
+        default_currency: ctx.defaultCurrency,
         temp_ids: r.tempIds, ...fieldOptions(ctx, defId, fieldOpts),
       }];
     });
@@ -1018,7 +1098,7 @@ export class TreenodeClient {
   moveType(typeId: number, parentId: number, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Move type', opts, (ctx) => {
       ops.moveType(ctx, typeId, parentId);
-      return [undefined, 'type.move', { type_id: typeId, parent_id: parentId }];
+      return [undefined, 'type.move', { type_id: typeId, parent_id: parentId, default_currency: ctx.defaultCurrency }];
     });
   }
 
@@ -1097,7 +1177,13 @@ export class TreenodeClient {
     opts?: CmdOpts<{ id: number; hits: number[] }>,
   ): Promise<{ id: number; hits: number[] }> {
     return this.cmd(`Save search '${name}'`, opts, (ctx) => {
+      const beforeIds = new Set(ctx.tables.saved_search.map((s) => s.id));
       const r = ops.saveSearch(ctx, name, query, viewMode);
+      if (beforeIds.has(r.id)) {
+        const payload: Record<string, unknown> = { search_id: r.id, query };
+        if (viewMode !== undefined) payload.view_mode = viewMode;
+        return [r, 'saved_search.update', payload];
+      }
       const payload: Record<string, unknown> = { temp_id: r.id, name, query };
       if (viewMode !== undefined) payload.view_mode = viewMode;
       return [r, 'saved_search.save', payload];
@@ -1159,7 +1245,11 @@ export class TreenodeClient {
     opts?: CmdOpts<{ id: number }>,
   ): Promise<{ id: number }> {
     return this.cmd(`Save voice readout '${name}'`, opts, (ctx) => {
+      const beforeIds = new Set((ctx.tables.voice_readout ?? []).map((v) => v.id));
       const r = ops.saveVoiceReadout(ctx, name, query, maxWords, skipTags);
+      if (beforeIds.has(r.id)) {
+        return [r, 'voice_readout.update', { readout_id: r.id, name: pyStrip(name), query, max_words: maxWords, skip_tags: skipTags }];
+      }
       return [r, 'voice_readout.save', { temp_id: r.id, name, query, max_words: maxWords, skip_tags: skipTags }];
     });
   }
@@ -1233,7 +1323,15 @@ export class TreenodeClient {
     opts?: CmdOpts<{ id: number }>,
   ): Promise<{ id: number }> {
     return this.cmd(`Save planner context '${name}'`, opts, (ctx) => {
+      const beforeIds = new Set((ctx.tables.planner_context ?? []).map((c) => c.id));
       const r = ops.savePlannerContext(ctx, name, tags, cost, pinned, profileId);
+      if (beforeIds.has(r.id)) {
+        return [
+          { id: r.id },
+          'planner_context.update',
+          { context_id: r.id, name: pyStrip(name), tags: r.tags, cost: r.cost, pinned },
+        ];
+      }
       return [
         { id: r.id },
         'planner_context.save',
@@ -1339,16 +1437,30 @@ export class TreenodeClient {
   /** Copy a branch out as a sibling node; resolves to the new node id. */
   forkBranch(branchId: number, opts?: CmdOpts<number>): Promise<number> {
     return this.cmd('Fork branch to sibling', opts, (ctx) => {
+      const beforeInv = snapshotInventoryLengths(ctx.tables);
+      const allocOrder = new Map<number, number>();
+      let allocSeq = 0;
+      const trackedCtx: ops.OpContext = {
+        ...ctx,
+        allocId: () => {
+          const id = ctx.allocId();
+          allocOrder.set(id, allocSeq++);
+          return id;
+        },
+      };
       const beforeNodes = ctx.tables.node.length;
       const beforeDefs = ctx.tables.field_def.length;
-      const nid = V.forkBranchToSibling(ctx, branchId);
+      const nid = V.forkBranchToSibling(trackedCtx, branchId);
       const allNodes = ctx.tables.node.slice(beforeNodes).map((n) => n.id);
       const allDefs = ctx.tables.field_def.slice(beforeDefs).map((d) => d.id);
+      const { import_digest: forkDigest } = buildImportInventory(ctx.tables, beforeInv, allocOrder);
       return [nid, 'branch.fork', {
         branch_id: branchId,
         temp_id: nid,
         temp_node_ids: allNodes,
         temp_def_ids: allDefs,
+        fork_digest: forkDigest,
+        default_currency: ctx.defaultCurrency,
       }];
     });
   }
@@ -1395,6 +1507,7 @@ export class TreenodeClient {
         snapshot_id: snapshotId,
         mode,
         branch_name: resolvedBranchName,
+        default_currency: ctx.defaultCurrency,
         temp_id: mode === 'branch' || mode === 'copy' ? resId : undefined,
         ...(mainBr ? { temp_main_id: mainBr.id } : {}),
         ...(allNodes ? { temp_node_ids: allNodes } : {}),

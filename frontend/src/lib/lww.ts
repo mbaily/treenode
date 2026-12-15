@@ -86,14 +86,96 @@ export function mergeLwwMaps(base: LwwMap, incoming: LwwMap): LwwMap {
   return out;
 }
 
-const TEMP_WIKILINK_RE = /\[\[#(-\d+)(?=[\]|#])/g;
+const TEMP_WIKILINK_RE = /\[\[([ \t]*)#(-\d+)(?=[ \t]*(?:\\?\||\]|#))/g;
 
 export function remapWikilinksText(text: string, nodeMap: Record<string, number>): string {
-  if (!text || !text.includes('[[#-')) return text;
-  return text.replace(TEMP_WIKILINK_RE, (full, negId: string) => {
+  if (!text || !text.includes('[[') || !text.includes('#-')) return text;
+  return text.replace(TEMP_WIKILINK_RE, (full, ws: string, negId: string) => {
     const mapped = nodeMap[negId];
-    return mapped !== undefined ? `[[#${mapped}` : full;
+    return mapped !== undefined ? `[[${ws}#${mapped}` : full;
   });
+}
+
+export function remapSnapshotPayload(
+  payloadJson: string,
+  nodeMap: Record<string, number> | undefined,
+  typeMap: Record<string, number> | undefined,
+): string {
+  if (!payloadJson || (!nodeMap && !typeMap)) return payloadJson;
+  let root: unknown;
+  try {
+    root = JSON.parse(payloadJson);
+  } catch {
+    return payloadJson;
+  }
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return payloadJson;
+  let changed = false;
+
+  const walk = (node: Record<string, unknown>) => {
+    if (node.orig_id != null && nodeMap) {
+      const mapped = nodeMap[String(node.orig_id)];
+      if (mapped !== undefined) {
+        node.orig_id = mapped;
+        changed = true;
+      }
+    }
+    if (node.type_id != null && typeMap) {
+      const mapped = typeMap[String(node.type_id)];
+      if (mapped !== undefined) {
+        node.type_id = mapped;
+        changed = true;
+      }
+    }
+    if (typeof node.notes === 'string' && nodeMap) {
+      const next = remapWikilinksText(node.notes, nodeMap);
+      if (next !== node.notes) {
+        node.notes = next;
+        changed = true;
+      }
+    }
+    if (Array.isArray(node.adhoc_defs) && nodeMap) {
+      for (const d of node.adhoc_defs) {
+        if (d && typeof d === 'object' && d.options && typeof d.options === 'object') {
+          const opts = d.options as Record<string, unknown>;
+          if (typeof opts.default_value === 'string') {
+            const next = remapFieldDefault(d.kind, opts.default_value, nodeMap);
+            if (next !== opts.default_value) {
+              opts.default_value = next;
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    if (Array.isArray(node.values) && nodeMap) {
+      for (const v of node.values) {
+        if (v && typeof v === 'object' && typeof v.value_text === 'string') {
+          if (v.kind === 'node_link') {
+            const mapped = nodeMap[v.value_text];
+            if (mapped !== undefined) {
+              v.value_text = String(mapped);
+              v.value_num = mapped;
+              changed = true;
+            }
+          } else if (v.kind === 'text') {
+            const next = remapWikilinksText(v.value_text, nodeMap);
+            if (next !== v.value_text) {
+              v.value_text = next;
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const c of node.children) {
+        if (c && typeof c === 'object' && !Array.isArray(c)) walk(c as Record<string, unknown>);
+      }
+    }
+  };
+
+  walk(root as Record<string, unknown>);
+  return changed ? JSON.stringify(root) : payloadJson;
 }
 
 function remapFieldDefault(kind: unknown, value: string, nodeMap: Record<string, number>): string {
@@ -154,16 +236,22 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
   }
 
   return {
-    type: tables.type.map((t) => ({
-      ...t,
-      id: mapReq(tmap, t.id),
-      parent_id: mapNum(tmap, t.parent_id),
-      child_type_id: mapNum(tmap, t.child_type_id),
-    })),
-    type_default_tag: tables.type_default_tag.map((r) => ({
-      ...r,
-      type_id: mapReq(tmap, r.type_id),
-    })),
+    type: dedupByKey(
+      tables.type.map((t) => ({
+        ...t,
+        id: mapReq(tmap, t.id),
+        parent_id: mapNum(tmap, t.parent_id),
+        child_type_id: mapNum(tmap, t.child_type_id),
+      })),
+      (t) => t.id,
+    ),
+    type_default_tag: dedupByKey(
+      tables.type_default_tag.map((r) => ({
+        ...r,
+        type_id: mapReq(tmap, r.type_id),
+      })),
+      (r) => `${r.type_id}\0${r.tag}`,
+    ),
     node: tables.node.map((n) => ({
       ...n,
       id: mapReq(nmap, n.id),
@@ -177,14 +265,17 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
       ...r,
       node_id: mapReq(nmap, r.node_id),
     })),
-    field_def: tables.field_def.map((d) => ({
-      ...d,
-      id: mapReq(fmap, d.id),
-      owner_id: d.owner_kind === 'type' ? mapReq(tmap, d.owner_id) : mapReq(nmap, d.owner_id),
-      overrides_def_id: mapNum(fmap, d.overrides_def_id),
-      default_value: nmap && d.default_value != null
-        ? remapFieldDefault(d.kind, d.default_value, nmap) : d.default_value,
-    })),
+    field_def: dedupByKey(
+      tables.field_def.map((d) => ({
+        ...d,
+        id: mapReq(fmap, d.id),
+        owner_id: d.owner_kind === 'type' ? mapReq(tmap, d.owner_id) : mapReq(nmap, d.owner_id),
+        overrides_def_id: mapNum(fmap, d.overrides_def_id),
+        default_value: nmap && d.default_value != null
+          ? remapFieldDefault(d.kind, d.default_value, nmap) : d.default_value,
+      })),
+      (d) => d.id,
+    ),
     field_value: tables.field_value.map((v) => {
       const nid = mapReq(nmap, v.node_id);
       const did = mapReq(fmap, v.field_def_id);
@@ -202,19 +293,28 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
       }
       return { ...v, node_id: nid, field_def_id: did, value_text, value_num };
     }),
-    bookmark: tables.bookmark.map((b) => ({
-      ...b,
-      id: mapReq(bmap, b.id),
-      node_id: mapReq(nmap, b.node_id),
-    })),
-    saved_search: tables.saved_search.map((s) => ({
-      ...s,
-      id: mapReq(smap, s.id),
-    })),
-    voice_readout: (tables.voice_readout ?? []).map((v) => ({
-      ...v,
-      id: mapReq(vmap, v.id),
-    })),
+    bookmark: dedupByKey(
+      tables.bookmark.map((b) => ({
+        ...b,
+        id: mapReq(bmap, b.id),
+        node_id: mapReq(nmap, b.node_id),
+      })),
+      (b) => b.id,
+    ),
+    saved_search: dedupByKey(
+      tables.saved_search.map((s) => ({
+        ...s,
+        id: mapReq(smap, s.id),
+      })),
+      (s) => s.id,
+    ),
+    voice_readout: dedupByKey(
+      (tables.voice_readout ?? []).map((v) => ({
+        ...v,
+        id: mapReq(vmap, v.id),
+      })),
+      (v) => v.id,
+    ),
     planner_profile: dedupByKey(
       (tables.planner_profile ?? []).map((p) => ({
         ...p,
@@ -246,22 +346,32 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
       }),
       (r) => r.key,
     ),
-    node_branch: tables.node_branch.map((b) => ({
-      ...b,
-      id: mapReq(brmap, b.id),
-      node_id: mapReq(nmap, b.node_id),
-      stash_node_id: mapNum(nmap, b.stash_node_id),
-      base_snapshot_id: mapNum(nsmap, b.base_snapshot_id),
-    })),
-    node_snapshot: tables.node_snapshot.map((s) => ({
-      ...s,
-      id: mapReq(nsmap, s.id),
-      node_id: mapReq(nmap, s.node_id),
-    })),
-    db_snapshot: tables.db_snapshot.map((s) => ({
-      ...s,
-      id: mapReq(dsmap, s.id),
-    })),
+    node_branch: dedupByKey(
+      tables.node_branch.map((b) => ({
+        ...b,
+        id: mapReq(brmap, b.id),
+        node_id: mapReq(nmap, b.node_id),
+        stash_node_id: mapNum(nmap, b.stash_node_id),
+        base_snapshot_id: mapNum(nsmap, b.base_snapshot_id),
+      })),
+      (b) => b.id,
+    ),
+    node_snapshot: dedupByKey(
+      tables.node_snapshot.map((s) => ({
+        ...s,
+        id: mapReq(nsmap, s.id),
+        node_id: mapReq(nmap, s.node_id),
+        payload: (nmap || tmap) ? remapSnapshotPayload(s.payload, nmap, tmap) : s.payload,
+      })),
+      (s) => s.id,
+    ),
+    db_snapshot: dedupByKey(
+      tables.db_snapshot.map((s) => ({
+        ...s,
+        id: mapReq(dsmap, s.id),
+      })),
+      (s) => s.id,
+    ),
   };
 }
 

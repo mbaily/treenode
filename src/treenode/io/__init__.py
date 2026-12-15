@@ -14,7 +14,7 @@ from pathlib import Path
 
 from treenode.core import ops
 from treenode.core.query import resolve_node_ref
-from treenode.core.store import Store, Tx
+from treenode.core.store import Store, Tx, import_inventory
 from treenode.errors import NotFoundError, ValidationError
 from treenode.io import csv_io, json_io, jsonl_io, markdown, opml, text
 
@@ -123,27 +123,6 @@ def export_text(store: Store, fmt: str, roots: list[int] | None = None) -> str:
         return mod.export(store, roots)
 
 
-def import_inventory(tx: Tx, start: int = 0) -> tuple[dict[str, list[int]], str]:
-    """Pair new IDs in parser order. Detect divergent merges even at equal counts."""
-    ids: dict[str, list[int]] = {}
-    ordinal: dict[tuple[str, int], int] = {}
-    digest = hashlib.sha256()
-    for op in tx.ops[start:]:
-        if op["op"] != "i" or "id" not in op["row"]:
-            continue
-        kind, row = op["t"], op["row"]
-        entries = ids.setdefault(kind, [])
-        ordinal[kind, row["id"]] = len(entries)
-        entries.append(row["id"])
-        # Local and server IDs differ. Encode references within the import
-        # by insertion order instead, including the owner of each checkbox.
-        parent = ordinal.get((kind, row.get("parent_id")))
-        owner = ordinal.get((row.get("owner_kind"), row.get("owner_id")))
-        shape = (kind, row.get("name"), row.get("kind"), parent, owner)
-        digest.update(json.dumps(shape, ensure_ascii=False).encode("utf-8"))
-    return ids, digest.hexdigest()
-
-
 def import_text(
     store: Store,
     fmt: str,
@@ -156,6 +135,7 @@ def import_text(
     merge: bool = False,
     merge_key: str | None = None,
     stats: dict[str, int] | None = None,
+    default_currency: str = ops.DEFAULT_CURRENCY,
 ) -> list[int]:
     """Import nodes into the store as one undo group. Returns the top-level
     imported/matched node ids."""
@@ -173,6 +153,17 @@ def import_text(
                     tx, data, dst_parent,
                     position=dst_pos, merge=merge, merge_key=merge_key, stats=stats,
                 )
+            elif fmt == "csv":
+                new_ids = mod.import_(tx, data, dst_parent, default_currency=default_currency)
+                if dst_pos is not None and new_ids:
+                    cur_pos = dst_pos
+                    for nid in new_ids:
+                        ops._detach(tx, "node", nid)
+                        ops._attach(tx, "node", nid, dst_parent, cur_pos)
+                        cur_pos += 1
+                if stats is not None:
+                    stats["created"] = stats.get("created", 0) + len(new_ids)
+                    stats.setdefault("updated", 0)
             else:
                 new_ids = mod.import_(tx, data, dst_parent)
                 if dst_pos is not None and new_ids:

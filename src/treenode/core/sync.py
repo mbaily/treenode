@@ -20,7 +20,7 @@ from treenode.core import typesys as T
 from treenode.core import versioning as V
 from treenode.core.fields import Kind
 from treenode.core.query import resolve_node_ref, run_query, strip_query_prefix
-from treenode.core.store import ConflictError, Store
+from treenode.core.store import ConflictError, Store, import_inventory
 from treenode.core.tags import normalize_tag
 from treenode.db.schema import ROOT_TYPE_ID, SCHEMA_VERSION, utc_now
 from treenode.errors import (
@@ -49,7 +49,7 @@ SYNC_TABLES: tuple[str, ...] = (
     "db_snapshot",
 )
 
-_TEMP_WIKILINK_RE = re.compile(r"\[\[#(-\d+)(?=[\]|#])")
+_TEMP_WIKILINK_RE = re.compile(r"\[\[([ \t]*)#(-\d+)(?=[ \t]*(?:\\?\||\]|#))")
 
 
 def normalize_ts(ts: str | None) -> str:
@@ -239,15 +239,81 @@ def _get_changes_since_in_snapshot(
 
 def remap_wikilinks_text(text: str, node_map: dict[str, int]) -> str:
     """Replace `[[#-123...]]` temp ID references in Markdown notes/text using `node_map`."""
-    if not text or not node_map or "[[#-" not in text:
+    if not text or not node_map or "[[" not in text or "#-" not in text:
         return text
 
     def _sub(m: re.Match[str]) -> str:
-        tid = m.group(1)
+        ws, tid = m.group(1), m.group(2)
         mapped = node_map.get(tid)
-        return f"[[#{mapped}" if mapped is not None else m.group(0)
+        return f"[[{ws}#{mapped}" if mapped is not None else m.group(0)
 
     return _TEMP_WIKILINK_RE.sub(_sub, text)
+
+
+def remap_snapshot_payload(
+    payload_json: str,
+    node_map: dict[str, int] | None,
+    type_map: dict[str, int] | None,
+) -> str:
+    """Remap temporary node/type IDs and wikilinks inside a `node_snapshot.payload` JSON string."""
+    if not payload_json or (not node_map and not type_map):
+        return payload_json
+    try:
+        root = json.loads(payload_json)
+    except (TypeError, ValueError):
+        return payload_json
+    if not isinstance(root, dict):
+        return payload_json
+    nmap = node_map or {}
+    tmap = type_map or {}
+    changed = False
+
+    def _walk(node: dict[str, Any]) -> None:
+        nonlocal changed
+        oid = node.get("orig_id")
+        if oid is not None and str(oid) in nmap:
+            node["orig_id"] = nmap[str(oid)]
+            changed = True
+        tid = node.get("type_id")
+        if tid is not None and str(tid) in tmap:
+            node["type_id"] = tmap[str(tid)]
+            changed = True
+        notes = node.get("notes")
+        if isinstance(notes, str) and nmap:
+            new_notes = remap_wikilinks_text(notes, nmap)
+            if new_notes != notes:
+                node["notes"] = new_notes
+                changed = True
+        for d in node.get("adhoc_defs") or ():
+            if isinstance(d, dict) and isinstance(d.get("options"), dict):
+                dv = d["options"].get("default_value")
+                if isinstance(dv, str) and nmap:
+                    new_dv = remap_field_default(d.get("kind"), dv, nmap)
+                    if new_dv != dv:
+                        d["options"]["default_value"] = new_dv
+                        changed = True
+        for v in node.get("values") or ():
+            if isinstance(v, dict) and isinstance(v.get("value_text"), str) and nmap:
+                kind = v.get("kind")
+                vt = v["value_text"]
+                if kind == "node_link" and vt in nmap:
+                    mapped = nmap[vt]
+                    v["value_text"] = str(mapped)
+                    v["value_num"] = mapped
+                    changed = True
+                elif kind == "text":
+                    new_vt = remap_wikilinks_text(vt, nmap)
+                    if new_vt != vt:
+                        v["value_text"] = new_vt
+                        changed = True
+        for c in node.get("children") or ():
+            if isinstance(c, dict):
+                _walk(c)
+
+    _walk(root)
+    if not changed:
+        return payload_json
+    return json.dumps(root, ensure_ascii=False, separators=(",", ":"))
 
 
 class _IdMapper:
@@ -367,9 +433,11 @@ def apply_sync_ops(
         raise ValidationError("ops must be a list")
 
     store.sync()
-    # Check before applying the batch: after a backup restore the batch
-    # itself may advance the server past the client's previous cursor.
-    rewound = base_seq is not None and base_seq > store.sync_seq()
+    # Capture seq before applying the batch: after a backup restore or a
+    # concurrent push from another tab sharing client_id, the batch itself
+    # may advance the server past the client's previous cursor.
+    pre_seq = store.sync_seq()
+    rewound = base_seq is not None and base_seq > pre_seq
     mapper: _IdMapper | None = None
     results: list[dict[str, Any]] = []
     prev_suppress = store._suppress_outbox
@@ -427,10 +495,10 @@ def apply_sync_ops(
                 if _is_temp_id(uid):
                     id_map.setdefault(kind, {})[uid] = sid
 
-    # A lost first response can hide a rewind on the retry, after the
-    # replayed edits have already advanced the server past base_seq.
+    # A lost first response can hide a rewind on the retry, and a second tab
+    # sharing client_id can advance the server before our batch starts.
     stale_base = base_seq is not None and (
-        rewound or any(r.get("duplicate") for r in results)
+        rewound or pre_seq > base_seq or any(r.get("duplicate") for r in results)
         or store.scalar(
             "SELECT 1 FROM sync_change WHERE seq > ? AND client_id IS NOT ? LIMIT 1",
             (base_seq, client_id),
@@ -552,7 +620,8 @@ def _apply_one(
             notes_warn.append("carry-over source no longer live; skipped carry-over")
         carried_nodes: list[int] = []
         carried_defs: list[int] = []
-        with _action("Fill series"):
+        with _action("Fill series") as tx:
+            start = len(tx.ops)
             new_ids = ops.create_series(
                 store, names, parent_id, pos, type_id, tags,
                 carry_from_id=carry_from_id,
@@ -562,12 +631,14 @@ def _apply_one(
             )
             for tid_temp, nid in zip(p.get("temp_ids") or [], new_ids):
                 _rec("node", tid_temp, nid)
+            carry_digest = p.get("carry_digest")
+            carry_ok = carry_digest is None or import_inventory(tx, start)[1] == carry_digest
             carry_temps = p.get("carry_temp_ids") or []
-            if len(carry_temps) == len(carried_nodes):
+            if carry_ok and len(carry_temps) == len(carried_nodes):
                 for tid_temp, nid in zip(carry_temps, carried_nodes):
                     _rec("node", tid_temp, nid)
             carry_def_temps = p.get("carry_def_temp_ids") or []
-            if len(carry_def_temps) == len(carried_defs):
+            if carry_ok and len(carry_def_temps) == len(carried_defs):
                 for tid_temp, did in zip(carry_def_temps, carried_defs):
                     _rec("field_def", tid_temp, did)
         return _res(ids=new_ids)
@@ -722,7 +793,7 @@ def _apply_one(
         return _res()
 
     if op_type in ("node.paste_outline", "node.import_text"):
-        from treenode.io import FORMATS as IO_FORMATS, import_inventory, import_text
+        from treenode.io import FORMATS as IO_FORMATS, import_text
         outline = op_type == "node.paste_outline"
         fmt = "txt" if outline else str(p.get("fmt") or "").lower().strip()
         if fmt not in IO_FORMATS:
@@ -743,17 +814,20 @@ def _apply_one(
         if not text.strip():
             return _res("lww_skipped", reason="empty outline" if outline else "empty import")
         label = f"Merge {fmt}" if (merge or merge_key) else f"Import {fmt}"
+        cur = str(p.get("default_currency") or default_currency)
         with _action(label) as tx:
+            start = len(tx.ops)
             new_ids = import_text(
                 store, fmt, text, parent_id=parent_id,
                 position=pos, where=where, target_id=target_id,
                 merge=merge, merge_key=merge_key,
+                default_currency=cur,
             )
             # Old clients omit import_ids. Refuse ambiguous matches if a
             # concurrent merge or schema change altered which rows got created.
             temps = p.get("import_ids")
             if temps is not None:
-                actual, digest = import_inventory(tx)
+                actual, digest = import_inventory(tx, start)
                 if (not isinstance(temps, dict) or temps.keys() != actual.keys()
                         or digest != p.get("import_digest")):
                     raise ValidationError("import created different rows on the server")
@@ -766,6 +840,54 @@ def _apply_one(
                 for kind, ids in actual.items():
                     for temp, real in zip(temps[kind], ids, strict=True):
                         _rec(kind, temp, real)
+            nmap = mapper.node_map()
+            if nmap:
+                touched_nodes: set[int] = set()
+                touched_defs: set[int] = set()
+                touched_fvs: set[tuple[int, int]] = set()
+                for op in tx.ops[start:]:
+                    t = op["t"]
+                    if op["op"] == "d":
+                        continue
+                    row = op["pk"] if op["op"] == "u" else op["row"]
+                    if t == "node":
+                        touched_nodes.add(row["id"])
+                    elif t == "field_def":
+                        touched_defs.add(row["id"])
+                    elif t == "field_value":
+                        touched_fvs.add((row["node_id"], row["field_def_id"]))
+                for nid in touched_nodes:
+                    nrow = tx.get("node", nid)
+                    if nrow is not None and isinstance(nrow.get("notes"), str):
+                        updated = remap_wikilinks_text(nrow["notes"], nmap)
+                        if updated != nrow["notes"]:
+                            tx.update("node", nid, {"notes": updated})
+                for did in touched_defs:
+                    drow = tx.get("field_def", did)
+                    if drow is not None and isinstance(drow.get("default_value"), str):
+                        updated = remap_field_default(drow["kind"], drow["default_value"], nmap)
+                        if updated != drow["default_value"]:
+                            tx.update("field_def", did, {"default_value": updated})
+                for nid, did in touched_fvs:
+                    fvrow = tx.get("field_value", {"node_id": nid, "field_def_id": did})
+                    drow = tx.get("field_def", did)
+                    if fvrow is None or drow is None or not isinstance(fvrow.get("value_text"), str):
+                        continue
+                    if drow["kind"] == "node_link" and fvrow["value_text"] in nmap:
+                        mapped = nmap[fvrow["value_text"]]
+                        tx.update(
+                            "field_value",
+                            {"node_id": nid, "field_def_id": did},
+                            {"value_text": str(mapped), "value_num": mapped},
+                        )
+                    elif drow["kind"] == "text":
+                        updated = remap_wikilinks_text(fvrow["value_text"], nmap)
+                        if updated != fvrow["value_text"]:
+                            tx.update(
+                                "field_value",
+                                {"node_id": nid, "field_def_id": did},
+                                {"value_text": updated},
+                            )
         return _res(ids=new_ids)
 
     if op_type == "node.change_type":
@@ -780,10 +902,11 @@ def _apply_one(
         ]
         if not live_win:
             return _res("lww_skipped", reason="stale type change")
+        cur = str(p.get("default_currency") or default_currency)
         with _action(f"Change type of {len(live_win)} node(s)") as tx:
             for nid in live_win:
                 tx.claim_lww(f"node:{nid}:type_id", "node", nid)
-            ops.change_node_type(store, live_win, tid)
+            ops.change_node_type(store, live_win, tid, default_currency=cur)
         return _res()
 
     if op_type == "node.move":
@@ -794,7 +917,12 @@ def _apply_one(
             return _res("lww_skipped", reason="target parent not live")
         live_win = [
             i for i in ids
-            if store.index.is_live(i) and lww_wins(store, f"node:{i}:parent_id", ts, writer)
+            if store.index.is_live(i)
+            and lww_wins(store, f"node:{i}:parent_id", ts, writer)
+            and (
+                (pos is None and store.index.get(i).parent_id != parent_id)
+                or lww_wins(store, f"node:{i}:position", ts, writer)
+            )
         ]
         if not live_win:
             return _res("lww_skipped", reason="stale move")
@@ -868,24 +996,27 @@ def _apply_one(
         deep = bool(p.get("deep", True))
         all_nodes: list[int] = []
         all_defs: list[int] = []
-        with _action(f"Clone {len(live_ids)} node(s)"):
+        with _action(f"Clone {len(live_ids)} node(s)") as tx:
+            start = len(tx.ops)
             new_ids = ops.clone_nodes(
                 store, live_ids, parent_id, pos, deep=deep,
                 node_ids_out=all_nodes, def_ids_out=all_defs,
             )
+            clone_digest = p.get("clone_digest")
+            digest_ok = clone_digest is None or import_inventory(tx, start)[1] == clone_digest
             temp_node_ids = p.get("temp_node_ids")
-            if isinstance(temp_node_ids, list) and len(temp_node_ids) == len(all_nodes):
+            if digest_ok and isinstance(temp_node_ids, list) and len(temp_node_ids) == len(all_nodes):
                 for tid_temp, sid in zip(temp_node_ids, all_nodes):
                     _rec("node", tid_temp, sid)
-            else:
+            elif len(live_ids) == len(ids):
                 temp_ids = p.get("temp_ids")
-                if isinstance(temp_ids, list):
+                if isinstance(temp_ids, list) and len(temp_ids) == len(new_ids):
                     for tid_temp, sid in zip(temp_ids, new_ids):
                         _rec("node", tid_temp, sid)
                 elif p.get("temp_id") is not None and len(new_ids) == 1:
                     _rec("node", p["temp_id"], new_ids[0])
             temp_def_ids = p.get("temp_def_ids")
-            if isinstance(temp_def_ids, list) and len(temp_def_ids) == len(all_defs):
+            if digest_ok and isinstance(temp_def_ids, list) and len(temp_def_ids) == len(all_defs):
                 for did_temp, sdid in zip(temp_def_ids, all_defs):
                     _rec("field_def", did_temp, sdid)
         return _res(ids=new_ids)
@@ -896,24 +1027,42 @@ def _apply_one(
             i for i in ids
             if store.index.is_live(i) and lww_wins(store, f"node:{i}:deleted_at", ts, writer)
         ]
-        if not live_win:
+        claim_only = [
+            i for i in ids
+            if not store.index.is_live(i)
+            and (r := store.get("node", i)) is not None
+            and r["deleted_at"] is not None
+            and lww_wins(store, f"node:{i}:deleted_at", ts, writer)
+        ]
+        if not live_win and not claim_only:
             return _res("lww_skipped", reason="already trashed or stale")
-        with _action(f"Delete {len(live_win)} node(s)"):
-            ops.trash_nodes(store, live_win)
+        with _action(f"Delete {len(live_win) or len(claim_only)} node(s)") as tx:
+            for i in live_win + claim_only:
+                tx.claim_lww(f"node:{i}:deleted_at", "node", i)
+            if live_win:
+                ops.trash_nodes(store, live_win)
         return _res()
 
     if op_type == "node.restore":
         ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
         win = [
             i for i in ids
-            if store.get("node", i) is not None
-            and store.get("node", i)["deleted_at"] is not None  # type: ignore[index]
+            if (r := store.get("node", i)) is not None
+            and r["deleted_at"] is not None
             and lww_wins(store, f"node:{i}:deleted_at", ts, writer)
         ]
-        if not win:
+        claim_only = [
+            i for i in ids
+            if store.index.is_live(i)
+            and lww_wins(store, f"node:{i}:deleted_at", ts, writer)
+        ]
+        if not win and not claim_only:
             return _res("lww_skipped", reason="already restored or gone")
-        with _action(f"Restore {len(win)} node(s)"):
-            ops.restore_nodes(store, win)
+        with _action(f"Restore {len(win) or len(claim_only)} node(s)") as tx:
+            for i in win + claim_only:
+                tx.claim_lww(f"node:{i}:deleted_at", "node", i)
+            if win:
+                ops.restore_nodes(store, win)
         return _res()
 
     if op_type == "node.restore_to":
@@ -948,9 +1097,18 @@ def _apply_one(
         return _res()
 
     if op_type == "trash.empty":
+        items = ops.trash_items(store)
+        if not items:
+            return _res(purged=0)
+        trashed = [
+            r["id"] for r in items
+            if lww_wins(store, f"node:{r['id']}:deleted_at", ts, writer)
+        ]
+        if not trashed:
+            return _res("lww_skipped", reason="trash has newer items")
         with _action("Empty trash"):
-            n = ops.empty_trash(store)
-        return _res(purged=n)
+            ops.purge_nodes(store, trashed)
+        return _res(purged=len(trashed))
 
     if op_type == "trash.restore_batch":
         batch = int(p.get("batch", 0))
@@ -971,7 +1129,9 @@ def _apply_one(
         kind = str(p.get("kind") or "string")
         opts = _extract_field_opts(p, mapper, kind)
         cur = str(p.get("default_currency") or default_currency)
-        # Deduplicate concurrent offline creation of the exact same field name+kind
+        # Never bind a temporary field_def ID to an existing or inherited field:
+        # follow-up edits or deletes on the temp ID would mutate/delete the
+        # unrelated (or global type-level) field.
         existing_def = None
         if owner_kind == "node":
             if not store.index.is_live(owner_id):
@@ -987,12 +1147,11 @@ def _apply_one(
                 (d for d in T.effective_type_fields(store, owner_id) if d.name.casefold() == name.casefold()),
                 None,
             )
+        if existing_def is not None:
+            return _res("lww_skipped", reason=f"field {name!r} already exists")
 
         with _action(f"Add field {name!r}") as tx:
-            if existing_def is not None and existing_def.kind.value == kind:
-                did = existing_def.id
-            else:
-                did = ops.add_field_def(store, owner_kind, owner_id, name, kind, default_currency=cur, **opts)
+            did = ops.add_field_def(store, owner_kind, owner_id, name, kind, default_currency=cur, **opts)
             raw_val = p.get("value")
             if owner_kind == "node" and raw_val is not None and str(raw_val).strip() != "":
                 val = _resolve_field_value_input(store, mapper, Kind(kind), raw_val)
@@ -1031,7 +1190,8 @@ def _apply_one(
                 kind, current["default_value"], mapper.node_map(), require_mapped=True,
             )
         cur = str(p.get("default_currency") or default_currency)
-        with _action("Edit field"):
+        with _action("Edit field") as tx:
+            tx.claim_lww(f"fdef:{did}", "field_def", did)
             ops.update_field_def(
                 store,
                 did,
@@ -1040,6 +1200,29 @@ def _apply_one(
                 default_currency=cur,
                 **opts,
             )
+            if kind != current["kind"] and kind in ("node_link", "text"):
+                nmap = mapper.node_map()
+                for v in tx.read("SELECT * FROM field_value WHERE field_def_id = ?", (did,)):
+                    vt = v["value_text"]
+                    if not isinstance(vt, str):
+                        continue
+                    if kind == "node_link":
+                        mapped_text = remap_field_default("node_link", vt, nmap, require_mapped=True)
+                        if mapped_text != vt:
+                            mapped_int = int(mapped_text)
+                            tx.update(
+                                "field_value",
+                                {"node_id": v["node_id"], "field_def_id": did},
+                                {"value_text": mapped_text, "value_num": mapped_int},
+                            )
+                    elif nmap:
+                        updated = remap_wikilinks_text(vt, nmap)
+                        if updated != vt:
+                            tx.update(
+                                "field_value",
+                                {"node_id": v["node_id"], "field_def_id": did},
+                                {"value_text": updated},
+                            )
         return _res()
 
     if op_type == "field_def.delete":
@@ -1060,10 +1243,19 @@ def _apply_one(
         base = store.get("field_def", base_did)
         if store.get("type", tid) is None or base is None:
             return _res("lww_skipped", reason="type or field deleted")
+        existing_ovr = store.read_one(
+            "SELECT id FROM field_def WHERE owner_kind = 'type' AND owner_id = ? AND overrides_def_id = ?",
+            (tid, base_did),
+        )
+        if existing_ovr is not None and not lww_wins(store, f"fdef:{existing_ovr['id']}", ts, writer):
+            return _res("lww_skipped", reason="stale field override")
         opts = {} if p.get("reset") else _extract_field_opts(p, mapper, base["kind"])
+        cur = str(p.get("default_currency") or default_currency)
         with _action("Override field") as tx:
             start = len(tx.ops)
-            ops.set_field_override(store, tid, base_did, **opts)
+            if existing_ovr is not None and not p.get("reset"):
+                tx.claim_lww(f"fdef:{existing_ovr['id']}", "field_def", existing_ovr["id"])
+            ops.set_field_override(store, tid, base_did, default_currency=cur, **opts)
             if p.get("temp_id") is not None:
                 created_dids = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "field_def"]
                 if len(created_dids) == 1:
@@ -1076,8 +1268,9 @@ def _apply_one(
         if store.get("field_def", adhoc_did) is None:
             return _res("lww_skipped", reason="field deleted")
         tid = mapper.resolve("type", p.get("type_id"))
+        cur = str(p.get("default_currency") or default_currency)
         with _action("Promote field"):
-            new_did = ops.promote_field(store, adhoc_did, tid)
+            new_did = ops.promote_field(store, adhoc_did, tid, default_currency=cur)
             _rec("field_def", p.get("temp_id"), new_did)
         return _res(id=new_did)
 
@@ -1088,9 +1281,18 @@ def _apply_one(
         assert src is not None and did is not None and dst is not None
         if not store.index.is_live(src) or not store.index.is_live(dst):
             return _res("lww_skipped", reason="node not live")
-        with _action("Move field"):
+        drow = store.get("field_def", did)
+        if drow is None:
+            return _res("lww_skipped", reason="field_def deleted")
+        if drow["owner_kind"] == "node" and not lww_wins(store, f"fdef:{did}", ts, writer):
+            return _res("lww_skipped", reason="stale field move")
+        if not lww_wins(store, f"fv:{src}:{did}", ts, writer):
+            return _res("lww_skipped", reason="stale field value move")
+        with _action("Move field") as tx:
+            start = len(tx.ops)
             new_did = ops.move_field_to_node(store, src, did, dst)
-            _rec("field_def", p.get("temp_id"), new_did)
+            if any(o["op"] == "i" and o["t"] == "field_def" and o["row"]["id"] == new_did for o in tx.ops[start:]):
+                _rec("field_def", p.get("temp_id"), new_did)
         return _res(id=new_did)
 
     if op_type == "field_def.bulk_add":
@@ -1305,13 +1507,17 @@ def _apply_one(
         tid = mapper.resolve("type", p.get("type_id"))
         parent_id = mapper.resolve("type", p.get("parent_id"))
         assert tid is not None and parent_id is not None
-        if store.get("type", tid) is None or store.get("type", parent_id) is None:
+        trow = store.get("type", tid)
+        if trow is None or store.get("type", parent_id) is None:
             return _res("lww_skipped", reason="type deleted")
         if not lww_wins(store, f"type:{tid}:parent_id", ts, writer):
             return _res("lww_skipped", reason="stale type move")
         pos = int(p["position"]) if p.get("position") is not None else None
+        if (pos is not None or trow["parent_id"] == parent_id) and not lww_wins(store, f"type:{tid}:position", ts, writer):
+            return _res("lww_skipped", reason="stale type move")
+        cur = str(p.get("default_currency") or default_currency)
         with _action("Move type"):
-            ops.move_type(store, tid, parent_id, pos)
+            ops.move_type(store, tid, parent_id, pos, default_currency=cur)
         return _res()
 
     if op_type == "type.shift":
@@ -1334,10 +1540,14 @@ def _apply_one(
         return _res()
 
     if op_type == "type.delete":
+        from treenode.core.store import _TYPE_LWW_COLS
+
         tid = mapper.resolve("type", p.get("type_id"))
         assert tid is not None
         if store.get("type", tid) is None:
             return _res("lww_skipped", reason="already deleted")
+        if not all(lww_wins(store, f"type:{tid}:{col}", ts, writer) for col in _TYPE_LWW_COLS):
+            return _res("lww_skipped", reason="stale type delete")
         with _action("Delete type"):
             ops.delete_type(store, tid, reassign=bool(p.get("reassign", True)))
         return _res()
@@ -1762,8 +1972,11 @@ def _apply_one(
         from_snap = mapper.resolve("node_snapshot", p.get("from_snapshot_id"))
         name = str(p.get("name") or "").strip()
         switch = bool(p.get("switch", True))
+        cur = str(p.get("default_currency") or default_currency)
         with _action(f"Create branch {name!r}"):
-            bid = V.create_branch(store, nid, name, from_snapshot_id=from_snap, switch=switch)
+            bid = V.create_branch(
+                store, nid, name, from_snapshot_id=from_snap, switch=switch, default_currency=cur,
+            )
             _rec("node_branch", p.get("temp_id"), bid)
             if p.get("temp_main_id") is not None:
                 main_br = store.read_one(
@@ -1813,18 +2026,21 @@ def _apply_one(
         assert bid is not None
         if store.get("node_branch", bid) is None:
             return _res("lww_skipped", reason="branch missing")
+        cur = str(p.get("default_currency") or default_currency)
         with _action("Fork branch to sibling") as tx:
             start = len(tx.ops)
-            new_id = V.fork_branch_to_sibling(store, bid, name=p.get("name"))
+            new_id = V.fork_branch_to_sibling(store, bid, name=p.get("name"), default_currency=cur)
             _rec("node", p.get("temp_id"), new_id)
+            fork_digest = p.get("fork_digest")
+            digest_ok = fork_digest is None or import_inventory(tx, start)[1] == fork_digest
             all_nodes = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "node"]
             all_defs = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "field_def"]
             temp_nodes = p.get("temp_node_ids")
-            if isinstance(temp_nodes, list) and len(temp_nodes) == len(all_nodes):
+            if digest_ok and isinstance(temp_nodes, list) and len(temp_nodes) == len(all_nodes):
                 for t_id, s_id in zip(temp_nodes, all_nodes):
                     _rec("node", t_id, s_id)
             temp_defs = p.get("temp_def_ids")
-            if isinstance(temp_defs, list) and len(temp_defs) == len(all_defs):
+            if digest_ok and isinstance(temp_defs, list) and len(temp_defs) == len(all_defs):
                 for t_id, s_id in zip(temp_defs, all_defs):
                     _rec("field_def", t_id, s_id)
         return _res(id=new_id)
@@ -1857,9 +2073,12 @@ def _apply_one(
         mode = str(p.get("mode") or "inplace").strip()
         bname = p.get("branch_name")
         cname = p.get("copy_name")
+        cur = str(p.get("default_currency") or default_currency)
         with _action("Restore snapshot") as tx:
             start = len(tx.ops)
-            res_id = V.restore_node_snapshot(store, sid, mode=mode, branch_name=bname, copy_name=cname)
+            res_id = V.restore_node_snapshot(
+                store, sid, mode=mode, branch_name=bname, copy_name=cname, default_currency=cur,
+            )
             if mode == "branch":
                 _rec("node_branch", p.get("temp_id"), res_id)
                 if p.get("temp_main_id") is not None:
@@ -2009,7 +2228,7 @@ def _remap_replay_dict(
             if r is not None:
                 fkind = r["kind"]
                 def_kinds[did] = fkind
-        if fkind == "node_link" and isinstance(out.get("value_text"), str) and nmap:
+        if fkind == "node_link" and isinstance(out.get("value_text"), str) and out.get("value_num", True) is not None and nmap:
             mapped = nmap.get(out["value_text"])
             if mapped is not None:
                 out["value_text"] = str(mapped)
@@ -2068,6 +2287,8 @@ def _remap_replay_dict(
             out["id"] = mapper.resolve("node_snapshot", out["id"])
         if "node_id" in out and out["node_id"] is not None:
             out["node_id"] = mapper.resolve("node", out["node_id"])
+        if isinstance(out.get("payload"), str) and (nmap or mapper.maps.get("type")):
+            out["payload"] = remap_snapshot_payload(out["payload"], nmap, mapper.maps.get("type"))
     return out
 
 
@@ -2107,6 +2328,7 @@ def _replay_lww_ok(
     from treenode.core.store import _NODE_LWW_COLS, _TYPE_LWW_COLS
 
     keys: set[str] = set()
+    pos_keys: set[str] = set()
     for op in ops_list:
         t, kind = op["t"], op["op"]
         if t == "node":
@@ -2114,10 +2336,14 @@ def _replay_lww_ok(
                 nid = op["pk"]["id"]
                 cols = op["old"] if reverse else op["new"]
                 for col in _NODE_LWW_COLS:
-                    if col in cols and col != "position":
-                        keys.add(f"node:{nid}:{col}")
+                    if col in cols:
+                        if col == "position":
+                            pos_keys.add(f"node:{nid}:position")
+                        else:
+                            keys.add(f"node:{nid}:{col}")
             else:
                 nid = op["row"]["id"]
+                keys.add(f"node:{nid}:purged")
                 for col in _NODE_LWW_COLS:
                     if col != "position":
                         keys.add(f"node:{nid}:{col}")
@@ -2133,10 +2359,14 @@ def _replay_lww_ok(
                 tid = op["pk"]["id"]
                 cols = op["old"] if reverse else op["new"]
                 for col in _TYPE_LWW_COLS:
-                    if col in cols and col != "position":
-                        keys.add(f"type:{tid}:{col}")
+                    if col in cols:
+                        if col == "position":
+                            pos_keys.add(f"type:{tid}:position")
+                        else:
+                            keys.add(f"type:{tid}:{col}")
             else:
                 tid = op["row"]["id"]
+                keys.add(f"type:{tid}:purged")
                 for col in _TYPE_LWW_COLS:
                     if col != "position":
                         keys.add(f"type:{tid}:{col}")
@@ -2159,7 +2389,8 @@ def _replay_lww_ok(
             d = op["pk"] if kind == "u" else op["row"]
             prefix = {"planner_profile": "pp", "planner_context": "pc", "planner_state": "ps"}[t]
             keys.add(f"{prefix}:{d['key'] if t == 'planner_state' else d['id']}")
-    return all(lww_wins(store, k, ts, writer) for k in keys)
+    check = keys if keys else pos_keys
+    return all(lww_wins(store, k, ts, writer) for k in check)
 
 
 def _resolve_field_value_input(

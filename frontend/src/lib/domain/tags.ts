@@ -10,8 +10,10 @@ import { defaultTags } from './typesys';
 
 // Not a tag right after `](` (Markdown link target) or `[[` (wiki heading link).
 // \s as Python's (pystr.PY_WS): tags parsed here must match the server's.
-const TAG_RE = new RegExp(`(?<![^${PY_WS}(\\[{"'])(?<!\\]\\()(?<!\\[\\[)#([\\p{L}\\p{N}_@/-]+)`, 'gu');
-const FULL_TAG_RE = /^[\p{L}\p{N}_@/-]+$/u;
+// Include Unicode combining marks (\p{M}) so `'İ'.toLowerCase() === 'i\u0307'`
+// round-trips idempotently through normalizeTag and parseTags (matches tags.py).
+const TAG_RE = new RegExp(`(?<![^${PY_WS}(\\[{"'])(?<!\\]\\()(?<!\\[\\[)#([\\p{L}\\p{N}\\p{M}_@/-]+)`, 'gu');
+const FULL_TAG_RE = /^[\p{L}\p{N}\p{M}_@/-]+$/u;
 const HAS_ALPHA_RE = /\p{L}/u;
 
 function clean(body: string): string | null {
@@ -49,7 +51,7 @@ export function normalizeTag(tag: string): string {
   return cleaned;
 }
 
-const FULL_TAG_PATTERN_RE = /^[\p{L}\p{N}_@/*?-]+$/u;
+const FULL_TAG_PATTERN_RE = /^[\p{L}\p{N}\p{M}_@/*?-]+$/u;
 
 export function normalizeTagPattern(pattern: string): string {
   let body = pyStrip(pattern);

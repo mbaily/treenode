@@ -26,7 +26,12 @@ from typing import Any
 
 from treenode import __version__
 from treenode.core.store import Store, _q
-from treenode.core.sync import SYNC_TABLES, remap_field_default, remap_wikilinks_text
+from treenode.core.sync import (
+    SYNC_TABLES,
+    remap_field_default,
+    remap_snapshot_payload,
+    remap_wikilinks_text,
+)
 from treenode.db.schema import SCHEMA_VERSION, TABLE_KEYS, monotonic_utc_now
 from treenode.errors import TreenodeError, ValidationError
 
@@ -600,7 +605,7 @@ def _remap_row_dict(
             out["field_def_id"] = _map_id(fmap, out["field_def_id"])
         did = out.get("field_def_id")
         fkind = def_kinds.get(did) if isinstance(did, int) else None
-        if fkind == "node_link" and isinstance(out.get("value_text"), str) and nmap:
+        if fkind == "node_link" and isinstance(out.get("value_text"), str) and out.get("value_num", True) is not None and nmap:
             mapped = nmap.get(out["value_text"])
             if mapped is not None:
                 out["value_text"] = str(mapped)
@@ -657,6 +662,8 @@ def _remap_row_dict(
             out["id"] = _map_id(nsmap, out["id"])
         if "node_id" in out:
             out["node_id"] = _map_id(nmap, out["node_id"])
+        if isinstance(out.get("payload"), str) and (nmap or tmap):
+            out["payload"] = remap_snapshot_payload(out["payload"], nmap, tmap)
     elif table == "db_snapshot":
         if "id" in out:
             out["id"] = _map_id(dsmap, out["id"])
@@ -751,11 +758,34 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
     dsmap = {int(k): int(v) for k, v in (id_map.get("db_snapshot") or {}).items()}
 
     # Snapshot field_def kinds before remapping so we know node_link / text fields
+    # (also scan undo_op so deleted field_defs still remap accurately in undo history).
     def_kinds: dict[int, str] = {}
     for r in conn.execute("SELECT id, kind FROM field_def"):
         def_kinds[r["id"]] = r["kind"]
         if r["id"] in fmap:
             def_kinds[fmap[r["id"]]] = r["kind"]
+    for r in conn.execute("SELECT op FROM undo_op WHERE op LIKE '%\"field_def\"%'"):
+        try:
+            uop = json.loads(r["op"])
+        except (TypeError, ValueError):
+            continue
+        if uop.get("t") != "field_def":
+            continue
+        if uop.get("op") in ("i", "d") and isinstance(uop.get("row"), dict):
+            fid = uop["row"].get("id")
+            fkind = uop["row"].get("kind")
+            if isinstance(fid, int) and isinstance(fkind, str):
+                def_kinds.setdefault(fid, fkind)
+                if fid in fmap:
+                    def_kinds.setdefault(fmap[fid], fkind)
+        elif uop.get("op") == "u" and isinstance(uop.get("pk"), dict):
+            fid = uop["pk"].get("id")
+            for side in ("new", "old"):
+                fkind = (uop.get(side) or {}).get("kind")
+                if isinstance(fid, int) and isinstance(fkind, str):
+                    def_kinds.setdefault(fid, fkind)
+                    if fid in fmap:
+                        def_kinds.setdefault(fmap[fid], fkind)
 
     # 1. Types
     for old, new in tmap.items():
@@ -932,8 +962,14 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
         else:
             conn.execute("UPDATE db_snapshot SET id = ? WHERE id = ?", (new, old))
 
-    # 5. Wikilinks in node.notes and text/node_link field_value rows
+    # 5. Wikilinks in node.notes, text/node_link field_value rows, and node_snapshot.payload
     str_nmap = id_map.get("node")
+    str_tmap = id_map.get("type")
+    if str_nmap or str_tmap:
+        for r in conn.execute("SELECT id, payload FROM node_snapshot"):
+            updated = remap_snapshot_payload(r["payload"], str_nmap, str_tmap)
+            if updated != r["payload"]:
+                conn.execute("UPDATE node_snapshot SET payload = ? WHERE id = ?", (updated, r["id"]))
     if str_nmap:
         for r in conn.execute(
             "SELECT id, kind, default_value FROM field_def WHERE kind IN ('node_link', 'text') "
@@ -942,7 +978,7 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
             updated = remap_field_default(r["kind"], r["default_value"], str_nmap)
             if updated != r["default_value"]:
                 conn.execute("UPDATE field_def SET default_value = ? WHERE id = ?", (updated, r["id"]))
-        for r in conn.execute("SELECT id, notes FROM node WHERE notes LIKE '%[[#-%'"):
+        for r in conn.execute("SELECT id, notes FROM node WHERE notes LIKE '%[[%' AND notes LIKE '%#-%'"):
             updated = remap_wikilinks_text(r["notes"], str_nmap)
             if updated != r["notes"]:
                 conn.execute("UPDATE node SET notes = ? WHERE id = ?", (updated, r["id"]))
@@ -959,7 +995,7 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
                         "WHERE node_id = ? AND field_def_id = ?",
                         (str(mapped), mapped, r["node_id"], r["field_def_id"]),
                     )
-            elif "[[#-" in r["value_text"]:
+            elif "[[" in r["value_text"] and "#-" in r["value_text"]:
                 updated = remap_wikilinks_text(r["value_text"], str_nmap)
                 if updated != r["value_text"]:
                     conn.execute(
@@ -1624,6 +1660,8 @@ def sync_once(
                 need_full_pull = True
             if need_full_pull:
                 store._meta_set("remote_need_full_pull", "1")
+            sync_epoch = int(store.meta_get("remote_sync_epoch", "0") or "0") + 1
+            store._meta_set("remote_sync_epoch", str(sync_epoch))
             store.conn.execute("COMMIT")
             store.index.rebuild()
             store.version += 1
@@ -1641,6 +1679,7 @@ def sync_once(
     # ---- 3. Pull latest server state (full or incremental delta) ------------
     with store.read_snapshot(sync=True):
         current = store.remote_info()
+        cur_epoch = store.meta_get("remote_sync_epoch", "0") or "0"
     if not same_remote(current):
         return superseded(current)
     cur_uuid = current["file_uuid"]
@@ -1664,8 +1703,10 @@ def sync_once(
         # A second TUI process may have synced this replica while our HTTP
         # request was in flight. Never replay older rows over its newer cursor.
         current = store.remote_info()
+        now_epoch = store.meta_get("remote_sync_epoch", "0") or "0"
         if (current is None or current["url"] != remote_url or current["client_id"] != client_id
                 or current["seq"] != cur_seq or current["file_uuid"] != cur_uuid
+                or now_epoch != cur_epoch
                 or (current["need_full_pull"] and not request_full)):
             store.conn.execute("COMMIT")
             result.seq = current["seq"] if current else 0

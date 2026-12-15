@@ -158,6 +158,8 @@ export class SyncEngine {
   tables: DbTables = emptyTables();
   index: NodeIndex = new NodeIndex([]);
   outbox: SyncOp[] = [];
+  /** Op IDs currently in an active `/api/sync/push` request (blocks local undo). */
+  readonly inFlightPushIds = new Set<string>();
   lww: LwwMap = {};
   idMap: IdMap = {};
   /** What IndexedDB holds for this database as of the last save/load (null: unknown, rewrite all). */
@@ -537,14 +539,29 @@ export class SyncEngine {
       { meta: this.meta, tables: this.tables, outbox: this.outbox, lww: this.lww, idMap: this.idMap },
       this.saved,
     );
+    // When this tab has no queued edits (and isn't deleting its own just-pushed
+    // outbox entries), never overwrite or replace IDB if another tab queued ops.
+    if (this.mode === 'synced' && this.outbox.length === 0 && (!previous || previous.outboxSeq.size === 0)) {
+      plan.requireEmptyOutbox = true;
+    }
     this.saved = next;
+    let applied = true;
     try {
-      await applyDbWrite(plan);
+      applied = await applyDbWrite(plan);
     } catch (err) {
       // An aborted transaction changed nothing. Retry from its original
       // baseline so other tabs' unobserved edits survive the retry.
       if (this.saved === next) this.saved = previous;
       throw err;
+    }
+    if (!applied) {
+      if (this.saved === next) this.saved = previous;
+      const fresh = await loadDbBundle(this.dbKey);
+      if (fresh) {
+        this.applyBundle(fresh);
+        this.emit({ type: 'updated' });
+      }
+      return;
     }
     if (plan.dataChanged) this.broadcast({ kind: 'idb-updated', dbKey: this.dbKey });
   }
@@ -648,16 +665,22 @@ export class SyncEngine {
         } else {
           forceFullPull = true;
         }
-        const resp = await this.fetchFn(`${this.apiBase}/api/sync/push`, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            'X-Requested-With': 'treenode',
-          },
-          body: JSON.stringify(pushBody),
-        });
+        let resp: Response;
+        for (const op of batch) this.inFlightPushIds.add(op.op_id);
+        try {
+          resp = await this.fetchFn(`${this.apiBase}/api/sync/push`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'X-Requested-With': 'treenode',
+            },
+            body: JSON.stringify(pushBody),
+          });
+        } finally {
+          for (const op of batch) this.inFlightPushIds.delete(op.op_id);
+        }
         if (resp.status === 404 || resp.status === 503) {
           // An unmounted event reloads the page, losing online-only edits.
           this.setStatus('error', 'Database unavailable. Pending changes will retry.');

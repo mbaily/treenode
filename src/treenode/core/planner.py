@@ -622,13 +622,9 @@ def fit_preview_texts(texts: list[str], budget: int = 60, min_width: int = 8) ->
 
 def _clean_display_name(name: str) -> str:
     """Strip inline hashtags for compact preview display."""
-    from treenode.core.tags import _TAG_RE, _clean
+    from treenode.core.tags import strip_inline_tags
 
-    def _sub(m: re.Match[str]) -> str:
-        return "" if _clean(m.group(1)) is not None else m.group(0)
-
-    cleaned = _TAG_RE.sub(_sub, name)
-    return " ".join(cleaned.split())
+    return strip_inline_tags(name)
 
 
 def build_groups(

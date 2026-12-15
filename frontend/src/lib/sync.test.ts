@@ -1840,4 +1840,156 @@ describe('SyncEngine', () => {
     expect((out[1].payload.creates as Record<string, unknown>[])[0].type_id).toBe(4);
     expect(out[2].payload).toEqual({ ids: [10, 3], def_ids: [11, 4], name: 'old' });
   });
+
+  it('S13/S16: emptyTrash queues node.purge with explicit ids and named saves emit update for existing rows', async () => {
+    const engine = new SyncEngine({
+      dbKey: 'mount:s13-s16',
+      mode: 'synced',
+      apiBase: '/s13',
+      fetchFn: vi.fn(async () => {
+        throw new TypeError('offline');
+      }),
+    });
+    engine.tables.saved_search.push({
+      id: 7, name: 'Inbox', query: '#inbox', position: 0, pinned: 0, view_mode: 'list',
+    });
+    engine.tables.voice_readout.push({
+      id: 8, name: 'Brief', query: '#inbox', max_words: 10, position: 0, pinned: 0, skip_tags: 0,
+    });
+    engine.tables.planner_profile.push({ id: 1, name: 'Default', position: 0 });
+    engine.tables.planner_context.push({
+      id: 9, profile_id: 1, name: 'Errands', tags: '["shop"]', cost: 1, position: 0, pinned: 0,
+    });
+    const client = new TreenodeClient(engine);
+    const nid = await client.createNode('TrashMe');
+    await client.trashNodes([nid]);
+    const purged = await client.emptyTrash();
+    expect(purged).toBe(1);
+    expect(engine.outbox[2].type).toBe('node.purge');
+    expect(engine.outbox[2].payload).toEqual({ ids: [nid] });
+
+    await client.saveSearch('Inbox', '#updated');
+    expect(engine.outbox[3].type).toBe('saved_search.update');
+    expect(engine.outbox[3].payload.search_id).toBe(7);
+
+    await client.saveVoiceReadout('Brief', '#updated', 15, true);
+    expect(engine.outbox[4].type).toBe('voice_readout.update');
+    expect(engine.outbox[4].payload.readout_id).toBe(8);
+
+    await client.savePlannerContext('Errands', ['shop', 'bank'], 2, true, 1);
+    expect(engine.outbox[5].type).toBe('planner_context.update');
+    expect(engine.outbox[5].payload.context_id).toBe(9);
+    engine.destroy();
+  });
+
+  it('S17: blocks local undo for ops whose push is in flight', async () => {
+    let online = false;
+    let releasePush!: () => void;
+    const pushStarted = new Promise<void>((res) => {
+      releasePush = res;
+    });
+    let resolveFetch!: (r: Response) => void;
+    const fetchFn = vi.fn(async (url: string) => {
+      if (!online) throw new TypeError('offline');
+      if (url.endsWith('/api/sync/push')) {
+        releasePush();
+        return new Promise<Response>((res) => {
+          resolveFetch = res;
+        });
+      }
+      return new Response(JSON.stringify({
+        full: false, file_uuid: 'u1', readonly: false, seq: 1, changes: [], lww: {},
+      }), { status: 200 });
+    });
+    const engine = new SyncEngine({
+      dbKey: 'mount:s17-undo', mode: 'synced', apiBase: '/s17', fetchFn,
+    });
+    engine.meta.fileUuid = 'u1';
+    engine.meta.seq = 0;
+    const client = new TreenodeClient(engine);
+    // Queue an edit while offline so it lands in both localUndo and outbox.
+    await client.createNode('InFlight');
+    expect(engine.outbox).toHaveLength(1);
+    const opId = engine.outbox[0].op_id;
+
+    // Reconnect and start pushing — pause while POST /api/sync/push is in flight.
+    online = true;
+    const syncPromise = engine.syncNow();
+    await pushStarted;
+    expect(engine.inFlightPushIds.has(opId)).toBe(true);
+    const undoRes = await client.undo('offline');
+    expect(undoRes.ok).toBe(false);
+    expect(undoRes.message).toMatch(/syncing/i);
+    expect(engine.outbox).toHaveLength(1);
+
+    // Finish push cleanly
+    resolveFetch(new Response(JSON.stringify({
+      ok: true, seq: 1, stale_base: false, id_map: { node: { '-1': 1 } },
+      results: [{ op_id: opId, status: 'applied', id: 1 }],
+    }), { status: 200 }));
+    await syncPromise;
+    expect(engine.inFlightPushIds.size).toBe(0);
+    engine.destroy();
+  });
+
+  it('S18: empty-outbox persist does not wipe another tab concurrent IDB outbox', async () => {
+    const dbKey = 'mount:s18-tab-race';
+    const offlineFetch = vi.fn(async () => {
+      throw new TypeError('offline');
+    });
+    const tabB = new SyncEngine({ dbKey, mode: 'synced', apiBase: '/s18', fetchFn: offlineFetch });
+    const clientB = new TreenodeClient(tabB);
+    await clientB.createNode('FromTabB');
+    await tabB.flush();
+
+    // Tab A starts with empty outbox and no saved baseline (e.g. fresh bootstrap) and calls persist().
+    const tabA = new SyncEngine({ dbKey, mode: 'synced', apiBase: '/s18', fetchFn: offlineFetch });
+    tabA.meta.fileUuid = 'u1';
+    tabA.meta.seq = 5;
+    await tabA.persist();
+
+    // Tab B's queued op must still be intact in IDB and reloaded into Tab A!
+    const stored = await loadDbBundle(dbKey);
+    expect(stored?.outbox.length).toBe(1);
+    expect(stored?.outbox[0].payload.name).toBe('FromTabB');
+    expect(tabA.outbox.length).toBe(1);
+    expect(tabA.tables.node.some((n) => n.name === 'FromTabB')).toBe(true);
+    tabA.destroy();
+    tabB.destroy();
+  });
+
+  it('S13/S15: remaps snapshot payload, spaced/escaped wikilinks, and deduplicates tables on collision', () => {
+    const tables = emptyTables();
+    tables.type.push(
+      { id: 2, parent_id: 1, position: 0, name: 'Task', icon: null, color: null, child_type_id: null },
+      { id: -5, parent_id: 1, position: 1, name: 'Task', icon: null, color: null, child_type_id: null },
+    );
+    tables.node.push({
+      id: -1, parent_id: null, position: 0, type_id: -5, name: 'N',
+      notes: 'Link [[ #-1 \\| Pipe ]] and [[ #-1 ]]',
+      favourite: 0, expanded: 0, created_at: '', modified_at: '',
+      deleted_at: null, deleted_batch: null, orig_parent_id: null, orig_position: null, branch_id: null,
+    });
+    tables.node_snapshot.push({
+      id: -2, node_id: -1, label: 's1', branch_name: 'main', node_count: 1, created_at: '',
+      payload: JSON.stringify({
+        orig_id: -1, name: 'N', notes: 'Snap [[ #-1 \\| Pipe ]]', type_id: -5, type_name: 'Task',
+        manual_tags: [], adhoc_defs: [{ name: 'L', kind: 'node_link', position: 0, options: { default_value: '-1' } }],
+        values: [{ name: 'L', kind: 'node_link', is_adhoc: true, value_text: '-1', value_num: -1, currency_code: null }],
+        children: [],
+      }),
+    });
+    const remapped = remapTables(tables, {
+      node: { '-1': 42 }, type: { '-5': 2 }, node_snapshot: { '-2': 9 },
+    });
+    expect(remapped.type.filter((t) => t.id === 2)).toHaveLength(1);
+    expect(remapped.node[0].notes).toBe('Link [[ #42 \\| Pipe ]] and [[ #42 ]]');
+    const snap = JSON.parse(remapped.node_snapshot[0].payload);
+    expect(snap.orig_id).toBe(42);
+    expect(snap.type_id).toBe(2);
+    expect(snap.notes).toBe('Snap [[ #42 \\| Pipe ]]');
+    expect(snap.adhoc_defs[0].options.default_value).toBe('42');
+    expect(snap.values[0].value_text).toBe('42');
+    expect(snap.values[0].value_num).toBe(42);
+  });
 });

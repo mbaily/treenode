@@ -69,3 +69,6 @@ export function pyCmp(a: string, b: string): number {
 const PY_WS_CHAR_RE = new RegExp(`^[${PY_WS}]$`);
 /** Python's str.isspace() for one character. */
 export const pyIsSpace = (ch: string): boolean => PY_WS_CHAR_RE.test(ch);
+
+/** SQLite's built-in `COLLATE NOCASE` (folds only ASCII A-Z). */
+export const sqliteNocase = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());

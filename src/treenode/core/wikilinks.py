@@ -24,7 +24,7 @@ from markdown_it import MarkdownIt
 
 from treenode.core.index import NodeIndex
 from treenode.core.store import Store
-from treenode.core.tags import _TAG_RE, _clean
+from treenode.core.tags import strip_inline_tags
 
 WIKI_SCHEME = "treenode-wiki://"
 
@@ -45,12 +45,7 @@ def heading_slug(text: str) -> str:
         return re.sub(r"\s+", "-", s)
 
 
-def strip_inline_tags(name: str) -> str:
-    """Remove valid `#tag` tokens from a node name and collapse whitespace."""
-    def _drop(m: re.Match[str]) -> str:
-        return "" if _clean(m.group(1)) is not None else m.group(0)
-
-    return " ".join(_TAG_RE.sub(_drop, name).split())
+# `strip_inline_tags` is imported from `treenode.core.tags` and re-exported here.
 
 
 @dataclass(frozen=True, slots=True)
