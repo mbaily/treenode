@@ -15,7 +15,7 @@ import {
   type Money,
   type ParsedFieldDef,
 } from './fields';
-import { pyCasefold, pyCmp } from './pystr';
+import { pyCasefold, pyCmp, pyIsSpace, pySplit, pyStrip, PY_WS } from './pystr';
 import { normalizeTagPattern, tagMatches } from './tags';
 import { allTypes, defaultTags, effectiveTypeFields, findType, typeSubtree } from './typesys';
 
@@ -92,7 +92,8 @@ interface LexTok {
   end: number;
 }
 
-const CMP_RE = /^([^:=<>!~"]+?)\s*(<=|>=|!=|=|<|>|~)\s*(.*)$/s;
+const CMP_RE = new RegExp(`^([^:=<>!~"]+?)[${PY_WS}]*(<=|>=|!=|=|<|>|~)[${PY_WS}]*(.*)$`, 's');
+const QUOTE_KEY_RE = new RegExp(`[${PY_WS}()]`);
 const PREFIXES = new Set(['type', 'name', 'notes', 'text', 'under', 'children', 'path', 'has', 'defined', 'is', 'sort', 'group']);
 const REL_PREFIXES = new Set(['parent', 'child', 'ancestor', 'descendant']);
 const IS_FLAGS = new Set(['trashed', 'tagged', 'leaf', 'root', 'bookmarked']);
@@ -171,7 +172,7 @@ function lexQuery(text: string): LexTok[] {
     } else if (!inQuote && ch === ')') {
       flush(i);
       tokens.push({ kind: 'RPAREN', value: ')', quoted: false, leadingQuoted: false, start: i, end: i + 1 });
-    } else if (!inQuote && /\s/.test(ch)) {
+    } else if (!inQuote && pyIsSpace(ch)) {
       flush(i);
     } else {
       if (!started) tokStart = i;
@@ -225,7 +226,7 @@ function parsePositiveAtomic(tok: string): Expr {
       }
       if (p === 'sort') {
         const desc = rest.startsWith('-');
-        const key = (desc ? rest.slice(1) : rest).trim();
+        const key = pyStrip(desc ? rest.slice(1) : rest);
         if (!key) throw new QueryError('sort: needs a key');
         return { node: 'sort', spec: { key, desc } };
       }
@@ -239,7 +240,7 @@ function parsePositiveAtomic(tok: string): Expr {
       node: 'term',
       kind: 'cmp',
       value: m[3],
-      field: m[1].trim(),
+      field: pyStrip(m[1]),
       op: m[2],
     };
   }
@@ -300,7 +301,7 @@ class QueryParser {
     const t = this.consume();
     const rest = t.value.slice(t.value.indexOf(':') + 1);
     const desc = rest.startsWith('-');
-    const key = (desc ? rest.slice(1) : rest).trim();
+    const key = pyStrip(desc ? rest.slice(1) : rest);
     if (!key) throw new QueryError('group: needs a key (tag, tagset, type, parent or a field name)');
     return { key, desc };
   }
@@ -310,7 +311,7 @@ class QueryParser {
     const rest = t.value.slice(t.value.indexOf(':') + 1);
     if (!rest) throw new QueryError('sort: needs a key');
     const desc = rest.startsWith('-');
-    const key = (desc ? rest.slice(1) : rest).trim();
+    const key = pyStrip(desc ? rest.slice(1) : rest);
     if (!key) throw new QueryError('sort: needs a key');
     return { key, desc };
   }
@@ -456,8 +457,8 @@ class QueryParser {
 }
 
 export function stripQueryPrefix(raw: string): string {
-  const s = raw.trim();
-  return s.startsWith('?') ? s.slice(1).trim() : s;
+  const s = pyStrip(raw);
+  return s.startsWith('?') ? pyStrip(s.slice(1)) : s;
 }
 
 export function parseQuery(text: string): ParsedQuery {
@@ -466,19 +467,19 @@ export function parseQuery(text: string): ParsedQuery {
 
 function formatGroup(g: GroupSpec): string {
   const prefix = g.desc ? '-' : '';
-  if (/[\s()]/.test(g.key)) return `group:${prefix}"${g.key}"`;
+  if (QUOTE_KEY_RE.test(g.key)) return `group:${prefix}"${g.key}"`;
   return `group:${prefix}${g.key}`;
 }
 
 function formatSort(s: SortSpec): string {
   const prefix = s.desc ? '-' : '';
-  if (/[\s()]/.test(s.key)) return `sort:${prefix}"${s.key}"`;
+  if (QUOTE_KEY_RE.test(s.key)) return `sort:${prefix}"${s.key}"`;
   return `sort:${prefix}${s.key}`;
 }
 
 export function combineQueryClause(clause: string, filterQuery = ''): string {
-  const c = clause.trim();
-  const q = filterQuery.trim();
+  const c = pyStrip(clause);
+  const q = pyStrip(filterQuery);
   if (!q) return c;
   if (!c) return q;
   const parsed = parseQuery(q);
@@ -509,7 +510,7 @@ export function combineQueryClause(clause: string, filterQuery = ''): string {
     pos = e;
   }
   body += q.slice(pos);
-  body = body.trim().replace(/\s+/g, ' ');
+  body = pySplit(body).join(' ');
   if (!body) return `${c} ${sortsText}`;
   if (parsed.expr.node === 'or') return `${c} (${body}) ${sortsText}`;
   return `${c} ${body} ${sortsText}`;
@@ -579,7 +580,7 @@ function isoWeekInfo(y: number, m: number, d: number): [number, number] {
 }
 
 function shiftLocalDate(now: Date, spec: string): Date | null {
-  const sl = spec.trim().toLowerCase();
+  const sl = pyStrip(spec).toLowerCase();
   const ld = localDateOf(now);
   const makeLocal = (d: LocalDate): Date =>
     new Date(d.y, d.m - 1, d.d, now.getHours(), now.getMinutes(), now.getSeconds(), now.getMilliseconds());
@@ -692,7 +693,7 @@ export function expandDateTemplates(text: string, now?: Date): string {
   if (!text.includes('{{')) return text;
   const nowDt = now ?? new Date();
   return text.replace(DATE_TPL_RE, (full, body: string) => {
-    if (!body.trim()) throw new QueryError('empty date template {{}}');
+    if (!pyStrip(body)) throw new QueryError('empty date template {{}}');
     const ci = body.indexOf(':');
     let target = nowDt;
     let fmt = body;
@@ -714,7 +715,7 @@ function parseDateQuery(
   raw: string,
   now: Date,
 ): { kind: 'date'; value: LocalDate } | { kind: 'datetime'; value: number } | null {
-  const s = raw.trim();
+  const s = pyStrip(raw);
   const sl = s.toLowerCase();
   const today = localDateOf(now);
 
@@ -1223,8 +1224,8 @@ function evalMetaCmp(
       }
       return out;
     }
-    if (!/^[+-]?\d+$/.test(raw.trim())) return out;
-    const rhs = Number(raw.trim());
+    if (!/^[+-]?\d+$/.test(pyStrip(raw))) return out;
+    const rhs = Number(pyStrip(raw));
     for (const i of cands) {
       if (applyCmpOp(op, ctx.idx.ancestors(i).length, rhs)) out.add(i);
     }

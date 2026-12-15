@@ -362,7 +362,7 @@ export interface DbMetaRecord {
   defaultCurrency: string;
   lastSyncedAt: string | null;
   createdAt: string;
-  nextTempId: number; // starts at -1, decrements on each offline temp entity
+  nextTempId: number; // cached tabs start at a random negative ID and count down; local DBs count up
   /**
    * An op was rejected or LWW-skipped after it was applied optimistically, so
    * local rows may differ from the server's: the next pull must be a full one.

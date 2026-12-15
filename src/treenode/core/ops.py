@@ -1519,11 +1519,11 @@ def rename_type(store: Store, type_id: int, name: str) -> None:
 def set_type_style(store: Store, type_id: int, *, icon: str | None = None,
                    color: str | None = None) -> None:
     with store.action("Edit type style") as tx:
-        T.get_type(tx, type_id)
-        if tx.update("type", type_id, {"icon": icon or None, "color": color or None}):
-            tx.emit_sync("type.style", {
-                "type_id": type_id, "icon": icon or None, "color": color or None,
-            })
+        current = T.get_type(tx, type_id)
+        changes = {k: v for k, v in (("icon", icon or None), ("color", color or None))
+                   if getattr(current, k) != v}
+        if changes and tx.update("type", type_id, changes):
+            tx.emit_sync("type.style", {"type_id": type_id, **changes})
 
 
 def set_type_child_type(store: Store, type_id: int, child_type_id: int | None) -> None:
@@ -1549,7 +1549,11 @@ def set_type_default_tags(store: Store, type_id: int, tags: Iterable[str]) -> No
         for t in sorted(norm - have):
             tx.insert("type_default_tag", {"type_id": type_id, "tag": t})
         if have != norm:
-            tx.emit_sync("type.style", {"type_id": type_id, "tags": sorted(norm)})
+            # Older servers read the full list. New servers merge only the diff.
+            tx.emit_sync("type.style", {
+                "type_id": type_id, "tags": sorted(norm),
+                "add_tags": sorted(norm - have), "remove_tags": sorted(have - norm),
+            })
 
 
 def move_type(store: Store, type_id: int, parent_id: int, position: int | None = None) -> None:
@@ -1680,15 +1684,18 @@ def _validate_search_view_mode(view_mode: str) -> str:
 
 def save_search(store: Store, name: str, query: str, *, view_mode: str | None = None) -> int:
     from treenode.core.query import strip_query_prefix
+    name = name.strip()
     q = strip_query_prefix(query)
+    if not q:
+        raise ValidationError("query cannot be empty")
     vm = _validate_search_view_mode(view_mode) if view_mode is not None else None
     with store.action(f"Save search {name!r}") as tx:
-        if not name.strip():
+        if not name:
             raise ValidationError("search name cannot be empty")
         old = tx.read_one("SELECT id FROM saved_search WHERE name = ?", (name,))
         if old is not None:
             patch: dict[str, Any] = {"query": q}
-            payload: dict[str, Any] = {"name": name, "query": q, "search_id": old["id"]}
+            payload: dict[str, Any] = {"query": query, "search_id": old["id"]}
             if vm is not None:
                 patch["view_mode"] = vm
                 payload["view_mode"] = vm
@@ -1699,7 +1706,7 @@ def save_search(store: Store, name: str, query: str, *, view_mode: str | None = 
         sid = tx.insert("saved_search", {"name": name, "query": q,
                                          "position": _count(tx, "saved_search"),
                                          "view_mode": insert_vm})
-        payload = {"name": name, "query": q, "temp_id": sid}
+        payload = {"name": name, "query": query, "temp_id": sid}
         if insert_vm != "list":
             payload["view_mode"] = insert_vm
         tx.emit_sync("saved_search.save", payload)
@@ -1711,9 +1718,11 @@ def update_search_query(store: Store, search_id: int, query: str) -> None:
     from treenode.core.query import strip_query_prefix
 
     q = strip_query_prefix(query)
+    if not q:
+        raise ValidationError("query cannot be empty")
     with store.action("Edit saved search") as tx:
         if tx.update("saved_search", search_id, {"query": q}):
-            tx.emit_sync("saved_search.update", {"search_id": search_id, "query": q})
+            tx.emit_sync("saved_search.update", {"search_id": search_id, "query": query})
 
 
 def delete_search(store: Store, search_id: int) -> None:
@@ -1760,7 +1769,8 @@ def rename_search(store: Store, search_id: int, name: str) -> None:
             row = tx.get("saved_search", search_id)
             assert row is not None
             tx.emit_sync("saved_search.update", {
-                "search_id": search_id, "name": name, "query": row["query"],
+                "search_id": search_id, "name": name, "rename_only": True,
+                "query": "?" + row["query"],  # required by older servers
             })
 
 

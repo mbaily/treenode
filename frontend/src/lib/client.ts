@@ -973,8 +973,8 @@ export class TreenodeClient {
 
   setTypeStyle(typeId: number, icon: string | null, color: string | null, tags: string[], opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Edit type', opts, (ctx) => {
-      ops.setTypeStyle(ctx, typeId, icon, color, tags);
-      return [undefined, 'type.style', { type_id: typeId, icon, color, tags }];
+      const changes = ops.setTypeStyle(ctx, typeId, icon, color, tags);
+      return [undefined, 'type.style', { type_id: typeId, ...changes }];
     });
   }
 
@@ -1040,8 +1040,16 @@ export class TreenodeClient {
 
   updateSavedSearch(searchId: number, name: string, query: string, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Edit saved search', opts, (ctx) => {
+      const row = ctx.tables.saved_search.find((s) => s.id === searchId);
+      const oldName = row?.name;
+      const oldQuery = row?.query;
       ops.updateSavedSearch(ctx, searchId, name, query);
-      return [undefined, 'saved_search.update', { search_id: searchId, name, query }];
+      const renamed = row?.name !== oldName;
+      return [undefined, 'saved_search.update', {
+        search_id: searchId, query,
+        ...(renamed && { name }),
+        ...(renamed && row?.query === oldQuery && { rename_only: true }),
+      }];
     });
   }
 

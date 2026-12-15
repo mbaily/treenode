@@ -144,6 +144,9 @@ fuzzy_score_cases = [
 ]
 fuzzy_q = ["cel", "alp", "prj b", "inb"]
 query_cases = [
+    "Alpha\x85OR\x1cBeta",
+    "Alpha\ufeffOR\ufeffBeta",
+    'name:Alpha sort:"\x85name\x1c"',
     "#active",
     "#work/*",
     "#*",

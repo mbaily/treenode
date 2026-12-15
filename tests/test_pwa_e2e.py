@@ -1864,3 +1864,51 @@ def test_readonly_reconnect_and_cancel_cache_removal(tmp_path):
         srv.should_exit = True
         th.join(timeout=5)
         reg.close_all()
+
+
+def test_two_cached_tabs_create_offline_then_reload_and_push(tmp_path):
+    """Suspended tabs can edit the same cached snapshot before receiving broadcasts."""
+    from playwright.sync_api import sync_playwright
+
+    db = tmp_path / "shared.db"
+    tui = Store.open(db)
+    ops.create_node(tui, "Existing")
+    srv, th, reg, port = _start_multi_server({"shared": db})
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            context = browser.new_context()
+            # Force both tabs to work from their original snapshot.
+            context.add_init_script("window.BroadcastChannel = undefined")
+            a, b = context.new_page(), context.new_page()
+            a.goto(f"{base}/")
+            a.wait_for_selector("input[aria-label='Enable offline mode for shared']")
+            a.evaluate("() => navigator.serviceWorker.ready.then(() => true)")
+            a.click("input[aria-label='Enable offline mode for shared']")
+            a.wait_for_selector("text=Offline mode enabled for shared")
+            for tab in (a, b):
+                tab.goto(f"{base}/shared/")
+                tab.wait_for_selector("#tree a:has-text('Existing')")
+
+            context.set_offline(True)
+            for tab, name in [(a, "From A"), (b, "From B")]:
+                tab.fill("input[aria-label='new top-level node']", name)
+                tab.click("button[aria-label='Add node']")
+                _wait_idb_has(tab, name)
+            b.close()
+            a.reload()
+            for name in ["From A", "From B"]:
+                a.wait_for_selector(f"#tree a:has-text('{name}')", timeout=6000)
+
+            context.set_offline(False)
+            for name in ["From A", "From B"]:
+                a.wait_for_selector(f"#tree li[id^='row-']:not([id^='row--']) a:has-text('{name}')", timeout=10000)
+            tui.sync()
+            assert sorted(tui.index.get(i).name for i in tui.index.walk()) == ["Existing", "From A", "From B"]
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()
+        tui.close()

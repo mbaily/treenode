@@ -890,8 +890,8 @@
   async function handleSaveTreeFilter(e: SubmitEvent) {
     e.preventDefault();
     const name = saveFilterName.trim();
-    const query = stripQueryPrefix(ctrl.treeFilter);
-    if (!name || !query) return;
+    const query = ctrl.treeFilter;
+    if (!name || !stripQueryPrefix(query)) return;
     const res = await ctrl.run(() => ctrl.client.saveSearch(name, query), '');
     if (res) {
       saveFilterName = '';

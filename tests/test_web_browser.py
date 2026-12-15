@@ -49,7 +49,11 @@ def server(tmp_path):
             break
         time.sleep(0.05)
     tui = Store.open(db)  # the terminal app, editing simultaneously
-    yield f"http://127.0.0.1:{port}", store, tui
+    # Test polling must never use the server thread's SQLite connection.
+    # Retain the web session for setup and undo-history assertions.
+    observer = Store.open(db, session="web")
+    yield f"http://127.0.0.1:{port}", observer, tui
+    observer.close()
     srv.should_exit = True
     t.join(timeout=5)
     tui.close()

@@ -1,4 +1,5 @@
 import 'fake-indexeddb/auto';
+import * as idb from './idb';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createLocalDb,
@@ -356,6 +357,22 @@ describe('Per-row IndexedDB storage', () => {
     expect(await rowCount(meta.dbKey)).toBe(0);
   });
 
+  it('a late acknowledgement cannot remove a new op at a reused outbox position', async () => {
+    const { dbKey } = await createLocalDb('Queue');
+    const bundle = (await loadDbBundle(dbKey))!;
+    const op = { op_id: 'old', type: 'node.rename', ts: monotonicUtcNow(), payload: {} };
+    bundle.outbox = [op];
+    await saveDbBundle(bundle);
+    const stale = savedStateOf(bundle);
+    bundle.outbox = [];
+    const ack = planDbWrite(bundle, stale);
+    await applyDbWrite(ack.plan);
+    bundle.outbox = [{ ...op, op_id: 'next' }];
+    await applyDbWrite(planDbWrite(bundle, ack.next).plan);
+    await applyDbWrite(ack.plan);
+    expect((await loadDbBundle(dbKey))!.outbox).toEqual(bundle.outbox);
+  });
+
   it('keeps databases apart and a full save replaces stale rows', async () => {
     const a = await createLocalDb('A');
     const b = await createLocalDb('B');
@@ -547,6 +564,36 @@ describe('Per-row IndexedDB storage', () => {
     expect(stored.notes).toBe('');
   });
 
+  it('a cross-tab reload cannot replace a local edit made while reading IndexedDB', async () => {
+    const meta = await createLocalDb('Tabs');
+    const engine = new SyncEngine({ dbKey: meta.dbKey, mode: 'local', apiBase: '/' });
+    let channel!: BroadcastChannel;
+    vi.stubGlobal('BroadcastChannel', class {
+      constructor() { channel = this as unknown as BroadcastChannel; }
+      postMessage() {}
+      close() {}
+    });
+    try {
+      await engine.init();
+      const load = idb.loadDbBundle;
+      vi.spyOn(idb, 'loadDbBundle').mockImplementationOnce(async (key) => {
+        const stale = await load(key);
+        engine.tables.node.push(makeNode({ id: 2, name: 'during reload' }));
+        await engine.enqueueOp('node.create', {});
+        return stale;
+      });
+      await channel.onmessage!(new MessageEvent('message', {
+        data: { kind: 'idb-updated', dbKey: meta.dbKey },
+      }));
+      expect(engine.tables.node.map((n) => n.name)).toEqual(['during reload']);
+      expect((await load(meta.dbKey))!.tables.node).toEqual(engine.tables.node);
+    } finally {
+      engine.destroy();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('local engine: overlapping saves end with IndexedDB equal to memory', async () => {
     const meta = await createLocalDb('Engine');
     const engine = new SyncEngine({ dbKey: meta.dbKey, mode: 'local', apiBase: '/' });
@@ -620,6 +667,35 @@ describe('Storage writes (phone flash wear)', () => {
   }
 
   const manyNodes = () => Array.from({ length: 200 }, (_, i) => makeNode({ id: i + 2, name: `n${i}`, position: i }));
+
+  it('keeps both offline creation sequences when two tabs edit the same cache before receiving broadcasts', async () => {
+    const { fetchFn } = serverWith([]);
+    const opts = { dbKey: 'mount:w', mode: 'synced' as const, apiBase: '/w', fetchFn };
+    const seed = new SyncEngine(opts);
+    await seed.init();
+    seed.destroy();
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const offline = { ...opts, fetchFn: async () => { throw new TypeError('offline'); } };
+    const a = new TreenodeClient(offline);
+    const b = new TreenodeClient(offline);
+    try {
+      await Promise.all([a.engine.init(), b.engine.init()]);
+      const [first, second] = await Promise.all([a.createNode('A'), b.createNode('B')]);
+      await Promise.all([a.renameNode(first, 'A2'), b.renameNode(second, 'B2')]);
+      const cached = (await loadDbBundle(opts.dbKey))!;
+      expect(cached.outbox).toHaveLength(4);
+      expect(first).not.toBe(second);
+      expect(cached.tables.node.map((n) => n.name).sort()).toEqual(['A2', 'B2']);
+      for (const id of [first, second]) {
+        expect(cached.outbox.filter((op) => (op.payload.temp_id ?? op.payload.node_id) === id)
+          .map((op) => op.type)).toEqual(['node.create', 'node.rename']);
+      }
+    } finally {
+      a.engine.destroy();
+      b.engine.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
 
   it('idle sync polls write nothing; the synced-at stamp is refreshed at most every few minutes', async () => {
     const { fetchFn } = serverWith(manyNodes());
@@ -1193,7 +1269,7 @@ describe('SyncEngine', () => {
           JSON.stringify({
             ok: true,
             seq: 2,
-            id_map: { node: { '-1': 99 } },
+            id_map: { node: { [String(body.ops[0].payload.temp_id)]: 99 } },
             results: [{ op_id: body.ops[0].op_id, status: 'applied', id: 99 }],
             undo_history: [],
           }),
@@ -1243,10 +1319,11 @@ describe('SyncEngine', () => {
     expect(engine.tables.node.map((n) => n.name)).toEqual(['ServerRoot']);
     expect(engine.status).toBe('idle');
 
-    // Go offline and create a node with temp ID -1
+    // Go offline and create a node with a temporary ID
     online = false;
     const tempId = engine.allocId();
-    expect(tempId).toBe(-1);
+    expect(tempId).toBeLessThan(0);
+    expect(Number.isSafeInteger(tempId)).toBe(true);
     engine.tables.node.push(makeNode({ id: tempId, name: 'OfflineChild', position: 1 }));
     await engine.enqueueOp('node.create', { temp_id: tempId, name: 'OfflineChild' });
 
@@ -1256,7 +1333,7 @@ describe('SyncEngine', () => {
     // Verify persisted in IndexedDB across reload!
     const saved = await loadDbBundle('mount:work');
     expect(saved!.outbox.length).toBe(1);
-    expect(saved!.tables.node.some((n) => n.id === -1)).toBe(true);
+    expect(saved!.tables.node.some((n) => n.id === tempId)).toBe(true);
 
     // Reconnect and sync!
     online = true;
@@ -1264,9 +1341,9 @@ describe('SyncEngine', () => {
 
     expect(engine.status).toBe('idle');
     expect(engine.outbox.length).toBe(0);
-    expect(remappedEvents).toEqual([{ node: { '-1': 99 } }]);
+    expect(remappedEvents).toEqual([{ node: { [tempId]: 99 } }]);
     expect(engine.tables.node.find((n) => n.id === 99)?.name).toBe('OfflineChild');
-    expect(engine.tables.node.find((n) => n.id === -1)).toBeUndefined();
+    expect(engine.tables.node.find((n) => n.id === tempId)).toBeUndefined();
 
     engine.destroy();
   });
@@ -1407,6 +1484,40 @@ describe('SyncEngine', () => {
     const ctx2 = { tables: tables2, index: new NodeIndex([]), allocId: () => -1, defaultCurrency: 'AUD' };
     ops.renamePlannerProfile(ctx2, 1, 'Errands');
     expect(tables2.planner_profile.map((p) => [p.id, p.name])).toEqual([[1, 'Errands']]);
+  });
+
+  it('distinguishes saved search renames from query edits even with a literal question mark', async () => {
+    const engine = new SyncEngine({
+      dbKey: 'mount:search', mode: 'synced', apiBase: '/search',
+      fetchFn: async () => { throw new TypeError('offline'); },
+    });
+    const client = new TreenodeClient(engine);
+    const { id } = await client.saveSearch('Initial', '??urgent');
+    await client.updateSavedSearch(id, 'New', '??urgent');
+    expect(engine.tables.saved_search[0].query).toBe('?urgent');
+    expect(engine.outbox[1].payload).toEqual({
+      search_id: id, name: 'New', rename_only: true, query: '??urgent',
+    });
+    await client.updateSavedSearch(id, 'New', '??later');
+    expect(engine.outbox[2].payload).toEqual({ search_id: id, query: '??later' });
+    engine.destroy();
+  });
+
+  it('queues only changed type style fields and normalized default tag edits', async () => {
+    const engine = new SyncEngine({
+      dbKey: 'mount:style', mode: 'synced', apiBase: '/style',
+      fetchFn: async () => { throw new TypeError('offline'); },
+    });
+    Object.assign(engine.tables.type[0], { icon: 'A', color: 'red' });
+    engine.tables.type_default_tag.push({ type_id: 1, tag: 'common' }, { type_id: 1, tag: 'remove' });
+    const client = new TreenodeClient(engine);
+    await client.setTypeStyle(1, ' B ', 'red', ['common', '#local']);
+    expect(engine.outbox[0].payload).toEqual({
+      type_id: 1, icon: 'B', tags: ['common', 'local'], add_tags: ['local'], remove_tags: ['remove'],
+    });
+    await client.setTypeStyle(1, 'B', '', ['common', 'local']);
+    expect(engine.outbox[1].payload).toEqual({ type_id: 1, color: null });
+    engine.destroy();
   });
 
   it('savePlannerContext omits temp_id when updating an existing positive-ID context', async () => {

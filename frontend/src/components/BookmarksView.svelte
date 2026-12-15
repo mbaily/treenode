@@ -310,7 +310,7 @@
                   multiline
                   rows={2}
                   name="query"
-                  value={s.query}
+                  value={s.query.startsWith('?') ? '?' + s.query : s.query}
                   required
                   placeholder="query (multi-line supported; Tab for autocomplete)"
                   ariaLabel="Search query"

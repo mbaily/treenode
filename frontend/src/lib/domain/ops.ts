@@ -2134,15 +2134,27 @@ export function setTypeStyle(
   icon: string | null,
   color: string | null,
   tags: string[],
-): void {
+) {
   const t = getType(ctx.tables, typeId);
+  const before = new Set(ownDefaultTags(ctx.tables, typeId));
+  const norm = new Set(tags.filter(Boolean).map((x) => normalizeTag(x)));
+  const added = [...norm].filter((tag) => !before.has(tag)).sort();
+  const removed = [...before].filter((tag) => !norm.has(tag));
+  const oldIcon = t.icon;
+  const oldColor = t.color;
   t.icon = (icon ? pyStrip(icon) : '') || null;
   t.color = (color ? pyStrip(color) : '') || null;
-  const norm = new Set(tags.filter(Boolean).map((x) => normalizeTag(x)));
-  ctx.tables.type_default_tag = ctx.tables.type_default_tag.filter((r) => r.type_id !== typeId);
-  for (const tag of [...norm].sort()) {
-    ctx.tables.type_default_tag.push({ type_id: typeId, tag });
+  const sorted = [...norm].sort();
+  if (added.length || removed.length) {
+    ctx.tables.type_default_tag = ctx.tables.type_default_tag.filter((r) => r.type_id !== typeId);
+    for (const tag of sorted) ctx.tables.type_default_tag.push({ type_id: typeId, tag });
   }
+  return {
+    ...(oldIcon !== t.icon && { icon: t.icon }),
+    ...(oldColor !== t.color && { color: t.color }),
+    // Keep the full replacement list for older servers.
+    ...((added.length || removed.length) && { tags: sorted, add_tags: added, remove_tags: removed }),
+  };
 }
 
 export function setTypeChildType(

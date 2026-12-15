@@ -387,7 +387,7 @@ class TagBrowserScreen(ListScreen):
             return
         name = await self.ask("Save filter query as:")
         if name:
-            ops.save_search(self.store, name, self.node_query)
+            ops.save_search(self.store, name, "?" + self.node_query)
             self.flash(f"saved search {name!r}")
 
     def do_clear_query(self) -> None:
@@ -559,22 +559,23 @@ class SavedSearchesScreen(ListScreen):
         q = await self.ask("Query:", query=True)
         if not q:
             return
-        q = strip_query_prefix(q)
-        if not q:
+        clean = strip_query_prefix(q)
+        if not clean:
             return
-        run_query(self.store, q)
+        run_query(self.store, clean)
         ops.save_search(self.store, name, q)
         self.reload()
 
     async def do_edit(self) -> None:
         s = self.current
         if s:
-            q = await self.ask("Query:", s["query"], query=True)
+            initial = s["query"]
+            q = await self.ask("Query:", "?" + initial if initial.startswith("?") else initial, query=True)
             if q:
-                q = strip_query_prefix(q)
-                if not q:
+                clean = strip_query_prefix(q)
+                if not clean:
                     return
-                run_query(self.store, q)
+                run_query(self.store, clean)
                 sid = self.store.resolve_entity_id("saved_search", s["id"])
                 ops.update_search_query(self.store, sid, q)
                 self.reload()
@@ -930,7 +931,7 @@ class SearchResultsScreen(ListScreen):
     async def do_save(self) -> None:
         name = await self.ask("Save search as:")
         if name:
-            ops.save_search(self.store, name, self.query_text)
+            ops.save_search(self.store, name, "?" + self.query_text)
             self.flash(f"saved {name!r}")
 
     async def do_refine_query(self) -> None:

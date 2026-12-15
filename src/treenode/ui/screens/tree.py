@@ -1454,10 +1454,10 @@ class TreeScreen(BaseScreen):
             query = rest.split(None, 2)[2].strip() if len(rest.split(None, 2)) > 2 else ""
             if len(query) > 1 and query[0] == query[-1] == '"' and query.count('"') == 2:
                 query = query[1:-1]  # whole query quoted
-            query = strip_query_prefix(query)
-            if not query:
+            clean = strip_query_prefix(query)
+            if not clean:
                 raise ValidationError("query cannot be empty")
-            run_query(self.store, query)  # validate
+            run_query(self.store, clean)  # validate
             ops.save_search(self.store, name, query)
             self.flash(f"saved search {name!r}")
             return

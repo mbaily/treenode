@@ -43,7 +43,7 @@
     const sid = ctrl.resolveId('saved_search', searchId);
     return ctrl.tables.saved_search.find((s) => s.id === sid) ?? null;
   });
-  let q = $derived(stripQueryPrefix(saved ? saved.query : query));
+  let q = $derived(saved ? saved.query : stripQueryPrefix(query));
   type Result = { ids: number[]; groups: ResultGroup[] | null; terms: SearchTerm[]; error: string | null };
   let result = $derived.by((): Result => {
     void ctrl.rev;
@@ -125,7 +125,7 @@
   async function saveQuery() {
     const name = prompt('Name for this saved search:')?.trim();
     if (!name) return;
-    const r = await ctrl.run(() => ctrl.client.saveSearch(name, q), ['search.saved', `saved search '${name}'`]);
+    const r = await ctrl.run(() => ctrl.client.saveSearch(name, '?' + q), ['search.saved', `saved search '${name}'`]);
     if (r) onSaved(ctrl.resolveId('saved_search', r.id));
   }
 

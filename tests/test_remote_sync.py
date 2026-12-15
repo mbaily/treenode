@@ -1800,3 +1800,48 @@ def test_bad_pull_cannot_advance_cursor_or_replace_replica(tmp_path, store, dama
         assert canonical_tables(replica) == canonical_tables(store)
     finally:
         replica.close()
+
+
+def test_offline_type_edits_merge_independent_style_changes(tmp_path, store):
+    tid = ops.create_type(store, "Job", icon="A", color="red")
+    ops.set_type_default_tags(store, tid, ["common", "remove"])
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.set_type_style(store, tid, icon="A", color="blue")
+        ops.set_type_default_tags(store, tid, ["common", "remove", "remote"])
+        ops.set_type_style(replica, tid, icon="B", color="red")
+        ops.set_type_default_tags(replica, tid, ["common", "local"])
+        sync_once(replica, transport=transport)
+        assert store.get("type", tid)["color"] == "blue"
+        assert store.get("type", tid)["icon"] == "B"
+        assert {r["tag"] for r in store.read("SELECT tag FROM type_default_tag WHERE type_id=?", (tid,))} == {
+            "common", "remote", "local",
+        }
+        assert canonical_tables(replica) == canonical_tables(store)
+    finally:
+        replica.close()
+
+
+def test_replica_saved_search_prefix_and_concurrent_rename(tmp_path, store):
+    sid = ops.save_search(store, "Work", "Tea")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.update_search_query(store, sid, "Coffee")
+        ops.rename_search(replica, sid, "New name")
+        ops.save_search(replica, "  Another  ", "??urgent")
+        assert not sync_once(replica, transport=transport).conflicts
+        assert store.read("SELECT name, query FROM saved_search ORDER BY position") == [
+            {"name": "New name", "query": "Coffee"}, {"name": "Another", "query": "?urgent"},
+        ]
+        ops.update_search_query(replica, sid, "??later")
+        assert not sync_once(replica, transport=transport).conflicts
+        assert store.get("saved_search", sid)["query"] == "?later"
+        assert canonical_tables(replica) == canonical_tables(store)
+    finally:
+        replica.close()

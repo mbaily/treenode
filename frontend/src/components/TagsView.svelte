@@ -155,8 +155,8 @@
   async function handleSaveFilter(e: SubmitEvent) {
     e.preventDefault();
     const name = saveName.trim();
-    const query = stripQueryPrefix(filterQuery);
-    if (!name || !query) return;
+    const query = filterQuery;
+    if (!name || !stripQueryPrefix(query)) return;
     const res = await ctrl.run(() => ctrl.client.saveSearch(name, query), '');
     if (res) {
       saveName = '';

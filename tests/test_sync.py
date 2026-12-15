@@ -876,3 +876,58 @@ def test_pull_falls_back_to_full_when_history_has_an_interior_gap(store):
     reply = S.get_changes_since(store, since)
     assert reply["full"] is True
     assert reply["tables"]["node"][0]["name"] == "Third"
+
+
+def test_identical_writes_and_absent_deletes_still_win_and_reach_replicas(store):
+    nid = ops.create_node(store, "Name", notes="Notes")
+    did = ops.add_field_def(store, "node", nid, "Count", Kind.INTEGER)
+    empty = ops.add_field_def(store, "node", nid, "Empty", Kind.INTEGER)
+    ops.set_field_value(store, nid, did, "12")
+    ops.add_manual_tags(store, [nid], ["keep"])
+    before = S.get_full_snapshot(store)
+    latest = "2032-01-01T00:00:00Z"
+    edits = [
+        ("node.rename", {"name": "Name"}, {"name": "Stale"}),
+        ("node.set_notes", {"notes": "Notes"}, {"notes": "Old"}),
+        ("node.set_favourite", {"favourite": False}, {"favourite": True}),
+        ("field_value.set", {"def_id": did, "value": "12"}, {"def_id": did, "value": "3"}),
+        ("node.set_tags", {"add": ["keep"]}, {"remove": ["keep"]}),
+    ]
+    newer = [_op(str(i), kind, {"node_id": nid, **new}, latest) for i, (kind, new, _) in enumerate(edits)]
+    older = [_op(str(i), kind, {"node_id": nid, **old}, "2031-01-01T00:00:00Z")
+             for i, (kind, _, old) in enumerate(edits)]
+    newer += [
+        _op("clear", "field_value.clear", {"node_id": nid, "def_id": empty}, latest),
+        _op("untag", "node.bulk_tags", {"ids": [nid], "remove": ["gone"]}, latest),
+    ]
+    older += [
+        _op("set", "field_value.set", {"node_id": nid, "def_id": empty, "value": "7"}, "2031-01-01T00:00:00Z"),
+        _op("tag", "node.bulk_tags", {"ids": [nid], "add": ["gone"]}, "2031-01-01T00:00:00Z"),
+    ]
+    S.apply_sync_ops(store, "newer", newer)
+    result = S.apply_sync_ops(store, "older", older)
+    assert all(r["status"] == "lww_skipped" for r in result["results"]), result
+    after = S.get_full_snapshot(store)
+    assert after["tables"] == before["tables"]
+    assert after["undo_history"] == before["undo_history"]
+    delta = S.get_changes_since(store, before["seq"])
+    assert not delta["full"]
+    assert before["lww"] | delta["lww"] == after["lww"]
+    assert delta["lww"][f"node:{nid}:favourite"][1] == "newer"
+
+
+@pytest.mark.parametrize("kind", ["bookmark.add", "bookmark.set_letter"])
+def test_older_bookmark_assignment_cannot_displace_newer_shortcut(store, kind):
+    a = ops.create_node(store, "A")
+    b = ops.create_node(store, "B")
+    old = ops.set_bookmark(store, a)
+    owner = ops.set_bookmark(store, b)
+    S.apply_sync_ops(store, "new", [_op("1", "bookmark.set_letter", {
+        "bookmark_id": owner, "letter": "x",
+    }, "2032-01-01T00:00:00Z")])
+    result = S.apply_sync_ops(store, "old", [_op("1", kind, {
+        "node_id": a, "bookmark_id": old, "letter": "x",
+    }, "2031-01-01T00:00:00Z")])
+    assert result["results"][0]["status"] == "lww_skipped"
+    assert store.get("bookmark", owner)["letter"] == "x"
+    assert store.get("bookmark", old)["letter"] is None

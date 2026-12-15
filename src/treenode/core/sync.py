@@ -19,7 +19,7 @@ from treenode.core import tagops
 from treenode.core import typesys as T
 from treenode.core import versioning as V
 from treenode.core.fields import Kind
-from treenode.core.query import resolve_node_ref, run_query
+from treenode.core.query import resolve_node_ref, run_query, strip_query_prefix
 from treenode.core.store import ConflictError, Store
 from treenode.core.tags import normalize_tag
 from treenode.db.schema import ROOT_TYPE_ID, SCHEMA_VERSION, utc_now
@@ -556,7 +556,8 @@ def _apply_one(
         if not lww_wins(store, f"node:{nid}:name", ts, writer):
             return _res("lww_skipped", reason="stale name")
         name = str(p.get("name") or "")
-        with _action(f"Rename to {name!r}"):
+        with _action(f"Rename to {name!r}") as tx:
+            tx.claim_lww(f"node:{nid}:name", "node", nid)
             ops.rename_node(store, nid, name)
         return _res()
 
@@ -572,12 +573,8 @@ def _apply_one(
                 return _res("lww_skipped", reason="node not live")
             if not lww_wins(store, key, ts, writer):
                 return _res("lww_skipped", reason="stale node favourite")
-            if tx.get("node", nid)["favourite"] == favourite:
-                # A newer identical value still supersedes older offline toggles.
-                tx.conn.execute("INSERT OR REPLACE INTO sync_lww(entity_key, ts, writer) VALUES (?, ?, ?)",
-                                (key, ts, writer))
-            else:
-                ops.set_node_favourite(store, nid, favourite)
+            tx.claim_lww(key, "node", nid)
+            ops.set_node_favourite(store, nid, favourite)
         return _res()
 
     if op_type == "node.set_notes":
@@ -588,7 +585,8 @@ def _apply_one(
         if not lww_wins(store, f"node:{nid}:notes", ts, writer):
             return _res("lww_skipped", reason="stale notes")
         notes = remap_wikilinks_text(str(p.get("notes") or "").replace("\r\n", "\n"), mapper.node_map())
-        with _action("Edit notes"):
+        with _action("Edit notes") as tx:
+            tx.claim_lww(f"node:{nid}:notes", "node", nid)
             ops.set_notes(store, nid, notes)
         return _res()
 
@@ -601,14 +599,16 @@ def _apply_one(
         notes_in = {mapper.resolve("node", k): str(v) for k, v in (p.get("notes") or {}).items()}
         creates = list(p.get("creates") or [])
         applied = False
-        with _action("Edit subtree notes"):
+        with _action("Edit subtree notes") as tx:
             for nid, name in renames.items():
                 if nid is not None and store.index.is_live(nid) and lww_wins(store, f"node:{nid}:name", ts, writer):
+                    tx.claim_lww(f"node:{nid}:name", "node", nid)
                     ops.rename_node(store, nid, name)
                     applied = True
             for nid, text in notes_in.items():
                 if nid is not None and store.index.is_live(nid) and lww_wins(store, f"node:{nid}:notes", ts, writer):
                     text = remap_wikilinks_text(text.replace("\r\n", "\n"), mapper.node_map())
+                    tx.claim_lww(f"node:{nid}:notes", "node", nid)
                     ops.set_notes(store, nid, text)
                     applied = True
             for c in creates:
@@ -662,7 +662,9 @@ def _apply_one(
         win_rem = [t for t in to_rem if lww_wins(store, f"ntag:{nid}:{t}", ts, writer)]
         if not win_add and not win_rem:
             return _res("lww_skipped", reason="stale tags")
-        with _action("Edit tags"):
+        with _action("Edit tags") as tx:
+            for tag in win_add + win_rem:
+                tx.claim_lww(f"ntag:{nid}:{tag}", "node_tag", {"node_id": nid, "tag": tag, "source": "manual"})
             if win_rem:
                 ops.remove_manual_tags(store, [nid], win_rem)
             if win_add:
@@ -679,10 +681,12 @@ def _apply_one(
         if not to_add and not to_rem:
             return _res("lww_skipped", reason="no tag changes")
         changed = False
-        with _action("Edit tags"):
+        with _action("Edit tags") as tx:
             for nid in live_ids:
                 win_rem = [t for t in to_rem if lww_wins(store, f"ntag:{nid}:{t}", ts, writer)]
                 win_add = [t for t in to_add if lww_wins(store, f"ntag:{nid}:{t}", ts, writer)]
+                for tag in win_add + win_rem:
+                    tx.claim_lww(f"ntag:{nid}:{tag}", "node_tag", {"node_id": nid, "tag": tag, "source": "manual"})
                 if win_rem:
                     ops.remove_manual_tags(store, [nid], win_rem)
                     changed = True
@@ -752,7 +756,9 @@ def _apply_one(
         ]
         if not live_win:
             return _res("lww_skipped", reason="stale type change")
-        with _action(f"Change type of {len(live_win)} node(s)"):
+        with _action(f"Change type of {len(live_win)} node(s)") as tx:
+            for nid in live_win:
+                tx.claim_lww(f"node:{nid}:type_id", "node", nid)
             ops.change_node_type(store, live_win, tid)
         return _res()
 
@@ -958,7 +964,7 @@ def _apply_one(
                 None,
             )
 
-        with _action(f"Add field {name!r}"):
+        with _action(f"Add field {name!r}") as tx:
             if existing_def is not None and existing_def.kind.value == kind:
                 did = existing_def.id
             else:
@@ -967,6 +973,7 @@ def _apply_one(
             if owner_kind == "node" and raw_val is not None and str(raw_val).strip() != "":
                 val = _resolve_field_value_input(store, mapper, Kind(kind), raw_val)
                 if lww_wins(store, f"fv:{owner_id}:{did}", ts, writer):
+                    tx.claim_lww(f"fv:{owner_id}:{did}", "field_value", {"node_id": owner_id, "field_def_id": did})
                     ops.set_field_value(store, owner_id, did, val, default_currency=cur)
             _rec("field_def", p.get("temp_id"), did)
         return _res(id=did)
@@ -1058,7 +1065,7 @@ def _apply_one(
         opts = _extract_field_opts(p)
         cur = str(p.get("default_currency") or default_currency)
         val = p.get("value")
-        with _action(f"Add field {name!r}"):
+        with _action(f"Add field {name!r}") as tx:
             added, skipped = ops.add_adhoc_field_to_many(
                 store, live_ids, name, kind, val, default_currency=cur, **opts
             )
@@ -1105,7 +1112,8 @@ def _apply_one(
         raw_val = p.get("value")
         cur = str(p.get("default_currency") or default_currency)
         val = _resolve_field_value_input(store, mapper, d.kind, raw_val)
-        with _action("Set field"):
+        with _action("Set field") as tx:
+            tx.claim_lww(f"fv:{nid}:{did}", "field_value", {"node_id": nid, "field_def_id": did})
             ops.set_field_value(store, nid, did, val, default_currency=cur)
         return _res()
 
@@ -1117,7 +1125,8 @@ def _apply_one(
             return _res("lww_skipped", reason="node not live")
         if not lww_wins(store, f"fv:{nid}:{did}", ts, writer):
             return _res("lww_skipped", reason="stale field clear")
-        with _action("Clear field"):
+        with _action("Clear field") as tx:
+            tx.claim_lww(f"fv:{nid}:{did}", "field_value", {"node_id": nid, "field_def_id": did})
             ops.clear_field_value(store, nid, did)
         return _res()
 
@@ -1133,7 +1142,8 @@ def _apply_one(
         if not isinstance(raw, str):
             raw = json.dumps(raw, ensure_ascii=False, separators=(",", ":"))
         label = str(p.get("label") or "Edit spreadsheet")
-        with _action(label):
+        with _action(label) as tx:
+            tx.claim_lww(f"fv:{nid}:{did}", "field_value", {"node_id": nid, "field_def_id": did})
             ops.update_sheet(store, nid, did, raw, label=label)
         return _res()
 
@@ -1168,8 +1178,9 @@ def _apply_one(
             return _res("lww_skipped", reason="type deleted")
         if not lww_wins(store, f"type:{tid}:name", ts, writer):
             return _res("lww_skipped", reason="stale type rename")
-        with _action(f"Rename type to {p.get('name')!r}"):
+        with _action(f"Rename type to {p.get('name')!r}") as tx:
             ops.rename_type(store, tid, str(p.get("name") or ""))
+            tx.claim_lww(f"type:{tid}:name", "type", tid)
         return _res()
 
     if op_type == "type.style":
@@ -1178,29 +1189,31 @@ def _apply_one(
         if store.get("type", tid) is None:
             return _res("lww_skipped", reason="type deleted")
         cur_t = T.get_type(store, tid)
-        new_icon = (p.get("icon") or None) if ("icon" in p and lww_wins(store, f"type:{tid}:icon", ts, writer)) else cur_t.icon
-        new_color = (p.get("color") or None) if ("color" in p and lww_wins(store, f"type:{tid}:color", ts, writer)) else cur_t.color
-        do_style = (new_icon != cur_t.icon) or (new_color != cur_t.color)
-        new_tags: list[str] | None = None
-        if "tags" in p:
-            want = {normalize_tag(t) for t in (p["tags"] or [])}
-            have = set(T.own_default_tags(store, tid))
-            final_tags = set(have)
-            for t in want - have:
-                if lww_wins(store, f"ttag:{tid}:{t}", ts, writer):
-                    final_tags.add(t)
-            for t in have - want:
-                if lww_wins(store, f"ttag:{tid}:{t}", ts, writer):
-                    final_tags.discard(t)
-            if final_tags != have:
-                new_tags = sorted(final_tags)
-        if not do_style and new_tags is None:
-            return _res("lww_skipped", reason="stale type style")
-        with _action("Edit type"):
-            if do_style:
-                ops.set_type_style(store, tid, icon=new_icon, color=new_color)
-            if new_tags is not None:
-                ops.set_type_default_tags(store, tid, new_tags)
+        style = {k: p[k] or None for k in ("icon", "color")
+                 if k in p and lww_wins(store, f"type:{tid}:{k}", ts, writer)}
+        have = set(T.own_default_tags(store, tid))
+        if "add_tags" in p or "remove_tags" in p:
+            add = {normalize_tag(t) for t in (p.get("add_tags") or [])}
+            remove = {normalize_tag(t) for t in (p.get("remove_tags") or [])}
+        else:
+            # Legacy clients send a complete replacement list.
+            want = {normalize_tag(t) for t in (p["tags"] or [])} if "tags" in p else have
+            add, remove = want - have, have - want
+        won = {t for t in add | remove if lww_wins(store, f"ttag:{tid}:{t}", ts, writer)}
+        if not style and not won:
+            if "icon" in p or "color" in p or add or remove:
+                return _res("lww_skipped", reason="stale type style")
+            return _res()
+        with _action("Edit type") as tx:
+            for key in style:
+                tx.claim_lww(f"type:{tid}:{key}", "type", tid)
+            if style:
+                ops.set_type_style(store, tid, icon=style.get("icon", cur_t.icon),
+                                   color=style.get("color", cur_t.color))
+            for tag in won:
+                tx.claim_lww(f"ttag:{tid}:{tag}", "type_default_tag", {"type_id": tid, "tag": tag})
+            if won:
+                ops.set_type_default_tags(store, tid, (have - (remove & won)) | (add & won))
         return _res()
 
     if op_type == "type.child_type":
@@ -1213,8 +1226,9 @@ def _apply_one(
         ctid = mapper.resolve("type", p.get("child_type_id"))
         if ctid is not None and store.get("type", ctid) is None:
             ctid = None
-        with _action("Set child type"):
+        with _action("Set child type") as tx:
             ops.set_type_child_type(store, tid, ctid)
+            tx.claim_lww(f"type:{tid}:child_type_id", "type", tid)
         return _res()
 
     if op_type == "type.move":
@@ -1264,6 +1278,10 @@ def _apply_one(
         assert nid is not None
         if store.get("node", nid) is None:
             return _res("lww_skipped", reason="node deleted")
+        if p.get("letter") is not None:
+            owner = store.scalar("SELECT id FROM bookmark WHERE letter = ?", (p["letter"],))
+            if owner is not None and not lww_wins(store, f"bm:{owner}", ts, writer):
+                return _res("lww_skipped", reason="newer bookmark owns this shortcut")
         with _action("Set bookmark"):
             bid = ops.set_bookmark(store, nid, letter=p.get("letter"), name=p.get("name"))
             _rec("bookmark", p.get("temp_id"), bid)
@@ -1276,8 +1294,9 @@ def _apply_one(
             return _res("lww_skipped", reason="bookmark deleted")
         if not lww_wins(store, f"bm:{bid}", ts, writer):
             return _res("lww_skipped", reason="stale bookmark rename")
-        with _action("Rename bookmark"):
+        with _action("Rename bookmark") as tx:
             ops.rename_bookmark(store, bid, str(p.get("name") or ""))
+            tx.claim_lww(f"bm:{bid}", "bookmark", bid)
         return _res()
 
     if op_type == "bookmark.set_letter":
@@ -1294,7 +1313,10 @@ def _apply_one(
         with _action("Set bookmark letter") as tx:
             if letter is not None:
                 for other in tx.read("SELECT id FROM bookmark WHERE letter = ? AND id != ?", (letter, bid)):
+                    if not lww_wins(store, f"bm:{other['id']}", ts, writer):
+                        return _res("lww_skipped", reason="newer bookmark owns this shortcut")
                     tx.update("bookmark", other["id"], {"letter": None})
+            tx.claim_lww(f"bm:{bid}", "bookmark", bid)
             tx.update("bookmark", bid, {"letter": letter})
         return _res()
 
@@ -1323,18 +1345,18 @@ def _apply_one(
 
     if op_type == "saved_search.save":
         name = str(p.get("name") or "").strip()
-        query = str(p.get("query") or "").strip()
-        if query.startswith("?"):
-            query = query[1:].strip()
+        raw_query = str(p.get("query") or "")
+        query = strip_query_prefix(raw_query)
         if not query:
             raise ValidationError("query cannot be empty")
         raw_vm = p.get("view_mode")
         vm = str(raw_vm) if raw_vm is not None else None
         run_query(store, query)
-        with _action(f"Save search {name!r}"):
+        with _action(f"Save search {name!r}") as tx:
             if skipped := _check_named_save("saved_search", "ss", name):
                 return skipped
-            sid = ops.save_search(store, name, query, view_mode=vm)
+            sid = ops.save_search(store, name, raw_query, view_mode=vm)
+            tx.claim_lww(f"ss:{sid}", "saved_search", sid)
             _rec("saved_search", p.get("temp_id"), sid)
         return _res(id=sid)
 
@@ -1342,13 +1364,12 @@ def _apply_one(
         sid = mapper.resolve("saved_search", p.get("search_id"))
         assert sid is not None
         name = str(p.get("name") or "").strip()
-        query = str(p.get("query") or "").strip()
-        if query.startswith("?"):
-            query = query[1:].strip()
+        raw_query = str(p.get("query") or "")
+        query = strip_query_prefix(raw_query)
         if not query:
             raise ValidationError("query cannot be empty")
         run_query(store, query)
-        with _action("Edit saved search"):
+        with _action("Edit saved search") as tx:
             row = store.get("saved_search", sid)
             if row is None:
                 return _res("lww_skipped", reason="saved search deleted")
@@ -1356,9 +1377,11 @@ def _apply_one(
                 return _res("lww_skipped", reason="stale saved search update")
             if name and name != row["name"]:
                 ops.rename_search(store, sid, name)
-            ops.update_search_query(store, sid, query)
+            if not (name and p.get("rename_only") is True):
+                ops.update_search_query(store, sid, raw_query)
             if "view_mode" in p:
                 ops.set_search_view_mode(store, sid, p["view_mode"])
+            tx.claim_lww(f"ss:{sid}", "saved_search", sid)
         return _res()
 
     if op_type == "saved_search.shift":
@@ -1381,8 +1404,9 @@ def _apply_one(
         if not lww_wins(store, f"ss:{sid}", ts, writer):
             return _res("lww_skipped", reason="stale saved search pin")
         pinned = bool(p.get("pinned"))
-        with _action(f"{'Pin' if pinned else 'Unpin'} saved search"):
+        with _action(f"{'Pin' if pinned else 'Unpin'} saved search") as tx:
             ops.set_search_pinned(store, sid, pinned)
+            tx.claim_lww(f"ss:{sid}", "saved_search", sid)
         return _res()
 
     if op_type == "saved_search.view_mode":
@@ -1395,8 +1419,9 @@ def _apply_one(
         raw_vm = p.get("view_mode")
         if not isinstance(raw_vm, str):
             raise ValidationError("saved search view_mode must be 'list' or 'tree'")
-        with _action(f"Set saved search view to {raw_vm}"):
+        with _action(f"Set saved search view to {raw_vm}") as tx:
             ops.set_search_view_mode(store, sid, raw_vm)
+            tx.claim_lww(f"ss:{sid}", "saved_search", sid)
         return _res()
 
     if op_type == "saved_search.delete":
@@ -1423,10 +1448,11 @@ def _apply_one(
         else:
             mw = raw_mw
         skip_tags = bool(p.get("skip_tags", False))
-        with _action(f"Save voice readout {name!r}"):
+        with _action(f"Save voice readout {name!r}") as tx:
             if skipped := _check_named_save("voice_readout", "vr", name):
                 return skipped
             vid = ops.save_voice_readout(store, name, query, mw, skip_tags=skip_tags)
+            tx.claim_lww(f"vr:{vid}", "voice_readout", vid)
             _rec("voice_readout", p.get("temp_id"), vid)
         return _res(id=vid)
 
@@ -1445,12 +1471,13 @@ def _apply_one(
             except (TypeError, ValueError):
                 raise ValidationError("max_words must be a non-negative integer") from None
         skip_tags = bool(p["skip_tags"]) if p.get("skip_tags") is not None else None
-        with _action("Edit voice readout"):
+        with _action("Edit voice readout") as tx:
             if store.get("voice_readout", vid) is None:
                 return _res("lww_skipped", reason="voice readout deleted")
             if not lww_wins(store, f"vr:{vid}", ts, writer):
                 return _res("lww_skipped", reason="stale voice readout update")
             ops.update_voice_readout(store, vid, name=name, query=query, max_words=mw, skip_tags=skip_tags)
+            tx.claim_lww(f"vr:{vid}", "voice_readout", vid)
         return _res()
 
     if op_type == "voice_readout.shift":
@@ -1473,8 +1500,9 @@ def _apply_one(
         if not lww_wins(store, f"vr:{vid}", ts, writer):
             return _res("lww_skipped", reason="stale voice readout pin")
         pinned = bool(p.get("pinned"))
-        with _action(f"{'Pin' if pinned else 'Unpin'} voice readout"):
+        with _action(f"{'Pin' if pinned else 'Unpin'} voice readout") as tx:
             ops.set_voice_readout_pinned(store, vid, pinned)
+            tx.claim_lww(f"vr:{vid}", "voice_readout", vid)
         return _res()
 
     if op_type == "voice_readout.delete":
@@ -1514,8 +1542,9 @@ def _apply_one(
         if not lww_wins(store, f"pp:{pid}", ts, writer):
             return _res("lww_skipped", reason="stale planner profile rename")
         name = str(p.get("name") or "").strip()
-        with _action(f"Rename planner profile to {name!r}"):
+        with _action(f"Rename planner profile to {name!r}") as tx:
             ops.rename_planner_profile(store, pid, name)
+            tx.claim_lww(f"pp:{pid}", "planner_profile", pid)
         return _res()
 
     if op_type == "planner_profile.delete":
@@ -1540,10 +1569,11 @@ def _apply_one(
         tags = p.get("tags", [])
         cost = p.get("cost", 1.0)
         pinned = bool(p.get("pinned", False))
-        with _action(f"Save planner context {name!r}"):
+        with _action(f"Save planner context {name!r}") as tx:
             if skipped := _check_named_save("planner_context", "pc", name, pid):
                 return skipped
             cid = ops.save_planner_context(store, name, tags, cost, pinned=pinned, profile_id=pid)
+            tx.claim_lww(f"pc:{cid}", "planner_context", cid)
             _rec("planner_context", p.get("temp_id"), cid)
         return _res(id=cid)
 
@@ -1554,12 +1584,13 @@ def _apply_one(
         tags = p["tags"] if "tags" in p and p["tags"] is not None else None
         cost = p["cost"] if "cost" in p and p["cost"] is not None else None
         pinned = bool(p["pinned"]) if "pinned" in p and p["pinned"] is not None else None
-        with _action("Edit planner context"):
+        with _action("Edit planner context") as tx:
             if store.get("planner_context", cid) is None:
                 return _res("lww_skipped", reason="planner context deleted")
             if not lww_wins(store, f"pc:{cid}", ts, writer):
                 return _res("lww_skipped", reason="stale planner context update")
             ops.update_planner_context(store, cid, name=name, tags=tags, cost=cost, pinned=pinned)
+            tx.claim_lww(f"pc:{cid}", "planner_context", cid)
         return _res()
 
     if op_type == "planner_context.shift":
@@ -1582,8 +1613,9 @@ def _apply_one(
         if not lww_wins(store, f"pc:{cid}", ts, writer):
             return _res("lww_skipped", reason="stale planner context pin")
         pinned = bool(p.get("pinned"))
-        with _action(f"{'Pin' if pinned else 'Unpin'} planner context"):
+        with _action(f"{'Pin' if pinned else 'Unpin'} planner context") as tx:
             ops.set_planner_context_pinned(store, cid, pinned)
+            tx.claim_lww(f"pc:{cid}", "planner_context", cid)
         return _res()
 
     if op_type == "planner_context.delete":
@@ -1610,8 +1642,9 @@ def _apply_one(
         cfg = p.get("config")
         if not isinstance(cfg, dict):
             raise ValidationError("planner config must be an object")
-        with _action("Update planner settings"):
+        with _action("Update planner settings") as tx:
             ops.set_planner_config(store, cfg, profile_id=pid)
+            tx.claim_lww(f"ps:{skey}", "planner_state", {"key": skey})
         return _res()
 
     if op_type == "planner_state.set_session":
@@ -1630,8 +1663,9 @@ def _apply_one(
         nmap = {int(k): v for k, v in mapper.maps.get("node", {}).items()}
         cmap = {int(k): v for k, v in mapper.maps.get("planner_context", {}).items()}
         remapped = remap_planner_session_dict(sess, nmap, cmap)
-        with _action("Update planner session"):
+        with _action("Update planner session") as tx:
             ops.set_planner_session(store, remapped, profile_id=pid)
+            tx.claim_lww(f"ps:{skey}", "planner_state", {"key": skey})
         return _res()
 
     # ---- Tags ---------------------------------------------------------------

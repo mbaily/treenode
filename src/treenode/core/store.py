@@ -94,12 +94,20 @@ class Tx(_Reader):
         self.conn = store.conn
         self.ops: list[dict] = []
         self.sync_ops: list[tuple[str, dict[str, Any]]] = []
+        self.sync_claims: dict[str, tuple[str, dict]] = {}
         self._suppress_sync_depth = 0
         self.now = monotonic_utc_now()
 
     @property
     def index(self) -> NodeIndex:
         return self.store.index
+
+    def claim_lww(self, key: str, table: str, pk: dict | int) -> None:
+        """Publish a winning write even if its value already matches.
+
+        These are sync metadata only. They never create undo or event entries.
+        """
+        self.sync_claims[key] = (table, _pk(table, pk))
 
     def emit_sync(self, op_type: str, payload: dict[str, Any]) -> None:
         """Queue a high-level sync op to be persisted to `sync_outbox` on commit
@@ -584,13 +592,15 @@ class Store(_Reader):
                 yield tx
                 if tx.ops:
                     gid = self._record(label, tx.ops)
+                if tx.ops or tx.sync_claims:
                     self._record_sync(
-                        tx.ops,
+                        tx.ops, claims=tx.sync_claims,
                         ts=lww_ts or tx.now,
                         writer=lww_writer or self.session,
                         client_id=client_id,
                         full_sync_marker=full_sync_marker,
                     )
+                if tx.ops:
                     self._record_event(label, tx.ops, ts=lww_ts or tx.now)
                     if self.is_replica and not self._suppress_outbox:
                         if tx.sync_ops:
@@ -628,7 +638,8 @@ class Store(_Reader):
 
     def _record_sync(self, ops: list[dict], *, ts: str, writer: str,
                      client_id: str | None = None, full_sync_marker: bool = False,
-                     replaying: bool = False, reverse: bool = False) -> None:
+                     replaying: bool = False, reverse: bool = False,
+                     claims: dict[str, tuple[str, dict]] | None = None) -> None:
         """Record coalesced row deltas in `sync_change` and field-level timestamps in `sync_lww`."""
         c = self.conn
         if full_sync_marker:
@@ -656,6 +667,12 @@ class Store(_Reader):
                 if key not in touched:
                     touched[key] = (eff_kind, pk)
 
+            # A write of the same value still advances the winning timestamp.
+            # Echo the row (or its deletion) once so delta clients see it too.
+            for table, pk in (claims or {}).values():
+                pk_json = json.dumps(pk, sort_keys=True, separators=(",", ":"))
+                touched.setdefault((table, pk_json), ("u", pk))
+
             change_rows: list[tuple] = []
             for (table, pk_json), (first_op, pk) in touched.items():
                 cur_row = self.get(table, pk)
@@ -678,7 +695,7 @@ class Store(_Reader):
                 self._maybe_prune_sync(last_seq)
 
         # Update field-level LWW timestamps
-        lww_keys: set[str] = set()
+        lww_keys: set[str] = set(claims or ())
         for op in ops:
             table = op["t"]
             kind = op["op"]

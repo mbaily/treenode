@@ -721,6 +721,10 @@ function stateFingerprint(meta: DbMetaRecord): string {
 }
 
 export interface DbWritePlan {
+  /** New outbox entries may have to move if another tab appended first. */
+  append?: { first: number; next: SavedState };
+  /** Protect earlier entries from stale acknowledgements after a slot is reused. */
+  queueOwners?: Map<number, string>;
   dbKey: string;
   /** Delete everything stored for this database first (no baseline to diff against). */
   replace: boolean;
@@ -835,6 +839,14 @@ export function planDbWrite(
     state: writeState ? (JSON.parse(JSON.stringify(stateOf(bundle.meta))) as DbState) : null,
     dataChanged: prev === null || puts.length > 0 || deletes.length > 0,
   };
+  if (prev) {
+    if (prev.outboxSeq.size && plan.dataChanged) {
+      plan.queueOwners = new Map();
+      for (const [id, seq] of prev.outboxSeq) plan.queueOwners.set(seq, id);
+    }
+    const firstNew = bundle.outbox.find((op) => !prev.outboxSeq.has(op.op_id));
+    if (firstNew) plan.append = { first: outboxSeq.get(firstNew.op_id)!, next };
+  }
   return { plan, next };
 }
 
@@ -845,14 +857,48 @@ export function planIsEmpty(plan: DbWritePlan): boolean {
 /** Apply a write plan atomically in one WebKit-safe transaction. */
 export async function applyDbWrite(plan: DbWritePlan): Promise<void> {
   if (planIsEmpty(plan)) return;
-  await runTx<void>([STORE_META, STORE_ROWS], 'readwrite', (tx) => writePlan(tx, plan));
+  await runTx<void>([STORE_META, STORE_ROWS], 'readwrite', (tx) => {
+    const append = plan.append;
+    if (!append) return writePlan(tx, plan);
+    // Allocate queue positions inside the same write transaction as the rows.
+    // A second tab may have appended since we last loaded this database.
+    const rows = tx.objectStore(STORE_ROWS);
+    const tail = rows.openKeyCursor(tableRange(plan.dbKey, OUTBOX_TABLE), 'prev');
+    tail.onsuccess = () => {
+      const last = tail.result ? Number((tail.result.key as IDBValidKey[])[2]) : -1;
+      if (last >= append.first) {
+        const offset = last + 1 - append.first;
+        // Descending order prevents overwriting a fingerprint we still need.
+        for (let i = plan.puts.length - 1; i >= 0; i--) {
+          const [key, op] = plan.puts[i];
+          if (!Array.isArray(key) || key[1] !== OUTBOX_TABLE || Number(key[2]) < append.first) continue;
+          const old = JSON.stringify(key.slice(1));
+          key[2] = Number(key[2]) + offset;
+          append.next.outboxSeq.set((op as SyncOp).op_id, key[2]);
+          append.next.entries.set(JSON.stringify(key.slice(1)), append.next.entries.get(old)!);
+          append.next.entries.delete(old);
+        }
+      }
+      writePlan(tx, plan, rows);
+    };
+  });
 }
 
-function writePlan(tx: IDBTransaction, plan: DbWritePlan): void {
-  const rows = tx.objectStore(STORE_ROWS);
+function writePlan(tx: IDBTransaction, plan: DbWritePlan, rows = tx.objectStore(STORE_ROWS)): void {
+  function write(key: IDBValidKey, value?: unknown) {
+    const owner = Array.isArray(key) && key[1] === OUTBOX_TABLE
+      ? plan.queueOwners?.get(Number(key[2])) : undefined;
+    const apply = () => value === undefined ? rows.delete(key) : rows.put(value, key);
+    if (!owner) return apply();
+    // Another tab may have pushed this op, emptied the queue and started a new one.
+    const current = rows.get(key);
+    current.onsuccess = () => {
+      if (current.result?.op_id === owner) apply();
+    };
+  }
   if (plan.replace) rows.delete(dbRange(plan.dbKey));
-  for (const k of plan.deletes) rows.delete(k);
-  for (const [k, v] of plan.puts) rows.put(v, k);
+  for (const k of plan.deletes) write(k);
+  for (const [k, v] of plan.puts) write(k, v);
   if (plan.state) rows.put(plan.state, [plan.dbKey, STATE_TABLE]);
   if (plan.meta) tx.objectStore(STORE_META).put(plan.meta);
 }

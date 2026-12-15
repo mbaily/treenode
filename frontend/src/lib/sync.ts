@@ -168,6 +168,7 @@ export class SyncEngine {
   externalEpoch = 0;
 
   private clientId = '';
+  private nextCachedId: number | null = null;
   private listeners = new Set<Listener>();
   private channel: BroadcastChannel | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -237,8 +238,9 @@ export class SyncEngine {
       this.meta.nextTempId = id + 1;
       return id;
     }
-    const id = this.meta.nextTempId;
+    const id = this.nextCachedId ?? this.meta.nextTempId;
     this.meta.nextTempId = id - 1;
+    if (this.nextCachedId !== null) this.nextCachedId = id - 1;
     return id;
   }
 
@@ -284,6 +286,13 @@ export class SyncEngine {
     // Online-only tabs start independent temporary ID sequences at -1.
     // Sharing a server mapping would let one tab redirect another tab's edits.
     this.clientId = this.mode === 'online' ? this.newOpId() : await getOrCreateClientId();
+    if (this.mode === 'synced') {
+      // Tabs share one server client ID. A counter from the last cached snapshot
+      // can be reused by another tab, or after clearing the cache. Give each
+      // opening its own random 52-bit starting point, then allocate downwards.
+      const [hi, lo] = crypto.getRandomValues(new Uint32Array(2));
+      this.nextCachedId = -1 - (hi & 0xfffff) * 2 ** 32 - lo;
+    }
     this.setupMultiTab();
 
     if (this.mode === 'local') {
@@ -804,12 +813,21 @@ export class SyncEngine {
         const msg = ev.data as { kind?: string; dbKey?: string } | null;
         if (!msg || msg.dbKey !== this.dbKey) return;
         if (msg.kind === 'idb-updated' && this.mode !== 'online') {
-          // Save our own pending edits first, or reloading would drop them.
-          await this.flush();
-          const fresh = await loadDbBundle(this.dbKey);
-          if (fresh) {
+          // A local edit or sync can finish while the read is in flight.
+          // Retry against the latest save, and never reload after a failed save.
+          while (!this.destroyed) {
+            const saving = this.flush();
+            await saving;
+            if (this.destroyed || this.persistDirty) return;
+            if (saving !== this.persistChain) continue;
+            const baseline = this.saved;
+            const epoch = this.externalEpoch;
+            const fresh = await loadDbBundle(this.dbKey);
+            if (!fresh || this.destroyed || this.persistDirty || epoch !== this.externalEpoch) return;
+            if (saving !== this.persistChain || baseline !== this.saved) continue;
             this.applyBundle(fresh);
             this.emit({ type: 'updated' });
+            return;
           }
         }
       };
