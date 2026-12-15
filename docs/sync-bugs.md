@@ -6,11 +6,38 @@ Record each reproducible failure with a stable ID, date or release, affected cli
 
 | Pattern | Examples | Next test to try |
 | --- | --- | --- |
-| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. |
-| Ordering | S02, S03, S04, S06, S16, S17, S18, S19 | Pause at a read, write or response. Let a second writer finish, then resume the first. |
+| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. |
+| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash) rather than on named fields: each row they touch needs its own LWW check. |
 | Representation | S07, S11, S12, S20, S21 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. |
+| Poison op | S23 | Send a payload with a missing ID, `null` number or wrong type. One bad op must fail alone; the rest of the batch and later pushes must still apply. |
 
 A client and server can agree on the wrong result. For example, both can finish with a link to the replacement node in S08. Assert what the user selected before disconnecting.
+
+## 2026-12-16 · v0.1.52
+
+### S22 · Ordering · Stale `tag.rename`, `node.sort` and `field_def.promote` overwrote later edits
+
+These three server handlers had no LWW check. A tag rename made offline at T2 and pushed after another writer tagged a node `#foo` at T3 renamed that new tag as well, and also rewrote `#foo` typed into a name, note or field after the rename. A sort made offline reordered children that another writer had placed after it. A promote of an ad-hoc field went ahead after another writer had renamed or retyped the field, promoting the new definition.
+
+`tagops.rename_tag` now accepts an LWW predicate. The server renames each manual tag (`ntag:`), type default tag (`ttag:`), name or note (`node:{id}:name|notes`) and field value (`fv:`) only where the rename still wins. If it wins nowhere, the result is `lww_skipped`. `node.sort` is skipped if any child's `position` or `parent_id` is newer than the sort, and `field_def.promote` checks `fdef:{id}`. Browsers and replicas already request a full pull after `tag.rename`, `node.sort` and `field_def.promote`, so they take the server's result.
+
+Regression coverage is `test_stale_tag_rename_and_sort_keep_newer_edits` and `test_stale_field_promote_is_skipped` in [test_sync.py](../tests/test_sync.py).
+
+### S23 · Poison op · A malformed op failed the whole push and wedged the queue
+
+`apply_sync_ops` turned only `TreenodeError` into a per-op error. A missing ID (`assert nid is not None`), a `null` delta (`int(None)`) or a non-numeric position raised `AssertionError`, `TypeError` or `ValueError`, and `/api/sync/push` returned HTTP 500. Ops earlier in the batch had committed, but the client got no receipts, kept the whole batch and retried it on every sync. Nothing queued after the bad op ever reached the server.
+
+Those exceptions (and `KeyError`, `AttributeError`, `sqlite3.IntegrityError`) now roll back only that op and are saved as its `error` receipt, as domain errors already were. The client drops the op and pulls full state.
+
+Regression coverage is `test_malformed_op_is_an_op_error_not_a_failed_push` in [test_sync.py](../tests/test_sync.py). It covers both `apply_sync_ops` and the HTTP endpoint.
+
+### S24 · Identity · A create merged by name could rename or delete another writer's type or profile
+
+`type.create` and `planner_profile.create` treat a same-named (case-insensitive) existing row as the one being created and bind the client's temporary ID to it. That keeps queued nodes, fields and contexts that refer to the new type or profile. But a queued `type.rename`, `type.move` or `type.delete` of that temporary ID, or `planner_profile.rename` or `planner_profile.delete`, then changed the other writer's row: deleting the type reassigned all their nodes.
+
+The server now records such a merge under `sync_id_map` kind `type:adopted` / `planner_profile:adopted` for that client. Rename, move and delete ops that name the merged row by its temporary ID are `lww_skipped` ("merged into an existing type"). References still resolve to the merged row. The marker is not returned in `id_map`.
+
+Regression coverage is `test_create_merged_by_name_cannot_rename_or_delete_other_writers_row` in [test_sync.py](../tests/test_sync.py).
 
 ## 2026-12-16 · v0.1.51
 

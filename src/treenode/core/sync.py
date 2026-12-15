@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
@@ -47,6 +48,11 @@ SYNC_TABLES: tuple[str, ...] = (
     "node_branch",
     "node_snapshot",
     "db_snapshot",
+)
+
+# Raised by a malformed payload (missing ID, wrong type, bad number).
+_MALFORMED_OP_ERRORS: tuple[type[Exception], ...] = (
+    AssertionError, AttributeError, KeyError, TypeError, ValueError, sqlite3.IntegrityError,
 )
 
 _TEMP_WIKILINK_RE = re.compile(r"\[\[([ \t]*)#(-\d+)(?=[ \t]*(?:\\?\||\]|#))")
@@ -476,11 +482,14 @@ def apply_sync_ops(
                     # actions. Roll all of them back before recording an error.
                     with store._write_transaction():
                         res = _apply_one(store, mapper, client_id, op_id, op_type, ts, payload, default_currency)
-                except TreenodeError as e:
+                except (TreenodeError, *_MALFORMED_OP_ERRORS) as e:
                     # SQLite can immediately reuse rolled-back rowids. Discard
                     # any in-memory temporary mappings from this failed op.
+                    # A malformed payload is that op's error, never a failed
+                    # request: a 500 would keep the whole queue from draining.
                     mapper = None
-                    res = {"op_id": op_id, "status": "error", "error": str(e)}
+                    msg = str(e) if isinstance(e, TreenodeError) else f"malformed {op_type} op: {type(e).__name__}"
+                    res = {"op_id": op_id, "status": "error", "error": msg}
                 _save_client_op(store, client_id, op_id, res)
 
             results.append(res)
@@ -554,6 +563,19 @@ def _apply_one(
 
     def _action(label: str):
         return store.action(label, lww_ts=ts, lww_writer=writer, client_id=client_id)
+
+    def _adopt(kind: str, temp_id: Any, server_id: int) -> None:
+        # A create merged by name into an existing row (persisted per client).
+        if _is_temp_id(temp_id):
+            mapper.record(f"{kind}:adopted", temp_id, server_id)
+
+    def _adopted(kind: str, key: str) -> bool:
+        """Did this op name, by temp ID, a row its create merged into?
+
+        Renaming, moving or deleting it would change another writer's row.
+        """
+        raw = p.get(key)
+        return _is_temp_id(raw) and str(raw) in mapper.maps.get(f"{kind}:adopted", {})
 
     def _check_named_save(table: str, prefix: str, name: str, profile_id: int | None = None) -> dict[str, Any] | None:
         # Called under the write lock, using the same name comparison as the op.
@@ -973,6 +995,14 @@ def _apply_one(
             return _res("lww_skipped", reason="parent not live")
         key = str(p.get("key") or "name")
         desc = bool(p.get("descending", False))
+        # A sort reorders every child. If any child was moved or placed after
+        # it (another writer's later reorder), that order wins.
+        if any(
+            not lww_wins(store, f"node:{c}:{col}", ts, writer)
+            for c in store.index.children(parent_id)
+            for col in ("position", "parent_id")
+        ):
+            return _res("lww_skipped", reason="children reordered since sort")
         with _action(f"Sort by {key}"):
             ops.sort_children(store, parent_id, key=key, descending=desc)
         return _res()
@@ -1267,6 +1297,9 @@ def _apply_one(
         assert adhoc_did is not None
         if store.get("field_def", adhoc_did) is None:
             return _res("lww_skipped", reason="field deleted")
+        if not lww_wins(store, f"fdef:{adhoc_did}", ts, writer):
+            # Renamed or retyped after the promote: it would promote the new definition.
+            return _res("lww_skipped", reason="stale field promote")
         tid = mapper.resolve("type", p.get("type_id"))
         cur = str(p.get("default_currency") or default_currency)
         with _action("Promote field"):
@@ -1429,7 +1462,10 @@ def _apply_one(
         # Deduplicate concurrent creation of same type name
         existing = store.read_one("SELECT id FROM type WHERE name = ? COLLATE NOCASE", (name,))
         if existing is not None:
+            # Nodes and fields queued against the temp ID join the existing
+            # type, but it belongs to another writer: see _adopted().
             _rec("type", p.get("temp_id"), existing["id"])
+            _adopt("type", p.get("temp_id"), existing["id"])
             return _res(id=existing["id"])
         with _action(f"Create type {name!r}"):
             tid = ops.create_type(
@@ -1444,6 +1480,8 @@ def _apply_one(
         return _res(id=tid)
 
     if op_type == "type.rename":
+        if _adopted("type", "type_id"):
+            return _res("lww_skipped", reason="merged into an existing type")
         tid = mapper.resolve("type", p.get("type_id"))
         assert tid is not None
         if store.get("type", tid) is None:
@@ -1504,6 +1542,8 @@ def _apply_one(
         return _res()
 
     if op_type == "type.move":
+        if _adopted("type", "type_id"):
+            return _res("lww_skipped", reason="merged into an existing type")
         tid = mapper.resolve("type", p.get("type_id"))
         parent_id = mapper.resolve("type", p.get("parent_id"))
         assert tid is not None and parent_id is not None
@@ -1540,6 +1580,8 @@ def _apply_one(
         return _res()
 
     if op_type == "type.delete":
+        if _adopted("type", "type_id"):
+            return _res("lww_skipped", reason="merged into an existing type")
         from treenode.core.store import _TYPE_LWW_COLS
 
         tid = mapper.resolve("type", p.get("type_id"))
@@ -1810,6 +1852,7 @@ def _apply_one(
         with _action(f"Create planner profile {name!r}"):
             if existing is not None:
                 pid = int(existing["id"])
+                _adopt("planner_profile", temp_id, pid)
             else:
                 pid = ops.create_planner_profile(store, name)
             if _is_temp_id(temp_id):
@@ -1817,6 +1860,8 @@ def _apply_one(
         return _res(id=pid)
 
     if op_type == "planner_profile.rename":
+        if _adopted("planner_profile", "profile_id"):
+            return _res("lww_skipped", reason="merged into an existing planner profile")
         pid = mapper.resolve("planner_profile", p.get("profile_id"))
         assert pid is not None
         if store.get("planner_profile", pid) is None:
@@ -1830,6 +1875,8 @@ def _apply_one(
         return _res()
 
     if op_type == "planner_profile.delete":
+        if _adopted("planner_profile", "profile_id"):
+            return _res("lww_skipped", reason="merged into an existing planner profile")
         pid = mapper.resolve("planner_profile", p.get("profile_id"))
         assert pid is not None
         if store.get("planner_profile", pid) is None:
@@ -1959,8 +2006,19 @@ def _apply_one(
         old = str(p.get("old") or "")
         new = str(p.get("new") or "")
         inc = bool(p.get("include_nested", True))
+        stale: list[str] = []
+
+        def _wins(key: str) -> bool:
+            # Tags added or text edited after an offline rename stay as written.
+            if lww_wins(store, key, ts, writer):
+                return True
+            stale.append(key)
+            return False
+
         with _action(f"Rename #{old} to #{new}"):
-            n = tagops.rename_tag(store, old, new, include_nested=inc)
+            n = tagops.rename_tag(store, old, new, include_nested=inc, wins=_wins)
+        if n == 0 and stale:
+            return _res("lww_skipped", reason="tag changed since rename")
         return _res(changed=n)
 
     # ---- Versioning (Branches & Snapshots) ----------------------------------

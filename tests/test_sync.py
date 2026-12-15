@@ -1233,3 +1233,136 @@ def test_default_currency_propagates_across_sync_ops_and_csv_node_link_name(stor
     assert store.get("field_value", {"node_id": imp_id, "field_def_id": price_def.id})["currency_code"] == "GBP"
     ref_def = next(d for d in ops.node_fields(store, imp_id) if d.name == "Ref")
     assert store.get("field_value", {"node_id": imp_id, "field_def_id": ref_def.id})["value_num"] == target
+
+
+# =============================================================================
+# S22–S25 (v0.1.52)
+# =============================================================================
+
+_S22 = [f"2033-01-01T00:00:0{i}Z" for i in range(6)]
+
+
+def _manual_tags(store, nid):
+    return sorted(r["tag"] for r in store.read(
+        "SELECT tag FROM node_tag WHERE node_id = ? AND source = 'manual'", (nid,)))
+
+
+def test_stale_tag_rename_and_sort_keep_newer_edits(store):
+    """S22: an offline tag.rename or node.sort replayed after another writer's
+    later edit must not rewrite that edit (both ops had no LWW check)."""
+    a = ops.create_node(store, "A")
+    x = ops.create_node(store, "X")
+    y = ops.create_node(store, "Y #foo")
+    S.apply_sync_ops(store, "c0", [_op("a1", "node.set_tags", {"node_id": a, "add": ["foo"]}, _S22[1])])
+    # Another writer tags X and retypes Y's name after the rename was made.
+    S.apply_sync_ops(store, "c2", [
+        _op("x3", "node.set_tags", {"node_id": x, "add": ["foo"]}, _S22[3]),
+        _op("y3", "node.rename", {"node_id": y, "name": "Y #foo again"}, _S22[3]),
+    ])
+    res = S.apply_sync_ops(store, "c1", [_op("r2", "tag.rename", {"old": "foo", "new": "bar"}, _S22[2])])
+    assert res["results"][0]["status"] == "applied"
+    assert _manual_tags(store, a) == ["bar"]
+    assert _manual_tags(store, x) == ["foo"]
+    assert store.get("node", y)["name"] == "Y #foo again"
+
+    # A rename that wins nowhere is reported as superseded.
+    res = S.apply_sync_ops(store, "c1", [_op("r0", "tag.rename", {"old": "foo", "new": "baz"}, _S22[0])])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert _manual_tags(store, x) == ["foo"]
+
+    # Sort made offline at T2; another writer put C first at T3.
+    p = ops.create_node(store, "P")
+    b = ops.create_node(store, "B", parent_id=p)
+    a2 = ops.create_node(store, "A", parent_id=p)
+    c = ops.create_node(store, "C", parent_id=p)
+    S.apply_sync_ops(store, "c2", [_op("m3", "node.move", {"ids": [c], "parent_id": p, "position": 0}, "2040-01-01T00:00:03Z")])
+    res = S.apply_sync_ops(store, "c1", [_op("s2", "node.sort", {"parent_id": p, "key": "name"}, "2040-01-01T00:00:02Z")])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert store.index.children(p) == [c, b, a2]
+    # A newer sort still applies.
+    res = S.apply_sync_ops(store, "c1", [_op("s4", "node.sort", {"parent_id": p, "key": "name"}, "2040-01-01T00:00:04Z")])
+    assert res["results"][0]["status"] == "applied"
+    assert store.index.children(p) == [a2, b, c]
+
+
+def test_stale_field_promote_is_skipped(store):
+    """S22: promoting an ad-hoc field after another writer renamed it."""
+    tid = ops.create_type(store, "Task")
+    n = ops.create_node(store, "N", type_id=tid)
+    did = ops.add_field_def(store, "node", n, "Score", Kind.INTEGER)
+    S.apply_sync_ops(store, "c2", [_op("u3", "field_def.update", {"def_id": did, "name": "Points"}, "2040-01-01T00:00:03Z")])
+    res = S.apply_sync_ops(store, "c1", [_op("p2", "field_def.promote", {
+        "adhoc_def_id": did, "type_id": tid, "temp_id": -1,
+    }, "2040-01-01T00:00:02Z")])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert not res["id_map"]
+    assert T.own_field_defs(store, "type", tid) == []
+
+
+def test_malformed_op_is_an_op_error_not_a_failed_push(store):
+    """S23: a payload that raised a non-domain exception (missing ID, null
+    delta, non-numeric position) made the whole push fail with HTTP 500, so
+    the client retried the same batch forever and later edits never synced."""
+    n = ops.create_node(store, "N")
+    res = S.apply_sync_ops(store, "c1", [
+        _op("b1", "node.rename", {"name": "no id"}, _S22[1]),
+        _op("b2", "node.shift", {"ids": [n], "delta": None}, _S22[2]),
+        _op("b3", "node.create", {"name": "Y", "position": "top"}, _S22[2]),
+        _op("ok", "node.rename", {"node_id": n, "name": "Renamed"}, _S22[3]),
+    ])
+    assert [r["status"] for r in res["results"]] == ["error", "error", "error", "applied"]
+    assert store.get("node", n)["name"] == "Renamed"
+    assert store.scalar("SELECT COUNT(*) FROM node WHERE name = 'Y'") == 0
+    # The receipt is saved: a retry returns the same error without re-running it.
+    again = S.apply_sync_ops(store, "c1", [_op("b1", "node.rename", {"name": "no id"}, _S22[1])])
+    assert again["results"][0]["status"] == "error" and again["results"][0]["duplicate"]
+
+    client = TestClient(create_app(store))
+    r = client.post("/api/sync/push", headers=API_HDR, json={"client_id": "c9", "ops": [
+        _op("w1", "node.set_notes", {"notes": "no id"}, _S22[4]),
+        _op("w2", "node.set_notes", {"node_id": n, "notes": "kept"}, _S22[5]),
+    ]})
+    assert r.status_code == 200
+    assert [x["status"] for x in r.json()["results"]] == ["error", "applied"]
+    assert store.get("node", n)["notes"] == "kept"
+
+
+def test_create_merged_by_name_cannot_rename_or_delete_other_writers_row(store):
+    """S24: type.create and planner_profile.create merge into an existing row
+    with the same name and bind the temp ID to it. A queued rename or delete of
+    the client's own new row then renamed or deleted the other writer's row."""
+    tid = ops.create_type(store, "Task")
+    owned = ops.create_node(store, "Owned", type_id=tid)
+    pid = ops.create_planner_profile(store, "Work")
+    res = S.apply_sync_ops(store, "c1", [
+        _op("tc", "type.create", {"temp_id": -1, "name": "task"}, _S22[1]),
+        _op("nc", "node.create", {"temp_id": -2, "name": "Mine", "type_id": -1}, _S22[2]),
+        _op("tr", "type.rename", {"type_id": -1, "name": "Chore"}, _S22[3]),
+        _op("td", "type.delete", {"type_id": -1}, _S22[4]),
+        _op("pc", "planner_profile.create", {"temp_id": -3, "name": "work"}, _S22[1]),
+        _op("pr", "planner_profile.rename", {"profile_id": -3, "name": "Home"}, _S22[2]),
+        _op("pd", "planner_profile.delete", {"profile_id": -3}, _S22[3]),
+    ])
+    assert [r["status"] for r in res["results"]] == [
+        "applied", "applied", "lww_skipped", "lww_skipped", "applied", "lww_skipped", "lww_skipped",
+    ]
+    # References to the merged row still resolve to it.
+    assert res["id_map"]["type"] == {"-1": tid}
+    assert res["id_map"]["planner_profile"] == {"-3": pid}
+    assert "type:adopted" not in res["id_map"]
+    mine = res["id_map"]["node"]["-2"]
+    assert store.get("node", mine)["type_id"] == tid
+    assert store.get("type", tid)["name"] == "Task"
+    assert store.get("node", owned)["type_id"] == tid
+    assert store.get("planner_profile", pid)["name"] == "Work"
+
+    # The marker persists for later batches from the same client.
+    res = S.apply_sync_ops(store, "c1", [_op("td2", "type.delete", {"type_id": -1}, _S22[5])])
+    assert res["results"][0]["status"] == "lww_skipped"
+    # A type the client really created can still be deleted by its temp ID.
+    res = S.apply_sync_ops(store, "c1", [
+        _op("tc3", "type.create", {"temp_id": -9, "name": "Fresh"}, _S22[1]),
+        _op("td3", "type.delete", {"type_id": -9}, _S22[2]),
+    ])
+    assert [r["status"] for r in res["results"]] == ["applied", "applied"]
+    assert store.scalar("SELECT COUNT(*) FROM type WHERE name = 'Fresh'") == 0
