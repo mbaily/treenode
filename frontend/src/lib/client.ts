@@ -15,6 +15,8 @@
 import { CANCELLED } from './domain/fields';
 import type { FieldKind } from './types';
 import { importCsv, importMarkdown, importOpml } from './domain/io_formats';
+import { pyStrip } from './domain/pystr';
+import { buildImportInventory, snapshotInventoryLengths } from './import_inventory';
 import * as planner from './domain/planner';
 import * as ops from './domain/ops';
 import * as V from './domain/versioning';
@@ -162,7 +164,7 @@ export class TreenodeClient {
 
   /** True when undo/redo run against the local stack rather than the server. */
   usesLocalHistory(status = this.engine.status): boolean {
-    return this.engine.mode === 'local' || status === 'offline';
+    return this.engine.mode === 'local' || status === 'offline' || this.engine.outbox.length > 0;
   }
 
   undoHistory(status = this.engine.status): UndoHistoryItem[] {
@@ -314,15 +316,14 @@ export class TreenodeClient {
   /** Send one control op (undo/redo/...) to the server now. */
   private async serverHistoryOp(type: string, payload: Record<string, unknown> = {}) {
     const ops = [{ op_id: this.engine.newOpId(), type, ts: monotonicUtcNow(), payload }];
+    const clientId = await this.engine.ensureClientId();
+    const body: Record<string, unknown> = { client_id: clientId, ops };
+    if (this.engine.meta.fileUuid) body.file_uuid = this.engine.meta.fileUuid;
     const resp = await this.engine.fetchFn(`${this.engine.apiBase}/api/sync/push`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Requested-With': 'treenode' },
-      body: JSON.stringify({
-        client_id: this.engine.getClientId(),
-        file_uuid: this.engine.meta.fileUuid,
-        ops,
-      }),
+      body: JSON.stringify(body),
     });
     try {
       const [r0] = (await readPush(resp, ops)).results;
@@ -351,7 +352,7 @@ export class TreenodeClient {
       try {
         const { r0, error } = await this.serverHistoryOp('undo');
         if (error) return { ok: false, message: error || 'Undo failed' };
-        await this.engine.syncNow();
+        await this.engine.syncNow({ force: true });
         return { ok: true, message: r0?.label ? `undid: ${r0.label}` : 'nothing to undo' };
       } catch {
         // network dropped: fall through to the local stack
@@ -428,7 +429,6 @@ export class TreenodeClient {
           });
         }
       }
-      if (e.mode !== 'local') void e.syncNow(); // push the re-queued ops
     }
   }
 
@@ -438,7 +438,7 @@ export class TreenodeClient {
       try {
         const { r0, error } = await this.serverHistoryOp('redo');
         if (error) return { ok: false, message: error || 'Redo failed' };
-        await this.engine.syncNow();
+        await this.engine.syncNow({ force: true });
         return { ok: true, message: r0?.label ? `redid: ${r0.label}` : 'nothing to redo' };
       } catch {
         // fall through to local redo
@@ -450,6 +450,7 @@ export class TreenodeClient {
     if (blocked) return blocked;
     this.applyLocalHistory([undone], 'redo');
     await this.restore(undone.after);
+    if (this.engine.mode !== 'local') void this.engine.syncNow();
     return { ok: true, message: `redid: ${undone.label}` };
   }
 
@@ -459,7 +460,7 @@ export class TreenodeClient {
       try {
         const { r0, error } = await this.serverHistoryOp('undo_to', { group_id: groupId });
         if (error) return { ok: false, message: error || 'Jump failed' };
-        await this.engine.syncNow();
+        await this.engine.syncNow({ force: true });
         const steps = r0?.steps ?? 0;
         return { ok: true, steps, message: steps ? `jumped ${steps} step(s)` : 'already at that point' };
       } catch {
@@ -479,6 +480,7 @@ export class TreenodeClient {
     if (blocked) return blocked;
     this.applyLocalHistory(entries, dir);
     await this.restore(target.after);
+    if (dir === 'redo' && this.engine.mode !== 'local') void this.engine.syncNow();
     const steps = entries.length;
     return { ok: true, steps, message: `jumped ${steps} step(s)` };
   }
@@ -490,7 +492,7 @@ export class TreenodeClient {
         const { error } = await this.serverHistoryOp('undo.clear');
         if (error) return { ok: false, message: error || 'Clear history failed' };
         this.localUndo = [];
-        await this.engine.syncNow();
+        await this.engine.syncNow({ force: true });
         return { ok: true, message: 'history cleared' };
       } catch {
         // fall through to local clear
@@ -711,8 +713,19 @@ export class TreenodeClient {
     const where = opts?.where;
     const targetId = opts?.targetId ?? null;
     return this.cmd('Paste outline', opts, (ctx) => {
+      const beforeInv = snapshotInventoryLengths(ctx.tables);
+      const allocOrder = new Map<number, number>();
+      let allocSeq = 0;
+      const trackedCtx: ops.OpContext = {
+        ...ctx,
+        allocId: () => {
+          const id = ctx.allocId();
+          allocOrder.set(id, allocSeq++);
+          return id;
+        },
+      };
       const created = ops.pasteOutline(
-        ctx,
+        trackedCtx,
         text,
         parentId,
         where ? { where, targetId } : undefined,
@@ -720,15 +733,33 @@ export class TreenodeClient {
       const payload: Record<string, unknown> = { parent_id: parentId, text };
       if (where) payload.where = where;
       if (targetId !== null) payload.target_id = targetId;
+      if (this.engine.mode !== 'local') {
+        Object.assign(payload, buildImportInventory(ctx.tables, beforeInv, allocOrder));
+      }
       return [created, 'node.paste_outline', payload];
     });
   }
 
   importText(fmt: 'opml' | 'md' | 'csv', text: string, parentId: number | null, opts?: CmdOpts<number[]>): Promise<number[]> {
     return this.cmd(`Import ${fmt}`, opts, (ctx) => {
+      const beforeInv = snapshotInventoryLengths(ctx.tables);
+      const allocOrder = new Map<number, number>();
+      let allocSeq = 0;
+      const trackedCtx: ops.OpContext = {
+        ...ctx,
+        allocId: () => {
+          const id = ctx.allocId();
+          allocOrder.set(id, allocSeq++);
+          return id;
+        },
+      };
       const created =
-        fmt === 'opml' ? importOpml(ctx, text, parentId) : fmt === 'md' ? importMarkdown(ctx, text, parentId) : importCsv(ctx, text, parentId);
-      return [created, 'node.import_text', { fmt, parent_id: parentId, text }];
+        fmt === 'opml' ? importOpml(trackedCtx, text, parentId) : fmt === 'md' ? importMarkdown(trackedCtx, text, parentId) : importCsv(trackedCtx, text, parentId);
+      const payload: Record<string, unknown> = { fmt, parent_id: parentId, text };
+      if (this.engine.mode !== 'local') {
+        Object.assign(payload, buildImportInventory(ctx.tables, beforeInv, allocOrder));
+      }
+      return [created, 'node.import_text', payload];
     });
   }
 
@@ -794,7 +825,7 @@ export class TreenodeClient {
   restoreBatch(batch: number, opts?: CmdOpts<{ ids: number[]; fallback: number[] }>): Promise<{ ids: number[]; fallback: number[] }> {
     return this.cmd(`Restore batch ${batch}`, opts, (ctx) => {
       const r = ops.restoreBatch(ctx, batch);
-      return [r, 'trash.restore_batch', { batch }];
+      return [r, 'node.restore', { ids: r.ids }];
     });
   }
 
@@ -856,14 +887,15 @@ export class TreenodeClient {
   ): Promise<number> {
     return this.cmd(`Add field '${name}'`, opts, (ctx) => {
       const id = ops.addFieldDef(ctx, ownerKind, ownerId, name, kind, fieldOpts);
-      if (value && ownerKind === 'node') ops.setFieldValue(ctx, ownerId, id, value);
+      const hasValue = value !== undefined && pyStrip(value) !== '';
+      if (hasValue && ownerKind === 'node') ops.setFieldValue(ctx, ownerId, id, value);
       return [id, 'field_def.add', {
         temp_id: id,
         owner_kind: ownerKind,
         owner_id: ownerId,
         name,
         kind,
-        ...(value && ownerKind === 'node' ? { value } : {}),
+        ...(hasValue && ownerKind === 'node' ? { value } : {}),
         ...fieldOpts,
       }];
     });
@@ -886,10 +918,15 @@ export class TreenodeClient {
   /** Override an inherited field on a type (fieldOpts null: reset the override). */
   setFieldOverride(typeId: number, baseDefId: number, fieldOpts: Record<string, unknown> | null, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Override field', opts, (ctx) => {
+      const beforeIds = new Set(ctx.tables.field_def.map((d) => d.id));
       ops.setFieldOverride(ctx, typeId, baseDefId, fieldOpts);
+      const created = ctx.tables.field_def.find(
+        (d) => !beforeIds.has(d.id) && d.owner_kind === 'type' && d.owner_id === typeId && d.overrides_def_id === baseDefId,
+      );
       return [undefined, 'field_def.override', {
         type_id: typeId,
         base_def_id: baseDefId,
+        ...(created ? { temp_id: created.id } : {}),
         ...(fieldOpts === null ? { reset: true } : fieldOpts),
       }];
     });
@@ -1229,8 +1266,22 @@ export class TreenodeClient {
   /** Create a branch on a node and switch to it; resolves to the branch id. */
   createBranch(nodeId: number, name: string, opts?: CmdOpts<number>): Promise<number> {
     return this.cmd(`Create branch '${name}'`, opts, (ctx) => {
+      const hadMain = ctx.tables.node_branch.some(
+        (b) => b.node_id === nodeId && b.name.toLowerCase() === 'main',
+      );
       const id = V.createBranch(ctx, nodeId, name, { switchBranch: true });
-      return [id, 'branch.create', { temp_id: id, node_id: nodeId, name, switch: true }];
+      const newBr = ctx.tables.node_branch.find((b) => b.id === id);
+      const mainBr = !hadMain
+        ? ctx.tables.node_branch.find((b) => b.node_id === nodeId && b.name.toLowerCase() === 'main')
+        : undefined;
+      return [id, 'branch.create', {
+        temp_id: id,
+        node_id: nodeId,
+        name,
+        switch: true,
+        ...(mainBr ? { temp_main_id: mainBr.id } : {}),
+        ...(newBr?.base_snapshot_id != null ? { temp_base_snapshot_id: newBr.base_snapshot_id } : {}),
+      }];
     });
   }
 
@@ -1259,8 +1310,17 @@ export class TreenodeClient {
   /** Copy a branch out as a sibling node; resolves to the new node id. */
   forkBranch(branchId: number, opts?: CmdOpts<number>): Promise<number> {
     return this.cmd('Fork branch to sibling', opts, (ctx) => {
+      const beforeNodes = ctx.tables.node.length;
+      const beforeDefs = ctx.tables.field_def.length;
       const nid = V.forkBranchToSibling(ctx, branchId);
-      return [nid, 'branch.fork', { branch_id: branchId, temp_id: nid }];
+      const allNodes = ctx.tables.node.slice(beforeNodes).map((n) => n.id);
+      const allDefs = ctx.tables.field_def.slice(beforeDefs).map((d) => d.id);
+      return [nid, 'branch.fork', {
+        branch_id: branchId,
+        temp_id: nid,
+        temp_node_ids: allNodes,
+        temp_def_ids: allDefs,
+      }];
     });
   }
 
@@ -1286,16 +1346,30 @@ export class TreenodeClient {
     opts?: CmdOpts<number>,
   ): Promise<number> {
     return this.cmd('Restore snapshot', opts, (ctx) => {
+      const snap = ctx.tables.node_snapshot.find((s) => s.id === snapshotId);
+      const hadMain = snap
+        ? ctx.tables.node_branch.some((b) => b.node_id === snap.node_id && b.name.toLowerCase() === 'main')
+        : true;
+      const beforeNodes = ctx.tables.node.length;
+      const beforeDefs = ctx.tables.field_def.length;
       const resId = V.restoreNodeSnapshot(ctx, snapshotId, { mode, branchName });
       const resolvedBranchName =
         mode === 'branch'
           ? (branchName || ctx.tables.node_branch.find((b) => b.id === resId)?.name)
           : branchName;
+      const mainBr = mode === 'branch' && !hadMain && snap
+        ? ctx.tables.node_branch.find((b) => b.node_id === snap.node_id && b.name.toLowerCase() === 'main')
+        : undefined;
+      const allNodes = mode === 'copy' ? ctx.tables.node.slice(beforeNodes).map((n) => n.id) : undefined;
+      const allDefs = mode === 'copy' ? ctx.tables.field_def.slice(beforeDefs).map((d) => d.id) : undefined;
       return [resId, 'node_snapshot.restore', {
         snapshot_id: snapshotId,
         mode,
         branch_name: resolvedBranchName,
         temp_id: mode === 'branch' || mode === 'copy' ? resId : undefined,
+        ...(mainBr ? { temp_main_id: mainBr.id } : {}),
+        ...(allNodes ? { temp_node_ids: allNodes } : {}),
+        ...(allDefs ? { temp_def_ids: allDefs } : {}),
       }];
     });
   }

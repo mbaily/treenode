@@ -41,7 +41,12 @@
   let backupBusy = $state(false);
   let lastBackupName = $state<string | null>(null);
 
-  let isServerOnline = $derived(ctrl.engine.mode !== 'local' && ctrl.status !== 'offline');
+  let isServerOnline = $derived(
+    ctrl.engine.mode !== 'local' &&
+      ctrl.status !== 'offline' &&
+      ctrl.status !== 'error' &&
+      ctrl.pendingCount === 0,
+  );
   let liveSel = $derived([...ctrl.selection].filter((i) => ctrl.index.isLive(i)));
   let hoistLive = $derived(ctrl.hoist !== null && ctrl.index.isLive(ctrl.hoist) ? ctrl.hoist : null);
 
@@ -144,7 +149,7 @@
           return;
         }
         if (importParentId !== null) ctrl.ensureExpanded([importParentId]);
-        await ctrl.engine.syncNow();
+        await ctrl.engine.syncNow({ force: true });
         importText = '';
         ctrl.showToast('import.done', `imported ${res.count} top-level node(s)`);
         return;
@@ -169,6 +174,8 @@
         const { tables, nextId } = importJsonToTables(data);
         ctrl.engine.tables = tables;
         ctrl.engine.meta.nextTempId = nextId;
+        ctrl.engine.externalEpoch += 1;
+        ctrl.client.localUndo = [];
         ctrl.engine.index.rebuild(tables.node);
         await ctrl.engine.persist();
         ctrl.rev += 1;
@@ -235,12 +242,12 @@
           return;
         }
         checkIssues = data.issues as CheckIssue[];
-        await ctrl.engine.syncNow();
+        await ctrl.engine.syncNow({ force: true });
         ctrl.showToast('repair.done',
           `repaired ${data.repaired} issue(s)` +
             (checkIssues.length > 0 ? `; ${checkIssues.length} need manual fixing` : ''),
         );
-      } else {
+      } else if (ctrl.engine.mode === 'local') {
         const res = repairTables(ctrl.makeOpCtx());
         await ctrl.engine.persist();
         ctrl.rev += 1;
@@ -249,6 +256,8 @@
           `repaired ${res.repaired} issue(s)` +
             (checkIssues.length > 0 ? `; ${checkIssues.length} need manual fixing` : ''),
         );
+      } else {
+        ctrl.showToast('repair.failed', 'Repair requires an online connection to the server', true);
       }
     } catch (err) {
       ctrl.showToast('repair.failed', (err as Error).message || 'Repair failed', true);

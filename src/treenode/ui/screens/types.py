@@ -73,7 +73,10 @@ class TypeTreeScreen(BaseScreen):
         self.tree.rebuild()
 
     def on_external_change(self) -> None:
-        self.tree.rebuild()
+        keep = self.tree.cursor_id
+        if keep is not None:
+            keep = self.store.resolve_entity_id("type", keep)
+        self.tree.rebuild(keep=keep)
 
     def require_cursor(self) -> int:
         cid = self.tree.cursor_id
@@ -273,6 +276,7 @@ class TypeEditorScreen(BaseScreen):
 
     def reload(self) -> None:
         s = self.store
+        self.type_id = s.resolve_entity_id("type", self.type_id)
         if s.read_one("SELECT 1 FROM type WHERE id = ?", (self.type_id,)) is None:
             self.dismiss(None)
             return
@@ -483,6 +487,9 @@ class FieldDefScreen(BaseScreen):
         return ops.get_field_def(self.store, self.def_id)
 
     def reload(self) -> None:
+        self.def_id = self.store.resolve_entity_id("field_def", self.def_id)
+        if self.override_type is not None:
+            self.override_type = self.store.resolve_entity_id("type", self.override_type)
         if self.store.get("field_def", self.def_id) is None:
             self.dismiss(None)
             return

@@ -277,6 +277,10 @@ class TreenodeApp(App[None]):
                 reload_fn = getattr(scr, "reload", None)
                 if callable(reload_fn):
                     reload_fn()
+                else:
+                    on_ext = getattr(scr, "on_external_change", None)
+                    if callable(on_ext):
+                        on_ext()
         self._refresh_status_bar()
 
         flash = getattr(scr, "flash", None)

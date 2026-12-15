@@ -84,6 +84,7 @@
   /** Save if changed; resolves false if saving failed (the editor stays open). */
   async function save(): Promise<boolean> {
     if (!dirty || readonly) return true;
+    id = ctrl.resolveId('node', id);
     saving = true;
     const clean = draft.replace(/\r\n/g, '\n');
     const r = await ctrl.run(() => ctrl.client.setNotes(id, clean), ['node.notes_saved', 'notes saved']);
@@ -212,8 +213,18 @@
   }
 
   let prevOverflow = '';
+  let unsubSync: (() => void) | null = null;
   onMount(() => {
-    void load(nodeId);
+    void load(ctrl.resolveId('node', nodeId));
+    unsubSync = ctrl.engine.subscribe((ev) => {
+      if (ev.type === 'remapped' && ev.idMap?.node) {
+        const mapped = ev.idMap.node[String(id)];
+        if (mapped !== undefined) {
+          id = mapped;
+          ctrl.current = mapped;
+        }
+      }
+    });
     document.addEventListener('keydown', handleKeydown);
     window.addEventListener('beforeunload', handleBeforeUnload);
     window.visualViewport?.addEventListener('resize', fitViewport);
@@ -224,6 +235,8 @@
     document.documentElement.style.overflow = 'hidden';
   });
   onDestroy(() => {
+    unsubSync?.();
+    unsubSync = null;
     document.removeEventListener('keydown', handleKeydown);
     window.removeEventListener('beforeunload', handleBeforeUnload);
     window.visualViewport?.removeEventListener('resize', fitViewport);

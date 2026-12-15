@@ -13,14 +13,17 @@ import type { DbTables, FieldKind } from '../types';
 import { checkTables, repairTables } from './check';
 import {
   canonicalText,
+  checkFieldOptions,
   formatFieldValue,
   parseFieldValue,
   toStorage,
   validateFieldValue,
 } from './fields';
 import { fuzzyScore, fuzzySearchNodes } from './fuzzy';
+import { exportCsv, importCsv, importOpml } from './io_formats';
 import { extractMarkdownOutline, renderMarkdown } from './markdown';
 import * as ops from './ops';
+import { expandContextTags, normalizeConfig, resolveTag } from './planner';
 import {
   combineQueryClause,
   combineTagQuery,
@@ -32,7 +35,9 @@ import {
   runQuery,
   splitHighlightParts,
 } from './query';
+import { getQuerySuggestions } from './query_complete';
 import { rollups } from './rollup';
+import { Sheet } from './sheet';
 import { allTags, normalizeTag, normalizeTagPattern, parseTags, tagMatches } from './tags';
 import { effectiveTypeFields } from './typesys';
 import { cleanNodeNameForSpeech, evaluateVoiceReadout } from './voice';
@@ -583,5 +588,114 @@ describe('Python-vs-JS Cross-Engine Parity', () => {
     const snB = matchSnippet(tables, ftB, fTerms);
     expect(snB?.source).toBe('summary');
     expect(splitHighlightParts(snB!.text, snB!.spans).some((p) => p.hit && p.text === 'PKCE')).toBe(true);
+  });
+
+  it('guards prototype-pollution, Unicode/field/sheet/IO/check/query parity regressions', () => {
+    // 1. Planner & Voice prototype pollution on #constructor + Unicode voice splitting
+    const cfg = normalizeConfig({});
+    expect(resolveTag('constructor', cfg)).toBe('constructor');
+    expect([...expandContextTags(['constructor'], cfg)]).toEqual(['constructor']);
+    expect(cleanNodeNameForSpeech('Task #constructor')).toBe('Task constructor');
+    expect(cleanNodeNameForSpeech('Meet #cafést')).toBe('Meet café street');
+
+    // 2. Field parsing, storage, dates, currency, emoji lengths, empty options
+    expect(toStorage('float', parseFieldValue('float', '1'))[0]).toBe('1.0');
+    expect(() => parseFieldValue('integer', '1 000')).toThrow();
+    expect(() => parseFieldValue('float', '0x10')).toThrow();
+    expect(() => parseFieldValue('currency', '0x10 USD')).toThrow();
+    expect(toStorage('currency', parseFieldValue('currency', '-007.50 USD'))[0]).toBe('-7.50');
+    expect(toStorage('currency', parseFieldValue('currency', '.50 USD'))[0]).toBe('0.50');
+    expect(parseFieldValue('date', '0050-01-01')).toBe('0050-01-01');
+    expect(() => parseFieldValue('datetime', '2026-02-30T12:00:00Z')).toThrow();
+    expect(parseFieldValue('node_link', '+5')).toBe(5);
+    expect(parseFieldValue('node_link', '##5')).toBe(5);
+    expect(() => checkFieldOptions('integer', { min_value: '' })).toThrow();
+    expect(() =>
+      validateFieldValue(
+        {
+          id: 1, owner_kind: 'node', owner_id: 1, name: 's', kind: 'string', position: 0,
+          required: false, default_value: null, min_value: null, max_value: '1',
+          regex: null, enum_values: null, rollup: null, overrides_def_id: null, allow_cancelled: false,
+        },
+        '🎉',
+      ),
+    ).not.toThrow();
+
+    // 3. Sheet code-point LEN/LEFT/RIGHT/MID and Unicode casefold equality
+    const sh = Sheet.loads(JSON.stringify({
+      v: 1,
+      cells: {
+        A1: '=LEN("🎉")',
+        A2: '=LEFT("🎉abc", 1)',
+        A3: '="straße"="STRASSE"',
+      },
+    }));
+    const ev = sh.evaluate();
+    expect(String(ev.A1.value)).toBe('1');
+    expect(ev.A2.value).toBe('🎉');
+    expect(ev.A3.value).toBe(true);
+
+    // 4. Tags glob ? on non-BMP letter
+    expect(tagMatches('a?', 'a𝐀')).toBe(true);
+
+    // 5. restoreNodes parent+child, updateSheet empty no-op, moveFieldToNode no phantom default
+    const tables: DbTables = {
+      type: [{ id: 1, parent_id: null, position: 0, name: 'Node', icon: null, color: null, builtin: 1, child_type_id: null }],
+      type_default_tag: [], node: [], node_tag: [], field_def: [], field_value: [],
+      bookmark: [], saved_search: [], voice_readout: [],
+      planner_profile: [{ id: 1, name: 'Default', position: 0 }],
+      planner_context: [], planner_state: [],
+      node_branch: [], node_snapshot: [], db_snapshot: [],
+    };
+    const idx = new NodeIndex([]);
+    let nextId = 1;
+    const ctx: ops.OpContext = { tables, index: idx, allocId: () => nextId++, defaultCurrency: 'AUD' };
+
+    const p = ops.createNode(ctx, 'Parent', null);
+    const ch = ops.createNode(ctx, 'Child', p);
+    // Trash child then parent (both trashed separately)
+    ops.trashNodes(ctx, [ch]);
+    ops.trashNodes(ctx, [p]);
+    const fb = ops.restoreNodes(ctx, [p, ch]);
+    expect(fb).toEqual([]);
+    expect(tables.node.find((n) => n.id === ch)!.parent_id).toBe(p);
+
+    // Empty sheet update does not insert a phantom field_value row
+    const sDef = ops.addFieldDef(ctx, 'node', p, 'Grid', 'spreadsheet');
+    ops.updateSheet(ctx, p, sDef, '{"v":1,"cells":{}}');
+    expect(tables.field_value.some((v) => v.node_id === p && v.field_def_id === sDef)).toBe(false);
+
+    // moveFieldToNode on unset field with default_value does not fabricate a value
+    const defWithDefault = ops.addFieldDef(ctx, 'node', p, 'Note', 'string', { default_value: 'abc' });
+    ops.clearFieldValue(ctx, p, defWithDefault);
+    const movedDef = ops.moveFieldToNode(ctx, p, defWithDefault, ch);
+    expect(tables.field_value.some((v) => v.node_id === ch && v.field_def_id === movedDef)).toBe(false);
+
+    // 6. query_complete sort:-"..." and CSV __proto__ / roots=[] / OPML double-unescape
+    ops.addFieldDef(ctx, 'node', p, 'Due Date', 'date');
+    const comp = getQuerySuggestions(tables, idx, 'sort:-"Due', 10);
+    expect(comp?.items.some((i) => i.insert === 'sort:-"Due Date"')).toBe(true);
+
+    expect(ops.exportSubtreeText(idx, [])).toBe('');
+    expect(exportCsv(tables, idx, []).split('\n').filter(Boolean).length).toBe(1); // header only
+    const csvRoots = importCsv(ctx, 'name,__proto__\nRow1,hello\n', null);
+    expect(csvRoots.length).toBe(1);
+    const protoDef = tables.field_def.find((d) => d.owner_id === csvRoots[0] && d.name === '__proto__');
+    expect(protoDef).toBeTruthy();
+    expect(tables.field_value.find((v) => v.node_id === csvRoots[0] && v.field_def_id === protoDef!.id)?.value_text).toBe('hello');
+
+    const opmlRoots = importOpml(ctx, '<opml><body><outline text="A &gt; B" _note="&#38;lt;" /></body></opml>', null);
+    expect(tables.node.find((n) => n.id === opmlRoots[0])?.notes).toBe('&lt;');
+
+    // 7. checkTables/repairTables covers type_positions and type_cycle
+    const tA = ops.createType(ctx, 'TA', 1);
+    const tB = ops.createType(ctx, 'TB', tA);
+    tables.type.find((t) => t.id === tA)!.parent_id = tB;
+    tables.type.find((t) => t.id === tB)!.position = 42;
+    const iss = checkTables(tables, idx);
+    expect(iss.some((i) => i.kind === 'type_cycle')).toBe(true);
+    expect(iss.some((i) => i.kind === 'type_positions')).toBe(true);
+    const repaired = repairTables(ctx);
+    expect(repaired.remaining.some((i) => i.kind === 'type_cycle' || i.kind === 'type_positions')).toBe(false);
   });
 });

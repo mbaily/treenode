@@ -308,19 +308,21 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
     if ('snapshot_id' in p) {
       p.snapshot_id = mapVal(op.type.startsWith('db_snapshot.') ? dsmap : nsmap, p.snapshot_id);
     }
-    if (op.type === 'node.edit_subtree' && nmap) {
+    if (op.type === 'node.edit_subtree' && (nmap || tmap)) {
       const keys = (o: unknown) =>
         Object.fromEntries(Object.entries((o ?? {}) as Record<string, string>).map(([k, v]) => [String(mapVal(nmap, k)), v]));
-      p.renames = keys(p.renames);
-      p.notes = Object.fromEntries(
-        Object.entries(keys(p.notes)).map(([k, v]) => [k, remapWikilinksText(v, nmap)]),
-      );
+      if (nmap) {
+        p.renames = keys(p.renames);
+        p.notes = Object.fromEntries(
+          Object.entries(keys(p.notes)).map(([k, v]) => [k, remapWikilinksText(v, nmap)]),
+        );
+      }
       p.creates = ((p.creates ?? []) as Record<string, unknown>[]).map((c) => ({
         ...c,
         parent_id: mapVal(nmap, c.parent_id),
         after_id: mapVal(nmap, c.after_id),
         type_id: mapVal(tmap, c.type_id),
-        notes: typeof c.notes === 'string' ? remapWikilinksText(c.notes, nmap) : c.notes,
+        notes: nmap && typeof c.notes === 'string' ? remapWikilinksText(c.notes, nmap) : c.notes,
       }));
     }
     if (typeof p.notes === 'string' && nmap) {
@@ -328,16 +330,25 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
     }
     // Match remote_sync._remap_outbox_payload. A literal '#-2' in a
     // text field or '[[#-2]]' in a string field must survive unchanged.
-    if (op.type === 'field_value.set' && nmap) {
-      const kind = defs.find((d) => d.id === p.def_id)?.kind;
-      if (kind === 'node_link') {
-        const match = /^(#?)(-\d+)$/.exec(pyStrip(String(p.value)));
-        if (match && nmap[match[2]] !== undefined) {
-          const id = nmap[match[2]];
-          p.value = match[1] ? `#${id}` : id;
+    if ((op.type === 'field_value.set' || op.type === 'field_def.add' || op.type === 'field_def.bulk_add') && nmap) {
+      const kind = op.type === 'field_value.set'
+        ? defs.find((d) => d.id === p.def_id)?.kind
+        : (p.kind as string | undefined);
+      if (p.value !== undefined && p.value !== null) {
+        if (kind === 'node_link') {
+          const match = /^(#?)(-\d+)$/.exec(pyStrip(String(p.value)));
+          if (match && nmap[match[2]] !== undefined) {
+            const id = nmap[match[2]];
+            p.value = match[1] ? `#${id}` : id;
+          }
+        } else if (kind === 'text' && typeof p.value === 'string') {
+          p.value = remapWikilinksText(p.value, nmap);
         }
-      } else if (kind === 'text' && typeof p.value === 'string') {
-        p.value = remapWikilinksText(p.value, nmap);
+      }
+      if (op.type === 'field_def.bulk_add' && p.temp_ids && typeof p.temp_ids === 'object' && !Array.isArray(p.temp_ids)) {
+        p.temp_ids = Object.fromEntries(
+          Object.entries(p.temp_ids as Record<string, unknown>).map(([k, v]) => [String(mapVal(nmap, k)), v]),
+        );
       }
     }
     return { ...op, payload: p };
@@ -361,6 +372,12 @@ export function remapUrlPath(url: string, idMap: IdMap): string {
     out = out.replace(/\/sheet\/(-\d+)(?=\/|\?|#|$)/g, (m, tid: string) => {
       const sid = idMap.field_def[tid];
       return sid !== undefined ? `/sheet/${sid}` : m;
+    });
+  }
+  if (idMap.saved_search) {
+    out = out.replace(/(\/search\?[^#]*?(?:^|[?&])id=)(-\d+)(?=&|#|$)/g, (m, pfx: string, tid: string) => {
+      const sid = idMap.saved_search[tid];
+      return sid !== undefined ? `${pfx}${sid}` : m;
     });
   }
   return out;

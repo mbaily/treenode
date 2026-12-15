@@ -1028,8 +1028,13 @@ def _apply_one(
         if store.get("type", tid) is None or store.get("field_def", base_did) is None:
             return _res("lww_skipped", reason="type or field deleted")
         opts = {} if p.get("reset") else _extract_field_opts(p)
-        with _action("Override field"):
+        with _action("Override field") as tx:
+            start = len(tx.ops)
             ops.set_field_override(store, tid, base_did, **opts)
+            if p.get("temp_id") is not None:
+                created_dids = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "field_def"]
+                if len(created_dids) == 1:
+                    _rec("field_def", p.get("temp_id"), created_dids[0])
         return _res()
 
     if op_type == "field_def.promote":
@@ -1064,7 +1069,12 @@ def _apply_one(
         kind = str(p.get("kind") or "string")
         opts = _extract_field_opts(p)
         cur = str(p.get("default_currency") or default_currency)
-        val = p.get("value")
+        raw_val = p.get("value")
+        val = (
+            _resolve_field_value_input(store, mapper, Kind(kind), raw_val)
+            if raw_val is not None and str(raw_val).strip() != ""
+            else raw_val
+        )
         with _action(f"Add field {name!r}") as tx:
             added, skipped = ops.add_adhoc_field_to_many(
                 store, live_ids, name, kind, val, default_currency=cur, **opts
@@ -1136,6 +1146,9 @@ def _apply_one(
         assert nid is not None and did is not None
         if not store.index.is_live(nid):
             return _res("lww_skipped", reason="node not live")
+        d = next((x for x in ops.node_fields(store, nid) if x.id == did), None)
+        if d is None:
+            return _res("lww_skipped", reason="field not on node")
         if not lww_wins(store, f"fv:{nid}:{did}", ts, writer):
             return _res("lww_skipped", reason="stale sheet update")
         raw = p.get("sheet_json")
@@ -1365,19 +1378,21 @@ def _apply_one(
         assert sid is not None
         name = str(p.get("name") or "").strip()
         raw_query = str(p.get("query") or "")
-        query = strip_query_prefix(raw_query)
-        if not query:
-            raise ValidationError("query cannot be empty")
-        run_query(store, query)
+        rename_only = bool(name and p.get("rename_only") is True)
         with _action("Edit saved search") as tx:
             row = store.get("saved_search", sid)
             if row is None:
                 return _res("lww_skipped", reason="saved search deleted")
             if not lww_wins(store, f"ss:{sid}", ts, writer):
                 return _res("lww_skipped", reason="stale saved search update")
+            if not rename_only:
+                query = strip_query_prefix(raw_query)
+                if not query:
+                    raise ValidationError("query cannot be empty")
+                run_query(store, query)
             if name and name != row["name"]:
                 ops.rename_search(store, sid, name)
-            if not (name and p.get("rename_only") is True):
+            if not rename_only:
                 ops.update_search_query(store, sid, raw_query)
             if "view_mode" in p:
                 ops.set_search_view_mode(store, sid, p["view_mode"])
@@ -1648,7 +1663,11 @@ def _apply_one(
         return _res()
 
     if op_type == "planner_state.set_session":
-        from treenode.core.planner import planner_state_key, remap_planner_session_dict
+        from treenode.core.planner import (
+            planner_state_key,
+            remap_planner_session_dict,
+            strip_temp_planner_session_dict,
+        )
 
         pid = mapper.resolve("planner_profile", p.get("profile_id", 1))
         assert pid is not None
@@ -1662,7 +1681,7 @@ def _apply_one(
             raise ValidationError("planner session must be an object")
         nmap = {int(k): v for k, v in mapper.maps.get("node", {}).items()}
         cmap = {int(k): v for k, v in mapper.maps.get("planner_context", {}).items()}
-        remapped = remap_planner_session_dict(sess, nmap, cmap)
+        remapped = strip_temp_planner_session_dict(remap_planner_session_dict(sess, nmap, cmap))
         with _action("Update planner session") as tx:
             ops.set_planner_session(store, remapped, profile_id=pid)
             tx.claim_lww(f"ps:{skey}", "planner_state", {"key": skey})
@@ -1689,6 +1708,17 @@ def _apply_one(
         with _action(f"Create branch {name!r}"):
             bid = V.create_branch(store, nid, name, from_snapshot_id=from_snap, switch=switch)
             _rec("node_branch", p.get("temp_id"), bid)
+            if p.get("temp_main_id") is not None:
+                main_br = store.read_one(
+                    "SELECT id FROM node_branch WHERE node_id = ? AND name = ? COLLATE NOCASE",
+                    (nid, V.MAIN_BRANCH),
+                )
+                if main_br is not None:
+                    _rec("node_branch", p.get("temp_main_id"), main_br["id"])
+            if from_snap is None and p.get("temp_base_snapshot_id") is not None:
+                br_row = store.get("node_branch", bid)
+                if br_row is not None and br_row["base_snapshot_id"] is not None:
+                    _rec("node_snapshot", p.get("temp_base_snapshot_id"), br_row["base_snapshot_id"])
         return _res(id=bid)
 
     if op_type == "branch.switch":
@@ -1726,9 +1756,20 @@ def _apply_one(
         assert bid is not None
         if store.get("node_branch", bid) is None:
             return _res("lww_skipped", reason="branch missing")
-        with _action("Fork branch to sibling"):
+        with _action("Fork branch to sibling") as tx:
+            start = len(tx.ops)
             new_id = V.fork_branch_to_sibling(store, bid, name=p.get("name"))
             _rec("node", p.get("temp_id"), new_id)
+            all_nodes = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "node"]
+            all_defs = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "field_def"]
+            temp_nodes = p.get("temp_node_ids")
+            if isinstance(temp_nodes, list) and len(temp_nodes) == len(all_nodes):
+                for t_id, s_id in zip(temp_nodes, all_nodes):
+                    _rec("node", t_id, s_id)
+            temp_defs = p.get("temp_def_ids")
+            if isinstance(temp_defs, list) and len(temp_defs) == len(all_defs):
+                for t_id, s_id in zip(temp_defs, all_defs):
+                    _rec("field_def", t_id, s_id)
         return _res(id=new_id)
 
     if op_type == "branch.delete":
@@ -1759,12 +1800,32 @@ def _apply_one(
         mode = str(p.get("mode") or "inplace").strip()
         bname = p.get("branch_name")
         cname = p.get("copy_name")
-        with _action("Restore snapshot"):
+        with _action("Restore snapshot") as tx:
+            start = len(tx.ops)
             res_id = V.restore_node_snapshot(store, sid, mode=mode, branch_name=bname, copy_name=cname)
             if mode == "branch":
                 _rec("node_branch", p.get("temp_id"), res_id)
+                if p.get("temp_main_id") is not None:
+                    srow = store.get("node_snapshot", sid)
+                    if srow is not None:
+                        main_br = store.read_one(
+                            "SELECT id FROM node_branch WHERE node_id = ? AND name = ? COLLATE NOCASE",
+                            (srow["node_id"], V.MAIN_BRANCH),
+                        )
+                        if main_br is not None:
+                            _rec("node_branch", p.get("temp_main_id"), main_br["id"])
             elif mode == "copy":
                 _rec("node", p.get("temp_id"), res_id)
+                all_nodes = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "node"]
+                all_defs = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "field_def"]
+                temp_nodes = p.get("temp_node_ids")
+                if isinstance(temp_nodes, list) and len(temp_nodes) == len(all_nodes):
+                    for t_id, s_id in zip(temp_nodes, all_nodes):
+                        _rec("node", t_id, s_id)
+                temp_defs = p.get("temp_def_ids")
+                if isinstance(temp_defs, list) and len(temp_defs) == len(all_defs):
+                    for t_id, s_id in zip(temp_defs, all_defs):
+                        _rec("field_def", t_id, s_id)
         return _res(id=res_id)
 
     if op_type == "node_snapshot.delete":
@@ -1911,14 +1972,26 @@ def _remap_replay_dict(
         if "profile_id" in out:
             out["profile_id"] = mapper.resolve("planner_profile", out["profile_id"])
     elif table == "planner_state" and "key" in out:
-        from treenode.core.planner import remap_planner_session_dict, remap_planner_state_key
+        from treenode.core.planner import (
+            _STATE_KEY_RE,
+            remap_planner_session_dict,
+            remap_planner_state_key,
+            strip_temp_planner_session_dict,
+        )
 
-        key = remap_planner_state_key(out["key"], {int(k): v for k, v in mapper.maps.get("planner_profile", {}).items()})
+        m = _STATE_KEY_RE.match(str(out["key"]))
+        if m:
+            resolved_pid = mapper.resolve("planner_profile", int(m.group(2)))
+            key = f"{m.group(1)}:{resolved_pid}"
+        else:
+            key = remap_planner_state_key(out["key"], {int(k): v for k, v in mapper.maps.get("planner_profile", {}).items()})
         out["key"] = key
         if (key == "session" or key.startswith("session:")) and "value_json" in out:
-            session = remap_planner_session_dict(
-                json.loads(out["value_json"]), {int(k): v for k, v in nmap.items()},
-                {int(k): v for k, v in mapper.maps.get("planner_context", {}).items()},
+            session = strip_temp_planner_session_dict(
+                remap_planner_session_dict(
+                    json.loads(out["value_json"]), {int(k): v for k, v in nmap.items()},
+                    {int(k): v for k, v in mapper.maps.get("planner_context", {}).items()},
+                )
             )
             out["value_json"] = json.dumps(session, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     elif table == "node_branch":

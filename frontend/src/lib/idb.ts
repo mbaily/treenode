@@ -598,6 +598,15 @@ export async function setMountCache(
   if (!pending.length) {
     setOfflineOptInSync(dbKey, !!snapshot);
     setHasOutboxSync(dbKey, false);
+    if (!snapshot && typeof BroadcastChannel !== 'undefined') {
+      try {
+        const ch = new BroadcastChannel(`treenode-sync:${dbKey}`);
+        ch.postMessage({ kind: 'cache-cleared', dbKey });
+        ch.close();
+      } catch {
+        // ignore closed / unsupported channel
+      }
+    }
   }
   return pending;
 }

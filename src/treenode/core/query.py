@@ -1424,7 +1424,7 @@ def group_results(store: Store, parsed: ParsedQuery, ids: list[int]) -> list[Res
                     add(t, nid, "#" + t, (t,), t)
     elif key.partition("/")[0] == "ancestor":
         arg = key.partition("/")[2]
-        level = int(arg) if arg.isdigit() else (1 if not arg else 0)
+        level = int(arg) if (arg.isascii() and arg.isdigit()) else (1 if not arg else 0)
         if level < 1:
             raise QueryError("group:ancestor/N needs a depth N of 1 or more (1 = top level)")
         none_label = f"(above level {level})"

@@ -654,7 +654,8 @@ class Store(_Reader):
             self._maybe_prune_sync(cur.lastrowid or 0)
         else:
             touched: dict[tuple[str, str], tuple[str, dict]] = {}
-            for op in ops:
+            op_iter = reversed(ops) if (replaying and reverse) else ops
+            for op in op_iter:
                 table = op["t"]
                 kind = op["op"]
                 if replaying and reverse:

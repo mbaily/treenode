@@ -1571,4 +1571,123 @@ describe('SyncEngine', () => {
     expect(remapped.planner_context.map((c) => c.id)).toEqual([5]);
     expect(remapped.planner_state.map((r) => r.key)).toEqual(['config:2']);
   });
+
+  it('omits empty file_uuid on push and recovers via full pull instead of 409 deadlock', async () => {
+    const pushBodies: Record<string, unknown>[] = [];
+    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/sync/push')) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        pushBodies.push(body);
+        if ('file_uuid' in body && body.file_uuid !== 'srv-uuid') {
+          return new Response(JSON.stringify({ ok: false, error: 'different database' }), { status: 409 });
+        }
+        return new Response(JSON.stringify({
+          ok: true, seq: 1, stale_base: false, id_map: { node: { '-1': 1 } },
+          results: [{ op_id: (body.ops as SyncOp[])[0].op_id, status: 'applied' }],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        full: true, file_uuid: 'srv-uuid', schema_version: 17, readonly: false, default_currency: 'AUD',
+        seq: 1, tables: emptyTables(), lww: {},
+      }), { status: 200 });
+    });
+
+    const engine = new SyncEngine({ dbKey: 'mount:uncached', mode: 'online', apiBase: '/u', fetchFn });
+    await engine.enqueueOp('node.create', { temp_id: -1, name: 'Late', parent_id: null });
+    expect(pushBodies.length).toBe(1);
+    expect('file_uuid' in pushBodies[0]).toBe(false);
+    expect(pushBodies[0].client_id).toBeTruthy();
+    expect(engine.meta.fileUuid).toBe('srv-uuid');
+    expect(engine.outbox.length).toBe(0);
+    engine.destroy();
+  });
+
+  it('usesLocalHistory stays aligned with outbox and pasteOutline/restoreBatch emit safe payloads', async () => {
+    const engine = new SyncEngine({
+      dbKey: 'mount:hist-align',
+      mode: 'synced',
+      apiBase: '/h',
+      fetchFn: async () => { throw new TypeError('offline'); },
+    });
+    const client = new TreenodeClient(engine);
+    const ids = await client.pasteOutline('RootA\n  ChildA\n', null);
+    expect(engine.outbox[0].type).toBe('node.paste_outline');
+    expect(engine.outbox[0].payload.import_ids).toEqual({ node: [ids[0], ids[0] - 1] });
+    expect(typeof engine.outbox[0].payload.import_digest).toBe('string');
+    expect((engine.outbox[0].payload.import_digest as string).length).toBe(64);
+
+    // Even if status is 'error' (not 'offline'), non-empty outbox must report local history.
+    engine.status = 'error';
+    expect(client.usesLocalHistory('error')).toBe(true);
+
+    // restoreBatch emits node.restore with explicit IDs instead of trash.restore_batch
+    await client.trashNodes(ids);
+    const batch = engine.tables.node.find((n) => n.id === ids[0])!.deleted_batch!;
+    await client.restoreBatch(batch);
+    expect(engine.outbox[engine.outbox.length - 1].type).toBe('node.restore');
+    expect(engine.outbox[engine.outbox.length - 1].payload).toEqual({ ids });
+    engine.destroy();
+  });
+
+  it('syncNow({ force: true }) runs another pull when a poll was already in flight', async () => {
+    let pulls = 0;
+    let releaseFirst!: () => void;
+    const firstHold = new Promise<void>((r) => { releaseFirst = r; });
+    const fetchFn = vi.fn(async () => {
+      pulls += 1;
+      if (pulls === 1) {
+        await firstHold;
+        return new Response(JSON.stringify({
+          full: false, file_uuid: 'u1', readonly: false, seq: 0, changes: [], lww: {},
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        full: false, file_uuid: 'u1', readonly: false, seq: 1,
+        changes: [{
+          seq: 1, table: 'node', op: 'i', pk: { id: 1 },
+          row: {
+            id: 1, parent_id: null, position: 0, type_id: 1, name: 'Updated', notes: '',
+            favourite: 0, expanded: 0, created_at: '2026-01-01T00:00:00.000000Z',
+            modified_at: '2026-01-01T00:00:00.000000Z', deleted_at: null, deleted_batch: null,
+            orig_parent_id: null, orig_position: null, branch_id: null,
+          },
+          client_id: 'other', ts: '2026-01-01T00:00:00.000000Z',
+        }],
+        lww: {},
+      }), { status: 200 });
+    });
+    const engine = new SyncEngine({ dbKey: 'mount:coal', mode: 'online', apiBase: '/c', fetchFn });
+    engine.meta.fileUuid = 'u1';
+    engine.meta.seq = 0;
+    const p1 = engine.syncNow();
+    const p2 = engine.syncNow({ force: true });
+    releaseFirst();
+    await Promise.all([p1, p2]);
+    expect(pulls).toBe(2);
+    expect(engine.meta.seq).toBe(1);
+    expect(engine.tables.node[0].name).toBe('Updated');
+    engine.destroy();
+  });
+
+  it('remapOutbox remaps field_def.bulk_add value/temp_ids and node.edit_subtree type_id', () => {
+    const out = remapOutbox(
+      [
+        {
+          op_id: '1', type: 'field_def.bulk_add', ts: '2026-01-01T00:00:00.000000Z',
+          payload: { ids: [-1], name: 'ref', kind: 'node_link', value: '#-2', temp_ids: { '-1': -5 } },
+        },
+        {
+          op_id: '2', type: 'node.edit_subtree', ts: '2026-01-01T00:00:01.000000Z',
+          payload: { renames: {}, notes: {}, creates: [{ temp_id: -3, parent_id: 1, after_id: null, type_id: -7, name: 'X', notes: '' }] },
+        },
+      ],
+      { node: { '-1': 10, '-2': 20 }, type: { '-7': 4 } },
+      [],
+    );
+    expect(out[0].payload).toEqual({
+      ids: [10], name: 'ref', kind: 'node_link', value: '#20', temp_ids: { '10': -5 },
+    });
+    expect((out[1].payload.creates as Record<string, unknown>[])[0].type_id).toBe(4);
+  });
 });

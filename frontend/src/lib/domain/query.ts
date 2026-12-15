@@ -528,8 +528,15 @@ interface LocalDate {
   d: number; // 1..31
 }
 
+function utcDate(y: number, m0: number, d: number): Date {
+  const dt = new Date(0);
+  dt.setUTCFullYear(y, m0, d);
+  dt.setUTCHours(0, 0, 0, 0);
+  return dt;
+}
+
 function dateToOrdinal(d: LocalDate): number {
-  const ms = Date.UTC(d.y, d.m - 1, d.d);
+  const ms = utcDate(d.y, d.m - 1, d.d).getTime();
   // Python date(1970, 1, 1).toordinal() === 719163
   return Math.floor(ms / 86400000) + 719163;
 }
@@ -539,12 +546,12 @@ function localDateOf(dt: Date): LocalDate {
 }
 
 function addDays(d: LocalDate, days: number): LocalDate {
-  const dt = new Date(Date.UTC(d.y, d.m - 1, d.d + days));
+  const dt = utcDate(d.y, d.m - 1, d.d + days);
   return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
 }
 
 function daysInMonth(y: number, m: number): number {
-  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return utcDate(y, m, 0).getUTCDate();
 }
 
 function addMonths(d: LocalDate, months: number): LocalDate {
@@ -570,11 +577,11 @@ function ordinal(n: number): string {
 }
 
 function isoWeekInfo(y: number, m: number, d: number): [number, number] {
-  const utc = new Date(Date.UTC(y, m - 1, d));
+  const utc = utcDate(y, m - 1, d);
   const dayNum = utc.getUTCDay() || 7; // 1=Mon..7=Sun
   utc.setUTCDate(utc.getUTCDate() + 4 - dayNum);
   const isoYear = utc.getUTCFullYear();
-  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const yearStart = utcDate(isoYear, 0, 1);
   const isoWeek = Math.ceil(((utc.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
   return [isoYear, isoWeek];
 }
@@ -582,8 +589,12 @@ function isoWeekInfo(y: number, m: number, d: number): [number, number] {
 function shiftLocalDate(now: Date, spec: string): Date | null {
   const sl = pyStrip(spec).toLowerCase();
   const ld = localDateOf(now);
-  const makeLocal = (d: LocalDate): Date =>
-    new Date(d.y, d.m - 1, d.d, now.getHours(), now.getMinutes(), now.getSeconds(), now.getMilliseconds());
+  const makeLocal = (d: LocalDate): Date => {
+    const dt = new Date(0);
+    dt.setFullYear(d.y, d.m - 1, d.d);
+    dt.setHours(now.getHours(), now.getMinutes(), now.getSeconds(), now.getMilliseconds());
+    return dt;
+  };
   if (sl === 'today') return now;
   if (sl === 'yesterday') return makeLocal(addDays(ld, -1));
   if (sl === 'tomorrow') return makeLocal(addDays(ld, 1));
@@ -756,10 +767,16 @@ function parseDateQuery(
 
 function parseIsoTs(text: string): Date | null {
   if (!text) return null;
-  const s = text.includes('T') || text.includes(' ') ? text.replace(' ', 'T') : text;
-  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s);
-  const dt = new Date(hasTz ? s : s + 'Z');
-  return Number.isNaN(dt.getTime()) ? null : dt;
+  try {
+    const s = pyStrip(text);
+    const hasTz = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(s);
+    const norm = s.includes('T') || s.includes(' ')
+      ? (hasTz ? s : s + 'Z')
+      : `${s}T00:00:00Z`;
+    return parseFieldValue('datetime', norm) as Date;
+  } catch {
+    return null;
+  }
 }
 
 // ---- Evaluation -------------------------------------------------------------
@@ -1714,7 +1731,7 @@ export function findHighlightSpans(text: string, needles: string[]): [number, nu
   const raw: [number, number][] = [];
   for (const needle of needles) {
     if (!needle) continue;
-    const rx = new RegExp(escapeRegExp(needle), 'gi');
+    const rx = new RegExp(escapeRegExp(needle), 'giu');
     let m: RegExpExecArray | null;
     while ((m = rx.exec(text)) !== null) {
       if (m[0].length > 0) raw.push([m.index, m.index + m[0].length]);
@@ -1780,7 +1797,7 @@ function excerptFromText(raw: string, needles: string[], maxLen = 120): { text: 
   }
   if (winEnd < chosen.length) {
     const lo = Math.max(winStart, winEnd - 12);
-    const sp = chosen.lastIndexOf(' ', winEnd);
+    const sp = winEnd > 0 ? chosen.lastIndexOf(' ', winEnd - 1) : -1;
     const lastMatchEnd = spans.length > 0 ? spans[0][1] : winStart;
     if (sp !== -1 && sp >= lo && sp >= lastMatchEnd) {
       winEnd = sp;

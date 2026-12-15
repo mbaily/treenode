@@ -78,7 +78,7 @@ function globToRegex(pattern: string): RegExp {
     else out += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
   out += '$';
-  return new RegExp(out);
+  return new RegExp(out, 'u');
 }
 
 export function tagMatches(pattern: string, tag: string): boolean {

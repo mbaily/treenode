@@ -169,6 +169,8 @@ export class SyncEngine {
 
   private clientId = '';
   private nextCachedId: number | null = null;
+  private cacheCleared = false;
+  private syncPending = false;
   private listeners = new Set<Listener>();
   private channel: BroadcastChannel | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -254,6 +256,23 @@ export class SyncEngine {
     return this.clientId;
   }
 
+  /** Lazily ensure clientId is initialized (guards Frame-1 edits/undo before init() finishes). */
+  async ensureClientId(): Promise<string> {
+    if (this.clientId) return this.clientId;
+    this.clientId = this.mode === 'online' ? this.newOpId() : await getOrCreateClientId();
+    return this.clientId;
+  }
+
+  private ensureCachedIdCounter(): void {
+    if (this.mode === 'synced' && this.nextCachedId === null) {
+      // Tabs share one server client ID. A counter from the last cached snapshot
+      // can be reused by another tab, or after clearing the cache. Give each
+      // opening its own random 52-bit starting point, then allocate downwards.
+      const [hi, lo] = crypto.getRandomValues(new Uint32Array(2));
+      this.nextCachedId = -1 - (hi & 0xfffff) * 2 ** 32 - lo;
+    }
+  }
+
   /** Synchronously hydrate engine state from a server-inlined snapshot (zero refresh flicker). */
   applyBootstrap(snap: {
     file_uuid: string;
@@ -278,6 +297,7 @@ export class SyncEngine {
     this.lww = snap.lww || {};
     if (snap.undo_history) this.undoHistory = snap.undo_history;
     this.index.rebuild(this.tables.node);
+    this.ensureCachedIdCounter();
     this.bootstrapped = true;
     this.status = 'idle';
   }
@@ -285,14 +305,8 @@ export class SyncEngine {
   async init(): Promise<void> {
     // Online-only tabs start independent temporary ID sequences at -1.
     // Sharing a server mapping would let one tab redirect another tab's edits.
-    this.clientId = this.mode === 'online' ? this.newOpId() : await getOrCreateClientId();
-    if (this.mode === 'synced') {
-      // Tabs share one server client ID. A counter from the last cached snapshot
-      // can be reused by another tab, or after clearing the cache. Give each
-      // opening its own random 52-bit starting point, then allocate downwards.
-      const [hi, lo] = crypto.getRandomValues(new Uint32Array(2));
-      this.nextCachedId = -1 - (hi & 0xfffff) * 2 ** 32 - lo;
-    }
+    await this.ensureClientId();
+    this.ensureCachedIdCounter();
     this.setupMultiTab();
 
     if (this.mode === 'local') {
@@ -309,15 +323,21 @@ export class SyncEngine {
 
     // Load cached bundle if opted in; prefer IDB if it has queued offline edits or newer seq
     let hadCached = false;
-    let hasPendingOutbox = false;
+    let hasPendingOutbox = this.outbox.length > 0;
     if (this.mode === 'synced') {
       const cached = await loadDbBundle(this.dbKey);
       if (cached) {
         hadCached = true;
-        hasPendingOutbox = cached.outbox.length > 0;
+        hasPendingOutbox = hasPendingOutbox || cached.outbox.length > 0;
         const sameFile = cached.meta.fileUuid === this.meta.fileUuid;
-        if (!this.bootstrapped || hasPendingOutbox || (sameFile && cached.meta.seq > this.meta.seq)) {
+        if (this.outbox.length > 0) {
+          // Early Frame-1 edits arrived while IDB was loading: keep in-memory state + outbox.
+          this.saved = savedStateOf(cached);
+          if (sameFile) this.idMap = { ...cached.idMap, ...this.idMap };
+          await this.persist();
+        } else if (!this.bootstrapped || cached.outbox.length > 0 || (sameFile && cached.meta.seq > this.meta.seq)) {
           this.applyBundle(cached);
+          this.bootstrapped = false;
           this.emit({ type: 'updated' });
         } else {
           // Server bootstrap is at least as fresh and outbox is empty -> persist to IDB.
@@ -360,7 +380,7 @@ export class SyncEngine {
   }
 
   startPolling(intervalMs = 2000): void {
-    if (this.mode === 'local' || this.pollTimer) return;
+    if (this.mode === 'local' || this.pollTimer || this.destroyed) return;
     this.pollTimer = setInterval(() => {
       if (this.destroyed) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -411,7 +431,7 @@ export class SyncEngine {
    * (write-behind; see defaultPersistDelayMs). With a 0 delay, saves now.
    */
   schedulePersist(): Promise<void> {
-    if (this.mode === 'online') return Promise.resolve();
+    if (this.mode === 'online' || this.cacheCleared) return Promise.resolve();
     this.persistDirty = true;
     if (this.persistDelayMs <= 0) return this.flush();
     this.installFlushOnHide();
@@ -430,7 +450,7 @@ export class SyncEngine {
    * that only this device has).
    */
   saveAfterChange(): Promise<void> {
-    if (this.mode === 'online') return Promise.resolve();
+    if (this.mode === 'online' || this.cacheCleared) return Promise.resolve();
     if (this.mode === 'local' || this.outbox.length > 0) {
       this.persistDirty = true;
       return this.flush();
@@ -484,7 +504,7 @@ export class SyncEngine {
 
   async persist(): Promise<void> {
     setHasOutboxSync(this.dbKey, this.outbox.length > 0);
-    if (this.mode === 'online') return;
+    if (this.mode === 'online' || this.cacheCleared) return;
     // Diff against the last save and write only changed rows. The baseline
     // advances before the write is queued, so overlapping saves each write
     // their own delta (IndexedDB runs them in order); a failed write forgets
@@ -538,16 +558,20 @@ export class SyncEngine {
   }
 
   /** Push any queued ops and pull latest server deltas. Coalesces concurrent calls. */
-  async syncNow(): Promise<void> {
+  async syncNow(opts?: { force?: boolean }): Promise<void> {
     if (this.mode === 'local' || this.destroyed) return;
     if (this.syncInFlight) {
+      if (opts?.force) this.syncPending = true;
       await this.syncInFlight;
-      // If new outbox items arrived while previous sync ran, run one more pass
-      if (this.outbox.length > 0 && !this.destroyed && this.status !== 'offline') {
+      // If new outbox items arrived or a forced pull was requested while previous sync ran, run one more pass
+      const wantMore = this.syncPending || this.outbox.length > 0;
+      this.syncPending = false;
+      if (wantMore && !this.destroyed && this.status !== 'offline') {
         return this.syncNow();
       }
       return;
     }
+    this.syncPending = false;
     this.syncInFlight = this._doSync().finally(() => {
       this.syncInFlight = null;
     });
@@ -582,6 +606,17 @@ export class SyncEngine {
         if (batch.some((o) => structuralPrefixes.some((p) => o.type.startsWith(p)))) {
           forceFullPull = true;
         }
+        const clientId = await this.ensureClientId();
+        const pushBody: Record<string, unknown> = {
+          client_id: clientId,
+          ops: batch,
+          base_seq: this.meta.seq, // what these ops were made against
+        };
+        if (this.meta.fileUuid) {
+          pushBody.file_uuid = this.meta.fileUuid;
+        } else {
+          forceFullPull = true;
+        }
         const resp = await this.fetchFn(`${this.apiBase}/api/sync/push`, {
           method: 'POST',
           credentials: 'same-origin',
@@ -590,12 +625,7 @@ export class SyncEngine {
             Accept: 'application/json',
             'X-Requested-With': 'treenode',
           },
-          body: JSON.stringify({
-            client_id: this.clientId,
-            file_uuid: this.meta.fileUuid,
-            ops: batch,
-            base_seq: this.meta.seq, // what these ops were made against
-          }),
+          body: JSON.stringify(pushBody),
         });
         if (resp.status === 404 || resp.status === 503) {
           // An unmounted event reloads the page, losing online-only edits.
@@ -797,6 +827,9 @@ export class SyncEngine {
 
   /** Clear cached IndexedDB data for this synced DB. */
   async clearCache(): Promise<void> {
+    this.cacheCleared = true;
+    this.dropPendingSave();
+    await this.persistChain.catch(() => {});
     this.saved = null;
     await deleteDbBundle(this.dbKey);
     this.broadcast({ kind: 'cache-cleared', dbKey: this.dbKey });
@@ -812,7 +845,14 @@ export class SyncEngine {
         if (this.destroyed) return;
         const msg = ev.data as { kind?: string; dbKey?: string } | null;
         if (!msg || msg.dbKey !== this.dbKey) return;
-        if (msg.kind === 'idb-updated' && this.mode !== 'online') {
+        if (msg.kind === 'cache-cleared' && this.mode === 'synced') {
+          this.cacheCleared = true;
+          this.dropPendingSave();
+          this.saved = null;
+          setHasOutboxSync(this.dbKey, false);
+          return;
+        }
+        if (msg.kind === 'idb-updated' && this.mode !== 'online' && !this.cacheCleared) {
           // A local edit or sync can finish while the read is in flight.
           // Retry against the latest save, and never reload after a failed save.
           while (!this.destroyed) {

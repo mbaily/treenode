@@ -493,6 +493,7 @@ export class DbController {
   }
 
   private remapViewState(idMap: IdMap): void {
+    this.client.remapUndo(idMap);
     const nmap = idMap.node;
     if (!nmap) return;
     const mapOne = (id: number) => nmap[String(id)] ?? id;
@@ -500,7 +501,6 @@ export class DbController {
     this.selection = new Set([...this.selection].map(mapOne));
     if (this.current !== null) this.current = mapOne(this.current);
     if (this.hoist !== null) this.hoist = mapOne(this.hoist);
-    this.client.remapUndo(idMap);
     this.persistExpanded();
   }
 
@@ -538,6 +538,10 @@ export class DbController {
   async run<T>(cmd: () => Promise<T>, toast?: Toast | ''): Promise<T | null> {
     if (this.engine.meta.readonly) {
       this.showToast('db.readonly', 'database is read-only', true);
+      return null;
+    }
+    if (this.engine.mode !== 'local' && !this.engine.meta.fileUuid) {
+      this.showToast('op.failed', 'Database has not loaded yet — reconnect to load', true);
       return null;
     }
     this.applyToast = toast;

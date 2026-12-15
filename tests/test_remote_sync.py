@@ -1845,3 +1845,180 @@ def test_replica_saved_search_prefix_and_concurrent_rename(tmp_path, store):
         assert canonical_tables(replica) == canonical_tables(store)
     finally:
         replica.close()
+
+
+def test_reversed_undo_delta_order_does_not_wedge_unique_bookmark_letter(tmp_path, store):
+    """Undoing a bookmark shortcut reassignment emits delete/clear before restore in sync_change."""
+    n1 = ops.create_node(store, "N1")
+    n2 = ops.create_node(store, "N2")
+    ops.set_bookmark(store, n1, letter="a")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.set_bookmark(store, n2, letter="a")
+        sync_once(replica, transport=transport)
+        assert canonical_tables(replica) == canonical_tables(store)
+
+        # Undo on server restores n1's 'a' and deletes n2's bookmark.
+        assert store.undo() is not None
+        res = sync_once(replica, transport=transport)
+        assert not res.pulled_full
+        assert canonical_tables(replica) == canonical_tables(store)
+    finally:
+        replica.close()
+
+
+def test_planner_profile_collision_with_same_named_context_converges(tmp_path, store):
+    """Concurrent planner_profile dedup collision with duplicate context name must not crash remap."""
+    p2 = ops.create_planner_profile(store, "Errands")
+    ops.save_planner_context(store, "Office", ["office"], 1.0, profile_id=p2)
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.rename_planner_profile(store, p2, "Work")
+        rp = ops.create_planner_profile(replica, "Work")
+        ops.save_planner_context(replica, "Office", ["desk"], 2.0, profile_id=rp)
+
+        res = sync_once(replica, transport=transport)
+        assert res.pulled_full
+        assert canonical_tables(replica) == canonical_tables(store)
+    finally:
+        replica.close()
+
+
+def test_readonly_replica_blocks_db_snapshot_mutations(tmp_path, store):
+    """DB snapshot create/delete/restore must respect remote_readonly on replicas."""
+    from treenode.errors import ReadOnlyError
+
+    ops.create_node(store, "Alpha")
+    snap_id = V.create_db_snapshot(store, "Baseline")
+    store.readonly = True
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        with pytest.raises(ReadOnlyError):
+            V.create_db_snapshot(replica, "Blocked")
+        with pytest.raises(ReadOnlyError):
+            V.delete_db_snapshot(replica, snap_id)
+        with pytest.raises(ReadOnlyError):
+            V.restore_db_snapshot(replica, snap_id, auto_snapshot=True)
+        assert replica.remote_info()["pending"] == 0
+        assert len(V.list_db_snapshots(replica)) == 1
+    finally:
+        replica.close()
+
+
+def test_v17_replica_full_pull_from_pre_v17_snapshot_without_planner_profile(tmp_path, store):
+    """Full pull omitting planner_profile (pre-v17 server) must re-seed default profile 1."""
+    ops.save_planner_context(store, "Home", ["home"], 1.0, profile_id=1)
+    transport = make_web_transport(store)
+
+    def pre_v17_transport(method, url, headers, body, timeout):
+        status, raw = transport(method, url, headers, body, timeout)
+        if method == "GET" and "/api/sync/full" in url:
+            data = json.loads(raw.decode())
+            data["schema_version"] = 16
+            data["tables"].pop("planner_profile", None)
+            return status, json.dumps(data).encode()
+        return status, raw
+
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=pre_v17_transport)
+    replica = Store.open(path)
+    try:
+        profiles = replica.read("SELECT id, name FROM planner_profile")
+        assert profiles == [{"id": 1, "name": "Default"}]
+        assert len(replica.read("SELECT * FROM planner_context")) == 1
+    finally:
+        replica.close()
+
+
+def test_offline_bulk_add_node_link_and_text_wikilink_to_temp_node(tmp_path, store):
+    """field_def.bulk_add resolves temp node_link IDs and text wikilinks on sync."""
+    n_existing = ops.create_node(store, "Existing")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        n_temp = ops.create_node(replica, "NewTarget")
+        assert n_temp < 0
+        ops.add_adhoc_field_to_many(replica, [n_existing], "ref", "node_link", f"#{n_temp}")
+        ops.add_adhoc_field_to_many(replica, [n_existing], "bio", "text", f"See [[#{n_temp}]]")
+
+        res = sync_once(replica, transport=transport)
+        assert not res.conflicts
+        real_id = res.remapped["node"][str(n_temp)]
+        assert real_id > 0
+        fvs = {
+            r["name"]: r["value_text"]
+            for r in store.read(
+                "SELECT fd.name, fv.value_text FROM field_value fv JOIN field_def fd ON fd.id = fv.field_def_id "
+                "WHERE fv.node_id = ?",
+                (n_existing,),
+            )
+        }
+        assert fvs["ref"] == str(real_id)
+        assert fvs["bio"] == f"See [[#{real_id}]]"
+        assert canonical_tables(replica) == canonical_tables(store)
+    finally:
+        replica.close()
+
+
+def test_offline_versioning_followup_ops_and_subtreedoc_remap(tmp_path, store):
+    """Offline branch.create->switch(main), branch.fork->edit child, db_snapshot.restore->delete safety, and subtreedoc remap."""
+    root = ops.create_node(store, "Root")
+    ops.create_node(store, "Child", root)
+    db_snap = V.create_db_snapshot(store, "Initial")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        # 1. Offline branch.create -> switch back to implicit main + delete base snapshot
+        exp_bid = V.create_branch(replica, root, "exp", switch=True)
+        branches = V.list_branches(replica, root)
+        main_br = next(b for b in branches if b.name == "main")
+        assert main_br.id < 0
+        V.switch_branch(replica, root, main_br.id)
+        snaps = V.list_node_snapshots(replica, root)
+        base_snap = next(s for s in snaps if s.label == "Base of exp")
+        V.delete_node_snapshot(replica, base_snap.id)
+
+        # 2. Offline branch.fork -> edit cloned child before syncing
+        fork_root = V.fork_branch_to_sibling(replica, exp_bid, name="Forked")
+        fork_child = replica.index.children(fork_root)[0]
+        assert fork_child < 0
+        ops.rename_node(replica, fork_child, "ForkedChildEdited")
+
+        res = sync_once(replica, transport=transport)
+        assert not res.conflicts
+        assert canonical_tables(replica) == canonical_tables(store)
+
+        # 3. Offline db_snapshot.restore -> delete generated safety snapshot before syncing
+        safety_id = V.restore_db_snapshot(replica, db_snap, auto_snapshot=True)
+        assert safety_id is not None and safety_id < 0
+        V.delete_db_snapshot(replica, safety_id)
+        res2 = sync_once(replica, transport=transport)
+        assert not res2.conflicts
+        assert canonical_tables(replica) == canonical_tables(store)
+
+        # 4. subtreedoc.apply & nodedoc.apply survive temp-ID remap while editor was open
+        temp_n = ops.create_node(replica, "Draft")
+        base_secs = subtreedoc.subtree_sections(replica, temp_n)
+        edited_doc = subtreedoc.render_sections(base_secs) + "\n@@@   NewSub\nhello\n"
+        sync_once(replica, transport=transport)  # remaps temp_n -> real_id while "in $EDITOR"
+        changed = subtreedoc.apply(replica, temp_n, subtreedoc.parse(edited_doc), base_secs)
+        assert changed is True
+        real_n = replica.resolve_entity_id("node", temp_n)
+        assert len(replica.index.children(real_n)) == 1
+        assert not sync_once(replica, transport=transport).conflicts
+        assert canonical_tables(replica) == canonical_tables(store)
+    finally:
+        replica.close()

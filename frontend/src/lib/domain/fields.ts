@@ -5,6 +5,7 @@
 
 import Decimal from 'decimal.js';
 import type { FieldDefRow, FieldKind } from '../types';
+import { pySplit, pyStrip } from './pystr';
 import { Sheet } from './sheet';
 
 export const ALL_KINDS: FieldKind[] = [
@@ -122,31 +123,60 @@ function isValidIsoDate(s: string): boolean {
   const y = Number(m[1]);
   const mo = Number(m[2]);
   const d = Number(m[3]);
-  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
-  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (y < 1 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(0);
+  dt.setUTCFullYear(y, mo - 1, d);
+  dt.setUTCHours(0, 0, 0, 0);
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 
 function dateToOrdinal(s: string): number {
   const m = DATE_RE.exec(s)!;
-  const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const dt = new Date(0);
+  dt.setUTCFullYear(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  dt.setUTCHours(0, 0, 0, 0);
   // Python date(1970, 1, 1).toordinal() == 719163
-  return Math.floor(ms / 86400000) + 719163;
+  return Math.floor(dt.getTime() / 86400000) + 719163;
 }
 
+const DT_RE =
+  /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?$/i;
+
 function parseIsoDatetime(text: string): Date {
-  const s = text.trim();
-  if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?$/i.test(s)) {
+  const s = pyStrip(text);
+  const m = DT_RE.exec(s);
+  if (!m || !isValidIsoDate(m[1])) {
     throw new Error(`not a valid datetime: ${JSON.stringify(text)}`);
   }
-  // If naive (no Z or offset), JS `new Date("YYYY-MM-DDTHH:MM")` interprets as local time (matches Python)
-  const norm = s.replace(' ', 'T');
-  const d = new Date(norm);
+  const hh = m[2] !== undefined ? Number(m[2]) : 0;
+  const mm = m[3] !== undefined ? Number(m[3]) : 0;
+  const ss = m[4] !== undefined ? Number(m[4]) : 0;
+  if (hh > 23 || mm > 59 || ss > 59) {
+    throw new Error(`not a valid datetime: ${JSON.stringify(text)}`);
+  }
+  let tz = m[6] ?? '';
+  if (tz && tz.toUpperCase() !== 'Z') {
+    const sign = tz[0];
+    const rest = tz.slice(1).replace(':', '');
+    const offH = Number(rest.slice(0, 2));
+    const offM = rest.length === 4 ? Number(rest.slice(2, 4)) : 0;
+    if (offH > 23 || offM > 59) {
+      throw new Error(`not a valid datetime: ${JSON.stringify(text)}`);
+    }
+    tz = `${sign}${String(offH).padStart(2, '0')}:${String(offM).padStart(2, '0')}`;
+  } else if (tz) {
+    tz = 'Z';
+  }
+  const frac = m[5] ? '.' + m[5].slice(0, 3).padEnd(3, '0') : '';
+  const timePart = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}${frac}`;
+  const d = new Date(`${m[1]}T${timePart}${tz}`);
   if (Number.isNaN(d.getTime())) {
     throw new Error(`not a valid datetime: ${JSON.stringify(text)}`);
   }
   return d;
 }
+
+const DECIMAL_NUM_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function formatMoneyAmountString(dec: Decimal): string {
   // Preserve Python Decimal string semantics (fixed, no scientific notation unless very small)
@@ -154,7 +184,7 @@ function formatMoneyAmountString(dec: Decimal): string {
 }
 
 export function parseMoney(text: string, defaultCurrency = DEFAULT_CURRENCY): Money {
-  const parts = text.replace(/,/g, '').replace(/\$/g, '').trim().split(/\s+/).filter(Boolean);
+  const parts = pySplit(text.replace(/,/g, '').replace(/\$/g, ''));
   let code: string | null = null;
   const nums: string[] = [];
   for (const p of parts) {
@@ -165,7 +195,9 @@ export function parseMoney(text: string, defaultCurrency = DEFAULT_CURRENCY): Mo
       nums.push(p);
     }
   }
-  if (nums.length !== 1) throw new Error(`not a valid currency: ${JSON.stringify(text)}`);
+  if (nums.length !== 1 || !DECIMAL_NUM_RE.test(nums[0])) {
+    throw new Error(`not a valid currency: ${JSON.stringify(text)}`);
+  }
   let dec: Decimal;
   try {
     dec = new Decimal(nums[0]);
@@ -175,12 +207,16 @@ export function parseMoney(text: string, defaultCurrency = DEFAULT_CURRENCY): Mo
   if (!dec.isFinite() || dec.abs().gte('1e30')) {
     throw new Error(`not a valid currency: ${JSON.stringify(text)}`);
   }
-  // Preserve explicit decimal places from user input like "12.50" (just like Python Decimal)
+  // Preserve explicit decimal places from user input like "12.50" or ".50" (just like Python Decimal)
   let amountStr: string;
-  if (/^[+-]?\d+(?:\.\d+)?$/.test(nums[0])) {
-    amountStr = nums[0].replace(/^\+/, '');
-    if (amountStr.startsWith('0') && amountStr.length > 1 && amountStr[1] !== '.') {
-      amountStr = dec.toFixed(nums[0].includes('.') ? nums[0].split('.')[1].length : 0);
+  if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(nums[0])) {
+    const neg = nums[0].startsWith('-');
+    let body = nums[0].replace(/^[+-]/, '');
+    if (body.startsWith('.')) body = '0' + body;
+    if (body.startsWith('0') && body.length > 1 && body[1] !== '.') {
+      amountStr = dec.toFixed(body.includes('.') ? body.split('.')[1].length : 0);
+    } else {
+      amountStr = neg ? `-${body}` : body;
     }
   } else {
     amountStr = formatMoneyAmountString(dec);
@@ -207,7 +243,7 @@ export function parseFieldValue(
       return t;
     }
     case 'integer': {
-      const cleaned = text.trim().replace(/[_ ,]/g, '');
+      const cleaned = pyStrip(text).replace(/[_,]/g, '');
       if (!INT_RE.test(cleaned)) throw new Error(`not a valid integer: ${JSON.stringify(text)}`);
       const n = Number(cleaned);
       if (!Number.isSafeInteger(n)) {
@@ -216,8 +252,8 @@ export function parseFieldValue(
       return n;
     }
     case 'float': {
-      const cleaned = text.trim().replace(/[_,]/g, '');
-      if (!cleaned) throw new Error(`not a valid float: ${JSON.stringify(text)}`);
+      const cleaned = pyStrip(text).replace(/[_,]/g, '');
+      if (!cleaned || !DECIMAL_NUM_RE.test(cleaned)) throw new Error(`not a valid float: ${JSON.stringify(text)}`);
       const v = Number(cleaned);
       if (!Number.isFinite(v)) throw new Error(`not a finite number: ${JSON.stringify(text)}`);
       return v;
@@ -245,17 +281,15 @@ export function parseFieldValue(
     case 'datetime':
       return parseIsoDatetime(text);
     case 'node_link': {
-      const cleaned = text.trim().replace(/^#/, '');
-      if (!/^-?\d+$/.test(cleaned)) throw new Error(`not a valid node_link: ${JSON.stringify(text)}`);
+      const cleaned = pyStrip(text).replace(/^#+/, '');
+      if (!/^[+-]?\d+$/.test(cleaned)) throw new Error(`not a valid node_link: ${JSON.stringify(text)}`);
       return Number(cleaned);
     }
     case 'spreadsheet': {
-      const t = text.trim();
-      if (!t) return JSON.stringify({ v: 1, cells: {}, col_widths: {} });
+      const t = pyStrip(text);
+      if (!t) return new Sheet().dumps();
       try {
-        const obj = JSON.parse(t);
-        if (!obj || typeof obj !== 'object') throw new Error('bad sheet');
-        return t;
+        return Sheet.loads(t).dumps();
       } catch {
         throw new Error(`not a valid spreadsheet: ${JSON.stringify(text)}`);
       }
@@ -282,7 +316,8 @@ export function toStorage(
     }
     case 'float': {
       const n = Number(value);
-      return [String(n), n, null];
+      const s = Object.is(n, -0) ? '-0.0' : String(n);
+      return [Number.isInteger(n) && !s.includes('.') && !s.includes('e') && !s.includes('E') ? `${s}.0` : s, n, null];
     }
     case 'currency': {
       const m = value as Money;
@@ -403,7 +438,7 @@ function parseBound(kind: FieldKind, text: string): unknown {
 function measureValue(kind: FieldKind, value: unknown): unknown {
   if (kind === 'currency') return new Decimal((value as Money).amount);
   if (kind === 'integer' || kind === 'float') return new Decimal(String(value));
-  if (LENGTH_KINDS.has(kind)) return String(value).length;
+  if (LENGTH_KINDS.has(kind)) return [...String(value)].length;
   if (kind === 'datetime') return (value as Date).getTime();
   return value;
 }
@@ -470,14 +505,14 @@ export function convertFieldValue(
 export function checkFieldOptions(kind: FieldKind, opts: Record<string, unknown>): void {
   let minB: unknown;
   let maxB: unknown;
-  if (opts.min_value != null && opts.min_value !== '') {
+  if (opts.min_value != null) {
     try {
       minB = parseBound(kind, String(opts.min_value));
     } catch {
       throw new Error(`invalid min_value: ${JSON.stringify(opts.min_value)}`);
     }
   }
-  if (opts.max_value != null && opts.max_value !== '') {
+  if (opts.max_value != null) {
     try {
       maxB = parseBound(kind, String(opts.max_value));
     } catch {
@@ -487,19 +522,18 @@ export function checkFieldOptions(kind: FieldKind, opts: Record<string, unknown>
   if (minB !== undefined && maxB !== undefined && compareMeasured(kind, minB, maxB) > 0) {
     throw new Error('min_value cannot exceed max_value');
   }
-  if (opts.regex != null && opts.regex !== '') {
+  if (opts.regex != null) {
     try {
       new RegExp(String(opts.regex));
     } catch (e) {
       throw new Error(`invalid regex: ${(e as Error).message}`);
     }
   }
-  if (opts.rollup != null && opts.rollup !== '' && !ROLLUPS.has(String(opts.rollup))) {
+  if (opts.rollup != null && !ROLLUPS.has(String(opts.rollup))) {
     throw new Error(`invalid rollup: ${JSON.stringify(opts.rollup)}`);
   }
   if (
     opts.rollup != null &&
-    opts.rollup !== '' &&
     opts.rollup !== 'none' &&
     opts.rollup !== 'count' &&
     !NUMERIC_KINDS.has(kind)

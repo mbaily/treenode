@@ -480,6 +480,38 @@ def remap_planner_session_dict(
     )
 
 
+def strip_temp_planner_session_dict(raw: Any) -> dict[str, Any]:
+    """Remove any unmapped negative temporary node / context IDs from a session dict."""
+    sess = normalize_session(raw)
+    is_temp_ctx = lambda k: bool(_CTX_KEY_RE.match(k) and int(_CTX_KEY_RE.match(k).group(1)) < 0)  # type: ignore[union-attr]
+    is_temp_item = lambda k: bool(_ITEM_KEY_RE.match(k) and int(_ITEM_KEY_RE.match(k).group(1)) < 0)  # type: ignore[union-attr]
+
+    order = tuple(k for k in sess.order if not is_temp_ctx(k))
+    visits: dict[str, VisitRecord] = {}
+    for k, v in sess.visits.items():
+        if is_temp_ctx(k):
+            continue
+        iids = tuple(x for x in v.item_ids if not is_temp_item(x))
+        eids = tuple(x for x in v.exhausted_ids if not is_temp_item(x))
+        if iids or eids:
+            visits[k] = VisitRecord(item_ids=iids, exhausted_ids=eids)
+    assignments = {k: v for k, v in sess.assignments.items() if not is_temp_item(k)}
+    legs_done = {nid: cnt for nid, cnt in sess.legs_done.items() if nid >= 0}
+    paused_nodes = tuple(nid for nid in sess.paused_nodes if nid >= 0)
+    dismissed = {nid: fp for nid, fp in sess.dismissed.items() if nid >= 0}
+    return session_to_dict(
+        PlannerSession(
+            order=order,
+            visits=visits,
+            assignments=assignments,
+            pinned_places=sess.pinned_places,
+            legs_done=legs_done,
+            paused_nodes=paused_nodes,
+            dismissed=dismissed,
+        )
+    )
+
+
 # ---- Tag resolution & implication closure ----------------------------------
 
 

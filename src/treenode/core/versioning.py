@@ -865,7 +865,11 @@ def create_branch(store: Store, node_id: int, name: str, *,
     name = _check_branch_name(name)
     with store.action(f"Create branch {name!r}") as tx:
         ops._require_live(tx, node_id)
-        _ensure_main_branch(tx, node_id)
+        had_main = tx.read_one(
+            "SELECT id FROM node_branch WHERE node_id = ? AND name = ? COLLATE NOCASE",
+            (node_id, MAIN_BRANCH),
+        ) is not None
+        main_row = _ensure_main_branch(tx, node_id)
         clash = next(
             (r for r in tx.read("SELECT id, name FROM node_branch WHERE node_id = ?", (node_id,))
              if r["name"].casefold() == name.casefold()),
@@ -924,11 +928,16 @@ def create_branch(store: Store, node_id: int, name: str, *,
         tx.update("node_branch", new_bid, {"stash_node_id": stash_id})
         if switch:
             _switch_branch_tx(tx, node_id, new_bid)
-        tx.emit_sync("branch.create", {
+        payload_out: dict[str, Any] = {
             "node_id": node_id, "name": name,
             "from_snapshot_id": from_snapshot_id, "switch": switch,
             "temp_id": new_bid,
-        })
+        }
+        if not had_main:
+            payload_out["temp_main_id"] = main_row["id"]
+        if from_snapshot_id is None and base_snap_id is not None:
+            payload_out["temp_base_snapshot_id"] = base_snap_id
+        tx.emit_sync("branch.create", payload_out)
         return new_bid
 
 
@@ -968,6 +977,7 @@ def delete_branch(store: Store, branch_id: int) -> None:
     br0 = store.get("node_branch", branch_id)
     label = f"Delete branch {br0['name']!r}" if br0 else "Delete branch"
     with store.action(label) as tx:
+        start = len(tx.ops)
         br = tx.get("node_branch", branch_id)
         if br is None:
             raise NotFoundError("branch not found")
@@ -995,6 +1005,7 @@ def promote_branch(store: Store, branch_id: int) -> int:
     br0 = store.get("node_branch", branch_id)
     label = f"Promote branch {br0['name']!r} to main" if br0 else "Promote branch to main"
     with store.action(label) as tx:
+        start = len(tx.ops)
         br = tx.get("node_branch", branch_id)
         if br is None:
             raise NotFoundError("branch not found")
@@ -1058,6 +1069,7 @@ def fork_branch_to_sibling(store: Store, branch_id: int, name: str | None = None
     br0 = store.get("node_branch", branch_id)
     label = f"Fork branch {br0['name']!r} to sibling" if br0 else "Fork branch to sibling"
     with store.action(label) as tx:
+        start = len(tx.ops)
         br = tx.get("node_branch", branch_id)
         if br is None:
             raise NotFoundError("branch not found")
@@ -1092,8 +1104,11 @@ def fork_branch_to_sibling(store: Store, branch_id: int, name: str | None = None
         })
         ops._attach(tx, "node", new_id, owner["parent_id"], owner["position"] + 1)
         _apply_subtree_payload(tx, new_id, payload, branch_id=None, reuse_ids=False)
+        all_nodes = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "node"]
+        all_defs = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "field_def"]
         tx.emit_sync("branch.fork", {
             "branch_id": branch_id, "name": name, "temp_id": new_id,
+            "temp_node_ids": all_nodes, "temp_def_ids": all_defs,
         })
         return new_id
 
@@ -1103,21 +1118,22 @@ def fork_branch_to_sibling(store: Store, branch_id: int, name: str | None = None
 # =============================================================================
 
 def create_node_snapshot(store: Store, node_id: int, label: str = "") -> int:
-    label = label.strip() or f"Snapshot {utc_now()[:16].replace('T', ' ')}"
-    with store.action(f"Snapshot {label!r}") as tx:
+    raw_label = label.strip()
+    with store.action(f"Snapshot {raw_label!r}" if raw_label else "Snapshot") as tx:
+        final_label = raw_label or f"Snapshot {tx.now[:16].replace('T', ' ')}"
         ops._require_live(tx, node_id)
         bname = active_branch_name(tx, node_id) or MAIN_BRANCH
         payload, cnt = serialize_subtree(tx, node_id)
         sid = tx.insert("node_snapshot", {
             "node_id": node_id,
-            "label": label,
+            "label": final_label,
             "branch_name": bname,
             "node_count": cnt,
             "created_at": tx.now,
             "payload": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
         })
         tx.emit_sync("node_snapshot.create", {
-            "node_id": node_id, "label": label, "temp_id": sid,
+            "node_id": node_id, "label": final_label, "temp_id": sid,
         })
         return sid
 
@@ -1183,6 +1199,7 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
 
     if mode == "copy":
         with store.action(f"Restore snapshot {srow['label']!r} as copy") as tx:
+            start = len(tx.ops)
             cur_srow = tx.get("node_snapshot", snapshot_id)
             if cur_srow is None:
                 raise NotFoundError("snapshot not found")
@@ -1213,9 +1230,12 @@ def restore_node_snapshot(store: Store, snapshot_id: int, *,
             })
             ops._attach(tx, "node", new_id, owner["parent_id"], owner["position"] + 1)
             _apply_subtree_payload(tx, new_id, payload, branch_id=None, reuse_ids=False)
+            all_nodes = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "node"]
+            all_defs = [o["row"]["id"] for o in tx.ops[start:] if o["op"] == "i" and o["t"] == "field_def"]
             tx.emit_sync("node_snapshot.restore", {
                 "snapshot_id": snapshot_id, "mode": "copy",
                 "copy_name": copy_name, "temp_id": new_id,
+                "temp_node_ids": all_nodes, "temp_def_ids": all_defs,
             })
             return new_id
 
@@ -1263,33 +1283,35 @@ def create_db_snapshot(store: Store, label: str = "", *, _emit_sync: bool = True
     Does not disturb the undo/redo stack."""
     if store.readonly:
         raise ReadOnlyError()
-    label = label.strip() or f"DB Snapshot {utc_now()[:16].replace('T', ' ')}"
+    raw_label = label.strip()
     with store._write_transaction():
         store._sync()
+        store._check_remote_writable()
+        now = row_stamp(ts, utc_now()) if ts else utc_now()
+        final_label = raw_label or f"DB Snapshot {now[:16].replace('T', ' ')}"
         payload, live_count = _dump_db_payload(store)
         blob = _compress_json(payload)
-        now = row_stamp(ts, utc_now()) if ts else utc_now()
         if store.is_replica and not store._suppress_outbox:
             sid = store._alloc_temp_id()
             store.conn.execute(
                 "INSERT INTO db_snapshot(id, label, node_count, created_at, payload_gz) VALUES (?, ?, ?, ?, ?)",
-                (sid, label, live_count, now, blob),
+                (sid, final_label, live_count, now, blob),
             )
         else:
             cur = store.conn.execute(
                 "INSERT INTO db_snapshot(label, node_count, created_at, payload_gz) VALUES (?, ?, ?, ?)",
-                (label, live_count, now, blob),
+                (final_label, live_count, now, blob),
             )
             sid = cur.lastrowid
         assert sid is not None
         store._record_sync_row(
             "db_snapshot", "i", {"id": sid},
-            {"id": sid, "label": label, "node_count": live_count, "created_at": now, "payload_gz": blob},
+            {"id": sid, "label": final_label, "node_count": live_count, "created_at": now, "payload_gz": blob},
             ts=now,
         )
-        store.record_event(f"DB snapshot {label!r}", ts=now)
+        store.record_event(f"DB snapshot {final_label!r}", ts=now)
         if _emit_sync and store.is_replica and not store._suppress_outbox:
-            store.enqueue_outbox_op("db_snapshot.create", {"label": label, "temp_id": sid}, ts=now)
+            store.enqueue_outbox_op("db_snapshot.create", {"label": final_label, "temp_id": sid}, ts=now)
     store.version += 1
     return sid
 
@@ -1316,6 +1338,7 @@ def delete_db_snapshot(store: Store, snapshot_id: int) -> None:
         raise ReadOnlyError()
     with store._write_transaction():
         store._sync()
+        store._check_remote_writable()
         snap_row = store.read_one("SELECT label FROM db_snapshot WHERE id = ?", (snapshot_id,))
         cur = store.conn.execute("DELETE FROM db_snapshot WHERE id = ?", (snapshot_id,))
         if cur.rowcount == 0:
@@ -1352,6 +1375,7 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
     if store.readonly:
         raise ReadOnlyError()
     store.sync()
+    store._check_remote_writable()
     row = store.read_one("SELECT * FROM db_snapshot WHERE id = ?", (snapshot_id,))
     if row is None:
         raise NotFoundError("DB snapshot not found")
@@ -1364,9 +1388,12 @@ def restore_db_snapshot(store: Store, snapshot_id: int, *,
         safety_id = create_db_snapshot(store, f"Before restore: {snap_label}", _emit_sync=False, ts=ts)
 
     with store.action(f"Restore DB snapshot {snap_label!r}", full_sync_marker=True) as tx:
-        tx.emit_sync("db_snapshot.restore", {
+        restore_payload: dict[str, Any] = {
             "snapshot_id": snapshot_id, "auto_snapshot": auto_snapshot,
-        })
+        }
+        if safety_id is not None:
+            restore_payload["temp_safety_id"] = safety_id
+        tx.emit_sync("db_snapshot.restore", restore_payload)
         # ---- 1. Clear current database in FK-safe, undo-reversible order ----
         for r in tx.read("SELECT * FROM bookmark"):
             tx.delete("bookmark", r["id"])

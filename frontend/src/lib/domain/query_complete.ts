@@ -289,8 +289,9 @@ export function getQuerySuggestions(
     }
 
     if (prefix === 'group') {
-      const desc = unquoted.startsWith('-');
-      const keyNeedle = (desc ? unquoted.slice(1) : unquoted).toLowerCase();
+      const desc = after.startsWith('-') || unquoted.startsWith('-');
+      const rawKey = after.startsWith('-') ? after.slice(1).replace(/^"/, '') : (unquoted.startsWith('-') ? unquoted.slice(1) : unquoted);
+      const keyNeedle = rawKey.toLowerCase();
       const sign = desc ? '-' : '';
       const cands: { score: number; name: string; detail: string }[] = [];
       for (const [b, d] of GROUP_BUILTINS) {
@@ -298,6 +299,7 @@ export function getQuerySuggestions(
         if (sc !== null) cands.push({ score: sc + 1, name: b, detail: d });
       }
       for (const f of uniqueFieldDefs(tables)) {
+        if (f.name.includes('"')) continue;
         const sc = scoreMatch(f.name, keyNeedle);
         if (sc !== null) cands.push({ score: sc, name: f.name, detail: f.kind });
         if (f.kind === 'date' || f.kind === 'datetime') {
@@ -318,8 +320,9 @@ export function getQuerySuggestions(
     }
 
     if (prefix === 'sort') {
-      const desc = unquoted.startsWith('-');
-      const keyNeedle = (desc ? unquoted.slice(1) : unquoted).toLowerCase();
+      const desc = after.startsWith('-') || unquoted.startsWith('-');
+      const rawKey = after.startsWith('-') ? after.slice(1).replace(/^"/, '') : (unquoted.startsWith('-') ? unquoted.slice(1) : unquoted);
+      const keyNeedle = rawKey.toLowerCase();
       const sign = desc ? '-' : '';
       const fields = uniqueFieldDefs(tables);
       const cands: { score: number; name: string; detail: string }[] = [];
@@ -328,6 +331,7 @@ export function getQuerySuggestions(
         if (sc !== null) cands.push({ score: sc, name: b, detail: d });
       }
       for (const f of fields) {
+        if (f.name.includes('"')) continue;
         const sc = scoreMatch(f.name, keyNeedle);
         if (sc !== null) cands.push({ score: sc, name: f.name, detail: f.kind });
       }

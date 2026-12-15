@@ -1275,14 +1275,14 @@ def set_field_override(store: Store, type_id: int, base_def_id: int,
             return
         merged = {k: getattr(base, k) for k in F.OPTION_KEYS} | opts
         _, merged = _prepare_def(base.kind, merged, DEFAULT_CURRENCY)
-        tx.insert("field_def", {
+        did = tx.insert("field_def", {
             "owner_kind": "type", "owner_id": type_id, "name": base.name,
             "kind": base.kind.value, "position": -1, "overrides_def_id": base_def_id,
             **T.def_options_row(merged),
         })
         _reconcile_type_subtree(tx, type_id, DEFAULT_CURRENCY)
         tx.emit_sync("field_def.override", {
-            "type_id": type_id, "base_def_id": base_def_id, **opts,
+            "type_id": type_id, "base_def_id": base_def_id, "temp_id": did, **opts,
         })
 
 
@@ -1651,14 +1651,14 @@ def delete_type(store: Store, type_id: int, reassign: bool = False) -> None:
 def set_bookmark(store: Store, node_id: int, *, letter: str | None = None,
                  name: str | None = None) -> int:
     with store.action("Set bookmark") as tx:
-        _node(tx, node_id)
+        row = _node(tx, node_id)
         if letter is not None:
-            if len(letter) != 1 or not letter.isalpha():
-                raise ValidationError("bookmark letter must be a single letter")
+            if len(letter) != 1 or not letter.isalpha() or not letter.isascii():
+                raise ValidationError("bookmark letter must be a single ASCII letter")
             old = tx.read_one("SELECT id FROM bookmark WHERE letter = ?", (letter,))
             if old is not None:
                 tx.delete("bookmark", old["id"])
-        label = name or tx.index.get(node_id).name
+        label = name or row["name"]
         bid = tx.insert("bookmark", {"letter": letter, "name": label, "node_id": node_id,
                                      "position": _count(tx, "bookmark")})
         tx.emit_sync("bookmark.add", {
@@ -1746,6 +1746,8 @@ def rename_bookmark(store: Store, bookmark_id: int, name: str) -> None:
 def shift_bookmark(store: Store, bookmark_id: int, delta: int) -> bool:
     with store.action("Reorder bookmark") as tx:
         ids = [r["id"] for r in tx.read("SELECT id FROM bookmark ORDER BY position, id")]
+        if bookmark_id not in ids:
+            raise NotFoundError("bookmark not found")
         i = ids.index(bookmark_id)
         j = max(0, min(len(ids) - 1, i + delta))
         if i == j:
@@ -2375,9 +2377,13 @@ def add_adhoc_field_to_many(store: Store, ids: Iterable[int], name: str, kind: K
                 continue
             did = _add_field_def(tx, "node", nid, name, kind, default_currency, dict(opts))
             temp_ids[str(nid)] = did
-            if value is not None and value.strip() != "":
+            if value is not None and str(value).strip() != "":
                 d = _get_def(tx, did)
-                v = F.parse(d.kind, value, default_currency=default_currency)
+                v = (
+                    value
+                    if (d.kind is Kind.NODE_LINK and isinstance(value, int) and not isinstance(value, bool))
+                    else F.parse(d.kind, str(value), default_currency=default_currency)
+                )
                 F.validate(d, v)
                 if d.kind is Kind.NODE_LINK and v not in tx.index:
                     raise ValidationError(f"no node #{v}")

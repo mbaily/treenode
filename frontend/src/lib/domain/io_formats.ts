@@ -7,13 +7,14 @@ import type { NodeIndex } from '../index';
 import { ROOT_TYPE_ID, type DbTables, type FieldKind } from '../types';
 import { canonicalText } from './fields';
 import * as ops from './ops';
+import { pyCasefold } from './pystr';
 import { normalizeTag } from './tags';
 import { allTypes } from './typesys';
 
 // ---- Shared helpers ---------------------------------------------------------
 
 function exportRoots(index: NodeIndex, roots?: number[] | null): number[] {
-  if (roots && roots.length > 0) {
+  if (roots != null) {
     return index.topmost(roots.filter((i) => index.isLive(i)));
   }
   return index.children(null);
@@ -49,9 +50,9 @@ function resolveOrCreateType(
 ): number | null {
   const clean = ops.pyStrip(name ?? '');
   if (!clean) return null;
-  const key = clean.toLowerCase();
+  const key = pyCasefold(clean);
   if (cache.has(key)) return cache.get(key)!;
-  const existing = allTypes(ctx.tables).find((t) => t.name.toLowerCase() === key);
+  const existing = allTypes(ctx.tables).find((t) => pyCasefold(t.name) === key);
   const tid = existing ? existing.id : ops.createType(ctx, clean, ROOT_TYPE_ID);
   cache.set(key, tid);
   return tid;
@@ -128,14 +129,16 @@ function escapeXmlAttr(s: string): string {
 }
 
 function unescapeXml(s: string): string {
-  return s
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&gt;/g, '>')
-    .replace(/&lt;/g, '<')
-    .replace(/&amp;/g, '&');
+  return s.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(quot|apos|gt|lt|amp));/g, (m, hex, dec, named) => {
+    if (hex) return String.fromCodePoint(parseInt(hex, 16));
+    if (dec) return String.fromCodePoint(parseInt(dec, 10));
+    if (named === 'quot') return '"';
+    if (named === 'apos') return "'";
+    if (named === 'gt') return '>';
+    if (named === 'lt') return '<';
+    if (named === 'amp') return '&';
+    return m;
+  });
 }
 
 export function exportOpml(
@@ -208,12 +211,12 @@ function parseOpmlItems(text: string): OutlineItem[] {
     if (err) {
       throw new Error(`invalid OPML: ${err.textContent?.trim() || 'XML parse error'}`);
     }
-    const body = doc.querySelector('body');
+    const body = Array.from(doc.documentElement?.children ?? []).find((c) => c.tagName === 'body');
     if (!body) throw new Error('invalid OPML: no <body>');
     const items: OutlineItem[] = [];
     const visit = (el: Element, depth: number) => {
       for (const child of Array.from(el.children)) {
-        if (child.tagName.toLowerCase() !== 'outline') continue;
+        if (child.tagName !== 'outline') continue;
         const name = opmlName(child.getAttribute('text') || child.getAttribute('title') || '');
         const notes = child.getAttribute('_note') ?? '';
         const tags = ops.pySplit(child.getAttribute('_tags') ?? '');
@@ -227,12 +230,12 @@ function parseOpmlItems(text: string): OutlineItem[] {
   }
 
   // Pure-TS OPML XML parser (for Node/Vitest tests)
-  const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(text);
+  const bodyMatch = /<body\b(?:[^>"']|"[^"]*"|'[^']*')*>([\s\S]*?)<\/body>/.exec(text);
   if (!bodyMatch) {
     throw new Error('invalid OPML: no <body>');
   }
   const inner = bodyMatch[1];
-  const tagRe = /<!--[\s\S]*?-->|<(\/?)outline\b([^>]*?)(\/?)>/gi;
+  const tagRe = /<!--[\s\S]*?-->|<(\/?)outline\b((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>/g;
   const items: OutlineItem[] = [];
   let depth = 0;
   let m: RegExpExecArray | null;
@@ -631,7 +634,7 @@ export function importCsv(
     if (rawRow.length === 0) continue; // blank line (csv.DictReader skips these)
     const lineno = i + 1;
     // dict(zip(cols, row)), then cols past the row's end set to '' (csv.DictReader)
-    const r: Record<string, string> = {};
+    const r: Record<string, string> = Object.create(null);
     for (let c = 0; c < cols.length; c++) {
       r[cols[c]] = rawRow[c] ?? '';
     }
@@ -655,16 +658,16 @@ export function importCsv(
     const rawTags = ops.pySplit(r.tags ?? '');
     if (rawTags.length > 0) safeAddManualTags(ctx, nid, rawTags);
 
-    const defs = new Map(ops.nodeFields(ctx.tables, nid).map((d) => [d.name.toLowerCase(), d]));
+    const defs = new Map(ops.nodeFields(ctx.tables, nid).map((d) => [pyCasefold(d.name), d]));
     for (const col of fieldCols) {
       const raw = r[col] ?? '';
       if (raw === '') continue;
-      let def = defs.get(col.toLowerCase());
+      let def = defs.get(pyCasefold(col));
       if (!def) {
         const kind: FieldKind = raw.includes('\n') ? 'text' : 'string';
         const did = ops.addFieldDef(ctx, 'node', nid, col, kind, {});
         def = ops.nodeFields(ctx.tables, nid).find((d) => d.id === did)!;
-        defs.set(col.toLowerCase(), def);
+        defs.set(pyCasefold(col), def);
       }
       try {
         ops.setFieldValue(ctx, nid, def.id, raw);

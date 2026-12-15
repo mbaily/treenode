@@ -6,6 +6,7 @@
 
 import { NodeIndex } from '../index';
 import type { DbTables } from '../types';
+import { pyCasefold, pyStrip } from './pystr';
 import { stripInlineTags } from './tags';
 
 export type LinkStatus = 'ok' | 'self_anchor' | 'ambiguous' | 'broken';
@@ -71,8 +72,8 @@ export function parseWikilinkInner(
   if (pipeIdx >= 0 && targetPart.endsWith('\\')) {
     targetPart = targetPart.slice(0, -1);
   }
-  const alias = pipeIdx >= 0 ? aliasPart.trim() || null : null;
-  const rawTarget = targetPart.trim();
+  const alias = pipeIdx >= 0 ? pyStrip(aliasPart) || null : null;
+  const rawTarget = pyStrip(targetPart);
   if (!rawTarget) return null;
 
   let target: string;
@@ -81,16 +82,16 @@ export function parseWikilinkInner(
     const m = ID_RE.exec(rawTarget);
     if (m) {
       target = `#${m[1]}`;
-      heading = (m[2] ?? '').trim() || null;
+      heading = pyStrip(m[2] ?? '') || null;
     } else {
-      heading = rawTarget.slice(1).trim() || null;
+      heading = pyStrip(rawTarget.slice(1)) || null;
       if (!heading) return null;
       target = '';
     }
   } else {
     const hashIdx = rawTarget.indexOf('#');
-    target = (hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget).trim();
-    heading = hashIdx >= 0 ? rawTarget.slice(hashIdx + 1).trim() || null : null;
+    target = pyStrip(hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget);
+    heading = hashIdx >= 0 ? pyStrip(rawTarget.slice(hashIdx + 1)) || null : null;
     if (!target) return null;
   }
   return {
@@ -217,26 +218,26 @@ function matchChildren(
   allowTagStrip = true,
 ): number[] {
   const kids = idx.children(parentId);
-  const key = segment.toLowerCase();
-  const exact = kids.filter((c) => idx.get(c)!.name.toLowerCase() === key);
+  const key = pyCasefold(segment);
+  const exact = kids.filter((c) => pyCasefold(idx.get(c)!.name) === key);
   if (exact.length > 0 || !allowTagStrip) return exact;
   return kids.filter((c) => {
     const s = stripInlineTags(idx.get(c)!.name);
-    return Boolean(s) && s.toLowerCase() === key;
+    return Boolean(s) && pyCasefold(s) === key;
   });
 }
 
 function matchGlobal(idx: NodeIndex, name: string, allowTagStrip = true): number[] {
-  const key = name.toLowerCase();
+  const key = pyCasefold(name);
   const exact: number[] = [];
   for (const i of idx.walk()) {
-    if (idx.get(i)!.name.toLowerCase() === key) exact.push(i);
+    if (pyCasefold(idx.get(i)!.name) === key) exact.push(i);
   }
   if (exact.length > 0 || !allowTagStrip) return exact;
   const out: number[] = [];
   for (const i of idx.walk()) {
     const s = stripInlineTags(idx.get(i)!.name);
-    if (s && s.toLowerCase() === key) out.push(i);
+    if (s && pyCasefold(s) === key) out.push(i);
   }
   return out;
 }
@@ -288,7 +289,7 @@ function resolveTargetPath(
   let body = isAbs ? target.slice(1) : target;
   if (body.endsWith('/') && body.length > 0) body = body.slice(0, -1);
   if (!body) return ['broken', null, []];
-  const segments = body.split('/').map((s) => s.trim());
+  const segments = body.split('/').map((s) => pyStrip(s));
   if (segments.some((s) => !s)) return ['broken', null, []];
 
   const start = isAbs ? null : currentNodeId;

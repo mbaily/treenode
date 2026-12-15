@@ -254,14 +254,18 @@ def apply_plan(store: Store, p: Plan) -> list[int]:
     node ids in plan order. Nodes deleted meanwhile are skipped."""
     created: list[int | None] = []
     with store.action("Edit subtree notes") as tx:
+        applied_renames: dict[str, str] = {}
+        applied_notes: dict[str, str] = {}
+        creates_payload: list[dict[str, object]] = []
         with tx.suppress_sync():
             for nid, name in p.renames.items():
                 if store.index.is_live(nid):
                     ops.rename_node(store, nid, name)
+                    applied_renames[str(nid)] = name
             for nid, notes in p.notes.items():
                 if store.index.is_live(nid):
                     ops.set_notes(store, nid, notes)
-            creates_payload: list[dict[str, object]] = []
+                    applied_notes[str(nid)] = notes
             for c in p.creates:
                 parent = created[c.parent_new] if c.parent_new is not None else c.parent_id
                 if parent is None or not store.index.is_live(parent):
@@ -273,24 +277,46 @@ def apply_plan(store: Store, p: Plan) -> list[int]:
                     len(kids) if after is not None else 0)
                 nid = ops.create_node(store, c.name, parent, pos, notes=c.notes)
                 created.append(nid)
+                row = tx.get("node", nid)
                 creates_payload.append({
                     "parent_id": parent,
                     "after_id": after,
                     "name": c.name,
                     "notes": c.notes,
+                    "type_id": row["type_id"] if row is not None else None,
                     "temp_id": nid,
                 })
-        tx.emit_sync("node.edit_subtree", {
-            "renames": {str(k): v for k, v in p.renames.items()},
-            "notes": {str(k): v for k, v in p.notes.items()},
-            "creates": creates_payload,
-        })
+        if applied_renames or applied_notes or creates_payload:
+            tx.emit_sync("node.edit_subtree", {
+                "renames": applied_renames,
+                "notes": applied_notes,
+                "creates": creates_payload,
+            })
     return [i for i in created if i is not None]
+
+
+def _resolve_sections(store: Store, secs: list[Section]) -> list[Section]:
+    if not store.is_replica:
+        return secs
+    return [
+        Section(
+            id=store.resolve_entity_id("node", s.id) if s.id is not None else None,
+            depth=s.depth,
+            name=s.name,
+            notes=s.notes,
+            line=s.line,
+        )
+        for s in secs
+    ]
 
 
 def apply(store: Store, root_id: int, doc: list[Section],
           base: list[Section] | None = None) -> bool:
     """Apply a parsed document as one undo step. Returns True if anything changed."""
+    root_id = store.resolve_entity_id("node", root_id)
+    doc = _resolve_sections(store, doc)
+    if base is not None:
+        base = _resolve_sections(store, base)
     p = plan(store, root_id, doc, base)
     if p.empty:
         return False

@@ -38,7 +38,7 @@ function defOptionsRow(opts: Record<string, unknown>): Partial<FieldDefRow> {
     if (k === 'required') out.required = v ? 1 : 0;
     else if (k === 'allow_cancelled') out.allow_cancelled = v ? 1 : 0;
     else if (k === 'enum_values') {
-      out.enum_values = Array.isArray(v) && v.length > 0 ? JSON.stringify(v) : null;
+      out.enum_values = Array.isArray(v) ? JSON.stringify(v) : null;
     } else {
       (out as Record<string, unknown>)[k] = v ?? null;
     }

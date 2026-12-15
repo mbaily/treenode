@@ -569,7 +569,7 @@ export function remapPlannerSessionDict(
 export function resolveTag(tag: string, config: PlannerConfig): string {
   let cur = tag.toLowerCase();
   const seen = new Set<string>();
-  while (cur in config.aliases && !seen.has(cur)) {
+  while (Object.prototype.hasOwnProperty.call(config.aliases, cur) && !seen.has(cur)) {
     seen.add(cur);
     cur = config.aliases[cur];
   }
@@ -593,7 +593,8 @@ export function expandContextTags(tags: readonly string[], config: PlannerConfig
   }
   while (queue.length > 0) {
     const cur = queue.pop()!;
-    for (const parent of config.implies[cur] ?? []) {
+    const parents = Object.prototype.hasOwnProperty.call(config.implies, cur) ? config.implies[cur] : [];
+    for (const parent of parents) {
       const rp = resolveTag(parent, config);
       if (!out.has(rp)) {
         out.add(rp);

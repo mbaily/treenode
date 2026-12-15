@@ -130,7 +130,7 @@ const GENERAL_TAG_ABBR: Record<string, string> = {
 
 function splitJoinedToken(tok: string): string[] {
   const low = tok.toLowerCase();
-  if (low.length < 5 || !ASCII_ALPHA_RE.test(low)) return [tok];
+  if (low.length < 5 || !/^\p{L}+$/u.test(low)) return [tok];
 
   if (low.startsWith('mt') && low.length >= 5) {
     return ['mount', ...splitJoinedToken(tok.slice(2))];
@@ -179,14 +179,15 @@ export function cleanHashtagForSpeech(body: string): string {
 
   const out: string[] = [];
   const n = words.length;
+  const has = Object.prototype.hasOwnProperty;
   for (let i = 0; i < n; i++) {
     const w = words[i];
     const wl = w.toLowerCase();
-    if (i === 0 && n > 1 && wl in LEADING_TAG_ABBR) {
+    if (i === 0 && n > 1 && has.call(LEADING_TAG_ABBR, wl)) {
       out.push(LEADING_TAG_ABBR[wl]);
-    } else if (i === n - 1 && n > 1 && wl in TRAILING_TAG_ABBR) {
+    } else if (i === n - 1 && n > 1 && has.call(TRAILING_TAG_ABBR, wl)) {
       out.push(TRAILING_TAG_ABBR[wl]);
-    } else if (wl in GENERAL_TAG_ABBR) {
+    } else if (has.call(GENERAL_TAG_ABBR, wl)) {
       out.push(GENERAL_TAG_ABBR[wl]);
     } else {
       out.push(w);

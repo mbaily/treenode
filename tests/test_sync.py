@@ -931,3 +931,54 @@ def test_older_bookmark_assignment_cannot_displace_newer_shortcut(store, kind):
     assert result["results"][0]["status"] == "lww_skipped"
     assert store.get("bookmark", owner)["letter"] == "x"
     assert store.get("bookmark", old)["letter"] is None
+
+
+def test_saved_search_rename_only_and_sheet_update_on_deleted_field(store):
+    tid = ops.create_type(store, "Widget")
+    sid = ops.save_search(store, "MyWidgets", "type:Widget")
+    ops.delete_type(store, tid)
+
+    # Renaming a saved search whose stored query references a deleted type must succeed.
+    res = S.apply_sync_ops(store, "c1", [_op("1", "saved_search.update", {
+        "search_id": sid, "name": "OldWidgets", "query": "type:Widget", "rename_only": True,
+    }, "2032-01-01T00:00:00Z")])
+    assert res["results"][0]["status"] == "applied"
+    assert store.get("saved_search", sid)["name"] == "OldWidgets"
+
+    # sheet.update targeting a deleted field_def must return lww_skipped cleanly.
+    nid = ops.create_node(store, "SheetHost")
+    did = ops.add_field_def(store, "node", nid, "Grid", Kind.SPREADSHEET)
+    ops.delete_field_def(store, did)
+    res2 = S.apply_sync_ops(store, "c1", [_op("2", "sheet.update", {
+        "node_id": nid, "def_id": did, "sheet_json": '{"v":1,"cells":{"A1":"1"}}',
+    }, "2032-01-01T00:00:01Z")])
+    assert res2["results"][0]["status"] == "lww_skipped"
+
+
+def test_planner_session_strips_unmapped_temp_ids_on_server(store):
+    res = S.apply_sync_ops(store, "c1", [_op("1", "planner_state.set_session", {
+        "profile_id": 1,
+        "session": {
+            "order": ["ctx:-99", "ctx:5"],
+            "visits": {
+                "ctx:-99": {"item_ids": ["node:-10"], "exhausted_ids": []},
+                "ctx:5": {"item_ids": ["node:-10", "node:2"], "exhausted_ids": []},
+            },
+            "assignments": {"node:-10": "Shop", "node:2": "Shop"},
+            "pinned_places": [],
+            "legs_done": {"-10": 1, "2": 1},
+            "paused_nodes": [-10, 2],
+            "dismissed": {"-10": "fp1", "2": "fp2"},
+        },
+    }, "2032-01-01T00:00:00Z")])
+    assert res["results"][0]["status"] == "applied"
+    row = store.get("planner_state", {"key": "session:1"})
+    assert row is not None
+    stored = json.loads(row["value_json"])
+    assert stored["order"] == ["ctx:5"]
+    assert "ctx:-99" not in stored["visits"]
+    assert stored["visits"]["ctx:5"]["item_ids"] == ["node:2"]
+    assert stored["assignments"] == {"node:2": "Shop"}
+    assert stored["legs_done"] == {"2": 1}
+    assert stored["paused_nodes"] == [2]
+    assert stored["dismissed"] == {"2": "fp2"}

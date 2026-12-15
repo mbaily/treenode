@@ -489,12 +489,12 @@ def _remap_outbox_payload(
     if "snapshot_id" in p:
         p["snapshot_id"] = _map_id(dsmap if op_type.startswith("db_snapshot.") else nsmap, p["snapshot_id"])
 
-    if op_type == "node.edit_subtree" and nmap:
+    if op_type == "node.edit_subtree" and (nmap or tmap):
         renames = p.get("renames")
-        if isinstance(renames, dict):
+        if isinstance(renames, dict) and nmap:
             p["renames"] = {str(_map_id(nmap, k)): v for k, v in renames.items()}
         notes_map = p.get("notes")
-        if isinstance(notes_map, dict):
+        if isinstance(notes_map, dict) and nmap:
             p["notes"] = {
                 str(_map_id(nmap, k)): remap_wikilinks_text(v, nmap) if isinstance(v, str) else v
                 for k, v in notes_map.items()
@@ -505,11 +505,13 @@ def _remap_outbox_payload(
             for c in creates:
                 if isinstance(c, dict):
                     cc = dict(c)
-                    cc["parent_id"] = _map_id(nmap, cc.get("parent_id"))
-                    cc["after_id"] = _map_id(nmap, cc.get("after_id"))
-                    cc["type_id"] = _map_id(tmap, cc.get("type_id"))
-                    if isinstance(cc.get("notes"), str):
-                        cc["notes"] = remap_wikilinks_text(cc["notes"], nmap)
+                    if nmap:
+                        cc["parent_id"] = _map_id(nmap, cc.get("parent_id"))
+                        cc["after_id"] = _map_id(nmap, cc.get("after_id"))
+                        if isinstance(cc.get("notes"), str):
+                            cc["notes"] = remap_wikilinks_text(cc["notes"], nmap)
+                    if tmap:
+                        cc["type_id"] = _map_id(tmap, cc.get("type_id"))
                     new_creates.append(cc)
             p["creates"] = new_creates
 
@@ -519,17 +521,20 @@ def _remap_outbox_payload(
     if isinstance(p.get("notes"), str) and nmap:
         p["notes"] = remap_wikilinks_text(p["notes"], nmap)
 
-    if op_type == "field_value.set" and nmap:
-        kind = def_kinds.get(p.get("def_id"))
+    if op_type in ("field_value.set", "field_def.add", "field_def.bulk_add") and nmap:
+        kind = def_kinds.get(p.get("def_id")) if op_type == "field_value.set" else p.get("kind")
         value = p.get("value")
-        if kind == "node_link":
-            m = _NEG_HASH_RE.fullmatch(str(value).strip())
-            if m and m[1] in nmap:
-                p["value"] = f"#{nmap[m[1]]}"
-            else:
-                p["value"] = _map_id(nmap, value)
-        elif kind == "text" and isinstance(value, str):
-            p["value"] = remap_wikilinks_text(value, nmap)
+        if value is not None:
+            if kind == "node_link":
+                m = _NEG_HASH_RE.fullmatch(str(value).strip())
+                if m and m[1] in nmap:
+                    p["value"] = f"#{nmap[m[1]]}"
+                else:
+                    p["value"] = _map_id(nmap, value)
+            elif kind == "text" and isinstance(value, str):
+                p["value"] = remap_wikilinks_text(value, nmap)
+        if op_type == "field_def.bulk_add" and isinstance(p.get("temp_ids"), dict):
+            p["temp_ids"] = {str(_map_id(nmap, k)): v for k, v in p["temp_ids"].items()}
 
     return p
 
@@ -777,6 +782,12 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
             conn.execute("DELETE FROM field_value WHERE node_id = ?", (old,))
             conn.execute("DELETE FROM field_def WHERE owner_kind = 'node' AND owner_id = ?", (old,))
             conn.execute("UPDATE bookmark SET node_id = ? WHERE node_id = ?", (new, old))
+            conn.execute(
+                "DELETE FROM node_branch WHERE node_id = ? "
+                "AND EXISTS (SELECT 1 FROM node_branch nb2 "
+                "WHERE nb2.node_id = ? AND nb2.name = node_branch.name COLLATE NOCASE)",
+                (old, new),
+            )
             conn.execute("UPDATE node_branch SET node_id = ? WHERE node_id = ?", (new, old))
             conn.execute("UPDATE node_branch SET stash_node_id = ? WHERE stash_node_id = ?", (new, old))
             conn.execute("UPDATE node_snapshot SET node_id = ? WHERE node_id = ?", (new, old))
@@ -792,6 +803,12 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
                 (new, old),
             )
             conn.execute("UPDATE bookmark SET node_id = ? WHERE node_id = ?", (new, old))
+            conn.execute(
+                "DELETE FROM node_branch WHERE node_id = ? "
+                "AND EXISTS (SELECT 1 FROM node_branch nb2 "
+                "WHERE nb2.node_id = ? AND nb2.name = node_branch.name COLLATE NOCASE)",
+                (old, new),
+            )
             conn.execute("UPDATE node_branch SET node_id = ? WHERE node_id = ?", (new, old))
             conn.execute("UPDATE node_branch SET stash_node_id = ? WHERE stash_node_id = ?", (new, old))
             conn.execute("UPDATE node_snapshot SET node_id = ? WHERE node_id = ?", (new, old))
@@ -838,6 +855,12 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
     for old, new in ppmap.items():
         if conn.execute("SELECT 1 FROM planner_profile WHERE id = ?", (new,)).fetchone() is not None:
             had_collision = True
+            conn.execute(
+                "DELETE FROM planner_context WHERE profile_id = ? "
+                "AND EXISTS (SELECT 1 FROM planner_context pc2 "
+                "WHERE pc2.profile_id = ? AND pc2.name = planner_context.name COLLATE NOCASE)",
+                (old, new),
+            )
             conn.execute("UPDATE planner_context SET profile_id = ? WHERE profile_id = ?", (new, old))
             conn.execute("DELETE FROM planner_profile WHERE id = ?", (old,))
         else:
@@ -1099,6 +1122,10 @@ def _apply_full_snapshot_tx(
     for table in SYNC_TABLES:
         rows = tables_data.get(table) or []
         if not rows:
+            if table == "planner_profile":
+                conn.execute(
+                    "INSERT INTO planner_profile(id, name, position) VALUES (1, 'Default', 0)"
+                )
             continue
         cols = list(rows[0].keys())
         sql = (

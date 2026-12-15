@@ -104,6 +104,30 @@ export function checkTables(tables: DbTables, index?: NodeIndex): CheckIssue[] {
     add('node_positions', `${badNodePosCount} node sibling list(s) with gaps/duplicates`, badNodePos);
   }
 
+  const typeGroups = new Map<number | null, typeof tables.type>();
+  for (const t of tables.type) {
+    if (t.position >= 0) {
+      let arr = typeGroups.get(t.parent_id);
+      if (!arr) {
+        arr = [];
+        typeGroups.set(t.parent_id, arr);
+      }
+      arr.push(t);
+    }
+  }
+  const badTypePos: number[] = [];
+  let badTypePosCount = 0;
+  for (const [p, kids] of typeGroups) {
+    kids.sort((a, b) => a.position - b.position || a.id - b.id);
+    if (kids.some((k, i) => k.position !== i)) {
+      badTypePosCount++;
+      if (p !== null) badTypePos.push(p);
+    }
+  }
+  if (badTypePosCount > 0) {
+    add('type_positions', `${badTypePosCount} type sibling list(s) with gaps/duplicates`, badTypePos);
+  }
+
   // Field defs & values
   const defMap = new Map(tables.field_def.map((d) => [d.id, d]));
   const deadDefs = tables.field_def
@@ -148,12 +172,14 @@ export function checkTables(tables: DbTables, index?: NodeIndex): CheckIssue[] {
   }
 
   // Broken node_link fields
+  const STRICT_INT_RE = /^[+-]?\d+$/;
   const brokenLinkNodes = new Set<number>();
   let brokenLinkCount = 0;
   for (const fv of tables.field_value) {
     const d = defMap.get(fv.field_def_id);
     if (d && d.kind === 'node_link') {
-      const target = Number(fv.value_text);
+      const raw = fv.value_text.trim();
+      const target = STRICT_INT_RE.test(raw) ? Number(raw) : NaN;
       if (!Number.isInteger(target) || !nodeMap.has(target)) {
         brokenLinkCount++;
         brokenLinkNodes.add(fv.node_id);
@@ -297,6 +323,14 @@ export function repairTables(ctx: ops.OpContext): { repaired: number; remaining:
       n.position = 1_000_000_000;
     }
   }
+  const typeMap = new Map(tables.type.map((t) => [t.id, t]));
+  for (const cid of findCycles(typeMap)) {
+    if (findCycles(typeMap).includes(cid)) {
+      const t = typeMap.get(cid)!;
+      t.parent_id = 1;
+      t.position = 1_000_000_000;
+    }
+  }
 
   // Detach trashed roots
   for (const n of tables.node) {
@@ -319,6 +353,23 @@ export function repairTables(ctx: ops.OpContext): { repaired: number; remaining:
     }
   }
   for (const kids of groups.values()) {
+    kids.sort((a, b) => a.position - b.position || a.id - b.id);
+    kids.forEach((k, i) => {
+      k.position = i;
+    });
+  }
+  const typeGroups = new Map<number | null, typeof tables.type>();
+  for (const t of tables.type) {
+    if (t.position >= 0) {
+      let arr = typeGroups.get(t.parent_id);
+      if (!arr) {
+        arr = [];
+        typeGroups.set(t.parent_id, arr);
+      }
+      arr.push(t);
+    }
+  }
+  for (const kids of typeGroups.values()) {
     kids.sort((a, b) => a.position - b.position || a.id - b.id);
     kids.forEach((k, i) => {
       k.position = i;
@@ -350,7 +401,8 @@ export function repairTables(ctx: ops.OpContext): { repaired: number; remaining:
     if (!d) return false;
     if (d.owner_kind === 'node' && d.owner_id !== v.node_id) return false;
     if (d.kind === 'node_link') {
-      const target = Number(v.value_text);
+      const raw = v.value_text.trim();
+      const target = /^[+-]?\d+$/.test(raw) ? Number(raw) : NaN;
       if (!Number.isInteger(target) || !nodeIds.has(target)) return false;
     }
     return true;

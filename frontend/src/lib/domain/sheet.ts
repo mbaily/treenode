@@ -7,6 +7,7 @@
  */
 
 import Decimal from 'decimal.js';
+import { pyCasefold, pyCmp, pySplit } from './pystr';
 
 // Match Python's default Decimal precision (28 significant digits)
 export const Dec = Decimal.clone({ precision: 28, rounding: Decimal.ROUND_HALF_EVEN });
@@ -768,9 +769,7 @@ function compareValues(a: CellValue, b: CellValue): number {
   const kb = valueKind(lb);
   if (ka === kb) {
     if (ka === 'str') {
-      const sa = (la as string).toLowerCase();
-      const sb = (lb as string).toLowerCase();
-      return sa < sb ? -1 : sa > sb ? 1 : 0;
+      return pyCmp(pyCasefold(la as string), pyCasefold(lb as string));
     }
     if (ka === 'dec') {
       return (la as DecInstance).comparedTo(lb as DecInstance);
@@ -1300,7 +1299,7 @@ class Evaluator {
     if (name === 'LEN') {
       if (args.length !== 1) return ERR_VALUE;
       const s = toStr(this.evalNode(args[0]));
-      return s instanceof CellError ? s : new Dec(s.length);
+      return s instanceof CellError ? s : new Dec(Array.from(s).length);
     }
     if (name === 'LOWER') {
       if (args.length !== 1) return ERR_VALUE;
@@ -1315,7 +1314,7 @@ class Evaluator {
     if (name === 'TRIM') {
       if (args.length !== 1) return ERR_VALUE;
       const s = toStr(this.evalNode(args[0]));
-      return s instanceof CellError ? s : s.trim().split(/\s+/).filter(Boolean).join(' ');
+      return s instanceof CellError ? s : pySplit(s).join(' ');
     }
     if (name === 'LEFT') {
       if (args.length !== 1 && args.length !== 2) return ERR_VALUE;
@@ -1323,8 +1322,9 @@ class Evaluator {
       if (s instanceof CellError) return s;
       const cnt = args.length === 1 ? new Dec(1) : toNumber(this.evalNode(args[1]));
       if (cnt instanceof CellError || cnt.lt(0)) return ERR_VALUE;
-      const k = cnt.gt(s.length) ? s.length : Math.trunc(cnt.toNumber());
-      return s.slice(0, k);
+      const chars = Array.from(s);
+      const k = cnt.gt(chars.length) ? chars.length : Math.trunc(cnt.toNumber());
+      return chars.slice(0, k).join('');
     }
     if (name === 'RIGHT') {
       if (args.length !== 1 && args.length !== 2) return ERR_VALUE;
@@ -1332,8 +1332,9 @@ class Evaluator {
       if (s instanceof CellError) return s;
       const cnt = args.length === 1 ? new Dec(1) : toNumber(this.evalNode(args[1]));
       if (cnt instanceof CellError || cnt.lt(0)) return ERR_VALUE;
-      const k = cnt.gt(s.length) ? s.length : Math.trunc(cnt.toNumber());
-      return k === 0 ? '' : s.slice(-k);
+      const chars = Array.from(s);
+      const k = cnt.gt(chars.length) ? chars.length : Math.trunc(cnt.toNumber());
+      return k === 0 ? '' : chars.slice(-k).join('');
     }
     if (name === 'MID') {
       if (args.length !== 3) return ERR_VALUE;
@@ -1344,10 +1345,11 @@ class Evaluator {
       if (start instanceof CellError || cnt instanceof CellError || start.lt(1) || cnt.lt(0)) {
         return ERR_VALUE;
       }
-      if (start.gt(s.length + 1)) return '';
+      const chars = Array.from(s);
+      if (start.gt(chars.length + 1)) return '';
       const st = Math.trunc(start.toNumber()) - 1;
-      const k = cnt.gt(s.length) ? s.length : Math.trunc(cnt.toNumber());
-      return s.slice(st, st + k);
+      const k = cnt.gt(chars.length) ? chars.length : Math.trunc(cnt.toNumber());
+      return chars.slice(st, st + k).join('');
     }
     if (name === 'CONCAT' || name === 'CONCATENATE') {
       const vals = this.iterArgValues(args, true);

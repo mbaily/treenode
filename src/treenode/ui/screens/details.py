@@ -497,6 +497,8 @@ async def edit_node_in_editor(screen: BaseScreen, node_id: int) -> bool:
             screen.flash("no changes")
             return False
         try:
+            store.sync()
+            node_id = store.resolve_entity_id("node", node_id)
             changed = nodedoc.apply(store, node_id, nodedoc.parse(new))
         except ValidationError as e:
             kept = [ln for ln in new.splitlines() if not ln.startswith("# ERROR:")]
@@ -521,6 +523,7 @@ async def edit_subtree_in_editor(screen: BaseScreen, node_id: int) -> bool:
             return False
         try:
             store.sync()
+            node_id = store.resolve_entity_id("node", node_id)
             changed = subtreedoc.apply(store, node_id, subtreedoc.parse(new), base)
         except ValidationError as e:
             kept = [ln for ln in new.splitlines() if not ln.startswith("# ERROR:")]

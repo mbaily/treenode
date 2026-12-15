@@ -837,7 +837,12 @@
       title: initialTitle,
       readonly: initialReadonly,
       onRemap: (idMap) => {
-        if (notesEdit && idMap.node?.[String(notesLastId)] !== undefined) notesLastId = idMap.node[String(notesLastId)];
+        if (notesEdit) {
+          if (idMap.node?.[String(notesLastId)] !== undefined) notesLastId = idMap.node[String(notesLastId)];
+          if (idMap.node?.[String(notesEdit.id)] !== undefined) {
+            notesEdit = { ...notesEdit, id: idMap.node[String(notesEdit.id)] };
+          }
+        }
         if (idMap.planner_profile) {
           try {
             const pkey = `tn:planner-profile:${dbKey}`;
@@ -852,13 +857,18 @@
         const curUrl = window.location.pathname + window.location.search;
         const nextUrl = remapUrlPath(curUrl, idMap);
         if (nextUrl !== curUrl) {
-          window.history.replaceState(null, '', nextUrl);
+          window.history.replaceState(null, '', nextUrl + window.location.hash);
           // same page under its server id: keep the scroll position
           if (view.kind === 'todos' && view.id !== null && idMap.node?.[String(view.id)] !== undefined) {
             view = { ...view, id: idMap.node[String(view.id)] };
           } else if (view.kind === 'node' && idMap.node?.[String(view.id)] !== undefined) {
             view = { kind: 'node', id: idMap.node[String(view.id)] };
             shownPage = pageKey(view);
+          } else if (view.kind === 'subtree' && idMap.node?.[String(view.id)] !== undefined) {
+            view = { kind: 'subtree', id: idMap.node[String(view.id)] };
+            shownPage = pageKey(view);
+          } else if (view.kind === 'search' && view.id !== null && idMap.saved_search?.[String(view.id)] !== undefined) {
+            view = { ...view, id: idMap.saved_search[String(view.id)] };
           } else if (view.kind === 'sheet') {
             const nextNid = idMap.node?.[String(view.nid)] ?? view.nid;
             const nextDid = idMap.field_def?.[String(view.did)] ?? view.did;
@@ -906,6 +916,8 @@
     }
   });
 
+  let shellDestroyed = false;
+
   onMount(() => {
     window.addEventListener('popstate', handlePopState);
     window.addEventListener('resize', alignSearchResults);
@@ -921,6 +933,7 @@
 
     void (async () => {
       const optIns = await getOfflineOptIns();
+      if (shellDestroyed) return;
       const mode: 'online' | 'synced' | 'local' =
         kind === 'local' ? 'local' : optIns[dbKey] ? 'synced' : 'online';
       if (ctrl && ctrl.engine.mode === mode) {
@@ -928,19 +941,28 @@
       } else {
         const c = createController(mode);
         if (ctrl && ctrl.ready) {
-          // Preserve already-rendered tables while switching mode (e.g. IDB opt-in discovered)
+          // Preserve already-rendered tables and any Frame-1 edits while switching mode
           c.engine.tables = ctrl.engine.tables;
           c.engine.lww = ctrl.engine.lww;
           c.engine.meta = ctrl.engine.meta;
+          c.engine.outbox = ctrl.engine.outbox;
+          c.engine.idMap = ctrl.engine.idMap;
+          c.client.localUndo = ctrl.client.localUndo;
           c.engine.index.rebuild(c.engine.tables.node);
           c.expanded = ctrl.expanded;
           c.ready = true;
         }
         ctrl?.destroy();
+        if (shellDestroyed) {
+          c.destroy();
+          return;
+        }
         ctrl = c;
         await c.init();
+        if (shellDestroyed) return;
         parseLocation();
       }
+      if (shellDestroyed) return;
       showLoadingText = false;
       if (loadingTimer) {
         clearTimeout(loadingTimer);
@@ -950,6 +972,7 @@
   });
 
   onDestroy(() => {
+    shellDestroyed = true;
     window.removeEventListener('popstate', handlePopState);
     window.removeEventListener('resize', alignSearchResults);
     document.removeEventListener('click', handleGlobalClick);

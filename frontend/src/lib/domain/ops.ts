@@ -34,7 +34,8 @@ import {
 } from './fields';
 import { expandDateTemplates, parseQuery, resolveNodeRef, runQuery, stripQueryPrefix } from './query';
 import { MAX_FILL, nextInSeries } from './series';
-import { expandTabs, PY_WS, pyCasefold, pyLstrip, pyRstrip, pySplit, pyStrip } from './pystr';
+import { expandTabs, PY_WS, pyCasefold, pyCmp, pyLstrip, pyRstrip, pySplit, pyStrip } from './pystr';
+import { Sheet } from './sheet';
 import { normalizeTag, parseTags, rewriteTags } from './tags';
 import {
   childTypes,
@@ -370,7 +371,7 @@ function defOptionsToRowCols(opts: Record<string, unknown>): Partial<FieldDefRow
     if (k === 'required' || k === 'allow_cancelled') {
       out[k] = v ? 1 : 0;
     } else if (k === 'enum_values') {
-      out.enum_values = Array.isArray(v) && v.length > 0 ? JSON.stringify(v) : null;
+      out.enum_values = Array.isArray(v) ? JSON.stringify(v) : null;
     } else {
       (out as Record<string, unknown>)[k] = v ?? null;
     }
@@ -381,7 +382,7 @@ function defOptionsToRowCols(opts: Record<string, unknown>): Partial<FieldDefRow
 function uniqueAdhocName(base: string, taken: Set<string>): string {
   let cand = `${base} (old)`;
   let n = 2;
-  while (taken.has(cand.toLowerCase())) {
+  while (taken.has(pyCasefold(cand))) {
     cand = `${base} (old ${n})`;
     n++;
   }
@@ -411,16 +412,19 @@ export function reconcileFields(
   const { tables, defaultCurrency } = ctx;
   const node = getNode(tables, nodeId);
   const typeDefs = effectiveTypeFields(tables, node.type_id);
-  const byName = new Map(typeDefs.map((d) => [d.name.toLowerCase(), d]));
+  const byName = new Map(typeDefs.map((d) => [pyCasefold(d.name), d]));
   const effIds = new Set(typeDefs.map((d) => d.id));
   const values = new Map<number, FieldValueRow>(
-    tables.field_value.filter((v) => v.node_id === nodeId).map((v) => [v.field_def_id, v]),
+    tables.field_value
+      .filter((v) => v.node_id === nodeId)
+      .sort((a, b) => a.field_def_id - b.field_def_id)
+      .map((v) => [v.field_def_id, v]),
   );
 
   const taken = () =>
     new Set([
       ...byName.keys(),
-      ...ownFieldDefs(tables, 'node', nodeId).map((d) => d.name.toLowerCase()),
+      ...ownFieldDefs(tables, 'node', nodeId).map((d) => pyCasefold(d.name)),
     ]);
 
   const moveValue = (row: FieldValueRow, srcId: number, dst: ParsedFieldDef, val: unknown) => {
@@ -470,7 +474,7 @@ export function reconcileFields(
     const src = fieldDefFromRow(srcRow);
     if (src.owner_kind !== 'type' || effIds.has(defId)) continue;
     const val = fromStorage(src.kind, row.value_text, row.currency_code);
-    const dst = byName.get(src.name.toLowerCase());
+    const dst = byName.get(pyCasefold(src.name));
     if (dst && !values.has(dst.id)) {
       const conv = tryConvert(val, src.kind, dst, defaultCurrency);
       if (conv !== null) {
@@ -486,13 +490,13 @@ export function reconcileFields(
       continue;
     }
     const t = taken();
-    const nm = t.has(src.name.toLowerCase()) ? uniqueAdhocName(src.name, t) : src.name;
+    const nm = t.has(pyCasefold(src.name)) ? uniqueAdhocName(src.name, t) : src.name;
     moveValue(row, src.id, newAdhoc(src, nm), val);
   }
 
   // 2. Ad-hoc fields colliding with type fields
   for (const a of ownFieldDefs(tables, 'node', nodeId)) {
-    const dst = byName.get(a.name.toLowerCase());
+    const dst = byName.get(pyCasefold(a.name));
     if (!dst) continue;
     const row = values.get(a.id);
     if (!row) {
@@ -532,11 +536,13 @@ function reconcileTypeSubtree(
   defaultsFor: Set<number> | null = new Set(),
 ): void {
   const sub = new Set(typeSubtree(ctx.tables, typeId));
-  for (const n of ctx.tables.node) {
-    if (sub.has(n.type_id)) {
-      reconcileFields(ctx, n.id, defaultsFor);
-      recomputeParsedTags(ctx.tables, n.id);
-    }
+  const ids = ctx.tables.node
+    .filter((n) => sub.has(n.type_id))
+    .map((n) => n.id)
+    .sort((a, b) => a - b);
+  for (const nid of ids) {
+    reconcileFields(ctx, nid, defaultsFor);
+    recomputeParsedTags(ctx.tables, nid);
   }
 }
 
@@ -547,7 +553,7 @@ function prepareDefOptions(
 ): Record<string, unknown> {
   checkFieldOptions(kind, opts);
   const out = { ...opts };
-  if (out.default_value != null && out.default_value !== '') {
+  if (out.default_value != null) {
     const probe: ParsedFieldDef = {
       id: 0,
       owner_kind: 'node',
@@ -1109,33 +1115,32 @@ export function sortChildren(
 
   const defById = new Map(ctx.tables.field_def.map((d) => [d.id, d]));
   const typeById = new Map(ctx.tables.type.map((t) => [t.id, t]));
-  const keyLower = key.toLowerCase();
+  const keyFold = pyCasefold(key);
 
   type SortVal = { present: true; num?: number; text: string; tie?: string } | { present: false };
 
   const getKey = (row: NodeRow): SortVal => {
-    if (key === 'name') return { present: true, text: row.name.toLowerCase() };
+    if (key === 'name') return { present: true, text: pyCasefold(row.name) };
     if (key === 'type') {
-      const tname = (typeById.get(row.type_id)?.name ?? '').toLowerCase();
-      return { present: true, text: tname, tie: row.name.toLowerCase() };
+      const tname = pyCasefold(typeById.get(row.type_id)?.name ?? '');
+      return { present: true, text: tname, tie: pyCasefold(row.name) };
     }
     if (key === 'created') return { present: true, text: row.created_at };
     if (key === 'modified') return { present: true, text: row.modified_at };
     const fv = ctx.tables.field_value.find((v) => {
       if (v.node_id !== row.id) return false;
       const fd = defById.get(v.field_def_id);
-      return Boolean(fd && fd.name.toLowerCase() === keyLower);
+      return Boolean(fd && pyCasefold(fd.name) === keyFold);
     });
     if (!fv) return { present: false };
     if (fv.value_num !== null) return { present: true, num: fv.value_num, text: '' };
-    return { present: true, text: fv.value_text.toLowerCase() };
+    return { present: true, text: pyCasefold(fv.value_text) };
   };
 
   const keyed = kids.map((r) => ({ row: r, k: getKey(r) }));
   const present = keyed.filter((x) => x.k.present);
   const missing = keyed.filter((x) => !x.k.present);
 
-  const cmpStr = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
   const dir = descending ? -1 : 1;
   present.sort((a, b) => {
     const ka = a.k as { present: true; num?: number; text: string; tie?: string };
@@ -1144,9 +1149,9 @@ export function sortChildren(
     if (ka.num !== undefined && kb.num !== undefined) {
       c = ka.num < kb.num ? -1 : ka.num > kb.num ? 1 : 0;
     } else {
-      c = cmpStr(ka.text, kb.text);
+      c = pyCmp(ka.text, kb.text);
       if (c === 0 && ka.tie !== undefined && kb.tie !== undefined) {
-        c = cmpStr(ka.tie, kb.tie);
+        c = pyCmp(ka.tie, kb.tie);
       }
     }
     return c * dir;
@@ -1351,7 +1356,7 @@ export function exportSubtreeText(
   roots?: number[] | null,
 ): string {
   const topRoots =
-    roots && roots.length > 0
+    roots != null
       ? index.topmost(roots.filter((i) => index.isLive(i)))
       : index.children(null);
   const lines: string[] = [];
@@ -1649,8 +1654,8 @@ export function restoreNodes(ctx: OpContext, ids: number[]): number[] {
     r.orig_parent_id = null;
     r.orig_position = null;
     attachNode(ctx.tables, r.id, parent, parent === origParent ? origPos : null);
+    ctx.index.rebuild(ctx.tables.node);
   }
-  ctx.index.rebuild(ctx.tables.node);
   return fallback;
 }
 
@@ -1991,7 +1996,7 @@ export function moveFieldToNode(
     if (d.required) throw new Error(`${JSON.stringify(d.name)} is required on this node`);
   }
   const dstDefs = nodeFields(ctx.tables, dstNodeId);
-  const existing = dstDefs.find((x) => x.name.toLowerCase() === d.name.toLowerCase());
+  const existing = dstDefs.find((x) => pyCasefold(x.name) === pyCasefold(d.name));
   let dstDef: ParsedFieldDef;
   if (existing) {
     if (existing.kind !== d.kind) {
@@ -2010,8 +2015,29 @@ export function moveFieldToNode(
     const opts: Record<string, unknown> = {};
     for (const k of OPTION_KEYS) opts[k] = d[k];
     if (!d.is_adhoc) opts.required = false;
-    const newDid = addFieldDef(ctx, 'node', dstNodeId, d.name, d.kind, opts);
-    dstDef = fieldDefFromRow(ctx.tables.field_def.find((x) => x.id === newDid)!);
+    const prepared = prepareDefOptions(d.kind, opts, ctx.defaultCurrency);
+    const cols = defOptionsToRowCols(prepared);
+    const newDid = ctx.allocId();
+    const pos = ownFieldDefs(ctx.tables, 'node', dstNodeId).length;
+    const newRow: FieldDefRow = {
+      id: newDid,
+      owner_kind: 'node',
+      owner_id: dstNodeId,
+      name: d.name,
+      kind: d.kind,
+      position: pos,
+      required: cols.required ?? 0,
+      default_value: (cols.default_value as string | null) ?? null,
+      min_value: (cols.min_value as string | null) ?? null,
+      max_value: (cols.max_value as string | null) ?? null,
+      regex: (cols.regex as string | null) ?? null,
+      enum_values: (cols.enum_values as string | null) ?? null,
+      rollup: (cols.rollup as string | null) ?? null,
+      overrides_def_id: null,
+      allow_cancelled: cols.allow_cancelled ?? 0,
+    };
+    ctx.tables.field_def.push(newRow);
+    dstDef = fieldDefFromRow(newRow);
   }
   if (valRow) {
     const parsed = fromStorage(d.kind, valRow.value_text, valRow.currency_code);
@@ -2068,13 +2094,13 @@ export function addAdhocFieldToMany(
 }
 
 export function deleteAdhocFieldFromMany(ctx: OpContext, ids: number[], name: string): number {
-  const key = pyStrip(name).toLowerCase();
+  const key = pyCasefold(pyStrip(name));
   let count = 0;
   const now = monotonicUtcNow();
   for (const nid of ids) {
     requireLive(ctx.index, nid);
     for (const d of ownFieldDefs(ctx.tables, 'node', nid)) {
-      if (d.name.toLowerCase() === key) {
+      if (pyCasefold(d.name) === key) {
         deleteFieldDef(ctx, d.id);
         getNode(ctx.tables, nid).modified_at = now;
         count++;
@@ -2089,11 +2115,17 @@ export function deleteAdhocFieldFromMany(ctx: OpContext, ids: number[], name: st
 
 // ---- Types ------------------------------------------------------------------
 
+/** Match SQLite's built-in ASCII-only `COLLATE NOCASE` used by unique indexes. */
+function sqliteNocase(s: string): string {
+  return s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
 function checkTypeName(tables: DbTables, name: string, excludeId?: number): string {
   const clean = pyStrip(name);
   if (!clean) throw new Error('type name cannot be empty');
+  const key = sqliteNocase(clean);
   const clash = tables.type.find(
-    (t) => t.name.toLowerCase() === clean.toLowerCase() && t.id !== excludeId,
+    (t) => sqliteNocase(t.name) === key && t.id !== excludeId,
   );
   if (clash) throw new Error(`a type named ${JSON.stringify(clean)} already exists`);
   return clean;
@@ -2243,7 +2275,7 @@ export function deleteType(ctx: OpContext, typeId: number): void {
       affectedNodes.add(n.id);
     }
   }
-  for (const nid of affectedNodes) reconcileFields(ctx, nid, new Set());
+  for (const nid of [...affectedNodes].sort((a, b) => a - b)) reconcileFields(ctx, nid, new Set());
   for (const d of ownFieldDefs(ctx.tables, 'type', typeId)) {
     deleteFieldDef(ctx, d.id);
   }
@@ -2449,8 +2481,8 @@ export function saveVoiceReadout(
   const mw = validateMaxWords(maxWords);
   const st = skipTags ? 1 : 0;
   ctx.tables.voice_readout ??= [];
-  const key = pyCasefold(cleanName);
-  const existing = ctx.tables.voice_readout.find((v) => pyCasefold(v.name) === key);
+  const key = sqliteNocase(cleanName);
+  const existing = ctx.tables.voice_readout.find((v) => sqliteNocase(v.name) === key);
   if (existing) {
     existing.name = cleanName;
     existing.query = cleanQ;
@@ -2485,8 +2517,8 @@ export function updateVoiceReadout(
   const cleanName = validateVoiceName(name);
   const cleanQ = validateVoiceQuery(query);
   const mw = validateMaxWords(maxWords);
-  const key = pyCasefold(cleanName);
-  const clash = ctx.tables.voice_readout.find((v) => pyCasefold(v.name) === key && v.id !== readoutId);
+  const key = sqliteNocase(cleanName);
+  const clash = ctx.tables.voice_readout.find((v) => sqliteNocase(v.name) === key && v.id !== readoutId);
   if (clash) throw new Error(`a voice readout named ${JSON.stringify(cleanName)} exists`);
   row.name = cleanName;
   row.query = cleanQ;
@@ -2558,8 +2590,8 @@ export function createPlannerProfile(ctx: OpContext, name: string): { id: number
   if (ctx.tables.planner_profile.length === 0) {
     ensurePlannerProfile(ctx, 1);
   }
-  const key = pyCasefold(cleanName);
-  if (ctx.tables.planner_profile.some((p) => pyCasefold(p.name) === key)) {
+  const key = sqliteNocase(cleanName);
+  if (ctx.tables.planner_profile.some((p) => sqliteNocase(p.name) === key)) {
     throw new Error(`a planner profile named ${JSON.stringify(cleanName)} exists`);
   }
   const pid = ctx.allocId();
@@ -2579,8 +2611,8 @@ export function renamePlannerProfile(ctx: OpContext, profileId: number, name: st
   }
   const row = ctx.tables.planner_profile.find((p) => p.id === profileId);
   if (!row) throw new Error(`planner profile ${profileId} not found`);
-  const key = pyCasefold(cleanName);
-  const clash = ctx.tables.planner_profile.find((p) => pyCasefold(p.name) === key && p.id !== profileId);
+  const key = sqliteNocase(cleanName);
+  const clash = ctx.tables.planner_profile.find((p) => sqliteNocase(p.name) === key && p.id !== profileId);
   if (clash) throw new Error(`a planner profile named ${JSON.stringify(cleanName)} exists`);
   row.name = cleanName;
   return cleanName;
@@ -2619,7 +2651,7 @@ function validatePlannerCost(cost: number): number {
 function normalizePlannerTagsLocal(raw: unknown): string[] {
   let parts: string[] = [];
   if (typeof raw === 'string') {
-    parts = pyStrip(raw).split(/[\s,]+/u);
+    parts = pyStrip(raw).split(new RegExp(`[${PY_WS},]+`, 'u'));
   } else if (Array.isArray(raw)) {
     parts = raw.map((x) => String(x));
   } else {
@@ -2658,9 +2690,9 @@ export function savePlannerContext(
   const tagsJson = JSON.stringify(normTags);
   const pid = ensurePlannerProfile(ctx, profileId);
   ctx.tables.planner_context ??= [];
-  const key = pyCasefold(cleanName);
+  const key = sqliteNocase(cleanName);
   const existing = ctx.tables.planner_context.find(
-    (c) => (c.profile_id ?? 1) === pid && pyCasefold(c.name) === key,
+    (c) => (c.profile_id ?? 1) === pid && sqliteNocase(c.name) === key,
   );
   if (existing) {
     existing.name = cleanName;
@@ -2705,9 +2737,9 @@ export function updatePlannerContext(
   }
   const newCost = updates.cost !== undefined ? validatePlannerCost(updates.cost) : row.cost;
   const newPin = updates.pinned !== undefined ? (updates.pinned ? 1 : 0) : row.pinned;
-  const key = pyCasefold(newName);
+  const key = sqliteNocase(newName);
   const clash = ctx.tables.planner_context.find(
-    (c) => (c.profile_id ?? 1) === pid && pyCasefold(c.name) === key && c.id !== contextId,
+    (c) => (c.profile_id ?? 1) === pid && sqliteNocase(c.name) === key && c.id !== contextId,
   );
   if (clash) throw new Error(`a planner context named ${JSON.stringify(newName)} exists`);
   row.name = newName;
@@ -2751,7 +2783,7 @@ function stableJsonStringify(obj: unknown): string {
   if (obj === null || typeof obj !== 'object') return JSON.stringify(obj);
   if (Array.isArray(obj)) return '[' + obj.map(stableJsonStringify).join(',') + ']';
   const rec = obj as Record<string, unknown>;
-  const keys = Object.keys(rec).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const keys = Object.keys(rec).sort(pyCmp);
   return '{' + keys.map((k) => `${JSON.stringify(k)}:${stableJsonStringify(rec[k])}`).join(',') + '}';
 }
 
@@ -2777,5 +2809,8 @@ export function updateSheet(ctx: OpContext, nodeId: number, defId: number, sheet
   const def = nodeFields(ctx.tables, nodeId).find((d) => d.id === defId);
   if (!def) throw new Error('field does not belong to this node');
   if (def.kind !== 'spreadsheet') throw new Error('field is not a spreadsheet');
-  setFieldValue(ctx, nodeId, defId, sheetJson);
+  const sheet = Sheet.loads(sheetJson);
+  const hasVal = ctx.tables.field_value.some((v) => v.node_id === nodeId && v.field_def_id === def.id);
+  if (!hasVal && Object.keys(sheet.cells).length === 0 && Object.keys(sheet.colWidths).length === 0) return;
+  setFieldValue(ctx, nodeId, defId, sheet.dumps());
 }

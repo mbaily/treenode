@@ -145,6 +145,7 @@ def parse(text: str) -> NodeDoc:
 
 def apply(store: Store, node_id: int, doc: NodeDoc) -> bool:
     """Apply a parsed document as one undo step. Returns True if anything changed."""
+    node_id = store.resolve_entity_id("node", node_id)
     defs = {d.name.casefold(): d for d in editable_fields(store, node_id)}
     for fname, body in doc.fields.items():
         d = defs.get(fname.casefold())
