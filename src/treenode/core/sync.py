@@ -210,6 +210,8 @@ def _get_changes_since_in_snapshot(
             lww_prefixes.add(f"pp:{pk['id']}")
         elif t == "planner_context" and "id" in pk:
             lww_prefixes.add(f"pc:{pk['id']}")
+        elif t == "node_branch" and "id" in pk:
+            lww_prefixes.add(f"br:{pk['id']}")
         elif t == "planner_state" and "key" in pk:
             lww_prefixes.add(f"ps:{pk['key']}")
 
@@ -563,6 +565,13 @@ def _apply_one(
 
     def _action(label: str):
         return store.action(label, lww_ts=ts, lww_writer=writer, client_id=client_id)
+
+    def _branches_win(node_id: int) -> bool:
+        # Switching or promoting changes which of a node's branches is active.
+        return all(
+            lww_wins(store, f"br:{r['id']}", ts, writer)
+            for r in store.read("SELECT id FROM node_branch WHERE node_id = ?", (node_id,))
+        )
 
     def _adopt(kind: str, temp_id: Any, server_id: int) -> None:
         # A create merged by name into an existing row (persisted per client).
@@ -966,15 +975,50 @@ def _apply_one(
         return _res()
 
     if op_type == "node.indent":
-        ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
+        raw_ids = p.get("ids") or ([p["node_id"]] if "node_id" in p else [])
+        ids = mapper.resolve_list("node", raw_ids)
         live_win = [
             i for i in ids
             if store.index.is_live(i) and lww_wins(store, f"node:{i}:parent_id", ts, writer)
         ]
         if not live_win:
             return _res("lww_skipped", reason="stale indent")
-        with _action(f"Indent {len(live_win)} node(s)"):
-            ops.indent_nodes(store, live_win)
+        # The parent each node went under on the client. Indent means "under
+        # the previous sibling", and another writer may have inserted or moved
+        # a sibling since, which would put the node under a different parent.
+        targets: dict[int, int | None] = {}
+        raw_parents = p.get("parent_ids")
+        if isinstance(raw_parents, list) and len(raw_parents) == len(raw_ids):
+            for raw, raw_parent in zip(raw_ids, raw_parents, strict=True):
+                try:
+                    targets[mapper.resolve("node", raw)] = mapper.resolve("node", raw_parent)
+                except NotFoundError:
+                    targets[mapper.resolve("node", raw)] = None
+        if not targets:
+            with _action(f"Indent {len(live_win)} node(s)"):
+                ops.indent_nodes(store, live_win)
+            return _res()
+        changed = False
+        with _action(f"Indent {len(live_win)} node(s)") as tx:
+            for nid in store.index.topmost(live_win):
+                want = targets.get(nid)
+                cur_parent = store.index.get(nid).parent_id
+                if want == cur_parent:
+                    continue  # not indented on the client either
+                if (want is None or not store.index.is_live(want)
+                        or nid == want or nid in store.index.ancestors(want)):
+                    notes_warn.append(f"node {nid}: indent target gone; left in place")
+                    continue
+                sibs = store.index.children(cur_parent)
+                i = sibs.index(nid)
+                if i > 0 and sibs[i - 1] == want:
+                    ops.indent_nodes(store, [nid])
+                else:
+                    ops.move_nodes(store, [nid], want, None)
+                    tx.update("node", want, {"expanded": 1})
+                changed = True
+        if not changed:
+            return _res("lww_skipped", reason="indent target changed")
         return _res()
 
     if op_type == "node.outdent":
@@ -2055,8 +2099,11 @@ def _apply_one(
         assert nid is not None and bid is not None
         if not store.index.is_live(nid) or store.get("node_branch", bid) is None:
             return _res("lww_skipped", reason="node or branch missing")
-        with _action("Switch branch"):
+        if not _branches_win(nid):
+            return _res("lww_skipped", reason="branches changed since switch")
+        with _action("Switch branch") as tx:
             bname = V.switch_branch(store, nid, bid)
+            tx.claim_lww(f"br:{bid}", "node_branch", bid)
         return _res(branch_name=bname)
 
     if op_type == "branch.rename":
@@ -2064,16 +2111,22 @@ def _apply_one(
         assert bid is not None
         if store.get("node_branch", bid) is None:
             return _res("lww_skipped", reason="branch missing")
+        if not lww_wins(store, f"br:{bid}", ts, writer):
+            return _res("lww_skipped", reason="stale branch rename")
         name = str(p.get("name") or "").strip()
-        with _action(f"Rename branch to {name!r}"):
+        with _action(f"Rename branch to {name!r}") as tx:
             V.rename_branch(store, bid, name)
+            tx.claim_lww(f"br:{bid}", "node_branch", bid)
         return _res()
 
     if op_type == "branch.promote":
         bid = mapper.resolve("node_branch", p.get("branch_id"))
         assert bid is not None
-        if store.get("node_branch", bid) is None:
+        brow = store.get("node_branch", bid)
+        if brow is None:
             return _res("lww_skipped", reason="branch missing")
+        if not _branches_win(brow["node_id"]):
+            return _res("lww_skipped", reason="branches changed since promote")
         with _action("Promote branch to main"):
             snap_id = V.promote_branch(store, bid)
             _rec("node_snapshot", p.get("temp_snapshot_id"), snap_id)
@@ -2108,6 +2161,8 @@ def _apply_one(
         assert bid is not None
         if store.get("node_branch", bid) is None:
             return _res("lww_skipped", reason="already deleted")
+        if not lww_wins(store, f"br:{bid}", ts, writer):
+            return _res("lww_skipped", reason="stale branch delete")
         with _action("Delete branch"):
             V.delete_branch(store, bid)
         return _res()

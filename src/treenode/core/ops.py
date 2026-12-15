@@ -260,7 +260,10 @@ def indent_nodes(store: Store, ids: Iterable[int]) -> None:
             tx.update("node", new_parent, {"expanded": 1})
             moved.append(r)
         if moved:
-            tx.emit_sync("node.indent", {"ids": moved})
+            # The chosen parents: the server's previous sibling may differ.
+            tx.emit_sync("node.indent", {
+                "ids": moved, "parent_ids": [_node(tx, r)["parent_id"] for r in moved],
+            })
 
 
 def outdent_nodes(store: Store, ids: Iterable[int]) -> None:

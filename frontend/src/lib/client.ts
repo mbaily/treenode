@@ -699,7 +699,9 @@ export class TreenodeClient {
   indentNodes(ids: number[], opts?: CmdOpts<void>): Promise<void> {
     return this.cmd(`Indent ${plural(ids.length, 'node')}`, opts, (ctx) => {
       ops.indentNodes(ctx, ids);
-      return [undefined, 'node.indent', { ids }];
+      // The parents chosen here: the server's previous sibling may differ.
+      const parentIds = ids.map((i) => ctx.tables.node.find((n) => n.id === i)?.parent_id ?? null);
+      return [undefined, 'node.indent', { ids, parent_ids: parentIds }];
     });
   }
 

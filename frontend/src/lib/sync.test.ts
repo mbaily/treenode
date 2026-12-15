@@ -1841,6 +1841,28 @@ describe('SyncEngine', () => {
     expect(out[2].payload).toEqual({ ids: [10, 3], def_ids: [11, 4], name: 'old' });
   });
 
+  it('S25: indent queues the chosen parents and remaps them with the ids', async () => {
+    const engine = new SyncEngine({
+      dbKey: 'mount:s25',
+      mode: 'synced',
+      apiBase: '/s25',
+      fetchFn: vi.fn(async () => {
+        throw new TypeError('offline');
+      }),
+    });
+    const client = new TreenodeClient(engine);
+    const a = await client.createNode('A');
+    const b = await client.createNode('B');
+    const c = await client.createNode('C');
+    await client.indentNodes([b, c]);
+    const op = engine.outbox[3];
+    expect(op.type).toBe('node.indent');
+    expect(op.payload).toEqual({ ids: [b, c], parent_ids: [a, a] });
+    const [remapped] = remapOutbox([op], { node: { [String(a)]: 41, [String(b)]: 42, [String(c)]: 43 } }, []);
+    expect(remapped.payload).toEqual({ ids: [42, 43], parent_ids: [41, 41] });
+    engine.destroy();
+  });
+
   it('S13/S16: emptyTrash queues node.purge with explicit ids and named saves emit update for existing rows', async () => {
     const engine = new SyncEngine({
       dbKey: 'mount:s13-s16',

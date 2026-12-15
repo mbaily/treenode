@@ -6,12 +6,30 @@ Record each reproducible failure with a stable ID, date or release, affected cli
 
 | Pattern | Examples | Next test to try |
 | --- | --- | --- |
-| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. |
-| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash) rather than on named fields: each row they touch needs its own LWW check. |
+| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling") pick their target on the server at replay: insert a sibling in between first. |
+| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash) rather than on named fields: each row they touch needs its own LWW check. Also check tables with no LWW key at all (S26: `node_branch`). |
 | Representation | S07, S11, S12, S20, S21 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. |
 | Poison op | S23 | Send a payload with a missing ID, `null` number or wrong type. One bad op must fail alone; the rest of the batch and later pushes must still apply. |
 
 A client and server can agree on the wrong result. For example, both can finish with a link to the replacement node in S08. Assert what the user selected before disconnecting.
+
+## 2026-12-16 · v0.1.53
+
+### S25 · Identity · Offline indent landed under another writer's new node
+
+`node.indent` carried only the node IDs. The server indented each node under its previous sibling at replay time. If another writer had inserted a sibling in between (or moved one), an indent made offline put the node under that sibling, a node the user never saw. Replicas and browsers agreed on this wrong parent after the next pull.
+
+Both clients now send `parent_ids`, the parent each node went under locally, remapped along with `ids` in queued ops (`_remap_outbox_payload`, `remapOutbox`). The server indents normally when that parent is still the previous sibling. Otherwise it moves the node to the end of the chosen parent. If the parent is gone, or the move would create a cycle, it leaves the node in place with a warning. Ops queued by older clients without `parent_ids` behave as before.
+
+Regression coverage is `test_indent_replays_under_the_parent_the_client_chose` in [test_sync.py](../tests/test_sync.py) and “S25: indent queues the chosen parents…” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S26 · Ordering · Branch switch, promote, rename and delete had no LWW
+
+`node_branch` rows had no `sync_lww` key. A `branch.switch` made offline reverted a newer switch by another writer, swapping the node's content back. A stale `branch.rename`, `branch.promote` or `branch.delete` also beat newer branch edits.
+
+`Store` now stamps `br:{id}` on every `node_branch` change (including local TUI edits on the server). Delta pulls return it, and replicas remap it. `branch.switch` and `branch.promote` are skipped unless they win on every branch of the node. `branch.rename` and `branch.delete` check `br:{id}`, and switch and rename also claim the key when the value doesn't change.
+
+Regression coverage is `test_stale_branch_switch_rename_and_delete_are_skipped` in [test_sync.py](../tests/test_sync.py).
 
 ## 2026-12-16 · v0.1.52
 

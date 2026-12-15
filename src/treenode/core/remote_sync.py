@@ -457,6 +457,8 @@ def _remap_outbox_payload(
         p["parent_id"] = _map_id(tmap if op_type.startswith("type.") else nmap, p["parent_id"])
     if "ids" in p:
         p["ids"] = mlist(nmap, p["ids"])
+    if "parent_ids" in p:
+        p["parent_ids"] = mlist(nmap, p["parent_ids"])
     if "type_id" in p:
         p["type_id"] = _map_id(tmap, p["type_id"])
     if "child_type_id" in p:
@@ -726,6 +728,9 @@ def _remap_lww_key(key: str, id_map: dict[str, dict[str, int]]) -> str:
     if pfx == "pp" and len(parts) == 2:
         m = _map_id(id_map.get("planner_profile"), parts[1])
         return f"pp:{m}"
+    if pfx == "br" and len(parts) == 2:
+        m = _map_id(id_map.get("node_branch"), parts[1])
+        return f"br:{m}"
     if pfx == "pc" and len(parts) == 2:
         m = _map_id(id_map.get("planner_context"), parts[1])
         return f"pc:{m}"

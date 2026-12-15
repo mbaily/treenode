@@ -1366,3 +1366,89 @@ def test_create_merged_by_name_cannot_rename_or_delete_other_writers_row(store):
     ])
     assert [r["status"] for r in res["results"]] == ["applied", "applied"]
     assert store.scalar("SELECT COUNT(*) FROM type WHERE name = 'Fresh'") == 0
+
+
+# =============================================================================
+# S25–S26 (v0.1.53)
+# =============================================================================
+
+_S25 = [f"2034-01-01T00:00:0{i}Z" for i in range(8)]
+
+
+def test_indent_replays_under_the_parent_the_client_chose(store, tmp_path):
+    """S25: node.indent means "under the previous sibling". Replayed after
+    another writer inserted a sibling in between, it put the node under the
+    other writer's new node. Clients now send the parent they chose."""
+    p = ops.create_node(store, "P")
+    a = ops.create_node(store, "A", parent_id=p)
+    b = ops.create_node(store, "B", parent_id=p)
+    c = ops.create_node(store, "C", parent_id=p)
+    r = S.apply_sync_ops(store, "c2", [_op("x", "node.create", {
+        "temp_id": -1, "name": "X", "parent_id": p, "position": 1,
+    }, _S25[3])])
+    x = r["id_map"]["node"]["-1"]
+    res = S.apply_sync_ops(store, "c1", [_op("i", "node.indent", {
+        "ids": [b, c], "parent_ids": [a, a],
+    }, _S25[2])])
+    assert res["results"][0]["status"] == "applied"
+    assert store.index.children(a) == [b, c]
+    assert store.index.children(p) == [a, x]
+
+    # The chosen parent is gone: the node stays where it is.
+    d = ops.create_node(store, "D", parent_id=p)
+    ops.trash_nodes(store, [x])
+    res = S.apply_sync_ops(store, "c1", [_op("i2", "node.indent", {
+        "ids": [d], "parent_ids": [x],
+    }, "2040-01-01T00:00:00Z")])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert store.get("node", d)["parent_id"] == p
+
+    # Older clients without parent_ids keep the previous-sibling behaviour.
+    res = S.apply_sync_ops(store, "c1", [_op("i3", "node.indent", {"ids": [d]}, "2040-01-01T00:00:01Z")])
+    assert res["results"][0]["status"] == "applied"
+    assert store.get("node", d)["parent_id"] == a
+
+    # A replica queues the parents it chose.
+    rep = Store.open(tmp_path / "rep.db")
+    rep.set_remote("https://example.test")
+    ra = ops.create_node(rep, "A")
+    rb = ops.create_node(rep, "B")
+    ops.indent_nodes(rep, [rb])
+    row = rep.read("SELECT op_type, payload_json FROM sync_outbox ORDER BY seq")[-1]
+    assert row["op_type"] == "node.indent"
+    assert json.loads(row["payload_json"]) == {"ids": [rb], "parent_ids": [ra]}
+    rep.close()
+
+
+def test_stale_branch_switch_rename_and_delete_are_skipped(store):
+    """S26: branch ops had no LWW keys, so an offline branch.switch reverted a
+    newer switch, and an offline rename or delete beat a newer rename."""
+    n = ops.create_node(store, "N")
+    alt = V.create_branch(store, n, "alt", switch=False)
+    main = store.read_one("SELECT id FROM node_branch WHERE node_id = ? AND name = ?",
+                          (n, V.MAIN_BRANCH))["id"]
+    S.apply_sync_ops(store, "c2", [_op("s3", "branch.switch", {"node_id": n, "branch_id": alt}, _S25[3])])
+    res = S.apply_sync_ops(store, "c1", [_op("s2", "branch.switch", {"node_id": n, "branch_id": main}, _S25[2])])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert store.get("node_branch", alt)["is_active"] == 1
+    # Every branch row change is stamped, and delta pulls carry the stamp.
+    assert store.scalar("SELECT ts FROM sync_lww WHERE entity_key = ?", (f"br:{main}",)) == S.normalize_ts(_S25[3])
+    seq = store.sync_seq()
+    S.apply_sync_ops(store, "c2", [_op("r3", "branch.rename", {"branch_id": alt, "name": "alt2"}, _S25[3])])
+    assert S.get_changes_since(store, seq)["lww"][f"br:{alt}"][0] == S.normalize_ts(_S25[3])
+
+    S.apply_sync_ops(store, "c2", [_op("r5", "branch.rename", {"branch_id": alt, "name": "draft"}, _S25[5])])
+    res = S.apply_sync_ops(store, "c1", [
+        _op("r4", "branch.rename", {"branch_id": alt, "name": "older"}, _S25[4]),
+        _op("p4", "branch.promote", {"branch_id": alt}, _S25[4]),
+        _op("s4", "branch.switch", {"node_id": n, "branch_id": main}, _S25[4]),
+    ])
+    assert [r["status"] for r in res["results"]] == ["lww_skipped"] * 3
+    assert store.get("node_branch", alt)["name"] == "draft"
+
+    # A newer switch still applies, after which the stale delete of alt loses.
+    res = S.apply_sync_ops(store, "c1", [_op("s6", "branch.switch", {"node_id": n, "branch_id": main}, _S25[6])])
+    assert res["results"][0]["status"] == "applied"
+    res = S.apply_sync_ops(store, "c1", [_op("d5", "branch.delete", {"branch_id": alt}, _S25[5])])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert store.get("node_branch", alt) is not None
