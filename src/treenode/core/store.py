@@ -221,6 +221,7 @@ class Store(_Reader):
         self.version = 0
         self._tx: Tx | None = None
         self._suppress_outbox = False
+        self._write_depth = 0
         self._is_replica = False
         try:
             ensure_schema(conn, readonly)
@@ -536,6 +537,32 @@ class Store(_Reader):
     # ---- actions -----------------------------------------------------------
 
     @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        """An immediate write, or a savepoint inside another such write.
+
+        A received sync operation must commit its edits and its idempotency
+        receipt together. Inner actions still need rollback for domain errors.
+        SQLite resolves a repeated savepoint name to the innermost one.
+        """
+        nested = self._write_depth > 0
+        self.conn.execute("SAVEPOINT tn_write" if nested else "BEGIN IMMEDIATE")
+        self._write_depth += 1
+        try:
+            yield
+            self.conn.execute("RELEASE tn_write" if nested else "COMMIT")
+        except BaseException:
+            if self.conn.in_transaction:
+                if nested:
+                    self.conn.execute("ROLLBACK TO tn_write")
+                    self.conn.execute("RELEASE tn_write")
+                else:
+                    self.conn.execute("ROLLBACK")
+            self.index.rebuild()
+            raise
+        finally:
+            self._write_depth -= 1
+
+    @contextmanager
     def action(self, label: str, *, lww_ts: str | None = None,
                lww_writer: str | None = None, client_id: str | None = None,
                full_sync_marker: bool = False) -> Iterator[Tx]:
@@ -549,47 +576,42 @@ class Store(_Reader):
         tx = Tx(self)
         if lww_ts:
             tx.now = row_stamp(lww_ts, tx.now)
-        self._tx = tx
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            self._sync()  # we hold the write lock: now see everyone's commits
-            self._check_remote_writable()
-            yield tx
-            if tx.ops:
-                gid = self._record(label, tx.ops)
-                self._record_sync(
-                    tx.ops,
-                    ts=lww_ts or tx.now,
-                    writer=lww_writer or self.session,
-                    client_id=client_id,
-                    full_sync_marker=full_sync_marker,
-                )
-                self._record_event(label, tx.ops, ts=lww_ts or tx.now)
-                if self.is_replica and not self._suppress_outbox:
-                    if tx.sync_ops:
-                        for op_type, payload in tx.sync_ops:
+        with self._write_transaction():
+            self._tx = tx
+            try:
+                self._sync()  # we hold the write lock: now see everyone's commits
+                self._check_remote_writable()
+                yield tx
+                if tx.ops:
+                    gid = self._record(label, tx.ops)
+                    self._record_sync(
+                        tx.ops,
+                        ts=lww_ts or tx.now,
+                        writer=lww_writer or self.session,
+                        client_id=client_id,
+                        full_sync_marker=full_sync_marker,
+                    )
+                    self._record_event(label, tx.ops, ts=lww_ts or tx.now)
+                    if self.is_replica and not self._suppress_outbox:
+                        if tx.sync_ops:
+                            for op_type, payload in tx.sync_ops:
+                                self.enqueue_outbox_op(
+                                    op_type, payload, ts=tx.now, undo_group_id=gid
+                                )
+                        else:
                             self.enqueue_outbox_op(
-                                op_type, payload, ts=tx.now, undo_group_id=gid
+                                "tx.replay",
+                                {"label": label, "reverse": False, "ops": tx.ops},
+                                ts=tx.now,
+                                undo_group_id=gid,
                             )
-                    else:
-                        self.enqueue_outbox_op(
-                            "tx.replay",
-                            {"label": label, "reverse": False, "ops": tx.ops},
-                            ts=tx.now,
-                            undo_group_id=gid,
-                        )
-            elif self.is_replica and not self._suppress_outbox and tx.sync_ops:
-                for op_type, payload in tx.sync_ops:
-                    self.enqueue_outbox_op(op_type, payload, ts=tx.now)
-            self.conn.execute("COMMIT")
-            if tx.ops:
-                self.version += 1
-        except BaseException:
-            self.conn.execute("ROLLBACK")
-            self.index.rebuild()
-            raise
-        finally:
-            self._tx = None
+                elif self.is_replica and not self._suppress_outbox and tx.sync_ops:
+                    for op_type, payload in tx.sync_ops:
+                        self.enqueue_outbox_op(op_type, payload, ts=tx.now)
+            finally:
+                self._tx = None
+        if tx.ops:
+            self.version += 1
 
     def _record_sync_row(self, table: str, op: str, pk: dict, row: dict | None,
                          *, ts: str | None = None, client_id: str | None = None) -> None:
@@ -866,60 +888,52 @@ class Store(_Reader):
             self._index_event(table, "d", row)
 
     def _replay(self, reverse: bool, undone: int) -> str | None:
-        self.conn.execute("BEGIN IMMEDIATE")
         try:
-            self._sync()
-            self._check_remote_writable()
-            g = self._last_active() if reverse else self._first_undone()
-            if g is None:
-                self.conn.execute("COMMIT")
-                return None
-            group_id, label = g["id"], g["label"]
-            ops = [json.loads(r["op"]) for r in self.read(
-                "SELECT op FROM undo_op WHERE group_id = ? ORDER BY seq", (group_id,))]
-            check_ignore = (_NO_CONFLICT | {"modified_at", "created_at", "updated_at"}) if self.is_replica else None
-            for op in reversed(ops) if reverse else ops:
-                if self._check(op, reverse, ignore=check_ignore):
-                    self._apply(op, reverse)
-            # other sessions may have added/removed siblings meanwhile: close
-            # gaps/duplicates (a no-op when nobody else touched these lists)
-            renumbered = self._renumber(self._affected_parents(ops))
-            # row-by-row checks can't see combined effects (e.g. a redone
-            # indent plus someone else's move forming a cycle): validate
-            if not self._valid_after(ops):
-                raise ConflictError("changed by another session since — cannot "
-                                    + ("undo" if reverse else "redo"))
-            self.conn.execute("UPDATE undo_group SET undone = ? WHERE id = ?", (undone, group_id))
-            if ops:
-                now = monotonic_utc_now()
-                self._record_sync(
-                    ops, ts=now, writer=self.session,
-                    client_id=None, replaying=True, reverse=reverse,
-                )
-                if renumbered:
+            with self._write_transaction():
+                self._sync()
+                self._check_remote_writable()
+                g = self._last_active() if reverse else self._first_undone()
+                if g is None:
+                    return None
+                group_id, label = g["id"], g["label"]
+                ops = [json.loads(r["op"]) for r in self.read(
+                    "SELECT op FROM undo_op WHERE group_id = ? ORDER BY seq", (group_id,))]
+                check_ignore = (_NO_CONFLICT | {"modified_at", "created_at", "updated_at"}) if self.is_replica else None
+                for op in reversed(ops) if reverse else ops:
+                    if self._check(op, reverse, ignore=check_ignore):
+                        self._apply(op, reverse)
+                # other sessions may have added/removed siblings meanwhile: close
+                # gaps/duplicates (a no-op when nobody else touched these lists)
+                renumbered = self._renumber(self._affected_parents(ops))
+                # row-by-row checks can't see combined effects (e.g. a redone
+                # indent plus someone else's move forming a cycle): validate
+                if not self._valid_after(ops):
+                    raise ConflictError("changed by another session since — cannot "
+                                        + ("undo" if reverse else "redo"))
+                self.conn.execute("UPDATE undo_group SET undone = ? WHERE id = ?", (undone, group_id))
+                if ops:
+                    now = monotonic_utc_now()
                     self._record_sync(
-                        renumbered, ts=now, writer=self.session, client_id=None,
+                        ops, ts=now, writer=self.session,
+                        client_id=None, replaying=True, reverse=reverse,
                     )
-                self._record_event(
-                    ("Undo: " if reverse else "Redo: ") + label,
-                    ops,
-                    ts=now,
-                )
-                if self.is_replica and not self._suppress_outbox:
-                    self._record_replay_outbox(group_id, label, ops, reverse, now)
-            self.conn.execute("COMMIT")
+                    if renumbered:
+                        self._record_sync(
+                            renumbered, ts=now, writer=self.session, client_id=None,
+                        )
+                    self._record_event(
+                        ("Undo: " if reverse else "Redo: ") + label,
+                        ops,
+                        ts=now,
+                    )
+                    if self.is_replica and not self._suppress_outbox:
+                        self._record_replay_outbox(group_id, label, ops, reverse, now)
             self.version += 1
             return label
         except sqlite3.IntegrityError:
             # e.g. undoing a creation another session has since attached data to
-            self.conn.execute("ROLLBACK")
-            self.index.rebuild()
             raise ConflictError("changed by another session since — cannot "
                                 + ("undo" if reverse else "redo")) from None
-        except BaseException:
-            self.conn.execute("ROLLBACK")
-            self.index.rebuild()
-            raise
 
     def _record_replay_outbox(
         self, group_id: int, label: str, ops: list[dict], reverse: bool, now: str
@@ -983,37 +997,30 @@ class Store(_Reader):
             raise ReadOnlyError()
         ignore = _NO_CONFLICT | {"modified_at", "created_at", "updated_at"}
         stamp = row_stamp(ts, monotonic_utc_now())
-        self.conn.execute("BEGIN IMMEDIATE")
         try:
-            self._sync()
-            self._check_remote_writable()
-            for op in reversed(ops) if reverse else ops:
-                if self._check(op, reverse, ignore=ignore):
-                    self._apply(op, reverse, stamp_now=stamp)
-            renumbered = self._renumber(self._affected_parents(ops))
-            if not self._valid_after(ops):
-                raise ConflictError("changed on server since — replay skipped")
-            if ops:
-                self._record_sync(
-                    ops, ts=ts, writer=writer, client_id=client_id,
-                    replaying=True, reverse=reverse,
-                )
-                if renumbered:
+            with self._write_transaction():
+                self._sync()
+                self._check_remote_writable()
+                for op in reversed(ops) if reverse else ops:
+                    if self._check(op, reverse, ignore=ignore):
+                        self._apply(op, reverse, stamp_now=stamp)
+                renumbered = self._renumber(self._affected_parents(ops))
+                if not self._valid_after(ops):
+                    raise ConflictError("changed on server since — replay skipped")
+                if ops:
                     self._record_sync(
-                        renumbered, ts=ts, writer=writer, client_id=client_id,
+                        ops, ts=ts, writer=writer, client_id=client_id,
+                        replaying=True, reverse=reverse,
                     )
-                self._record_event(label, ops, ts=ts)
-            self.conn.execute("COMMIT")
+                    if renumbered:
+                        self._record_sync(
+                            renumbered, ts=ts, writer=writer, client_id=client_id,
+                        )
+                    self._record_event(label, ops, ts=ts)
             if ops:
                 self.version += 1
         except sqlite3.IntegrityError:
-            self.conn.execute("ROLLBACK")
-            self.index.rebuild()
             raise ConflictError("changed on server since — replay skipped") from None
-        except BaseException:
-            self.conn.execute("ROLLBACK")
-            self.index.rebuild()
-            raise
 
     def _affected_parents(self, ops: list[dict]) -> set[tuple[str, int | None]]:
         out: set[tuple[str, int | None]] = set()
@@ -1222,16 +1229,11 @@ class Store(_Reader):
         """Forget this session's undo history."""
         if self.readonly:
             raise ReadOnlyError()
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._write_transaction():
             self.conn.execute("DELETE FROM undo_op WHERE group_id IN "
                               "(SELECT id FROM undo_group WHERE session = ?)", (self.session,))
             self.conn.execute("DELETE FROM undo_group WHERE session = ?", (self.session,))
-            self.conn.execute("COMMIT")
-            self.version += 1
-        except BaseException:
-            self.conn.execute("ROLLBACK")
-            raise
+        self.version += 1
 
     # ---- append-only cross-session event log -------------------------------
 

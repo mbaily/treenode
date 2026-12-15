@@ -65,16 +65,17 @@ export class NetworkSim {
       return new Response('service unavailable (simulated)', { status: 503 });
     }
     const body = typeof init?.body === 'string' ? init.body : '';
-    this.bytesSent += body.length;
+    this.bytesSent += new TextEncoder().encode(body).byteLength;
     const resp = await this.inner(input, init);
     if (this.pushLostReply > 0 && String(input).endsWith('/api/sync/push')) {
       this.pushLostReply -= 1;
       await resp.text();
       throw new TypeError('connection dropped after the server applied the push (simulated)');
     }
-    const text = await resp.text();
-    this.bytesReceived += text.length;
-    return new Response(text, { status: resp.status, headers: resp.headers });
+    // Preserve the original bytes, including invalid UTF-8, for the real decoder.
+    const bytes = await resp.arrayBuffer();
+    this.bytesReceived += bytes.byteLength;
+    return new Response(bytes, { status: resp.status, headers: resp.headers });
   };
 }
 

@@ -310,6 +310,7 @@ export interface SyncPushResultItem {
   op_id: string | null;
   status: 'applied' | 'lww_skipped' | 'error';
   duplicate?: boolean;
+  steps?: number;
   error?: string;
   reason?: string;
   created?: IdMap;

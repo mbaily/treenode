@@ -379,7 +379,7 @@ def _http_json(
     parsed: dict[str, Any] | None = None
     if raw:
         try:
-            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            obj = json.loads(raw.decode("utf-8-sig"))
             if isinstance(obj, dict):
                 parsed = obj
         except ValueError:
@@ -995,6 +995,60 @@ def _has_temp_rows(conn: sqlite3.Connection) -> bool:
     return False
 
 
+def _validate_push(reply: dict[str, Any], expected: list[str]) -> None:
+    """Do not retire operations on a partial, repeated or unrelated acknowledgement."""
+    results = reply.get("results")
+    if (not isinstance(results, list) or len(results) != len(expected)
+            or any(not isinstance(item, dict) or not isinstance(item.get("op_id"), str)
+                   or item.get("status") not in ("applied", "lww_skipped", "error")
+                   for item in results)
+            or {item["op_id"] for item in results} != set(expected)):
+        raise SyncServerError("invalid sync push acknowledgements")
+    mapping = reply.get("id_map")
+    if (not isinstance(mapping, dict)
+            or any(kind not in _ALL_SYNC_PKS or not isinstance(entries, dict)
+                   or any(not re.fullmatch(r"-?[0-9]+", uid) or type(sid) is not int or sid <= 0
+                          for uid, sid in entries.items())
+                   for kind, entries in mapping.items())):
+        raise SyncServerError("invalid sync ID mapping")
+
+
+def _validate_pull(reply: dict[str, Any], *, since: int | None = None, file_uuid: str = "") -> None:
+    """Validate the cursor and row identities before changing any replica data."""
+    seq = reply.get("seq")
+    if (type(seq) is not int or seq < 0 or not isinstance(reply.get("file_uuid"), str)
+            or not reply["file_uuid"] or not isinstance(reply.get("readonly"), bool)
+            or not isinstance(reply.get("lww"), dict)):
+        raise SyncServerError("invalid sync response metadata")
+    if reply.get("full") is True:
+        tables = reply.get("tables")
+        version = reply.get("schema_version")
+        # Older servers legitimately omit tables added after their schema.
+        introduced = {"voice_readout": 11, "planner_context": 16, "planner_state": 16, "planner_profile": 17}
+        if (not isinstance(tables, dict) or type(version) is not int
+                or any(not isinstance(tables.get(t), list) for t in SYNC_TABLES
+                       if version >= introduced.get(t, 0) or t in tables)):
+            raise SyncServerError("incomplete sync snapshot")
+        return
+
+    changes = reply.get("changes")
+    if (reply.get("full") is not False or since is None or reply["file_uuid"] != file_uuid
+            or not isinstance(changes, list) or since + len(changes) != seq):
+        raise SyncServerError("invalid sync delta range or database")
+    for expected, ch in enumerate(changes, since + 1):
+        if not isinstance(ch, dict) or type(ch.get("seq")) is not int or ch["seq"] != expected:
+            raise SyncServerError("out-of-order sync delta")
+        table, pk, row = ch.get("table"), ch.get("pk"), ch.get("row")
+        if (not isinstance(table, str) or table not in _ALL_SYNC_PKS
+                or not isinstance(pk, dict) or any(pk.get(k) is None for k in _ALL_SYNC_PKS[table])):
+            raise SyncServerError("invalid sync table or key")
+        if ch.get("op") == "d" and row is None:
+            continue
+        if (ch.get("op") not in ("i", "u") or not isinstance(row, dict)
+                or any(row.get(k) != pk[k] for k in _ALL_SYNC_PKS[table])):
+            raise SyncServerError("invalid sync operation or mismatched row key")
+
+
 def _upsert_row(conn: sqlite3.Connection, table: str, row: dict[str, Any]) -> None:
     keys = _ALL_SYNC_PKS[table]
     where = " AND ".join(f"{_q(k)} = ?" for k in keys)
@@ -1217,8 +1271,7 @@ def clone_remote(
         "GET", f"{clean_url}/api/sync/full",
         auth=auth, ca_cert=eff_ca, timeout=timeout, transport=transport,
     )
-    if not snap.get("full") or "tables" not in snap:
-        raise SyncServerError("server did not return a valid full snapshot")
+    _validate_pull(snap)
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -1356,13 +1409,14 @@ def sync_once(
             # Do not clear or replay the outbox on a refused write.
             store._meta_set("remote_readonly", "1")
             raise
-        if not push_resp.get("ok"):
+        if push_resp.get("ok") is not True:
             raise SyncServerError(str(push_resp.get("error") or "sync push failed"))
 
         if push_resp.get("stale_base"):
             need_full_pull = True
 
         pushed_ids = [o["op_id"] for o in batch]
+        _validate_push(push_resp, pushed_ids)
         # Legacy servers can return permanent IDs as mapping sources.
         # Never merge or delete a real local row on such a response.
         id_map: dict[str, dict[str, int]] = {}
@@ -1444,7 +1498,8 @@ def sync_once(
     # ---- 3. Pull latest server state (full or incremental delta) ------------
     cur_uuid = store.meta_get("remote_file_uuid") or ""
     cur_seq = int(store.meta_get("remote_seq", "0") or "0")
-    if need_full_pull or not cur_uuid:
+    request_full = need_full_pull or not cur_uuid
+    if request_full:
         pull_url = f"{remote_url}/api/sync/full"
     else:
         qs = urllib.parse.urlencode({"since": cur_seq, "file_uuid": cur_uuid})
@@ -1452,11 +1507,24 @@ def sync_once(
 
     pull = _http_json("GET", pull_url, auth=auth, ca_cert=eff_ca, timeout=timeout, transport=transport)
 
+    _validate_pull(pull, since=None if request_full else cur_seq, file_uuid=cur_uuid)
+
     # Apply pulled state only if outbox is empty (avoid overwriting concurrent local edits)
     store.conn.execute("BEGIN IMMEDIATE")
     try:
         store._sync()
         pending = int(store.scalar("SELECT COUNT(*) FROM sync_outbox") or 0)
+        # A second TUI process may have synced this replica while our HTTP
+        # request was in flight. Never replay older rows over its newer cursor.
+        current = store.remote_info()
+        if (current is None or current["url"] != remote_url or current["client_id"] != client_id
+                or current["seq"] != cur_seq or current["file_uuid"] != cur_uuid
+                or (current["need_full_pull"] and not request_full)):
+            store.conn.execute("COMMIT")
+            result.seq = current["seq"] if current else 0
+            result.pending = pending
+            result.readonly = bool(current and current["readonly"])
+            return result
         if pending == 0:
             if pull.get("full"):
                 _apply_full_snapshot_tx(store, pull, preserve_expanded=True)

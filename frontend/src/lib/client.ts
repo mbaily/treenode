@@ -20,6 +20,7 @@ import * as ops from './domain/ops';
 import * as V from './domain/versioning';
 import * as subtreedoc from './domain/subtreedoc';
 import { monotonicUtcNow, remapOutbox, remapTables, withFixedNow } from './lww';
+import { readPush, SyncProtocolError } from './sync_protocol';
 import { SyncEngine, type FetchLike } from './sync';
 import type { DbTables, EventLogItem, EventLogNodeRef, EventLogResponse, IdMap, SyncOp, UndoHistoryItem } from './types';
 
@@ -312,6 +313,7 @@ export class TreenodeClient {
 
   /** Send one control op (undo/redo/...) to the server now. */
   private async serverHistoryOp(type: string, payload: Record<string, unknown> = {}) {
+    const ops = [{ op_id: this.engine.newOpId(), type, ts: monotonicUtcNow(), payload }];
     const resp = await this.engine.fetchFn(`${this.engine.apiBase}/api/sync/push`, {
       method: 'POST',
       credentials: 'same-origin',
@@ -319,13 +321,17 @@ export class TreenodeClient {
       body: JSON.stringify({
         client_id: this.engine.getClientId(),
         file_uuid: this.engine.meta.fileUuid,
-        ops: [{ op_id: this.engine.newOpId(), type, ts: monotonicUtcNow(), payload } satisfies SyncOp],
+        ops,
       }),
     });
-    const data = await resp.json();
-    const r0 = data?.results?.[0];
-    const error = !resp.ok || !data?.ok || r0?.status === 'error' ? r0?.error || data?.error || null : null;
-    return { r0, error };
+    try {
+      const [r0] = (await readPush(resp, ops)).results;
+      const error = r0.status === 'applied' ? null : r0.error || r0.reason || 'History operation failed';
+      return { r0, error };
+    } catch (error) {
+      if (error instanceof SyncProtocolError) return { r0: undefined, error: error.message };
+      throw error;
+    }
   }
 
   /** Online with nothing queued: the server's history is authoritative. */

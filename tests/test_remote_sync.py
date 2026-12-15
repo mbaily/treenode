@@ -1701,3 +1701,102 @@ def test_replaced_mount_rejects_replica_edits_until_original_returns(tmp_path):
     finally:
         original.close()
         replacement.close()
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_late_replica_pull_cannot_undo_another_sync(tmp_path, store, full):
+    nid = ops.create_node(store, "Initial")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    first = Store.open(path)
+    second = Store.open(path)
+    try:
+        ops.rename_node(store, nid, "Earlier")
+
+        def slow_pull(method, *args):
+            response = transport(method, *args)
+            ops.rename_node(store, nid, "Latest")
+            sync_once(second, transport=transport)
+            return response
+
+        result = sync_once(first, transport=slow_pull, force_full=full)
+        assert first.get("node", nid)["name"] == "Latest"
+        assert result.seq == store.sync_seq()
+        assert first.remote_info()["seq"] == store.sync_seq()
+    finally:
+        first.close()
+        second.close()
+
+
+@pytest.mark.parametrize("damage", ["missing", "duplicate", "unknown", "bad_map"])
+def test_replica_requires_exact_push_acknowledgements(tmp_path, store, damage):
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.create_node(replica, "A")
+        ops.create_node(replica, "B")
+
+        def damage_ack(method, *args):
+            status, raw = transport(method, *args)
+            if method == "POST":
+                reply = json.loads(raw)
+                results = reply["results"]
+                if damage == "missing":
+                    results.pop()
+                elif damage == "duplicate":
+                    results[1] = results[0]
+                elif damage == "bad_map":
+                    reply["id_map"]["node"]["-1"] = "bad"
+                else:
+                    results[0]["status"] = "pending"
+                raw = json.dumps(reply).encode()
+            return status, raw
+
+        with pytest.raises(SyncServerError):
+            sync_once(replica, transport=damage_ack)
+        assert replica.outbox_count() == 2
+        assert sync_once(replica, transport=transport).pushed == 2
+        assert canonical_tables(replica) == canonical_tables(store)
+        assert store.scalar("SELECT count(*) FROM node") == 2
+    finally:
+        replica.close()
+
+
+@pytest.mark.parametrize("damage", ["gap", "wrong_file", "wrong_pk", "utf8", "missing_table"])
+def test_bad_pull_cannot_advance_cursor_or_replace_replica(tmp_path, store, damage):
+    nid = ops.create_node(store, "Original")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        initial = replica.remote_info()["seq"]
+        ops.rename_node(store, nid, "First")
+        ops.rename_node(store, nid, "Café 🐈")
+
+        def damage_pull(method, *args):
+            status, raw = transport(method, *args)
+            reply = json.loads(raw)
+            if damage == "gap":
+                reply["changes"].pop(0)
+            elif damage == "wrong_file":
+                reply["file_uuid"] = "another"
+            elif damage == "wrong_pk":
+                reply["changes"][-1]["pk"]["id"] += 1
+            elif damage == "utf8":
+                return status, raw.replace("🐈".encode(), b"\xff")
+            else:
+                del reply["tables"]["node"]
+            return status, json.dumps(reply).encode()
+
+        with pytest.raises(SyncServerError):
+            sync_once(replica, transport=damage_pull, force_full=damage == "missing_table")
+        assert replica.remote_info()["seq"] == initial
+        assert replica.get("node", nid)["name"] == "Original"
+        sync_once(replica, transport=transport)
+        assert canonical_tables(replica) == canonical_tables(store)
+    finally:
+        replica.close()

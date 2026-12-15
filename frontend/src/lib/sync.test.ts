@@ -22,6 +22,7 @@ import {
   setMountCache,
   storageUsage,
 } from './idb';
+import { NetworkSim } from './headless';
 import { NodeIndex } from './index';
 import { exportTablesToJson, importJsonToTables } from './json_io';
 import {
@@ -889,6 +890,90 @@ describe('Sync convergence (bugs found by the headless fuzz test)', () => {
     seq, table: 'node', op: 'i', pk: { id }, row: makeNode({ id, name: `other ${id}` }), client_id: 'other', ts: '2026-01-01T00:00:00.000000Z',
   });
 
+  it('counts UTF-8 payload bytes and passes damaged bytes through the headless transport', async () => {
+    const response = new Uint8Array([0x61, 0xff, 0x62]);
+    const net = new NetworkSim(async () => new Response(response));
+    const received = await net.fetch('/wire', { method: 'POST', body: 'é🐈' });
+    expect(net.bytesSent).toBe(6);
+    expect(net.bytesReceived).toBe(3);
+    expect(new Uint8Array(await received.arrayBuffer())).toEqual(response);
+  });
+
+  it('rejects damaged or discontinuous deltas before advancing the cache', async () => {
+    const srv = mockServer();
+    const dbKey = 'mount:wire';
+    const engine = new SyncEngine({ dbKey, mode: 'synced', apiBase: '/wire', fetchFn: srv.fetch });
+    await engine.init();
+    const a = otherDeviceInsert(2, 6);
+    const b = otherDeviceInsert(3, 7);
+    const delta = { full: false, file_uuid: 'u', readonly: false, seq: 7, lww: {}, changes: [a, b] };
+    const bytes = new TextEncoder().encode(JSON.stringify(delta));
+    bytes[JSON.stringify(delta).indexOf('other 2')] = 0xff;
+    for (const reply of [
+      { ...delta, changes: [b] },
+      { ...delta, changes: [b, a] },
+      { ...delta, changes: [a, a] },
+      { ...delta, file_uuid: 'other' },
+      { ...delta, changes: [a, { ...b, pk: { id: 4 } }] },
+      { ...delta, changes: [a, { ...b, row: null }] },
+      { ...delta, full: true, schema_version: 17, tables: { node: [] } },
+      bytes,
+    ]) {
+      srv.fetch.mockResolvedValueOnce(new Response(reply instanceof Uint8Array ? reply : JSON.stringify(reply)));
+      await engine.syncNow();
+      expect(engine.status).toBe('error');
+      expect(engine.meta.seq).toBe(5);
+      expect(engine.tables.node.map((n) => n.id)).toEqual([1]);
+      expect((await loadDbBundle(dbKey))!.meta.seq).toBe(5);
+    }
+    srv.fetch.mockResolvedValueOnce(new Response(JSON.stringify(delta)));
+    await engine.syncNow();
+    expect(engine.meta.seq).toBe(7);
+    expect(engine.tables.node.map((n) => n.id)).toEqual([1, 2, 3]);
+    engine.destroy();
+  });
+
+  it('requires a terminal acknowledgement for every operation before applying mappings', async () => {
+    const srv = mockServer();
+    const engine = new SyncEngine({ dbKey: 'mount:acks', mode: 'synced', apiBase: '/acks', fetchFn: srv.fetch });
+    await engine.init();
+    engine.outbox = ['a', 'b'].map((op_id) => ({ op_id, type: 'node.rename', ts: 't', payload: {} }));
+    await engine.persist();
+    const a = { op_id: 'a', status: 'applied' };
+    for (const results of [[a], [a, a], [a, { ...a, op_id: 'c' }], [a, { op_id: 'b', status: 'pending' }]]) {
+      srv.onPush = () => ({ results, id_map: { node: { '-1': 7 } }, stale_base: false });
+      await engine.syncNow();
+      expect(engine.status).toBe('error');
+      expect(engine.outbox.map((op) => op.op_id)).toEqual(['a', 'b']);
+      expect(engine.idMap).toEqual({});
+      expect(await getOutboxCount(engine.dbKey)).toBe(2);
+    }
+    srv.onPush = () => ({ results: [{ ...a, op_id: 'b' }, a], id_map: { node: { '-1': 'bad' } }, stale_base: false });
+    await engine.syncNow();
+    expect(engine.status).toBe('error');
+    expect(engine.outbox).toHaveLength(2);
+    srv.onPush = () => ({ results: [{ ...a, op_id: 'b' }, a], stale_base: false });
+    await engine.syncNow();
+    expect(engine.outbox).toHaveLength(0);
+    engine.destroy();
+  });
+
+  it('discards a late pull after a newer snapshot is applied', async () => {
+    const srv = mockServer();
+    const engine = new SyncEngine({ dbKey: 'mount:late', mode: 'online', apiBase: '/late', fetchFn: srv.fetch });
+    await engine.init();
+    srv.fetch.mockImplementationOnce(async () => {
+      engine.applyBootstrap({ file_uuid: 'u', seq: 7, readonly: false, default_currency: 'AUD',
+        tables: emptyTables(), lww: {} });
+      return new Response(JSON.stringify({ full: false, file_uuid: 'u', readonly: false,
+        seq: 6, changes: [otherDeviceInsert(2, 6)], lww: {} }));
+    });
+    await engine.syncNow();
+    expect(engine.meta.seq).toBe(7);
+    expect(engine.tables.node).toEqual([]);
+    engine.destroy();
+  });
+
   it('keeps an online-only tab open for retry when the mount is unavailable', async () => {
     const srv = mockServer();
     const engine = new SyncEngine({ dbKey: 'mount:down', mode: 'online', apiBase: '/down', fetchFn: srv.fetch });
@@ -1002,7 +1087,7 @@ describe('Sync convergence (bugs found by the headless fuzz test)', () => {
       const engine = new SyncEngine({ dbKey: 'mount:c2', mode: 'synced', apiBase: '/c', fetchFn: srv.fetch });
       await engine.init();
       srv.urls = [];
-      srv.onPush = () => reply;
+      srv.onPush = ([op]) => ({ ...reply, results: [{ ...reply.results[0], op_id: op.op_id }] });
       engine.tables.node[0].name = 'optimistic';
       await engine.enqueueOp('node.rename', { node_id: 1, name: 'optimistic' });
       expect(srv.urls).toEqual(['push', 'full']);

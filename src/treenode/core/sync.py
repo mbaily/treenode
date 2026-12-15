@@ -163,7 +163,8 @@ def _get_changes_since_in_snapshot(
         "FROM sync_change WHERE seq > ? ORDER BY seq",
         (since,),
     )
-    if any(r["table_name"] == "__full__" for r in rows):
+    # No filtering or paging: every retained sequence must be represented.
+    if len(rows) != seq - since or any(r["table_name"] == "__full__" for r in rows):
         return get_full_snapshot(store, default_currency=default_currency)
 
     changes: list[dict[str, Any]] = []
@@ -256,7 +257,6 @@ class _IdMapper:
         self.store = store
         self.client_id = client_id
         self.maps: dict[str, dict[str, int]] = {}
-        self.new_mappings: dict[str, dict[str, int]] = {}
         for r in store.read(
             "SELECT entity_kind, client_uid, server_id FROM sync_id_map WHERE client_id = ?",
             (client_id,),
@@ -294,7 +294,6 @@ class _IdMapper:
             return
         uid = str(temp_id)
         self.maps.setdefault(kind, {})[uid] = server_id
-        self.new_mappings.setdefault(kind, {})[uid] = server_id
         self.store.conn.execute(
             "INSERT INTO sync_id_map(client_id, entity_kind, client_uid, server_id) "
             "VALUES (?, ?, ?, ?) "
@@ -344,7 +343,10 @@ def apply_sync_ops(
         raise ValidationError("ops must be a list")
 
     store.sync()
-    mapper = _IdMapper(store, client_id)
+    # Check before applying the batch: after a backup restore the batch
+    # itself may advance the server past the client's previous cursor.
+    rewound = base_seq is not None and base_seq > store.sync_seq()
+    mapper: _IdMapper | None = None
     results: list[dict[str, Any]] = []
     prev_suppress = store._suppress_outbox
     store._suppress_outbox = True
@@ -362,54 +364,59 @@ def apply_sync_ops(
                 results.append({"op_id": op_id or None, "status": "error", "error": "op_id and type required"})
                 continue
 
-            # 1. Idempotency check
-            prev = store.read_one(
-                "SELECT result_json FROM sync_client_op WHERE client_id = ? AND op_id = ?",
-                (client_id, op_id),
-            )
-            if prev is not None:
-                cached = json.loads(prev["result_json"])
-                cached["duplicate"] = True
-                # Include any id mappings produced by this op in response id_map
-                if isinstance(cached.get("created"), dict):
-                    for k, mapping in cached["created"].items():
-                        if isinstance(mapping, dict):
-                            for uid, sid in mapping.items():
-                                if _is_temp_id(uid):
-                                    mapper.new_mappings.setdefault(k, {})[uid] = sid
-                results.append(cached)
-                continue
+            # Serialize the lookup with the mutation. A crash before the
+            # receipt is saved must not leave an edit that a retry repeats.
+            with store._write_transaction():
+                if store.sync() or mapper is None:
+                    mapper = _IdMapper(store, client_id)
+                prev = store.read_one(
+                    "SELECT result_json FROM sync_client_op WHERE client_id = ? AND op_id = ?",
+                    (client_id, op_id),
+                )
+                if prev is not None:
+                    cached = json.loads(prev["result_json"])
+                    cached["duplicate"] = True
+                    results.append(cached)
+                    continue
 
-            # 2. Apply op
-            try:
-                res = _apply_one(store, mapper, client_id, op_id, op_type, ts, payload, default_currency)
-            except TreenodeError as e:
-                res = {"op_id": op_id, "status": "error", "error": str(e)}
-
-            # Record idempotency entry (applied, lww_skipped, and domain errors prevent retries
-            # from re-executing a previously rejected op against later-mutated state).
-            if res["status"] in ("applied", "lww_skipped", "error"):
-                store.conn.execute("BEGIN IMMEDIATE")
                 try:
-                    _save_client_op(store, client_id, op_id, res)
-                    store.conn.execute("COMMIT")
-                except BaseException:
-                    store.conn.execute("ROLLBACK")
-                    raise
+                    # Some operations (undo_to, snapshot restore) span several
+                    # actions. Roll all of them back before recording an error.
+                    with store._write_transaction():
+                        res = _apply_one(store, mapper, client_id, op_id, op_type, ts, payload, default_currency)
+                except TreenodeError as e:
+                    # SQLite can immediately reuse rolled-back rowids. Discard
+                    # any in-memory temporary mappings from this failed op.
+                    mapper = None
+                    res = {"op_id": op_id, "status": "error", "error": str(e)}
+                _save_client_op(store, client_id, op_id, res)
 
             results.append(res)
     finally:
         store._suppress_outbox = prev_suppress
 
-    stale_base = base_seq is not None and store.scalar(
-        "SELECT 1 FROM sync_change WHERE seq > ? AND client_id IS NOT ? LIMIT 1",
-        (base_seq, client_id),
-    ) is not None
+    # Only return mappings from committed results, including replayed ops.
+    id_map: dict[str, dict[str, int]] = {}
+    for result in results:
+        for kind, mapping in result.get("created", {}).items():
+            for uid, sid in mapping.items():
+                if _is_temp_id(uid):
+                    id_map.setdefault(kind, {})[uid] = sid
+
+    # A lost first response can hide a rewind on the retry, after the
+    # replayed edits have already advanced the server past base_seq.
+    stale_base = base_seq is not None and (
+        rewound or any(r.get("duplicate") for r in results)
+        or store.scalar(
+            "SELECT 1 FROM sync_change WHERE seq > ? AND client_id IS NOT ? LIMIT 1",
+            (base_seq, client_id),
+        ) is not None
+    )
     return {
         "ok": True,
         "seq": store.sync_seq(),
         "stale_base": stale_base,
-        "id_map": mapper.new_mappings,
+        "id_map": id_map,
         "results": results,
         "undo_history": store.undo_history(),
     }

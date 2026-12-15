@@ -807,3 +807,72 @@ def test_pull_outside_retained_history_requires_full_snapshot(store, monkeypatch
     store._maybe_prune_sync(500)
     assert S.get_changes_since(store, 0)["full"]
     assert not S.get_changes_since(store, since)["full"]
+
+
+def test_push_detects_rewound_base_before_batch_catches_up(store):
+    # A restored backup can have the original UUID but fewer changes. A new
+    # push can fill the gap before the following pull sees the old cursor.
+    future = store.sync_seq() + 1
+    batch = [_op("1", "node.create", {"name": "After restore"}, "2030-01-01T00:00:00Z")]
+    result = S.apply_sync_ops(store, "client", batch, base_seq=future)
+    assert result["seq"] >= future
+    assert result["stale_base"]
+    assert S.apply_sync_ops(store, "client", batch, base_seq=future)["stale_base"]
+
+
+def test_failed_subtree_cannot_redirect_later_edits_in_same_batch(store):
+    parent = ops.create_node(store, "Parent")
+    ts = "2030-01-01T00:00:00Z"
+    batch = [
+        _op("1", "node.create", {"name": "Before", "temp_id": -1}, ts),
+        _op("2", "node.edit_subtree", {"creates": [
+            {"parent_id": parent, "name": "Rolled back", "temp_id": -2},
+            {"parent_id": parent, "name": "", "temp_id": -3},
+        ]}, ts),
+        _op("3", "node.create", {"name": "Unrelated", "temp_id": -4}, ts),
+        _op("4", "node.rename", {"node_id": -2, "name": "Wrong target"}, ts),
+    ]
+    result = S.apply_sync_ops(store, "offline", batch)
+    assert [r["status"] for r in result["results"]] == ["applied", "error", "applied", "error"]
+    assert set(result["id_map"]["node"]) == {"-1", "-4"}
+    assert store.get("node", result["id_map"]["node"]["-4"])["name"] == "Unrelated"
+    assert S.apply_sync_ops(store, "offline", batch)["id_map"] == result["id_map"]
+
+
+@pytest.mark.parametrize("kind", ["node.create", "undo", "db_snapshot.create"])
+def test_sync_receipt_and_edit_commit_together(store, monkeypatch, kind):
+    ops.create_node(store, "Starting node")
+    before = S.get_full_snapshot(store)
+    batch = [_op("one", kind, {"name": "Only once", "temp_id": -1}, "2030-01-01T00:00:00Z")]
+
+    def fail_receipt(*args):
+        raise OSError("interrupted before receipt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(S, "_save_client_op", fail_receipt)
+        with pytest.raises(OSError):
+            S.apply_sync_ops(store, "desktop", batch)
+    assert not store.conn.in_transaction
+    assert S.get_full_snapshot(store) == before
+    assert store.scalar("SELECT count(*) FROM sync_id_map") == 0
+    assert C.check(store) == []
+
+    first = S.apply_sync_ops(store, "desktop", batch)
+    retry = S.apply_sync_ops(store, "desktop", batch)
+    assert retry["results"][0]["duplicate"]
+    assert first["seq"] == retry["seq"]
+    assert first["id_map"] == retry["id_map"]
+
+
+def test_pull_falls_back_to_full_when_history_has_an_interior_gap(store):
+    nid = ops.create_node(store, "Original")
+    since = store.sync_seq()
+    ops.rename_node(store, nid, "First")
+    missing = store.sync_seq()
+    ops.rename_node(store, nid, "Second")
+    ops.rename_node(store, nid, "Third")
+    # Model a damaged change log without touching the authoritative rows.
+    store.conn.execute("DELETE FROM sync_change WHERE seq = ?", (missing + 1,))
+    reply = S.get_changes_since(store, since)
+    assert reply["full"] is True
+    assert reply["tables"]["node"][0]["name"] == "Third"

@@ -16,6 +16,7 @@
     type WriteStats,
   } from '../lib/idb';
   import { exportTablesToJson, importJsonToTables } from '../lib/json_io';
+  import { readPull } from '../lib/sync_protocol';
   import { NodeIndex } from '../lib/index';
   import type { DbMetaRecord, MountInfo } from '../lib/types';
 
@@ -141,7 +142,8 @@
         headers: { Accept: 'application/json' },
       });
       if (!resp.ok) throw new Error(`Sync failed (${resp.status})`);
-      const snap = await resp.json();
+      const snap = await readPull(resp);
+      if (!snap.full) throw new Error('Expected a full sync snapshot');
       const pending = await setMountCache(dbKey, {
         meta: {
           dbKey,

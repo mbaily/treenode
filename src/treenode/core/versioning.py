@@ -1264,8 +1264,7 @@ def create_db_snapshot(store: Store, label: str = "", *, _emit_sync: bool = True
     if store.readonly:
         raise ReadOnlyError()
     label = label.strip() or f"DB Snapshot {utc_now()[:16].replace('T', ' ')}"
-    store.conn.execute("BEGIN IMMEDIATE")
-    try:
+    with store._write_transaction():
         store._sync()
         payload, live_count = _dump_db_payload(store)
         blob = _compress_json(payload)
@@ -1291,12 +1290,8 @@ def create_db_snapshot(store: Store, label: str = "", *, _emit_sync: bool = True
         store.record_event(f"DB snapshot {label!r}", ts=now)
         if _emit_sync and store.is_replica and not store._suppress_outbox:
             store.enqueue_outbox_op("db_snapshot.create", {"label": label, "temp_id": sid}, ts=now)
-        store.conn.execute("COMMIT")
-        store.version += 1
-        return sid
-    except BaseException:
-        store.conn.execute("ROLLBACK")
-        raise
+    store.version += 1
+    return sid
 
 
 def list_db_snapshots(db: Store | Tx) -> list[DbSnapshotInfo]:
@@ -1319,8 +1314,7 @@ def list_db_snapshots(db: Store | Tx) -> list[DbSnapshotInfo]:
 def delete_db_snapshot(store: Store, snapshot_id: int) -> None:
     if store.readonly:
         raise ReadOnlyError()
-    store.conn.execute("BEGIN IMMEDIATE")
-    try:
+    with store._write_transaction():
         store._sync()
         snap_row = store.read_one("SELECT label FROM db_snapshot WHERE id = ?", (snapshot_id,))
         cur = store.conn.execute("DELETE FROM db_snapshot WHERE id = ?", (snapshot_id,))
@@ -1331,11 +1325,7 @@ def delete_db_snapshot(store: Store, snapshot_id: int) -> None:
         store.record_event(f"Delete DB snapshot {lbl!r}")
         if store.is_replica and not store._suppress_outbox:
             store.enqueue_outbox_op("db_snapshot.delete", {"snapshot_id": snapshot_id})
-        store.conn.execute("COMMIT")
-        store.version += 1
-    except BaseException:
-        store.conn.execute("ROLLBACK")
-        raise
+    store.version += 1
 
 
 def _topo_sort_rows(rows: list[dict], parent_col: str) -> list[dict]:

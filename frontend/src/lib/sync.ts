@@ -18,6 +18,7 @@ import {
   type CachedDbBundle,
   type SavedState,
 } from './idb';
+import { readPull, readPush, SyncProtocolError } from './sync_protocol';
 import { NodeIndex } from './index';
 import {
   applyServerChanges,
@@ -34,7 +35,6 @@ import {
   type LwwMap,
   type SyncConflictEntry,
   type SyncOp,
-  type SyncPullResponse,
   type SyncPushResponse,
   type UndoHistoryItem,
 } from './types';
@@ -556,6 +556,7 @@ export class SyncEngine {
       // 1. Push pending outbox in order
       let forceFullPull = !!this.meta.needFullPull;
       if (this.outbox.length > 0) {
+        const pushEpoch = this.externalEpoch;
         const batch = this.outbox.slice();
         const structuralPrefixes = [
           'branch.',
@@ -592,16 +593,24 @@ export class SyncEngine {
           this.setStatus('error', 'Database unavailable. Pending changes will retry.');
           return;
         }
-        const data = (await resp.json()) as SyncPushResponse;
-        if (!resp.ok || !data.ok) {
+        let data: SyncPushResponse;
+        try {
+          data = await readPush(resp, batch);
+        } catch (error) {
           // A refused batch has no acknowledgements. Keep its original
           // operation IDs for retry, including edits made during the request.
-          if (resp.status === 403 && /read-?only/i.test(data.error ?? '') && !this.meta.readonly) {
+          if (resp.status === 403 && /read-?only/i.test(String(error)) && !this.meta.readonly) {
             this.meta.readonly = true;
             this.emit({ type: 'updated' });
             await this.saveAfterChange();
           }
-          this.setStatus('error', data.error || `Sync push failed (${resp.status})`);
+          throw error;
+        }
+
+        // A different bundle can reuse the same temporary IDs. Retry the
+        // original operation IDs if they are still queued in that bundle.
+        if (this.externalEpoch !== pushEpoch) {
+          this.setStatus('idle');
           return;
         }
 
@@ -687,10 +696,12 @@ export class SyncEngine {
       }
 
       // 2. Pull server state (full if first load or after structural/versioning push, else incremental delta)
+      const epoch = this.externalEpoch;
+      const cursor = !this.meta.fileUuid || forceFullPull ? undefined : { fileUuid: this.meta.fileUuid, seq: this.meta.seq };
       const url =
-        !this.meta.fileUuid || forceFullPull
+        !cursor
           ? `${this.apiBase}/api/sync/full`
-          : `${this.apiBase}/api/sync/pull?since=${this.meta.seq}&file_uuid=${encodeURIComponent(this.meta.fileUuid)}`;
+          : `${this.apiBase}/api/sync/pull?since=${cursor.seq}&file_uuid=${encodeURIComponent(cursor.fileUuid)}`;
 
       const pullResp = await this.fetchFn(url, {
         method: 'GET',
@@ -707,7 +718,12 @@ export class SyncEngine {
         return;
       }
 
-      const pull = (await pullResp.json()) as SyncPullResponse;
+      const pull = await readPull(pullResp, cursor);
+      // Another tab refreshed our bundle while this request was in flight.
+      if (epoch !== this.externalEpoch) {
+        this.setStatus('idle');
+        return;
+      }
       let changed = this.meta.readonly !== pull.readonly;
       this.meta.readonly = pull.readonly;
       if (this.outbox.length === 0) {
@@ -760,7 +776,11 @@ export class SyncEngine {
       if (changed || pull.full) {
         this.emit({ type: 'updated' });
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof SyncProtocolError) {
+        this.setStatus('error', error.message);
+        return;
+      }
       // Network failure -> transition smoothly to offline mode
       this.setStatus('offline');
     }
