@@ -85,6 +85,24 @@ function checkboxRaw(v: unknown): string {
   return v === CANCELLED ? CANCELLED : v ? 'true' : 'false';
 }
 
+// Names can be reused before a push and the server can be in another time
+// zone. Queue the ID or UTC instant that was actually applied on this device.
+function fieldInput(ctx: ops.OpContext, nodeId: number, defId: number, raw: string): string {
+  const kind = ctx.tables.field_def.find((d) => d.id === defId)?.kind;
+  if (kind !== 'node_link' && kind !== 'datetime') return raw;
+  return ctx.tables.field_value.find((v) => v.node_id === nodeId && v.field_def_id === defId)!.value_text;
+}
+
+function fieldOptions(ctx: ops.OpContext, defId: number, opts: Record<string, unknown>) {
+  const def = ctx.tables.field_def.find((d) => d.id === defId);
+  if (def?.kind !== 'datetime') return opts;
+  const out = { ...opts };
+  for (const key of ['default_value', 'min_value', 'max_value'] as const) {
+    if (opts[key] != null) out[key] = def[key];
+  }
+  return out;
+}
+
 export interface EventLogQuery {
   nodeId?: number;
   source?: 'all' | 'tui' | 'web' | string;
@@ -851,7 +869,7 @@ export class TreenodeClient {
   setFieldValue(nodeId: number, defId: number, raw: string, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Set field', opts, (ctx) => {
       ops.setFieldValue(ctx, nodeId, defId, raw);
-      return [undefined, 'field_value.set', { node_id: nodeId, def_id: defId, value: raw }];
+      return [undefined, 'field_value.set', { node_id: nodeId, def_id: defId, value: fieldInput(ctx, nodeId, defId, raw) }];
     });
   }
 
@@ -900,8 +918,8 @@ export class TreenodeClient {
         owner_id: ownerId,
         name,
         kind,
-        ...(hasValue && ownerKind === 'node' ? { value } : {}),
-        ...fieldOpts,
+        ...(hasValue && ownerKind === 'node' ? { value: fieldInput(ctx, ownerId, id, value) } : {}),
+        ...fieldOptions(ctx, id, fieldOpts),
       }];
     });
   }
@@ -909,7 +927,7 @@ export class TreenodeClient {
   updateFieldDef(defId: number, name: string, kind: FieldKind, fieldOpts: Record<string, unknown>, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Edit field', opts, (ctx) => {
       ops.updateFieldDef(ctx, defId, { name, kind, opts: fieldOpts });
-      return [undefined, 'field_def.update', { def_id: defId, name, kind, ...fieldOpts }];
+      return [undefined, 'field_def.update', { def_id: defId, name, kind, ...fieldOptions(ctx, defId, fieldOpts) }];
     });
   }
 
@@ -932,7 +950,7 @@ export class TreenodeClient {
         type_id: typeId,
         base_def_id: baseDefId,
         ...(created ? { temp_id: created.id } : {}),
-        ...(fieldOpts === null ? { reset: true } : fieldOpts),
+        ...(fieldOpts === null ? { reset: true } : fieldOptions(ctx, created?.id ?? baseDefId, fieldOpts)),
       }];
     });
   }
@@ -963,15 +981,21 @@ export class TreenodeClient {
   ): Promise<{ added: number; skipped: number; tempIds: Record<string, number> }> {
     return this.cmd(`Add field '${name}' to ${plural(ids.length, 'node')}`, opts, (ctx) => {
       const r = ops.addAdhocFieldToMany(ctx, ids, name, kind, value, fieldOpts);
-      return [r, 'field_def.bulk_add', { ids, name, kind, value, temp_ids: r.tempIds, ...fieldOpts }];
+      const [owner, defId] = Object.entries(r.tempIds)[0];
+      const input = value && pyStrip(value) ? fieldInput(ctx, Number(owner), defId, value) : value;
+      return [r, 'field_def.bulk_add', {
+        ids: ids.filter((id) => Object.hasOwn(r.tempIds, id)), name, kind, value: input,
+        temp_ids: r.tempIds, ...fieldOptions(ctx, defId, fieldOpts),
+      }];
     });
   }
 
   /** Resolves to the number of nodes the field was deleted from. */
   deleteAdhocFieldFromMany(ids: number[], name: string, opts?: CmdOpts<number>): Promise<number> {
     return this.cmd(`Delete field '${name}' from ${plural(ids.length, 'node')}`, opts, (ctx) => {
-      const n = ops.deleteAdhocFieldFromMany(ctx, ids, name);
-      return [n, 'field_def.bulk_delete', { ids, name }];
+      const deleted = new Map<number, number>();
+      const n = ops.deleteAdhocFieldFromMany(ctx, ids, name, deleted);
+      return [n, 'field_def.bulk_delete', { ids: [...deleted.keys()], def_ids: [...deleted.values()], name }];
     });
   }
 

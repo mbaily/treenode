@@ -224,6 +224,25 @@ def test_bidirectional_link_sync_is_atomic_and_remaps_both_fields(store):
         replica.close()
 
 
+def test_bulk_field_replay_from_older_cache(store):
+    a = ops.create_node(store, "A")
+    b = ops.create_node(store, "B")
+    new = ops.add_field_def(store, "node", a, "New", "text")
+    stale = "2020-01-01T00:00:00Z"
+    result = S.apply_sync_ops(store, "offline", [
+        # Before def_ids was sent, a bulk delete named every selected node.
+        _op("delete", "field_def.bulk_delete", {"ids": [a, b], "name": "New"}, stale),
+        # The old client skipped B. Its original field has since been deleted.
+        _op("add", "field_def.bulk_add", {
+            "ids": [a, b], "name": "Old", "kind": "text", "temp_ids": {str(a): -1},
+        }, stale),
+    ])
+    assert [r["status"] for r in result["results"]] == ["lww_skipped", "applied"]
+    assert store.get("field_def", new)
+    assert result["id_map"]["field_def"]["-1"] > 0
+    assert not ops.node_fields(store, b)
+
+
 def test_temp_id_remapping_across_entities_and_multi_batch(tmp_path):
     p = tmp_path / "remap.db"
     s = Store.open(p)

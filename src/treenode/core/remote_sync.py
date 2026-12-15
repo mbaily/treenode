@@ -26,7 +26,7 @@ from typing import Any
 
 from treenode import __version__
 from treenode.core.store import Store, _q
-from treenode.core.sync import SYNC_TABLES, remap_wikilinks_text
+from treenode.core.sync import SYNC_TABLES, remap_field_default, remap_wikilinks_text
 from treenode.db.schema import SCHEMA_VERSION, TABLE_KEYS, monotonic_utc_now
 from treenode.errors import TreenodeError, ValidationError
 
@@ -458,6 +458,8 @@ def _remap_outbox_payload(
         p["child_type_id"] = _map_id(tmap, p["child_type_id"])
     if "def_id" in p:
         p["def_id"] = _map_id(fmap, p["def_id"])
+    if "def_ids" in p:
+        p["def_ids"] = mlist(fmap, p["def_ids"])
     if "base_def_id" in p:
         p["base_def_id"] = _map_id(fmap, p["base_def_id"])
     if "adhoc_def_id" in p:
@@ -521,6 +523,10 @@ def _remap_outbox_payload(
     if isinstance(p.get("notes"), str) and nmap:
         p["notes"] = remap_wikilinks_text(p["notes"], nmap)
 
+    if op_type.startswith("field_def.") and nmap and isinstance(p.get("default_value"), str):
+        kind = p.get("kind") or p.get("default_kind") or def_kinds.get(p.get("base_def_id", p.get("def_id")))
+        p["default_value"] = remap_field_default(kind, p["default_value"], nmap)
+
     if op_type in ("field_value.set", "field_def.add", "field_def.bulk_add") and nmap:
         kind = def_kinds.get(p.get("def_id")) if op_type == "field_value.set" else p.get("kind")
         value = p.get("value")
@@ -582,6 +588,9 @@ def _remap_row_dict(
         for col in ("id", "overrides_def_id"):
             if col in out:
                 out[col] = _map_id(fmap, out[col])
+        if nmap and isinstance(out.get("default_value"), str):
+            kind = out.get("kind") or def_kinds.get(out.get("id"))
+            out["default_value"] = remap_field_default(kind, out["default_value"], nmap)
         if "owner_id" in out:
             out["owner_id"] = _map_id(tmap if out.get("owner_kind") == "type" else nmap, out["owner_id"])
     elif table == "field_value":
@@ -926,6 +935,13 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
     # 5. Wikilinks in node.notes and text/node_link field_value rows
     str_nmap = id_map.get("node")
     if str_nmap:
+        for r in conn.execute(
+            "SELECT id, kind, default_value FROM field_def WHERE kind IN ('node_link', 'text') "
+            "AND default_value IS NOT NULL"
+        ):
+            updated = remap_field_default(r["kind"], r["default_value"], str_nmap)
+            if updated != r["default_value"]:
+                conn.execute("UPDATE field_def SET default_value = ? WHERE id = ?", (updated, r["id"]))
         for r in conn.execute("SELECT id, notes FROM node WHERE notes LIKE '%[[#-%'"):
             updated = remap_wikilinks_text(r["notes"], str_nmap)
             if updated != r["notes"]:

@@ -1112,6 +1112,11 @@ def _parse_kind(kind: Kind | str) -> Kind:
 def _prepare_def(kind: Kind | str, opts: dict, default_currency: str) -> tuple[Kind, dict]:
     kind = _parse_kind(kind)
     F.check_options(kind, opts)
+    if kind is Kind.DATETIME:
+        opts = dict(opts)
+        for key in ("min_value", "max_value"):
+            if opts.get(key) is not None:
+                opts[key] = F.canonical_text(kind, F.parse(kind, opts[key]))
     if opts.get("default_value") is not None:
         probe = FieldDef(0, "", 0, "default", kind, 0, False, None,
                          opts.get("min_value"), opts.get("max_value"), opts.get("regex"),
@@ -1123,6 +1128,16 @@ def _prepare_def(kind: Kind | str, opts: dict, default_currency: str) -> tuple[K
     return kind, opts
 
 
+def _sync_field_opts(tx: Tx, did: int, opts: dict) -> dict:
+    """Send only requested options, using the replica's resolved UTC instants."""
+    keys = {"default_value", "min_value", "max_value"} & opts.keys()
+    if keys and tx.store.is_replica:
+        row = tx.get("field_def", did)
+        if row["kind"] == "datetime":
+            return opts | {k: row[k] for k in keys}
+    return opts
+
+
 def add_field_def(store: Store, owner_kind: str, owner_id: int, name: str, kind: Kind | str,
                   *, default_currency: str = DEFAULT_CURRENCY, **opts: Any) -> int:
     """Add a type field (owner_kind='type') or ad-hoc field (owner_kind='node').
@@ -1132,7 +1147,7 @@ def add_field_def(store: Store, owner_kind: str, owner_id: int, name: str, kind:
         tx.emit_sync("field_def.add", {
             "owner_kind": owner_kind, "owner_id": owner_id, "name": name.strip(),
             "kind": _parse_kind(kind).value, "default_currency": default_currency,
-            "temp_id": did, **opts,
+            "temp_id": did, **_sync_field_opts(tx, did, opts),
         })
         return did
 
@@ -1217,7 +1232,10 @@ def update_field_def(store: Store, def_id: int, *, name: str | None = None,
                 text, num, code = F.to_storage(new_kind, new)
                 tx.update("field_value", v, {"value_text": text, "value_num": num,
                                              "currency_code": code})
-        tx.update("field_def", def_id, changes)
+        # The same text can be a literal before a kind change and an ID
+        # afterwards. Keep both sides typed for replica remapping and undo.
+        typed_default = new_kind is not d.kind or changes.get("default_value") != d.default_value
+        tx.update("field_def", def_id, changes, always=("kind", "default_value") if typed_default else ())
         if d.owner_kind == "type" and "name" in changes:
             _reconcile_type_subtree(tx, d.owner_id, default_currency)
         affected = {v["node_id"] for v in tx.read(
@@ -1225,12 +1243,16 @@ def update_field_def(store: Store, def_id: int, *, name: str | None = None,
         for nid in affected:
             _recompute_parsed_tags(tx, nid)
         payload: dict[str, Any] = {
-            "def_id": def_id, "default_currency": default_currency, **opts,
+            "def_id": def_id, "default_currency": default_currency, **_sync_field_opts(tx, def_id, opts),
         }
         if name is not None:
             payload["name"] = name
         if kind is not None:
             payload["kind"] = _parse_kind(kind).value
+        elif opts.get("default_value") is not None:
+            # Preserve the kind for local remapping without asking the
+            # server to change it on a default-only edit.
+            payload["default_kind"] = d.kind.value
         tx.emit_sync("field_def.update", payload)
 
 
@@ -1282,7 +1304,7 @@ def set_field_override(store: Store, type_id: int, base_def_id: int,
         })
         _reconcile_type_subtree(tx, type_id, DEFAULT_CURRENCY)
         tx.emit_sync("field_def.override", {
-            "type_id": type_id, "base_def_id": base_def_id, "temp_id": did, **opts,
+            "type_id": type_id, "base_def_id": base_def_id, "temp_id": did, **_sync_field_opts(tx, did, opts),
         })
 
 
@@ -2388,6 +2410,8 @@ def add_adhoc_field_to_many(store: Store, ids: Iterable[int], name: str, kind: K
                 if d.kind is Kind.NODE_LINK and v not in tx.index:
                     raise ValidationError(f"no node #{v}")
                 _write_value(tx, nid, d, v)
+                if d.kind is Kind.DATETIME:
+                    value = F.canonical_text(d.kind, v)
                 if d.kind in F.TAG_PARSED_KINDS:
                     _recompute_parsed_tags(tx, nid)
             _touch(tx, nid)
@@ -2395,9 +2419,9 @@ def add_adhoc_field_to_many(store: Store, ids: Iterable[int], name: str, kind: K
         if not added:
             raise ValidationError(f"every selected node already has a field named {name!r}")
         tx.emit_sync("field_def.bulk_add", {
-            "ids": ids, "name": name, "kind": _parse_kind(kind).value,
+            "ids": [int(nid) for nid in temp_ids], "name": name, "kind": _parse_kind(kind).value,
             "value": value, "default_currency": default_currency,
-            "temp_ids": temp_ids, **opts,
+            "temp_ids": temp_ids, **_sync_field_opts(tx, did, opts),
         })
     return added, skipped
 
@@ -2408,7 +2432,7 @@ def delete_adhoc_field_from_many(store: Store, ids: Iterable[int], name: str) ->
     many nodes had it."""
     ids = list(ids)
     key = name.strip().casefold()
-    n = 0
+    deleted = {}
     with store.action(f"Delete field {name!r} from {_plural(len(ids), 'node')}") as tx:
         for nid in ids:
             _require_live(tx, nid)
@@ -2416,8 +2440,10 @@ def delete_adhoc_field_from_many(store: Store, ids: Iterable[int], name: str) ->
                 if d.name.casefold() == key:
                     _delete_def(tx, d.id)
                     _touch(tx, nid)
-                    n += 1
-        if not n:
+                    deleted[nid] = d.id
+        if not deleted:
             raise ValidationError(f"no selected node has a custom field named {name!r}")
-        tx.emit_sync("field_def.bulk_delete", {"ids": ids, "name": name})
-    return n
+        tx.emit_sync("field_def.bulk_delete", {
+            "ids": list(deleted), "def_ids": list(deleted.values()), "name": name,
+        })
+    return len(deleted)

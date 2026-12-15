@@ -66,7 +66,7 @@ interface PyFixture {
   >;
   backlinks: Record<string, { source_id: number; field_def_id: number | null; field_name: string | null }[]>;
   heading_slugs: Record<string, string>;
-  field_roundtrips: { kind: FieldKind; input: string; storage_text: string; formatted: string; canonical: string }[];
+  field_roundtrips: { kind: FieldKind; input: string; storage_text: string; storage_num: number | null; formatted: string; canonical: string }[];
   effective_fields: Record<string, { id: number; name: string; required: boolean; min_value: string | null }[]>;
 }
 
@@ -252,6 +252,9 @@ field_cases = [
     ("boolean", "yes"),
     ("checkbox", "cancelled"),
     ("date", "2026-04-15"),
+    ("datetime", "2026-04-15T03:20:00.005+05:45"),
+    ("datetime", "2026-04-15T03:20:00.1234567Z"),
+    ("datetime", "1969-12-31T23:59:59.999999Z"),
     ("url", "https://example.com/a"),
     ("node_link", "#2"),
 ]
@@ -335,6 +338,7 @@ out = {
             "kind": k,
             "input": inp,
             "storage_text": F.to_storage(k, v)[0],
+            "storage_num": F.to_storage(k, v)[1],
             "formatted": F.format_value(k, v),
             "canonical": F.canonical_text(k, v),
         }
@@ -380,10 +384,13 @@ describe('Python-vs-JS Cross-Engine Parity', () => {
   it('matches field parse / toStorage / formatValue / canonicalText identically', () => {
     for (const row of py.field_roundtrips) {
       const parsed = parseFieldValue(row.kind, row.input);
-      expect(toStorage(row.kind, parsed)[0]).toBe(row.storage_text);
+      expect(toStorage(row.kind, parsed).slice(0, 2)).toEqual([row.storage_text, row.storage_num]);
       expect(formatFieldValue(row.kind, parsed)).toBe(row.formatted);
       expect(canonicalText(row.kind, parsed)).toBe(row.canonical);
     }
+    expect(() => checkFieldOptions('datetime', {
+      min_value: '2026-04-15T03:20:00.123457Z', max_value: '2026-04-15T03:20:00.123456Z',
+    })).toThrow(/min_value/);
   });
 
   it('matches type inheritance & field overrides identically', () => {
@@ -480,6 +487,21 @@ describe('Python-vs-JS Cross-Engine Parity', () => {
     expect(html).toContain('Go &lt;b&gt;safe&lt;/b&gt;');
     expect(html).not.toContain('<script>');
     expect(html).not.toContain('href="javascript:');
+  });
+
+  it('uses Python casefold for field collisions and bulk skips', () => {
+    const tables: DbTables = structuredClone(py.tables);
+    let next = -1;
+    const ctx = { tables, index: new NodeIndex(tables.node), allocId: () => next--, defaultCurrency: 'AUD' };
+    const a = ops.createNode(ctx, 'A');
+    const b = ops.createNode(ctx, 'B');
+    ops.addFieldDef(ctx, 'node', a, 'Straße', 'text');
+    expect(() => ops.addFieldDef(ctx, 'node', a, 'STRASSE', 'text')).toThrow(/already exists/);
+    const { added, skipped } = ops.addAdhocFieldToMany(ctx, [a, b], 'STRASSE', 'text', null);
+    expect({ added, skipped }).toEqual({ added: 1, skipped: 1 });
+    expect(ops.adhocFieldNames(tables, [a, b])).toEqual([[expect.any(String), 2]]);
+    const id = ops.addFieldDef(ctx, 'node', a, 'Other', 'text');
+    expect(() => ops.updateFieldDef(ctx, id, { name: 'strasse' })).toThrow(/already exists/);
   });
 
   it('executes local ops (create, rename, move, fields, trash, restore, types) cleanly', () => {

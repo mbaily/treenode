@@ -1437,6 +1437,145 @@ def test_replica_pending_field_remap_uses_field_kind(tmp_path):
         server.close()
 
 
+@pytest.mark.parametrize("during_push", [False, True])
+def test_replica_remaps_field_defaults_and_replay(tmp_path, store, during_push):
+    child = ops.create_type(store, "Child")
+    base = ops.add_field_def(store, "type", 1, "Related", "node_link")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        temp = ops.create_node(replica, "Target")
+        link = f"[[#{temp}|target]]"
+
+        def edit_defaults():
+            ops.add_field_def(replica, "type", 1, "Literal", "string", default_value=link)
+            ops.add_field_def(replica, "type", 1, "Notes", "text", default_value=link)
+            ops.set_field_override(replica, child, base, default_value=f"#{temp}")
+            ops.update_field_def(replica, base, default_value=str(temp))
+
+        def intercept(method, *args):
+            result = transport(method, *args)
+            if method == "POST" and during_push:
+                edit_defaults()
+            return result
+
+        if not during_push:
+            edit_defaults()
+        first = sync_once(replica, transport=intercept)
+        assert not first.conflicts
+        real = first.remapped["node"][str(temp)]
+        assert replica.get("field_def", base)["default_value"] == str(real)
+        if during_push:
+            assert first.pending == 4
+            assert not sync_once(replica, transport=transport).conflicts
+        assert replica.undo() is not None
+        assert not sync_once(replica, transport=transport).conflicts
+        assert replica.redo() is not None
+        assert replica.get("field_def", base)["default_value"] == str(real)
+        assert not sync_once(replica, transport=transport).conflicts
+        assert canonical_tables(store) == canonical_tables(replica)
+        for tid in (1, child):
+            nid = ops.create_node(store, "Later", type_id=tid)
+            values = ops.node_values(store, nid)
+            assert {d.name: values[d.id] for d in ops.node_fields(store, nid)} == {
+                "Related": real, "Notes": f"[[#{real}|target]]", "Literal": link,
+            }
+    finally:
+        replica.close()
+
+
+@pytest.mark.parametrize("during_push", [False, True])
+def test_replica_remap_keeps_original_kind_of_historical_defaults(tmp_path, store, during_push):
+    owner = ops.create_node(store, "Owner")
+    did = ops.add_field_def(store, "node", owner, "Ref", "string", default_value="original")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        target = ops.create_node(replica, "Target")
+        def change_kind():
+            ops.update_field_def(replica, did, default_value=str(target))  # literal text
+            ops.update_field_def(replica, did, kind="node_link")  # same text, now an ID
+
+        def intercept(method, *args):
+            response = transport(method, *args)
+            if method == "POST" and during_push:
+                change_kind()
+            return response
+
+        if not during_push:
+            change_kind()
+        result = sync_once(replica, transport=intercept)
+        if during_push:
+            assert not sync_once(replica, transport=transport).conflicts
+        real = result.remapped["node"][str(target)]
+        assert replica.get("field_def", did)["default_value"] == str(real)
+        for expected in (str(target), "original"):
+            assert replica.undo() is not None
+            assert replica.get("field_def", did)["default_value"] == expected
+            assert not sync_once(replica, transport=transport).conflicts
+            assert canonical_tables(store) == canonical_tables(replica)
+    finally:
+        replica.close()
+
+
+def test_offline_bulk_fields_do_not_retarget_concurrent_fields(tmp_path, store):
+    a, b, c = [ops.create_node(store, name) for name in "ABC"]
+    old = ops.add_field_def(store, "node", a, "Price", "integer")
+    ops.add_field_def(store, "node", b, "Price", "integer")
+    existing = ops.add_field_def(store, "node", c, "Ref", "text")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.delete_adhoc_field_from_many(replica, [a, b, c], "Price")
+        ops.add_adhoc_field_to_many(replica, [a, b, c], "Ref", "text")
+        temp = next(d.id for d in ops.node_fields(replica, a) if d.name == "Ref")
+        ops.set_field_value(replica, a, temp, "local")
+
+        # Another device reuses a name, adds two fields and removes a skipped field.
+        ops.delete_field_def(store, old)
+        replaced = ops.add_field_def(store, "node", a, "Price", "integer")
+        new = ops.add_field_def(store, "node", c, "Price", "integer")
+        other = ops.add_field_def(store, "node", a, "Ref", "string")
+        ops.delete_field_def(store, existing)
+        result = sync_once(replica, transport=transport)
+        assert store.get("field_def", replaced) and store.get("field_def", new)
+        assert [d.name for d in ops.node_fields(store, b)] == ["Ref"]
+        assert [d.name for d in ops.node_fields(store, c)] == ["Price"]
+        assert other not in ops.node_values(store, a)
+        assert str(temp) not in result.remapped["field_def"]
+        assert any(c["op_type"] == "field_value.set" for c in result.conflicts)
+        assert canonical_tables(store) == canonical_tables(replica)
+    finally:
+        replica.close()
+
+
+def test_replica_datetime_fields_send_utc(tmp_path, store):
+    nid = ops.create_node(store, "A")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        raw = "2026-03-07T09:15:00.123456+05:45"
+        utc = "2026-03-07T03:30:00.123456Z"
+        did = ops.add_field_def(replica, "type", 1, "When", "datetime", default_value=raw)
+        ops.update_field_def(replica, did, min_value=raw)
+        ops.add_adhoc_field_to_many(replica, [nid], "Other", "datetime", raw, max_value=raw)
+        add, edit, bulk = [json.loads(r["payload_json"]) for r in
+                           replica.read("SELECT payload_json FROM sync_outbox ORDER BY seq")]
+        assert add["default_value"] == edit["min_value"] == bulk["max_value"] == bulk["value"] == utc
+        assert not sync_once(replica, transport=transport).conflicts
+        assert canonical_tables(store) == canonical_tables(replica)
+    finally:
+        replica.close()
+
+
 def test_replica_planner_profile_session_remap_and_replay(tmp_path):
     from treenode.core import planner
 

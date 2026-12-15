@@ -142,6 +142,15 @@ function dateToOrdinal(s: string): number {
 const DT_RE =
   /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?$/i;
 
+// Date stores whole milliseconds. Keep the sub-millisecond part until the
+// parsed value is serialized into the same UTC storage text as Python.
+const extraMicros = new WeakMap<Date, number>();
+
+function isoMicros(d: Date): string {
+  const tail = String(extraMicros.get(d) ?? 0).padStart(3, '0');
+  return d.toISOString().slice(0, -1) + tail + 'Z';
+}
+
 function parseIsoDatetime(text: string): Date {
   const s = pyStrip(text);
   const m = DT_RE.exec(s);
@@ -167,12 +176,14 @@ function parseIsoDatetime(text: string): Date {
   } else if (tz) {
     tz = 'Z';
   }
-  const frac = m[5] ? '.' + m[5].slice(0, 3).padEnd(3, '0') : '';
+  const micros = (m[5] ?? '').slice(0, 6).padEnd(6, '0');
+  const frac = '.' + micros.slice(0, 3);
   const timePart = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}${frac}`;
   const d = new Date(`${m[1]}T${timePart}${tz}`);
-  if (Number.isNaN(d.getTime())) {
+  if (Number.isNaN(d.getTime()) || d.getUTCFullYear() < 1 || d.getUTCFullYear() > 9999) {
     throw new Error(`not a valid datetime: ${JSON.stringify(text)}`);
   }
+  if (micros.slice(3) !== '000') extraMicros.set(d, Number(micros.slice(3)));
   return d;
 }
 
@@ -334,8 +345,9 @@ export function toStorage(
     }
     case 'datetime': {
       const d = value instanceof Date ? value : parseIsoDatetime(String(value));
-      const iso = d.toISOString().replace(/\.000Z$/, 'Z');
-      return [iso, d.getTime() / 1000, null];
+      const iso = isoMicros(d).replace(/\.000000Z$/, 'Z');
+      const micros = d.getTime() * 1000 + (extraMicros.get(d) ?? 0);
+      return [iso, micros / 1_000_000, null];
     }
     case 'node_link': {
       const n = Number(value);
@@ -427,7 +439,7 @@ function parseBound(kind: FieldKind, text: string): unknown {
     if (!isValidIsoDate(text)) throw new Error(`invalid date bound: ${text}`);
     return text;
   }
-  if (kind === 'datetime') return parseIsoDatetime(text).getTime();
+  if (kind === 'datetime') return isoMicros(parseIsoDatetime(text));
   if (LENGTH_KINDS.has(kind)) {
     if (!INT_RE.test(text.trim())) throw new Error(`invalid length bound: ${text}`);
     return Number(text.trim());
@@ -439,7 +451,7 @@ function measureValue(kind: FieldKind, value: unknown): unknown {
   if (kind === 'currency') return new Decimal((value as Money).amount);
   if (kind === 'integer' || kind === 'float') return new Decimal(String(value));
   if (LENGTH_KINDS.has(kind)) return [...String(value)].length;
-  if (kind === 'datetime') return (value as Date).getTime();
+  if (kind === 'datetime') return isoMicros(value as Date);
   return value;
 }
 

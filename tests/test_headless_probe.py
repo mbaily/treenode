@@ -6,6 +6,7 @@ writes to IndexedDB in each storage mode.
 """
 
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -123,6 +124,57 @@ def _rows(rows: list[dict]) -> list[str]:
     def norm(v):
         return int(v) if isinstance(v, float) and v.is_integer() else v
     return sorted(json.dumps({k: norm(v) for k, v in r.items()}, sort_keys=True) for r in rows)
+
+
+def test_cached_fields_keep_the_original_target_and_instant(server):
+    """Replay after a rename/name reuse, with the browser in a different time zone."""
+    url, db = server
+    code = """
+        const src = find('Task 0'), target = find('Task 1'), other = find('Task 2');
+        h.net.offline = true;
+        const ref = await client.addFieldDef('node', src, 'Ref', 'node_link');
+        await client.setFieldValue(src, ref, 'Task 1');
+        await client.addFieldDef('node', src, 'Initial', 'node_link', {}, 'Task 1');
+        await client.addAdhocFieldToMany([src, other], 'Batch', 'node_link', 'Task 1');
+        const instant = '2026-03-07T09:15:00.123456';
+        const when = await client.addFieldDef('node', src, 'When', 'datetime', {
+            default_value: instant, min_value: instant
+        });
+        await client.updateFieldDef(when, 'When', 'datetime', {max_value: instant});
+        await client.setFieldValue(src, when, instant);
+        const cached = await h.reopen();
+        const local = cached.tables.field_value.find(v => v.field_def_id === when).value_text;
+        const response = await fetch(arg('url') + '/w/api/sync/push', {
+            method: 'POST', headers: {'Content-Type': 'application/json', 'X-Requested-With': 'treenode'},
+            body: JSON.stringify({client_id:'another', ops:[target, other].map((node_id, i) => ({
+                type:'node.rename', op_id:String(i), ts:new Date().toISOString(),
+                payload:{node_id, name:i ? 'Task 1' : 'Original'}
+            }))})
+        });
+        if (!(await response.json()).results.every(r => r.status === 'applied')) throw Error('rename failed');
+        h.net.offline = false;
+        await settle();
+        return {src, target, local};
+    """
+    out = subprocess.run(
+        [NPX, "vite-node", "scripts/headless.ts", "--", "--url", url, "--mount", "w",
+         "--json", "--eval", code],
+        cwd=FRONTEND, capture_output=True, text=True, timeout=90, env={**os.environ, "TZ": "Asia/Kathmandu"},
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    result = json.loads(out.stdout.strip().splitlines()[-1])["result"]
+    st = Store.open(db)
+    try:
+        values = ops.node_values(st, result["src"])
+        by_name = {d.name: values[d.id] for d in ops.node_fields(st, result["src"])}
+        for name in ("Ref", "Initial", "Batch"):
+            assert by_name[name] == result["target"]
+        assert result["local"] == "2026-03-07T03:30:00.123456Z"
+        assert by_name["When"].isoformat() == "2026-03-07T03:30:00.123456+00:00"
+        when = next(d for d in ops.node_fields(st, result["src"]) if d.name == "When")
+        assert when.default_value == when.min_value == when.max_value == result["local"]
+    finally:
+        st.close()
 
 
 def test_every_command_round_trips_to_the_server(server):

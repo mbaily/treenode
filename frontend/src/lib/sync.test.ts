@@ -155,7 +155,7 @@ describe('LWW & ID Remapping', () => {
           kind: 'node_link',
           position: 0,
           required: 0,
-          default_value: null,
+          default_value: '-2',
           min_value: null,
           max_value: null,
           regex: null,
@@ -177,7 +177,12 @@ describe('LWW & ID Remapping', () => {
       bookmark: { '-20': 201 },
     };
 
+    tables.field_def.push(
+      { ...tables.field_def[0], id: 102, kind: 'string', default_value: '[[#-2]]' },
+      { ...tables.field_def[0], id: 103, kind: 'text', default_value: '[[#-2]]' },
+    );
     const remapped = remapTables(tables, idMap);
+    expect(remapped.field_def.map((d) => d.default_value)).toEqual(['42', '[[#-2]]', '[[#42]]']);
     expect(remapped.node[0].id).toBe(41);
     expect(remapped.node[0].notes).toBe('See [[#42]] and [[#42#Sec|Alias]]');
     expect(remapped.node[1].id).toBe(42);
@@ -207,7 +212,13 @@ describe('LWW & ID Remapping', () => {
       },
     ];
     const defs = remapped.field_def;
-    defs.push({ ...defs[0], id: 102, kind: 'string' }, { ...defs[0], id: 103, kind: 'text' });
+    const defaults = remapOutbox([
+      { ...ops[0], type: 'field_def.add', payload: { kind: 'node_link', default_value: '#-2' } },
+      { ...ops[0], type: 'field_def.bulk_add', payload: { kind: 'text', default_value: '[[#-2]]' } },
+      { ...ops[0], type: 'field_def.override', payload: { base_def_id: -10, default_value: '-2' } },
+      { ...ops[0], type: 'field_def.update', payload: { def_id: 102, default_value: '[[#-2]]' } },
+    ], idMap, defs);
+    expect(defaults.map((op) => op.payload.default_value)).toEqual(['42', '[[#42]]', '42', '[[#-2]]']);
     const values = [[102, '[[#-2]]'], [103, '#-2'], [103, '[[#-2]]'], [101, -2], [101, '-2']];
     for (const [def_id, value] of values) {
       ops.push({ ...ops[0], payload: { node_id: -1, def_id, value } });
@@ -678,6 +689,26 @@ describe('Storage writes (phone flash wear)', () => {
   }
 
   const manyNodes = () => Array.from({ length: 200 }, (_, i) => makeNode({ id: i + 2, name: `n${i}`, position: i }));
+
+  it('caches only affected owners and exact field IDs for bulk edits', async () => {
+    const { fetchFn } = serverWith(manyNodes().slice(0, 3));
+    const dbKey = 'mount:bulk';
+    const client = new TreenodeClient({
+      dbKey, mode: 'synced', apiBase: '/bulk', fetchFn, persistDelayMs: 0,
+    });
+    try {
+      await client.engine.init();
+      fetchFn.mockRejectedValue(new TypeError('offline'));
+      const first = await client.addFieldDef('node', 2, 'Ref', 'text');
+      const { tempIds } = await client.addAdhocFieldToMany([2, 3], 'Ref', 'text', null);
+      await client.deleteAdhocFieldFromMany([3, 4, 2], 'Ref');
+      const { outbox } = (await loadDbBundle(dbKey))!;
+      expect(outbox[1].payload.ids).toEqual([3]);
+      expect(outbox[2].payload).toEqual({ ids: [3, 2], def_ids: [tempIds['3'], first], name: 'Ref' });
+    } finally {
+      client.engine.destroy();
+    }
+  });
 
   it('keeps both offline creation sequences when two tabs edit the same cache before receiving broadcasts', async () => {
     const { fetchFn } = serverWith([]);
@@ -1784,7 +1815,7 @@ describe('SyncEngine', () => {
     engine.destroy();
   });
 
-  it('remapOutbox remaps field_def.bulk_add value/temp_ids and node.edit_subtree type_id', () => {
+  it('remaps bulk field owners, values, deletion targets and subtree types', () => {
     const out = remapOutbox(
       [
         {
@@ -1795,13 +1826,18 @@ describe('SyncEngine', () => {
           op_id: '2', type: 'node.edit_subtree', ts: '2026-01-01T00:00:01.000000Z',
           payload: { renames: {}, notes: {}, creates: [{ temp_id: -3, parent_id: 1, after_id: null, type_id: -7, name: 'X', notes: '' }] },
         },
+        {
+          op_id: '3', type: 'field_def.bulk_delete', ts: '2026-01-01T00:00:02.000000Z',
+          payload: { ids: [-1, 3], def_ids: [-6, 4], name: 'old' },
+        },
       ],
-      { node: { '-1': 10, '-2': 20 }, type: { '-7': 4 } },
+      { node: { '-1': 10, '-2': 20 }, type: { '-7': 4 }, field_def: { '-6': 11 } },
       [],
     );
     expect(out[0].payload).toEqual({
       ids: [10], name: 'ref', kind: 'node_link', value: '#20', temp_ids: { '10': -5 },
     });
     expect((out[1].payload.creates as Record<string, unknown>[])[0].type_id).toBe(4);
+    expect(out[2].payload).toEqual({ ids: [10, 3], def_ids: [11, 4], name: 'old' });
   });
 });

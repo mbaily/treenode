@@ -313,11 +313,35 @@ def _save_client_op(store: Store, client_id: str, op_id: str, result: dict[str, 
     )
 
 
-def _extract_field_opts(p: dict[str, Any]) -> dict[str, Any]:
-    opts: dict[str, Any] = {}
-    for k in F.OPTION_KEYS:
-        if k in p:
-            opts[k] = p[k]
+def remap_field_default(
+    kind: str | None, value: str, node_map: dict[str, int], *, require_mapped: bool = False,
+) -> str:
+    """Defaults use storage text, including numeric node links. Leave literal strings alone."""
+    if kind == "text":
+        return remap_wikilinks_text(value, node_map)
+    if kind == "node_link":
+        # Older sparse undo patches can contain a literal from before a
+        # kind change. Only the server has authority to reject new input.
+        try:
+            target = F.parse(Kind.NODE_LINK, value)
+        except ValidationError:
+            if require_mapped:
+                raise
+            return value
+        if target < 0:
+            if str(target) in node_map:
+                return str(node_map[str(target)])
+            if require_mapped:
+                raise NotFoundError(f"unmapped temporary node id: {target}")
+    return value
+
+
+def _extract_field_opts(p: dict[str, Any], mapper: _IdMapper, kind: str) -> dict[str, Any]:
+    opts = {k: p[k] for k in F.OPTION_KEYS if k in p}
+    if isinstance(opts.get("default_value"), str):
+        opts["default_value"] = remap_field_default(
+            kind, opts["default_value"], mapper.node_map(), require_mapped=True,
+        )
     return opts
 
 
@@ -945,7 +969,7 @@ def _apply_one(
         assert owner_id is not None
         name = str(p.get("name") or "").strip()
         kind = str(p.get("kind") or "string")
-        opts = _extract_field_opts(p)
+        opts = _extract_field_opts(p, mapper, kind)
         cur = str(p.get("default_currency") or default_currency)
         # Deduplicate concurrent offline creation of the exact same field name+kind
         existing_def = None
@@ -993,11 +1017,19 @@ def _apply_one(
     if op_type == "field_def.update":
         did = mapper.resolve("field_def", p.get("def_id"))
         assert did is not None
-        if store.get("field_def", did) is None:
+        current = store.get("field_def", did)
+        if current is None:
             return _res("lww_skipped", reason="field_def deleted")
         if not lww_wins(store, f"fdef:{did}", ts, writer):
             return _res("lww_skipped", reason="stale field_def update")
-        opts = _extract_field_opts(p)
+        kind = p.get("kind") or current["kind"]
+        opts = _extract_field_opts(p, mapper, kind)
+        # Changing a literal into a link gives the same default text a new
+        # meaning, even if the client sent only the kind change.
+        if kind != current["kind"] and "default_value" not in opts and current["default_value"] is not None:
+            opts["default_value"] = remap_field_default(
+                kind, current["default_value"], mapper.node_map(), require_mapped=True,
+            )
         cur = str(p.get("default_currency") or default_currency)
         with _action("Edit field"):
             ops.update_field_def(
@@ -1025,9 +1057,10 @@ def _apply_one(
         tid = mapper.resolve("type", p.get("type_id"))
         base_did = mapper.resolve("field_def", p.get("base_def_id"))
         assert tid is not None and base_did is not None
-        if store.get("type", tid) is None or store.get("field_def", base_did) is None:
+        base = store.get("field_def", base_did)
+        if store.get("type", tid) is None or base is None:
             return _res("lww_skipped", reason="type or field deleted")
-        opts = {} if p.get("reset") else _extract_field_opts(p)
+        opts = {} if p.get("reset") else _extract_field_opts(p, mapper, base["kind"])
         with _action("Override field") as tx:
             start = len(tx.ops)
             ops.set_field_override(store, tid, base_did, **opts)
@@ -1063,11 +1096,18 @@ def _apply_one(
     if op_type == "field_def.bulk_add":
         ids = mapper.resolve_list("node", p.get("ids") or [])
         live_ids = [i for i in ids if store.index.is_live(i)]
+        # Older queues included skipped owners in ids. Their per-owner
+        # temporary IDs record exactly where the client added a field.
+        temp_ids = p.get("temp_ids")
+        requested = {}
+        if isinstance(temp_ids, dict) and temp_ids:
+            requested = {mapper.resolve("node", k): v for k, v in temp_ids.items()}
+            live_ids = [nid for nid in live_ids if nid in requested]
         if not live_ids:
             return _res("lww_skipped", reason="no live nodes")
         name = str(p.get("name") or "")
         kind = str(p.get("kind") or "string")
-        opts = _extract_field_opts(p)
+        opts = _extract_field_opts(p, mapper, kind)
         cur = str(p.get("default_currency") or default_currency)
         raw_val = p.get("value")
         val = (
@@ -1076,31 +1116,48 @@ def _apply_one(
             else raw_val
         )
         with _action(f"Add field {name!r}") as tx:
+            start = len(tx.ops)
             added, skipped = ops.add_adhoc_field_to_many(
                 store, live_ids, name, kind, val, default_currency=cur, **opts
             )
-            # If client sent per-node temp_ids map {node_temp_or_id: def_temp_id}, record them
-            temp_ids = p.get("temp_ids")
-            if isinstance(temp_ids, dict):
-                for raw_nid, temp_did in temp_ids.items():
-                    rnid = mapper.resolve("node", raw_nid)
-                    if rnid is None:
-                        continue
-                    d_match = next(
-                        (d for d in T.own_field_defs(store, "node", rnid)
-                         if d.name.casefold() == name.strip().casefold()),
-                        None,
-                    )
-                    if d_match is not None:
-                        _rec("field_def", temp_did, d_match.id)
+            # A skipped owner may have a different, concurrently created
+            # field with the same name. Never redirect follow-up edits to it.
+            for change in tx.ops[start:]:
+                if change["op"] == "i" and change["t"] == "field_def":
+                    row = change["row"]
+                    if row["owner_kind"] == "node" and row["name"].casefold() == name.strip().casefold():
+                        _rec("field_def", requested.get(row["owner_id"]), row["id"])
         return _res(added=added, skipped=skipped)
 
     if op_type == "field_def.bulk_delete":
         ids = mapper.resolve_list("node", p.get("ids") or [])
-        live_ids = [i for i in ids if store.index.is_live(i)]
-        if not live_ids:
-            return _res("lww_skipped", reason="no live nodes")
         name = str(p.get("name") or "")
+        key = name.strip().casefold()
+        # New clients pair each owner with the exact field removed locally.
+        # Older clients only send names, so also enforce the single-delete LWW check.
+        expected = p.get("def_ids")
+        if "def_ids" in p and (not isinstance(expected, list) or len(expected) != len(ids)):
+            raise ValidationError("expected one field id per node")
+        live_ids = []
+        for i, nid in enumerate(ids):
+            if not store.index.is_live(nid):
+                continue
+            if expected is None:
+                did = next((d.id for d in T.own_field_defs(store, "node", nid)
+                            if d.name.casefold() == key), None)
+            else:
+                try:
+                    did = mapper.resolve("field_def", expected[i])
+                except NotFoundError:
+                    continue
+                row = store.get("field_def", did) if did is not None else None
+                if (not row or row["owner_kind"] != "node" or row["owner_id"] != nid
+                        or row["name"].casefold() != key):
+                    continue
+            if did is not None and lww_wins(store, f"fdef:{did}", ts, writer):
+                live_ids.append(nid)
+        if not live_ids:
+            return _res("lww_skipped", reason="fields changed or already absent")
         with _action(f"Delete field {name!r}"):
             try:
                 n = ops.delete_adhoc_field_from_many(store, live_ids, name)
@@ -1930,6 +1987,10 @@ def _remap_replay_dict(
         for col in ("id", "overrides_def_id"):
             if col in out and out[col] is not None:
                 out[col] = mapper.resolve("field_def", out[col])
+        if isinstance(out.get("default_value"), str):
+            did = out["id"]
+            fkind = out.get("kind") or def_kinds.get(did) or (store.get("field_def", did) or {}).get("kind")
+            out["default_value"] = remap_field_default(fkind, out["default_value"], nmap, require_mapped=True)
         if "owner_id" in out and out["owner_id"] is not None:
             kind = out.get("owner_kind")
             if kind is None and "id" in out:

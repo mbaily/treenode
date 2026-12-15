@@ -184,7 +184,7 @@ export function adhocFieldNames(tables: DbTables, ids: number[]): [string, numbe
     .filter((d) => d.owner_kind === 'node' && idSet.has(d.owner_id))
     .sort((a, b) => a.position - b.position || a.id - b.id);
   for (const d of defs) {
-    const key = d.name.toLowerCase();
+    const key = pyCasefold(d.name);
     let e = counts.get(key);
     if (!e) {
       e = { name: d.name, owners: new Set() };
@@ -194,7 +194,7 @@ export function adhocFieldNames(tables: DbTables, ids: number[]): [string, numbe
   }
   return [...counts.values()]
     .map((v): [string, number] => [v.name, v.owners.size])
-    .sort((a, b) => b[1] - a[1] || a[0].toLowerCase().localeCompare(b[0].toLowerCase()));
+    .sort((a, b) => b[1] - a[1] || pyCmp(pyCasefold(a[0]), pyCasefold(b[0])));
 }
 
 export function trashItems(tables: DbTables): NodeRow[] {
@@ -553,6 +553,11 @@ function prepareDefOptions(
 ): Record<string, unknown> {
   checkFieldOptions(kind, opts);
   const out = { ...opts };
+  if (kind === 'datetime') {
+    for (const key of ['min_value', 'max_value']) {
+      if (out[key] != null) out[key] = toStorage(kind, String(out[key]))[0];
+    }
+  }
   if (out.default_value != null) {
     const probe: ParsedFieldDef = {
       id: 0,
@@ -661,7 +666,7 @@ function completedStatus(
   let tdefs = typeCache.get(row.type_id);
   if (tdefs === undefined) {
     tdefs = effectiveTypeFields(tables, row.type_id).filter(
-      (d) => YES_NO_KINDS.has(d.kind) && d.name.toLowerCase() === 'completed',
+      (d) => YES_NO_KINDS.has(d.kind) && pyCasefold(d.name) === 'completed',
     );
     typeCache.set(row.type_id, tdefs);
   }
@@ -671,7 +676,7 @@ function completedStatus(
         d.owner_kind === 'node' &&
         d.owner_id === nodeId &&
         (d.kind === 'checkbox' || d.kind === 'boolean') &&
-        d.name.toLowerCase() === 'completed',
+        pyCasefold(d.name) === 'completed',
     )
     .sort((a, b) => a.position - b.position || a.id - b.id)
     .map(fieldDefFromRow);
@@ -1796,10 +1801,10 @@ export function toggleFieldValue(
 }
 
 function typeNamesInScope(tables: DbTables, typeId: number): Set<string> {
-  const names = new Set(effectiveTypeFields(tables, typeId).map((d) => d.name.toLowerCase()));
+  const names = new Set(effectiveTypeFields(tables, typeId).map((d) => pyCasefold(d.name)));
   for (const t of typeSubtree(tables, typeId).slice(1)) {
     for (const d of ownFieldDefs(tables, 'type', t)) {
-      if (d.overrides_def_id === null) names.add(d.name.toLowerCase());
+      if (d.overrides_def_id === null) names.add(pyCasefold(d.name));
     }
   }
   return names;
@@ -1822,9 +1827,9 @@ export function addFieldDef(
     taken = typeNamesInScope(ctx.tables, ownerId);
   } else {
     requireLive(ctx.index, ownerId);
-    taken = new Set(nodeFields(ctx.tables, ownerId).map((d) => d.name.toLowerCase()));
+    taken = new Set(nodeFields(ctx.tables, ownerId).map((d) => pyCasefold(d.name)));
   }
-  if (taken.has(cleanName.toLowerCase())) {
+  if (taken.has(pyCasefold(cleanName))) {
     throw new Error(`a field named ${JSON.stringify(cleanName)} already exists here`);
   }
   const pos = ownFieldDefs(ctx.tables, ownerKind, ownerId).length;
@@ -1874,12 +1879,12 @@ export function updateFieldDef(
   const prepared = prepareDefOptions(newKind, merged, ctx.defaultCurrency);
   const newName = changes.name !== undefined ? pyStrip(changes.name) : d.name;
   if (!newName) throw new Error('field name cannot be empty');
-  if (newName.toLowerCase() !== d.name.toLowerCase()) {
+  if (pyCasefold(newName) !== pyCasefold(d.name)) {
     const taken =
       d.owner_kind === 'type'
         ? typeNamesInScope(ctx.tables, d.owner_id)
-        : new Set(nodeFields(ctx.tables, d.owner_id).map((x) => x.name.toLowerCase()));
-    if (taken.has(newName.toLowerCase())) {
+        : new Set(nodeFields(ctx.tables, d.owner_id).map((x) => pyCasefold(x.name)));
+    if (taken.has(pyCasefold(newName))) {
       throw new Error(`a field named ${JSON.stringify(newName)} already exists here`);
     }
   }
@@ -2071,11 +2076,11 @@ export function addAdhocFieldToMany(
   let added = 0;
   let skipped = 0;
   const tempIds: Record<string, number> = {};
-  const clean = pyStrip(name).toLowerCase();
+  const clean = pyCasefold(pyStrip(name));
   const now = monotonicUtcNow();
   for (const nid of ids) {
     requireLive(ctx.index, nid);
-    if (nodeFields(ctx.tables, nid).some((d) => d.name.toLowerCase() === clean)) {
+    if (nodeFields(ctx.tables, nid).some((d) => pyCasefold(d.name) === clean)) {
       skipped++;
       continue;
     }
@@ -2093,7 +2098,9 @@ export function addAdhocFieldToMany(
   return { added, skipped, tempIds };
 }
 
-export function deleteAdhocFieldFromMany(ctx: OpContext, ids: number[], name: string): number {
+export function deleteAdhocFieldFromMany(
+  ctx: OpContext, ids: number[], name: string, deleted?: Map<number, number>,
+): number {
   const key = pyCasefold(pyStrip(name));
   let count = 0;
   const now = monotonicUtcNow();
@@ -2102,6 +2109,7 @@ export function deleteAdhocFieldFromMany(ctx: OpContext, ids: number[], name: st
     for (const d of ownFieldDefs(ctx.tables, 'node', nid)) {
       if (pyCasefold(d.name) === key) {
         deleteFieldDef(ctx, d.id);
+        deleted?.set(nid, d.id);
         getNode(ctx.tables, nid).modified_at = now;
         count++;
       }
@@ -2212,17 +2220,17 @@ export function moveType(
   getType(ctx.tables, parentId);
   const oldParent = t.parent_id;
   if (parentId !== oldParent) {
-    const chainNames = new Set(effectiveTypeFields(ctx.tables, parentId).map((d) => d.name.toLowerCase()));
+    const chainNames = new Set(effectiveTypeFields(ctx.tables, parentId).map((d) => pyCasefold(d.name)));
     const clash: string[] = [];
     for (const s of sub) {
       for (const d of ownFieldDefs(ctx.tables, 'type', s)) {
-        if (d.overrides_def_id === null && chainNames.has(d.name.toLowerCase())) {
-          clash.push(d.name.toLowerCase());
+        if (d.overrides_def_id === null && chainNames.has(pyCasefold(d.name))) {
+          clash.push(pyCasefold(d.name));
         }
       }
     }
     if (clash.length > 0) {
-      throw new Error(`field name conflict: ${[...new Set(clash)].sort().join(', ')}`);
+      throw new Error(`field name conflict: ${[...new Set(clash)].sort(pyCmp).join(', ')}`);
     }
   }
   detachType(ctx.tables, typeId);

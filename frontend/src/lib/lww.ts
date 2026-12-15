@@ -96,6 +96,18 @@ export function remapWikilinksText(text: string, nodeMap: Record<string, number>
   });
 }
 
+function remapFieldDefault(kind: unknown, value: string, nodeMap: Record<string, number>): string {
+  if (kind === 'text') return remapWikilinksText(value, nodeMap);
+  if (kind === 'node_link') {
+    const target = pyStrip(value).replace(/^#+/, '');
+    if (/^-\d+$/.test(target)) {
+      const mapped = nodeMap[String(Number(target))];
+      if (mapped !== undefined) return String(mapped);
+    }
+  }
+  return value;
+}
+
 function mapNum(map: Record<string, number> | undefined, val: number | null): number | null {
   if (val === null || val === undefined || !map) return val;
   const m = map[String(val)];
@@ -170,6 +182,8 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
       id: mapReq(fmap, d.id),
       owner_id: d.owner_kind === 'type' ? mapReq(tmap, d.owner_id) : mapReq(nmap, d.owner_id),
       overrides_def_id: mapNum(fmap, d.overrides_def_id),
+      default_value: nmap && d.default_value != null
+        ? remapFieldDefault(d.kind, d.default_value, nmap) : d.default_value,
     })),
     field_value: tables.field_value.map((v) => {
       const nid = mapReq(nmap, v.node_id);
@@ -290,6 +304,7 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
     if ('type_id' in p) p.type_id = mapVal(tmap, p.type_id);
     if ('child_type_id' in p) p.child_type_id = mapVal(tmap, p.child_type_id);
     if ('def_id' in p) p.def_id = mapVal(fmap, p.def_id);
+    if ('def_ids' in p) p.def_ids = mapList(fmap, p.def_ids);
     if ('base_def_id' in p) p.base_def_id = mapVal(fmap, p.base_def_id);
     if ('adhoc_def_id' in p) p.adhoc_def_id = mapVal(fmap, p.adhoc_def_id);
     if ('owner_id' in p) {
@@ -327,6 +342,10 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
     }
     if (typeof p.notes === 'string' && nmap) {
       p.notes = remapWikilinksText(p.notes, nmap);
+    }
+    if (op.type.startsWith('field_def.') && nmap && typeof p.default_value === 'string') {
+      const kind = p.kind ?? defs.find((d) => d.id === (p.base_def_id ?? p.def_id))?.kind;
+      p.default_value = remapFieldDefault(kind, p.default_value, nmap);
     }
     // Match remote_sync._remap_outbox_payload. A literal '#-2' in a
     // text field or '[[#-2]]' in a string field must survive unchanged.
