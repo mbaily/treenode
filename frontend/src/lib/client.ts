@@ -81,6 +81,20 @@ export interface CmdOpts<T> {
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
+/**
+ * The live sibling after `id`: a sync anchor for where a node was put. A plain
+ * index lands elsewhere once another writer adds or removes an earlier sibling.
+ */
+function nextSibling(tables: DbTables, id: number): number | null {
+  const row = tables.node.find((n) => n.id === id);
+  if (!row) return null;
+  const sibs = tables.node
+    .filter((n) => n.parent_id === row.parent_id && n.deleted_at === null && n.branch_id === null && n.position >= 0)
+    .sort((a, b) => a.position - b.position);
+  const i = sibs.findIndex((n) => n.id === id);
+  return i >= 0 && i + 1 < sibs.length ? sibs[i + 1].id : null;
+}
+
 function checkboxRaw(v: unknown): string {
   return v === CANCELLED ? CANCELLED : v ? 'true' : 'false';
 }
@@ -578,7 +592,7 @@ export class TreenodeClient {
         temp_id: id,
         name,
         parent_id: parentId,
-        ...(position !== null ? { position } : {}),
+        ...(position !== null ? { position, before_id: nextSibling(ctx.tables, id) } : {}),
         ...(typeId !== null ? { type_id: typeId } : {}),
       }];
     });
@@ -684,7 +698,8 @@ export class TreenodeClient {
   ): Promise<number[]> {
     return this.cmd(`Move ${plural(ids.length, 'node')}`, opts, (ctx) => {
       const res = ops.moveNodes(ctx, ids, parentId, position);
-      return [res, 'node.move', { ids, parent_id: parentId, ...(position !== null ? { position } : {}) }];
+      const anchor = position !== null && res.length > 0 ? { before_id: nextSibling(ctx.tables, res[res.length - 1]) } : {};
+      return [res, 'node.move', { ids, parent_id: parentId, ...(position !== null ? { position } : {}), ...anchor }];
     });
   }
 
@@ -708,7 +723,10 @@ export class TreenodeClient {
   outdentNodes(ids: number[], opts?: CmdOpts<void>): Promise<void> {
     return this.cmd(`Outdent ${plural(ids.length, 'node')}`, opts, (ctx) => {
       ops.outdentNodes(ctx, ids);
-      return [undefined, 'node.outdent', { ids }];
+      // Where each node went: "after its parent" is re-resolved on the server.
+      const parentIds = ids.map((i) => ctx.tables.node.find((n) => n.id === i)?.parent_id ?? null);
+      const beforeIds = ids.map((i) => nextSibling(ctx.tables, i));
+      return [undefined, 'node.outdent', { ids, parent_ids: parentIds, before_ids: beforeIds }];
     });
   }
 
@@ -829,6 +847,7 @@ export class TreenodeClient {
         name: r.name,
         parent_id: r.parentId,
         position: r.position,
+        before_id: nextSibling(ctx.tables, r.id),
         type_id: r.typeId,
         ...(r.tags.length > 0 ? { tags: r.tags } : {}),
       }];
@@ -864,6 +883,7 @@ export class TreenodeClient {
         names,
         parent_id: r.parentId,
         position: r.position,
+        before_id: r.ids.length > 0 ? nextSibling(ctx.tables, r.ids[r.ids.length - 1]) : null,
         type_id: r.typeId,
         ...(r.tags.length > 0 ? { tags: r.tags } : {}),
         ...(r.carryFromId !== null ? {

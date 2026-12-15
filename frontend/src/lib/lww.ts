@@ -412,6 +412,8 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
     }
     if ('ids' in p) p.ids = mapList(nmap, p.ids);
     if ('parent_ids' in p) p.parent_ids = mapList(nmap, p.parent_ids);
+    if ('before_ids' in p) p.before_ids = mapList(nmap, p.before_ids);
+    if ('before_id' in p) p.before_id = mapVal(nmap, p.before_id);
     if ('type_id' in p) p.type_id = mapVal(tmap, p.type_id);
     if ('child_type_id' in p) p.child_type_id = mapVal(tmap, p.child_type_id);
     if ('def_id' in p) p.def_id = mapVal(fmap, p.def_id);

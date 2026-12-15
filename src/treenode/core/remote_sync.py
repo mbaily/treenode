@@ -459,6 +459,10 @@ def _remap_outbox_payload(
         p["ids"] = mlist(nmap, p["ids"])
     if "parent_ids" in p:
         p["parent_ids"] = mlist(nmap, p["parent_ids"])
+    if "before_ids" in p:
+        p["before_ids"] = mlist(nmap, p["before_ids"])
+    if "before_id" in p:
+        p["before_id"] = _map_id(nmap, p["before_id"])
     if "type_id" in p:
         p["type_id"] = _map_id(tmap, p["type_id"])
     if "child_type_id" in p:

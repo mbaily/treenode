@@ -1863,6 +1863,31 @@ describe('SyncEngine', () => {
     engine.destroy();
   });
 
+  it('S27: create, move and outdent queue the sibling anchor and remap it', async () => {
+    const engine = new SyncEngine({
+      dbKey: 'mount:s27',
+      mode: 'synced',
+      apiBase: '/s27',
+      fetchFn: vi.fn(async () => {
+        throw new TypeError('offline');
+      }),
+    });
+    const client = new TreenodeClient(engine);
+    const a = await client.createNode('A');
+    const c = await client.createNode('C');
+    const b = await client.createNode('B', { position: 1 });
+    expect(engine.outbox[2].payload).toMatchObject({ position: 1, before_id: c });
+    await client.moveNodes([c], null, 0);
+    expect(engine.outbox[3].payload).toMatchObject({ ids: [c], position: 0, before_id: a });
+    const d = await client.createNode('D', { parentId: b });
+    expect(engine.outbox[4].payload).not.toHaveProperty('before_id');
+    await client.outdentNodes([d]);
+    expect(engine.outbox[5].payload).toEqual({ ids: [d], parent_ids: [null], before_ids: [null] });
+    const [m] = remapOutbox([engine.outbox[2]], { node: { [String(c)]: 51 } }, []);
+    expect(m.payload.before_id).toBe(51);
+    engine.destroy();
+  });
+
   it('S13/S16: emptyTrash queues node.purge with explicit ids and named saves emit update for existing rows', async () => {
     const engine = new SyncEngine({
       dbKey: 'mount:s13-s16',

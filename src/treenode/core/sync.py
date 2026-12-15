@@ -566,6 +566,23 @@ def _apply_one(
     def _action(label: str):
         return store.action(label, lww_ts=ts, lww_writer=writer, client_id=client_id)
 
+    def _anchor_position(parent: int | None, fallback: int | None, exclude: tuple[int, ...] = ()) -> int | None:
+        """Index among parent's children before the client's `before_id`.
+
+        The client's index only fits its own sibling list. Fall back to it if
+        the anchor is no longer a sibling there; None anchor means the end.
+        """
+        if "before_id" not in p:
+            return fallback
+        try:
+            before = mapper.resolve("node", p.get("before_id"))
+        except NotFoundError:
+            return fallback
+        if before is None:
+            return None
+        kids = store.index.children(parent)
+        return kids.index(before) if before in kids and before not in exclude else fallback
+
     def _branches_win(node_id: int) -> bool:
         # Switching or promoting changes which of a node's branches is active.
         return all(
@@ -614,7 +631,7 @@ def _apply_one(
             notes_warn.append("parent no longer live; created at top level")
         pos = p.get("position")
         if pos is not None:
-            pos = int(pos)
+            pos = _anchor_position(parent_id, int(pos))
         type_id = mapper.resolve("type", p.get("type_id"))
         if type_id is not None and store.get("type", type_id) is None:
             type_id = ROOT_TYPE_ID
@@ -636,7 +653,7 @@ def _apply_one(
             parent_id = None
             notes_warn.append("parent no longer live; created at top level")
         pos = p.get("position")
-        pos = int(pos) if pos is not None else None
+        pos = _anchor_position(parent_id, int(pos)) if pos is not None else None
         type_id = mapper.resolve("type", p.get("type_id"))
         if type_id is not None and store.get("type", type_id) is None:
             type_id = ROOT_TYPE_ID
@@ -946,6 +963,8 @@ def _apply_one(
         pos = int(p["position"]) if p.get("position") is not None else None
         if parent_id is not None and not store.index.is_live(parent_id):
             return _res("lww_skipped", reason="target parent not live")
+        if pos is not None:
+            pos = _anchor_position(parent_id, pos, tuple(ids))
         live_win = [
             i for i in ids
             if store.index.is_live(i)
@@ -1022,15 +1041,56 @@ def _apply_one(
         return _res()
 
     if op_type == "node.outdent":
-        ids = mapper.resolve_list("node", p.get("ids") or ([p["node_id"]] if "node_id" in p else []))
+        raw_ids = p.get("ids") or ([p["node_id"]] if "node_id" in p else [])
+        ids = mapper.resolve_list("node", raw_ids)
         live_win = [
             i for i in ids
             if store.index.is_live(i) and lww_wins(store, f"node:{i}:parent_id", ts, writer)
         ]
         if not live_win:
             return _res("lww_skipped", reason="stale outdent")
+        raw_parents, raw_befores = p.get("parent_ids"), p.get("before_ids")
+        if not (isinstance(raw_parents, list) and isinstance(raw_befores, list)
+                and len(raw_parents) == len(raw_befores) == len(raw_ids)):
+            # Older clients: "after its current parent", resolved here.
+            with _action(f"Outdent {len(live_win)} node(s)"):
+                ops.outdent_nodes(store, live_win)
+            return _res()
+        # Where the client put each node. Its parent here may have changed
+        # since (moved by another writer), and "after the parent" with it.
+        dest: dict[int, tuple[Any, Any]] = {}
+        for raw, rp, rb in zip(raw_ids, raw_parents, raw_befores, strict=True):
+            dest[mapper.resolve("node", raw)] = (rp, rb)
+        changed = False
         with _action(f"Outdent {len(live_win)} node(s)"):
-            ops.outdent_nodes(store, live_win)
+            for nid in [i for i in ids if i in live_win and i in store.index.topmost(live_win)]:
+                rp, rb = dest[nid]
+                try:
+                    want = mapper.resolve("node", rp)
+                except NotFoundError:
+                    want = -1
+                cur_parent = store.index.get(nid).parent_id
+                if want == cur_parent:
+                    continue  # not outdented on the client either
+                if want is not None and (want == -1 or not store.index.is_live(want)
+                                         or want == nid or nid in store.index.ancestors(want)):
+                    notes_warn.append(f"node {nid}: outdent target gone; left in place")
+                    continue
+                kids = store.index.children(want)
+                try:
+                    before = mapper.resolve("node", rb)
+                except NotFoundError:
+                    before = -1
+                if before is not None and before in kids and before != nid:
+                    pos: int | None = kids.index(before)
+                elif cur_parent in kids:
+                    pos = kids.index(cur_parent) + 1
+                else:
+                    pos = None
+                ops.move_nodes(store, [nid], want, pos)
+                changed = True
+        if not changed:
+            return _res("lww_skipped", reason="outdent target changed")
         return _res()
 
     if op_type == "node.sort":

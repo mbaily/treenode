@@ -6,12 +6,22 @@ Record each reproducible failure with a stable ID, date or release, affected cli
 
 | Pattern | Examples | Next test to try |
 | --- | --- | --- |
-| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling") pick their target on the server at replay: insert a sibling in between first. |
+| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25, S27 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling", "after its parent", "at index 2") pick their target on the server at replay: add, remove or move a sibling first. Send an anchor (`parent_ids`, `before_id`) and keep the old form as fallback. |
 | Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash) rather than on named fields: each row they touch needs its own LWW check. Also check tables with no LWW key at all (S26: `node_branch`). |
 | Representation | S07, S11, S12, S20, S21 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. |
 | Poison op | S23 | Send a payload with a missing ID, `null` number or wrong type. One bad op must fail alone; the rest of the batch and later pushes must still apply. |
 
 A client and server can agree on the wrong result. For example, both can finish with a link to the replacement node in S08. Assert what the user selected before disconnecting.
+
+## 2026-12-16 · v0.1.54
+
+### S27 · Identity · Offline create, move, fill series and outdent landed beside the wrong sibling
+
+The same cause as S25, for positions. `node.create`, `node.move` and `node.fill_series` sent a bare index among the parent's children. If another writer had added or removed an earlier sibling, a node created "below B" offline ended up below C. `node.outdent` meant "after my current parent" and was resolved on the server, where another writer may already have moved the node or its parent. A node outdented from A could end up beside F, a node the user never saw it under.
+
+Both clients now send the sibling the node ended up in front of. `before_id` goes with `node.create` / `node.move` / `node.fill_series` whenever a position is given (`null` means last). `node.outdent` gets per-node `parent_ids` and `before_ids`. Queued ops remap them like `ids`. The server places the node before that sibling if it is still a sibling there. Otherwise it uses the client's index, or for outdent the spot after the current parent. An outdent whose target parent is gone leaves the node in place with a warning. Ops queued by older clients behave as before.
+
+Regression coverage is `test_create_move_and_outdent_replay_at_the_clients_anchor` in [test_sync.py](../tests/test_sync.py) (server and replica payloads) and “S27: create, move and outdent queue the sibling anchor…” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
 
 ## 2026-12-16 · v0.1.53
 

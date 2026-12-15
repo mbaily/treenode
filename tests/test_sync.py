@@ -1452,3 +1452,78 @@ def test_stale_branch_switch_rename_and_delete_are_skipped(store):
     res = S.apply_sync_ops(store, "c1", [_op("d5", "branch.delete", {"branch_id": alt}, _S25[5])])
     assert res["results"][0]["status"] == "lww_skipped"
     assert store.get("node_branch", alt) is not None
+
+
+# =============================================================================
+# S27 (v0.1.54)
+# =============================================================================
+
+_S27 = [f"2035-01-01T00:00:0{i}Z" for i in range(8)]
+
+
+def _child_names(store, parent):
+    return [store.get("node", i)["name"] for i in store.index.children(parent)]
+
+
+def test_create_move_and_outdent_replay_at_the_clients_anchor(store, tmp_path):
+    """S27: node.create and node.move replayed a bare sibling index, and
+    node.outdent "after the current parent". After another writer added,
+    removed or moved a sibling, an offline op put the node somewhere else.
+    Clients now send the next sibling (before_id / before_ids) and the parent."""
+    p = ops.create_node(store, "P")
+    a = ops.create_node(store, "A", parent_id=p)
+    b = ops.create_node(store, "B", parent_id=p)
+    c = ops.create_node(store, "C", parent_id=p)
+    S.apply_sync_ops(store, "c2", [_op("t", "node.trash", {"ids": [a]}, _S27[3])])
+    res = S.apply_sync_ops(store, "c1", [_op("n", "node.create", {
+        "temp_id": -1, "name": "N", "parent_id": p, "position": 2, "before_id": c,
+    }, _S27[2])])
+    assert res["results"][0]["status"] == "applied"
+    assert _child_names(store, p) == ["B", "N", "C"]
+    # Anchor gone: the client's index is the fallback; None anchor = end.
+    S.apply_sync_ops(store, "c1", [
+        _op("n2", "node.create", {"temp_id": -2, "name": "N2", "parent_id": p, "position": 0, "before_id": a}, _S27[4]),
+        _op("n3", "node.create", {"temp_id": -3, "name": "N3", "parent_id": p, "position": 0, "before_id": None}, _S27[4]),
+    ])
+    assert _child_names(store, p) == ["N2", "B", "N", "C", "N3"]
+
+    q = ops.create_node(store, "Q")
+    S.apply_sync_ops(store, "c2", [_op("x", "node.create", {"temp_id": -9, "name": "X", "parent_id": p, "position": 0}, _S27[5])])
+    res = S.apply_sync_ops(store, "c1", [_op("m", "node.move", {
+        "ids": [q], "parent_id": p, "position": 2, "before_id": c,
+    }, _S27[6])])
+    assert res["results"][0]["status"] == "applied"
+    assert _child_names(store, p) == ["X", "N2", "B", "N", "Q", "C", "N3"]
+
+    # Outdent: another writer (T1, unseen) had moved D from E to F.
+    r = ops.create_node(store, "R")
+    e = ops.create_node(store, "E", parent_id=r)
+    d = ops.create_node(store, "D", parent_id=e)
+    f = ops.create_node(store, "F", parent_id=r)
+    S.apply_sync_ops(store, "c2", [_op("md", "node.move", {"ids": [d], "parent_id": f}, _S27[1])])
+    res = S.apply_sync_ops(store, "c1", [_op("o", "node.outdent", {
+        "ids": [d], "parent_ids": [r], "before_ids": [f],
+    }, _S27[2])])
+    assert res["results"][0]["status"] == "applied"
+    assert _child_names(store, r) == ["E", "D", "F"]
+    # Older clients keep "after the current parent".
+    g = ops.create_node(store, "G", parent_id=f)
+    S.apply_sync_ops(store, "c1", [_op("o2", "node.outdent", {"ids": [g]}, _S27[3])])
+    assert _child_names(store, r) == ["E", "D", "F", "G"]
+
+    # A replica queues the anchors it used.
+    rep = Store.open(tmp_path / "rep.db")
+    rep.set_remote("https://example.test")
+    ra = ops.create_node(rep, "A")
+    rc = ops.create_node(rep, "C")
+    rb = ops.create_node(rep, "B", position=1)
+    rd = ops.create_node(rep, "D", parent_id=rb)
+    ops.move_nodes(rep, [rc], None, 0)
+    ops.outdent_nodes(rep, [rd])
+    rows = [(r["op_type"], json.loads(r["payload_json"]))
+            for r in rep.read("SELECT op_type, payload_json FROM sync_outbox ORDER BY seq")]
+    assert rows[2] == ("node.create", {"name": "B", "parent_id": None, "position": 1, "type_id": None,
+                                       "notes": "", "temp_id": rb, "before_id": rc})
+    assert rows[4][0] == "node.move" and rows[4][1]["before_id"] == ra
+    assert rows[5] == ("node.outdent", {"ids": [rd], "parent_ids": [None], "before_ids": [None]})
+    rep.close()

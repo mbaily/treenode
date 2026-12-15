@@ -36,6 +36,15 @@ def _sibling_ids(tx: Tx, table: str, parent_id: int | None) -> list[int]:
         (parent_id,))]
 
 
+def _next_sibling(tx: Tx, node_id: int) -> int | None:
+    """The live sibling after node_id: a sync anchor for where a node was put.
+    A plain index would land elsewhere once another writer adds or removes a
+    sibling before the op reaches the server."""
+    sibs = _sibling_ids(tx, "node", _node(tx, node_id)["parent_id"])
+    i = sibs.index(node_id)
+    return sibs[i + 1] if i + 1 < len(sibs) else None
+
+
 def _detach(tx: Tx, table: str, row_id: int) -> tuple[int | None, int]:
     """Take a row out of its sibling list (position -1) and close the gap."""
     row = tx.get(table, row_id)
@@ -120,10 +129,13 @@ def create_node(store: Store, name: str, parent_id: int | None = None,
         if parent_id is not None:
             parent_id, = store.resolve_node_ids([parent_id])
         nid = _create_node(tx, name, parent_id, position, type_id, notes)
-        tx.emit_sync("node.create", {
+        payload: dict[str, Any] = {
             "name": name, "parent_id": parent_id, "position": position,
             "type_id": type_id, "notes": notes, "temp_id": nid,
-        })
+        }
+        if position is not None:
+            payload["before_id"] = _next_sibling(tx, nid)
+        tx.emit_sync("node.create", payload)
         return nid
 
 
@@ -221,7 +233,10 @@ def move_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
                 index = at - k
             _touch(tx, r)
         if roots:
-            tx.emit_sync("node.move", {"ids": roots, "parent_id": parent_id, "position": position})
+            payload: dict[str, Any] = {"ids": roots, "parent_id": parent_id, "position": position}
+            if position is not None:
+                payload["before_id"] = _next_sibling(tx, roots[-1])
+            tx.emit_sync("node.move", payload)
         return roots
 
 
@@ -282,7 +297,14 @@ def outdent_nodes(store: Store, ids: Iterable[int]) -> None:
             _attach(tx, "node", r, parent["parent_id"], parent["position"] + 1)
             moved.append(r)
         if moved:
-            tx.emit_sync("node.outdent", {"ids": list(reversed(moved))})
+            moved.reverse()
+            # Where each node went: "after its parent" is re-resolved on the
+            # server, where the parent may have changed since.
+            tx.emit_sync("node.outdent", {
+                "ids": moved,
+                "parent_ids": [_node(tx, r)["parent_id"] for r in moved],
+                "before_ids": [_next_sibling(tx, r) for r in moved],
+            })
 
 
 def sort_children(store: Store, parent_id: int | None, key: str = "name",
@@ -796,6 +818,7 @@ def fill_series(
         payload: dict[str, Any] = {
             "names": names, "parent_id": last["parent_id"], "position": pos,
             "type_id": last["type_id"], "tags": tags, "temp_ids": created,
+            "before_id": _next_sibling(tx, created[-1]),
         }
         if carry_uncompleted:
             _, carry_digest = import_inventory(tx, start)
@@ -858,6 +881,7 @@ def create_series(
         payload: dict[str, Any] = {
             "names": names, "parent_id": parent_id, "position": position,
             "type_id": type_id, "tags": tags, "temp_ids": created,
+            "before_id": _next_sibling(tx, created[-1]),
         }
         if carry_from_id is not None:
             payload["carry_from_id"] = carry_from_id
