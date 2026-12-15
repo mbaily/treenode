@@ -225,6 +225,17 @@ describe('LWW & ID Remapping', () => {
     );
   });
 
+  it('remaps saved searches and tree links while preserving the mount, filter and fragment', () => {
+    const map = { node: { '-2': 7 }, saved_search: { '-3': 9 } };
+    expect(remapUrlPath('/prefix/work/search?id=-3#hits', map)).toBe('/prefix/work/search?id=9#hits');
+    expect(remapUrlPath('/prefix/work/search?view=tree&id=-3&q=-3', map))
+      .toBe('/prefix/work/search?view=tree&id=9&q=-3');
+    expect(remapUrlPath('/work/home?reveal=-2&filter=%23test&hoist=-2', map))
+      .toBe('/work/home?reveal=7&filter=%23test&hoist=7');
+    expect(remapUrlPath('/work/?node=-2', map)).toBe('/work/?node=7');
+    expect(remapUrlPath('/work/search?q=/node/-2#?hoist=-2', map)).toBe('/work/search?q=/node/-2#?hoist=-2');
+  });
+
   it('applies incremental server changes cleanly', () => {
     const base = emptyTables();
     const afterInsert = applyServerChanges(base, [
@@ -697,6 +708,89 @@ describe('Storage writes (phone flash wear)', () => {
     }
   });
 
+  it('notifies the current view when another tab assigns permanent IDs', async () => {
+    const { snap } = serverWith([]);
+    const engine = new SyncEngine({ dbKey: 'mount:remap', mode: 'synced', apiBase: '/remap',
+      fetchFn: async () => { throw new TypeError('offline'); } });
+    let channel!: BroadcastChannel;
+    vi.stubGlobal('BroadcastChannel', class {
+      constructor() { channel = this as unknown as BroadcastChannel; }
+      postMessage() {}
+      close() {}
+    });
+    try {
+      engine.applyBootstrap(snap);
+      await engine.init();
+      const temp = await new TreenodeClient(engine).createNode('Draft');
+      const events: unknown[] = [];
+      engine.subscribe((ev) => events.push(ev.type === 'remapped' ? ev.idMap : ev.type));
+      const fromOtherTab = (await loadDbBundle(engine.dbKey))!;
+      fromOtherTab.idMap = { node: { [temp]: 41 } };
+      fromOtherTab.tables = remapTables(fromOtherTab.tables, fromOtherTab.idMap);
+      fromOtherTab.outbox = [];
+      await saveDbBundle(fromOtherTab);
+      const update = new MessageEvent('message', { data: { kind: 'idb-updated', dbKey: engine.dbKey } });
+      await channel.onmessage!(update);
+      await channel.onmessage!(update);
+      expect(events).toEqual([fromOtherTab.idMap, 'updated', 'updated']);
+      expect(engine.index.isLive(41)).toBe(true);
+    } finally {
+      engine.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('a failed save retries its diff without replacing another tab’s queued edits', async () => {
+    const { snap } = serverWith([]);
+    const opts = { dbKey: 'mount:retry', mode: 'synced' as const, apiBase: '/retry',
+      fetchFn: async () => { throw new TypeError('offline'); } };
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const first = new TreenodeClient(opts);
+    const second = new TreenodeClient(opts);
+    try {
+      first.engine.applyBootstrap(snap);
+      await first.engine.init();
+      await second.engine.init();
+      await first.createNode('First tab');
+      idb.idbFaults.abortNextWrites = 1;
+      await second.createNode('Second tab');
+      await second.engine.flush();
+      const cached = (await loadDbBundle(opts.dbKey))!;
+      expect(cached.outbox.map((op) => op.payload.name)).toEqual(['First tab', 'Second tab']);
+      expect(cached.tables.node.map((n) => n.name).sort()).toEqual(['First tab', 'Second tab']);
+    } finally {
+      idb.idbFaults.abortNextWrites = 0;
+      first.engine.destroy();
+      second.engine.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('loads unpushed edits before accepting an edit on the server-rendered first frame', async () => {
+    const { snap } = serverWith([]);
+    const opts = { dbKey: 'mount:startup', mode: 'synced' as const, apiBase: '/startup',
+      fetchFn: async () => { throw new TypeError('offline'); } };
+    const previous = new TreenodeClient(opts);
+    previous.engine.applyBootstrap(structuredClone(snap));
+    await previous.engine.init();
+    await previous.createNode('Before reload');
+    const original = previous.engine.outbox[0].op_id;
+    previous.engine.destroy();
+
+    const next = new TreenodeClient(opts);
+    next.engine.applyBootstrap(structuredClone(snap));
+    await next.createNode('During startup');
+    await next.engine.init();
+    await next.engine.whenIdle();
+    await next.engine.flush();
+    const cached = (await loadDbBundle(opts.dbKey))!;
+    expect(cached.outbox.map((op) => op.payload.name)).toEqual(['Before reload', 'During startup']);
+    expect(cached.outbox[0].op_id).toBe(original);
+    expect(next.engine.outbox).toEqual(cached.outbox);
+    expect(cached.tables.node.map((n) => n.name).sort()).toEqual(['Before reload', 'During startup']);
+    next.engine.destroy();
+  });
+
   it('idle sync polls write nothing; the synced-at stamp is refreshed at most every few minutes', async () => {
     const { fetchFn } = serverWith(manyNodes());
     const engine = new SyncEngine({ dbKey: 'mount:w', mode: 'synced', apiBase: '/w', fetchFn });
@@ -987,6 +1081,10 @@ describe('Sync convergence (bugs found by the headless fuzz test)', () => {
     bytes[JSON.stringify(delta).indexOf('other 2')] = 0xff;
     for (const reply of [
       { ...delta, changes: [b] },
+      { ...delta, lww: { 'node:2:name': 'ab' } },
+      { ...delta, changes: [a, { ...b, pk: { id: '3' }, row: { ...b.row, id: '3' } }] },
+      { ...delta, full: true, schema_version: 17, tables: { ...emptyTables(), node: [a.row, a.row] } },
+      { ...delta, full: true, schema_version: 17, tables: { ...emptyTables(), node: [{ name: 'no id' }] } },
       { ...delta, changes: [b, a] },
       { ...delta, changes: [a, a] },
       { ...delta, file_uuid: 'other' },
@@ -1028,6 +1126,13 @@ describe('Sync convergence (bugs found by the headless fuzz test)', () => {
     await engine.syncNow();
     expect(engine.status).toBe('error');
     expect(engine.outbox).toHaveLength(2);
+    for (const id_map of [{}, { node: { '-1': 8 } }]) {
+      const created = { node: { '-1': 7 } };
+      srv.onPush = () => ({ results: [{ ...a, op_id: 'b' }, { ...a, created }], id_map, stale_base: false });
+      await engine.syncNow();
+      expect(engine.status).toBe('error');
+      expect(engine.outbox).toHaveLength(2);
+    }
     srv.onPush = () => ({ results: [{ ...a, op_id: 'b' }, a], stale_base: false });
     await engine.syncNow();
     expect(engine.outbox).toHaveLength(0);
@@ -1417,6 +1522,15 @@ describe('SyncEngine', () => {
     expect(engine.tables.node[0].name).toBe('ServerWinner');
 
     engine.destroy();
+  });
+
+  it('detects unresolved temporary references even when the row IDs have been mapped', () => {
+    const tables = emptyTables();
+    tables.node.push(makeNode({ id: 12, name: 'Orphan', orig_parent_id: -2 }));
+    expect(hasTempRows(tables)).toBe(true);
+    tables.node[0].orig_parent_id = null;
+    tables.type[0].child_type_id = -3;
+    expect(hasTempRows(tables)).toBe(true);
   });
 
   it('hasTempRows detects negative planner profile_id and planner_state temp IDs', () => {

@@ -357,30 +357,21 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
 
 /** Remap temporary IDs inside a URL path/query (e.g. /node/-1, /node/-1/sheet/-10, ?hoist=-1). */
 export function remapUrlPath(url: string, idMap: IdMap): string {
-  let out = url;
-  if (idMap.node) {
-    out = out.replace(/\/node\/(-\d+)(?=\/|\?|#|$)/g, (m, tid: string) => {
-      const sid = idMap.node[tid];
-      return sid !== undefined ? `/node/${sid}` : m;
+  // Only rewrite route segments and recognized query parameters. Search text
+  // and fragments can themselves contain strings such as /node/-2.
+  const [, path, query, fragment] = /^([^?#]*)([^#]*)(.*)$/s.exec(url)!;
+  const route = path.replace(/\/(node|sheet)\/(-\d+)(?=\/|$)/g,
+    (match, segment: string, tid: string) => {
+      const id = (segment === 'node' ? idMap.node : idMap.field_def)?.[tid];
+      return id === undefined ? match : `/${segment}/${id}`;
     });
-    out = out.replace(/([?&]hoist=)(-\d+)(?=&|#|$)/g, (m, pfx: string, tid: string) => {
-      const sid = idMap.node[tid];
-      return sid !== undefined ? `${pfx}${sid}` : m;
+  const params = query.replace(/([?&])(hoist|reveal|node|id)=(-\d+)(?=&|$)/g,
+    (match, sep: string, key: string, tid: string) => {
+      if (key === 'id' && !/\/search\/?$/.test(path)) return match;
+      const id = (key === 'id' ? idMap.saved_search : idMap.node)?.[tid];
+      return id === undefined ? match : `${sep}${key}=${id}`;
     });
-  }
-  if (idMap.field_def) {
-    out = out.replace(/\/sheet\/(-\d+)(?=\/|\?|#|$)/g, (m, tid: string) => {
-      const sid = idMap.field_def[tid];
-      return sid !== undefined ? `/sheet/${sid}` : m;
-    });
-  }
-  if (idMap.saved_search) {
-    out = out.replace(/(\/search\?[^#]*?(?:^|[?&])id=)(-\d+)(?=&|#|$)/g, (m, pfx: string, tid: string) => {
-      const sid = idMap.saved_search[tid];
-      return sid !== undefined ? `${pfx}${sid}` : m;
-    });
-  }
-  return out;
+  return route + params + fragment;
 }
 
 

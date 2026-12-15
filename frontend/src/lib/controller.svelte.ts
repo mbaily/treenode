@@ -536,6 +536,15 @@ export class DbController {
    * it failed.
    */
   async run<T>(cmd: () => Promise<T>, toast?: Toast | ''): Promise<T | null> {
+    // Finish cache hydration before setting the synchronous local-apply toast.
+    if (this.engine.needsCacheInit) {
+      try {
+        await this.engine.prepareCachedEdit();
+      } catch (error) {
+        this.showToast('op.failed', (error as Error).message, true);
+        return null;
+      }
+    }
     if (this.engine.meta.readonly) {
       this.showToast('db.readonly', 'database is read-only', true);
       return null;

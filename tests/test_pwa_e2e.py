@@ -134,6 +134,7 @@ def test_pwa_offline_crud_sheet_versioning_hard_reload_and_lww_converge(tmp_path
             pg.click("#tree a:has-text('Offline Project')")
             pg.wait_for_selector("#panel input[aria-label=name][value='Offline Project']")
             assert "/work/node/-" in pg.url
+            offline_url = pg.url
 
             # Add child, add spreadsheet field, edit formula, and create a branch while offline!
             pg.fill("input[placeholder='New child']", "Offline Child")
@@ -219,6 +220,13 @@ def test_pwa_offline_crud_sheet_versioning_hard_reload_and_lww_converge(tmp_path
             pg.click("button[aria-label='Tree']")
             pg.wait_for_selector("#tree a:has-text('Alpha TUI')", timeout=8000)
             pg.wait_for_selector("#tree a:has-text('TUI Created')", timeout=8000)
+
+            # A history entry saved offline still points at the negative ID.
+            pg.evaluate("url => { history.pushState(null, '', url); history.back(); }", offline_url)
+            pg.wait_for_function("() => !location.pathname.includes('/node/-')")
+            pg.go_forward()
+            pg.wait_for_function("id => location.pathname.endsWith('/node/' + id)", arg=off_proj_id, timeout=5000)
+            pg.wait_for_selector("#panel input[aria-label=name][value='Offline Project']")
 
             assert page_errors == []
             browser.close()

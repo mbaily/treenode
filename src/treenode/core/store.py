@@ -233,9 +233,12 @@ class Store(_Reader):
         self._is_replica = False
         try:
             ensure_schema(conn, readonly)
-            self._is_replica = self._load_is_replica()
-            self.index = NodeIndex(conn)
-            self._data_version = self._dv()
+            # The initial data_version must describe the same snapshot as
+            # the index. Otherwise a commit during open can go unseen forever.
+            with self.read_snapshot():
+                self._data_version = self._dv()
+                self._is_replica = self._load_is_replica()
+                self.index = NodeIndex(conn)
         except BaseException:
             conn.close()
             raise

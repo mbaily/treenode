@@ -2,7 +2,7 @@
  * Keep in step with core/remote_sync.py. */
 import {
   TABLE_NAMES, TABLE_PKS, emptyTables,
-  type SyncOp, type SyncPullResponse, type SyncPushResponse, type TableName,
+  type IdMap, type SyncOp, type SyncPullResponse, type SyncPushResponse, type TableName,
 } from './types';
 
 export class SyncProtocolError extends Error {}
@@ -19,6 +19,24 @@ async function readJson(response: Response) {
   throw new SyncProtocolError(`Invalid sync response (HTTP ${response.status})`);
 }
 
+function validMapping(mapping: unknown): mapping is IdMap {
+  return !!mapping && typeof mapping === 'object' && !Array.isArray(mapping) &&
+    Object.entries(mapping).every(([kind, entries]) =>
+      Object.hasOwn(TABLE_PKS, kind) && TABLE_PKS[kind as TableName][0] === 'id' &&
+      entries && typeof entries === 'object' && !Array.isArray(entries) &&
+      Object.entries(entries).every(([uid, sid]) =>
+        /^-?\d+$/.test(uid) && typeof sid === 'number' && Number.isSafeInteger(sid) && sid > 0));
+}
+
+function validKey(table: TableName, row: unknown): boolean {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+  return TABLE_PKS[table].every((col) => {
+    const value = (row as Record<string, unknown>)[col];
+    return col === 'key' || col === 'tag' || col === 'source'
+      ? typeof value === 'string' : Number.isSafeInteger(value);
+  });
+}
+
 export async function readPush(response: Response, batch: SyncOp[]): Promise<SyncPushResponse> {
   const data: SyncPushResponse = await readJson(response);
   if (!response.ok || data.ok !== true) {
@@ -30,11 +48,13 @@ export async function readPush(response: Response, batch: SyncOp[]): Promise<Syn
         !['applied', 'lww_skipped', 'error'].includes(r.status))) {
     throw new SyncProtocolError('Invalid sync push acknowledgements');
   }
-  if (!data.id_map || typeof data.id_map !== 'object' || Array.isArray(data.id_map) ||
-      Object.entries(data.id_map).some(([kind, entries]) =>
-        !Object.hasOwn(TABLE_PKS, kind) || !entries || typeof entries !== 'object' || Array.isArray(entries) ||
-        Object.entries(entries).some(([uid, sid]) => !/^-?\d+$/.test(uid) || !Number.isSafeInteger(sid) || sid <= 0))) {
-    throw new SyncProtocolError('Invalid sync ID mapping');
+  if (!validMapping(data.id_map)) throw new SyncProtocolError('Invalid sync ID mapping');
+  for (const { created } of data.results) {
+    if (created === undefined) continue; // older servers omit per-op mappings
+    if (!validMapping(created) || Object.entries(created).some(([kind, entries]) =>
+      Object.entries(entries).some(([uid, sid]) => uid.startsWith('-') && data.id_map[kind]?.[uid] !== sid))) {
+      throw new SyncProtocolError('Inconsistent sync ID mapping');
+    }
   }
   return data;
 }
@@ -50,7 +70,9 @@ export async function readPull(
   const data: SyncPullResponse = await readJson(response);
   if (!Number.isSafeInteger(data.seq) || data.seq < 0 || typeof data.file_uuid !== 'string' ||
       !data.file_uuid || typeof data.readonly !== 'boolean' || !data.lww ||
-      typeof data.lww !== 'object' || Array.isArray(data.lww)) {
+      typeof data.lww !== 'object' || Array.isArray(data.lww) ||
+      Object.values(data.lww).some((pair) => !Array.isArray(pair) || pair.length !== 2 ||
+        typeof pair[0] !== 'string' || typeof pair[1] !== 'string')) {
     throw new SyncProtocolError('Invalid sync response metadata');
   }
   if (data.full === true) {
@@ -58,6 +80,15 @@ export async function readPull(
       (data.schema_version >= (introduced[t] ?? 0) || Object.hasOwn(data.tables, t)) &&
       !Array.isArray(data.tables[t]))) {
       throw new SyncProtocolError('Incomplete sync snapshot');
+    }
+    for (const table of TABLE_NAMES) {
+      const seen = new Set<string>();
+      for (const row of data.tables[table] ?? []) {
+        if (!validKey(table, row)) throw new SyncProtocolError('Invalid sync snapshot key');
+        const key = JSON.stringify(TABLE_PKS[table].map((col) => (row as unknown as Record<string, unknown>)[col]));
+        if (seen.has(key)) throw new SyncProtocolError('Duplicate sync snapshot key');
+        seen.add(key);
+      }
     }
     data.tables = { ...emptyTables(), ...data.tables };
     return data;
@@ -69,7 +100,7 @@ export async function readPull(
   for (const [i, change] of data.changes.entries()) {
     if (change?.seq !== cursor.seq + i + 1) throw new SyncProtocolError('Out-of-order sync delta');
     const { table, pk, op, row } = change;
-    if (!Object.hasOwn(TABLE_PKS, table) || TABLE_PKS[table].some((k) => pk?.[k] == null)) {
+    if (typeof table !== 'string' || !Object.hasOwn(TABLE_PKS, table) || !validKey(table, pk)) {
       throw new SyncProtocolError('Invalid sync table or key');
     }
     if (op === 'd' && row === null) continue;

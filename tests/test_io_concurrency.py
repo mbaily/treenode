@@ -603,3 +603,33 @@ def test_concurrent_json_imports_and_merges_two_connections(tmp_path: Path):
             assert f"Shared-{k}" in names
     finally:
         verify.close()
+
+
+@pytest.mark.parametrize("readonly", [True, False])
+def test_open_does_not_miss_commit_during_index_build(tmp_path, monkeypatch, readonly):
+    from treenode.core.index import NodeIndex
+
+    path = tmp_path / "open.db"
+    writer = Store.open(path)
+    try:
+        nid = ops.create_node(writer, "Before")
+        rebuild = NodeIndex.rebuild
+        fired = False
+
+        def commit_after_read(index):
+            nonlocal fired
+            rebuild(index)
+            if not fired:
+                fired = True
+                ops.rename_node(writer, nid, "After")
+
+        monkeypatch.setattr(NodeIndex, "rebuild", commit_after_read)
+        reader = Store.open(path, readonly=readonly)
+        try:
+            assert fired
+            reader.sync()
+            assert reader.index.get(nid).name == reader.get("node", nid)["name"] == "After"
+        finally:
+            reader.close()
+    finally:
+        writer.close()

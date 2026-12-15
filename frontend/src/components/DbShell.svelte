@@ -170,7 +170,18 @@
     return dbBase.replace(/\/+$/, '');
   }
 
+  function resolveCachedUrl(): boolean {
+    if (!ctrl) return false;
+    const current = window.location.pathname + window.location.search;
+    const next = remapUrlPath(current, ctrl.engine.idMap);
+    if (current === next) return false;
+    window.history.replaceState(window.history.state, '', next + window.location.hash);
+    return true;
+  }
+
   function parseLocation(): void {
+    // Back/forward entries may still refer to a node created offline.
+    resolveCachedUrl();
     const pathname = window.location.pathname;
     const base = cleanBase();
     let rel = pathname;
@@ -938,6 +949,7 @@
         kind === 'local' ? 'local' : optIns[dbKey] ? 'synced' : 'online';
       if (ctrl && ctrl.engine.mode === mode) {
         await ctrl.init();
+        if (!shellDestroyed && resolveCachedUrl()) parseLocation();
       } else {
         const c = createController(mode);
         if (ctrl && ctrl.ready) {

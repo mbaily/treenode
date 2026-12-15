@@ -1729,7 +1729,7 @@ def test_late_replica_pull_cannot_undo_another_sync(tmp_path, store, full):
         second.close()
 
 
-@pytest.mark.parametrize("damage", ["missing", "duplicate", "unknown", "bad_map"])
+@pytest.mark.parametrize("damage", ["missing", "duplicate", "unknown", "bad_map", "mismatched_map", "missing_mapping"])
 def test_replica_requires_exact_push_acknowledgements(tmp_path, store, damage):
     transport = make_web_transport(store)
     path = tmp_path / "replica.db"
@@ -1748,6 +1748,10 @@ def test_replica_requires_exact_push_acknowledgements(tmp_path, store, damage):
                     results.pop()
                 elif damage == "duplicate":
                     results[1] = results[0]
+                elif damage == "mismatched_map":
+                    reply["id_map"]["node"]["-1"] += 10
+                elif damage == "missing_mapping":
+                    del reply["id_map"]["node"]["-1"]
                 elif damage == "bad_map":
                     reply["id_map"]["node"]["-1"] = "bad"
                 else:
@@ -1765,7 +1769,7 @@ def test_replica_requires_exact_push_acknowledgements(tmp_path, store, damage):
         replica.close()
 
 
-@pytest.mark.parametrize("damage", ["gap", "wrong_file", "wrong_pk", "utf8", "missing_table"])
+@pytest.mark.parametrize("damage", ["gap", "wrong_file", "wrong_pk", "utf8", "missing_table", "bad_lww", "string_id", "duplicate_row", "missing_id"])
 def test_bad_pull_cannot_advance_cursor_or_replace_replica(tmp_path, store, damage):
     nid = ops.create_node(store, "Original")
     transport = make_web_transport(store)
@@ -1786,6 +1790,15 @@ def test_bad_pull_cannot_advance_cursor_or_replace_replica(tmp_path, store, dama
                 reply["file_uuid"] = "another"
             elif damage == "wrong_pk":
                 reply["changes"][-1]["pk"]["id"] += 1
+            elif damage == "bad_lww":
+                reply["lww"]["node:1:name"] = "ab"
+            elif damage == "string_id":
+                change = reply["changes"][-1]
+                change["pk"]["id"] = change["row"]["id"] = str(nid)
+            elif damage == "duplicate_row":
+                reply["tables"]["node"] *= 2
+            elif damage == "missing_id":
+                del reply["tables"]["node"][0]["id"]
             elif damage == "utf8":
                 return status, raw.replace("🐈".encode(), b"\xff")
             else:
@@ -1793,7 +1806,7 @@ def test_bad_pull_cannot_advance_cursor_or_replace_replica(tmp_path, store, dama
             return status, json.dumps(reply).encode()
 
         with pytest.raises(SyncServerError):
-            sync_once(replica, transport=damage_pull, force_full=damage == "missing_table")
+            sync_once(replica, transport=damage_pull, force_full=damage in {"missing_table", "duplicate_row", "missing_id"})
         assert replica.remote_info()["seq"] == initial
         assert replica.get("node", nid)["name"] == "Original"
         sync_once(replica, transport=transport)
@@ -2020,5 +2033,121 @@ def test_offline_versioning_followup_ops_and_subtreedoc_remap(tmp_path, store):
         assert len(replica.index.children(real_n)) == 1
         assert not sync_once(replica, transport=transport).conflicts
         assert canonical_tables(replica) == canonical_tables(store)
+    finally:
+        replica.close()
+
+
+def test_replica_delta_after_reusing_intermediate_name(tmp_path, store):
+    sid = ops.save_search(store, "Original", "Tea")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.rename_search(replica, sid, "Temporary")
+        ops.rename_search(replica, sid, "Final")
+        ops.save_search(replica, "Temporary", "Coffee")
+        result = sync_once(replica, transport=transport)
+        assert result.pushed == 3 and not result.conflicts
+        assert canonical_tables(replica) == canonical_tables(store)
+        assert replica.remote_info()["seq"] == store.sync_seq()
+    finally:
+        replica.close()
+
+
+def test_replica_ignores_push_response_after_remote_change(tmp_path, store):
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    other = Store.open(path)
+    try:
+        temp = ops.create_node(replica, "Pending")
+        original = replica.read("SELECT op_id, payload_json FROM sync_outbox")
+
+        def delayed(method, *args):
+            assert method == "POST"
+            response = transport(method, *args)
+            other.set_remote("https://new.example.test")
+            return response
+
+        result = sync_once(replica, transport=delayed)
+        assert result.pending == 1 and not result.remapped
+        assert replica.read("SELECT op_id, payload_json FROM sync_outbox") == original
+        assert replica.get("node", temp)["name"] == "Pending"
+        # When the new URL reaches the same database, the original receipt is replayed.
+        assert sync_once(replica, transport=transport).pushed == 1
+        assert canonical_tables(replica) == canonical_tables(store)
+        assert store.scalar("SELECT count(*) FROM node") == 1
+    finally:
+        other.close()
+        replica.close()
+
+
+def test_replica_same_push_from_two_processes_records_one_conflict(tmp_path, store):
+    nid = ops.create_node(store, "Original")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    first = Store.open(path)
+    second = Store.open(path)
+    try:
+        ops.rename_node(first, nid, "Offline")
+        ops.rename_node(store, nid, "Newer")
+
+        def slow_push(method, *args):
+            response = transport(method, *args)
+            if method == "POST":
+                assert len(sync_once(second, transport=transport).conflicts) == 1
+            return response
+
+        late = sync_once(first, transport=slow_push)
+        assert first.conflict_count() == 1
+        assert not late.conflicts and late.pushed == 0
+        assert canonical_tables(first) == canonical_tables(store)
+    finally:
+        second.close()
+        first.close()
+
+
+def test_replica_first_push_binds_database_before_retry(tmp_path, store):
+    ops.create_node(store, "Existing")
+    replica = Store.open(tmp_path / "new.db")
+    replica.set_remote("https://example.test")
+    transport = make_web_transport(store, drop_after_post=[True])
+    try:
+        ops.create_node(replica, "Offline")
+        with pytest.raises(SyncOfflineError):
+            sync_once(replica, transport=transport)
+        assert replica.remote_info()["file_uuid"] == store.file_uuid()
+        assert replica.outbox_count() == 1
+        replacement = Store.memory()
+        try:
+            with pytest.raises(SyncServerError, match="different database"):
+                sync_once(replica, transport=make_web_transport(replacement))
+            assert not replacement.read("SELECT * FROM node")
+            assert replica.outbox_count() == 1
+        finally:
+            replacement.close()
+        assert sync_once(replica, transport=transport).pulled_full
+        assert store.scalar("SELECT count(*) FROM node") == 2
+        assert canonical_tables(replica) == canonical_tables(store)
+    finally:
+        replica.close()
+
+
+def test_first_push_cannot_retarget_existing_permanent_ids(tmp_path, store):
+    nid = ops.create_node(store, "Server")
+    replica = Store.open(tmp_path / "local.db")
+    try:
+        local = ops.create_node(replica, "Other")
+        assert local == nid
+        replica.set_remote("https://example.test")
+        ops.rename_node(replica, local, "Offline")
+        with pytest.raises(SyncServerError, match="different database"):
+            sync_once(replica, transport=make_web_transport(store))
+        assert store.get("node", nid)["name"] == "Server"
+        assert replica.outbox_count() == 1
+        assert replica.get("node", local)["name"] == "Offline"
     finally:
         replica.close()

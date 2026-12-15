@@ -1028,20 +1028,53 @@ def _validate_push(reply: dict[str, Any], expected: list[str]) -> None:
             or {item["op_id"] for item in results} != set(expected)):
         raise SyncServerError("invalid sync push acknowledgements")
     mapping = reply.get("id_map")
-    if (not isinstance(mapping, dict)
-            or any(kind not in _ALL_SYNC_PKS or not isinstance(entries, dict)
-                   or any(not re.fullmatch(r"-?[0-9]+", uid) or type(sid) is not int or sid <= 0
-                          for uid, sid in entries.items())
-                   for kind, entries in mapping.items())):
+    if not _valid_mapping(mapping):
         raise SyncServerError("invalid sync ID mapping")
+    # Acknowledging a creation without its mapping can orphan later edits.
+    # Older servers may not include per-operation mappings.
+    for item in results:
+        created = item.get("created", {})
+        if not _valid_mapping(created) or any(
+            mapping.get(kind, {}).get(uid) != sid
+            for kind, entries in created.items() for uid, sid in entries.items() if uid.startswith("-")
+        ):
+            raise SyncServerError("inconsistent sync ID mapping")
+
+
+_MAX_SAFE_INTEGER = 2**53 - 1  # JSON integers must round-trip through the browser.
+
+
+def _valid_mapping(mapping: Any) -> bool:
+    return isinstance(mapping, dict) and all(
+        _ALL_SYNC_PKS.get(kind) == ("id",) and isinstance(entries, dict)
+        and all(re.fullmatch(r"-?[0-9]+", uid) and type(sid) is int and 0 < sid <= _MAX_SAFE_INTEGER
+                for uid, sid in entries.items())
+        for kind, entries in mapping.items()
+    )
+
+
+def _valid_key(table: str, row: Any) -> bool:
+    if not isinstance(row, dict):
+        return False
+    for col in _ALL_SYNC_PKS[table]:
+        value = row.get(col)
+        if col in ("key", "tag", "source"):
+            if not isinstance(value, str):
+                return False
+        elif type(value) is not int or abs(value) > _MAX_SAFE_INTEGER:
+            return False
+    return True
 
 
 def _validate_pull(reply: dict[str, Any], *, since: int | None = None, file_uuid: str = "") -> None:
     """Validate the cursor and row identities before changing any replica data."""
     seq = reply.get("seq")
-    if (type(seq) is not int or seq < 0 or not isinstance(reply.get("file_uuid"), str)
+    if (type(seq) is not int or not 0 <= seq <= _MAX_SAFE_INTEGER
+            or not isinstance(reply.get("file_uuid"), str)
             or not reply["file_uuid"] or not isinstance(reply.get("readonly"), bool)
-            or not isinstance(reply.get("lww"), dict)):
+            or not isinstance(reply.get("lww"), dict)
+            or any(not isinstance(pair, list) or len(pair) != 2
+                   or not all(isinstance(v, str) for v in pair) for pair in reply["lww"].values())):
         raise SyncServerError("invalid sync response metadata")
     if reply.get("full") is True:
         tables = reply.get("tables")
@@ -1052,6 +1085,15 @@ def _validate_pull(reply: dict[str, Any], *, since: int | None = None, file_uuid
                 or any(not isinstance(tables.get(t), list) for t in SYNC_TABLES
                        if version >= introduced.get(t, 0) or t in tables)):
             raise SyncServerError("incomplete sync snapshot")
+        for table in SYNC_TABLES:
+            seen = set()
+            for row in tables.get(table, []):
+                if not _valid_key(table, row):
+                    raise SyncServerError("invalid sync snapshot key")
+                key = tuple(row[k] for k in _ALL_SYNC_PKS[table])
+                if key in seen:
+                    raise SyncServerError("duplicate sync snapshot key")
+                seen.add(key)
         return
 
     changes = reply.get("changes")
@@ -1063,11 +1105,11 @@ def _validate_pull(reply: dict[str, Any], *, since: int | None = None, file_uuid
             raise SyncServerError("out-of-order sync delta")
         table, pk, row = ch.get("table"), ch.get("pk"), ch.get("row")
         if (not isinstance(table, str) or table not in _ALL_SYNC_PKS
-                or not isinstance(pk, dict) or any(pk.get(k) is None for k in _ALL_SYNC_PKS[table])):
+                or not _valid_key(table, pk)):
             raise SyncServerError("invalid sync table or key")
-        if ch.get("op") == "d" and row is None:
+        if ch.get("op") == "d" and "row" in ch and row is None:
             continue
-        if (ch.get("op") not in ("i", "u") or not isinstance(row, dict)
+        if (ch.get("op") not in ("i", "u") or not _valid_key(table, row)
                 or any(row.get(k) != pk[k] for k in _ALL_SYNC_PKS[table])):
             raise SyncServerError("invalid sync operation or mismatched row key")
 
@@ -1170,9 +1212,21 @@ def _apply_changes_tx(
     conn.execute("PRAGMA defer_foreign_keys = ON")
     changes: list[dict[str, Any]] = pull.get("changes") or []
 
+    # Our optimistic rows can already own a name/shortcut used transiently by
+    # another row in the delta. SQLite checks UNIQUE immediately, even with
+    # deferred foreign keys. Apply just the final images for these tables,
+    # freeing all touched names first so swaps work in either order.
+    unique_tables = {"type", "bookmark", "saved_search", "voice_readout",
+                     "planner_profile", "planner_context", "node_branch"}
+    final = {(ch["table"], ch["pk"]["id"]): ch for ch in changes if ch["table"] in unique_tables}
+    for (table, _), ch in final.items():
+        _delete_row(conn, table, ch["pk"])
+
     for ch in changes:
         table = ch["table"]
-        if table not in _ALL_SYNC_PKS:
+        if table in unique_tables:
+            if final[table, ch["pk"]["id"]] is ch and ch["op"] != "d":
+                _upsert_row(conn, table, ch["row"])
             continue
         op = ch["op"]
         row = ch.get("row")
@@ -1359,8 +1413,8 @@ def sync_once(
 
     Never holds a SQLite transaction across network I/O, so concurrent local TUI
     edits are safe and non-blocking."""
-    store.sync()
-    info = store.remote_info()
+    with store.read_snapshot(sync=True):
+        info = store.remote_info()
     if info is None:
         raise ValidationError("database is not linked to a remote (use `treenode clone` or `treenode remote set-url`)")
 
@@ -1379,19 +1433,55 @@ def sync_once(
 
     result = SyncResult(seq=info["seq"], readonly=info["readonly"])
 
-    if info["pending"] and info["readonly"]:
+    def same_remote(current: dict[str, Any] | None) -> bool:
+        return bool(current and current["url"] == remote_url and current["client_id"] == client_id
+                    and current["file_uuid"] == info["file_uuid"])
+
+    def superseded(current: dict[str, Any] | None) -> SyncResult:
+        # Another process changed the target or already handled the batch.
+        # Leave any remaining operations for a retry with their original IDs.
+        if current:
+            return SyncResult(seq=current["seq"], pending=current["pending"], readonly=current["readonly"])
+        return SyncResult()
+
+    first_uuid = None
+    if info["pending"] and (info["readonly"] or not info["file_uuid"]):
         # A pull would replace pending edits. Only check for restored access
         # until we can push the original operations and then pull safely.
         meta = _http_json("GET", f"{remote_url}/api/meta", auth=auth, ca_cert=eff_ca,
                           timeout=timeout, transport=transport)
         if meta.get("readonly", True):
             raise SyncReadOnlyError()
+        if not info["file_uuid"]:
+            # A fresh "remote set-url" has never pulled a server cursor.
+            # Bind its first batch before sending, including across lost replies.
+            first_uuid = meta.get("file_uuid")
+            if not isinstance(first_uuid, str) or not first_uuid:
+                raise SyncServerError("missing remote database identity")
 
     # Mark the exact batch before I/O so another connection cannot undo it as unsent.
     outbox_rows = []
     if info["pending"]:
         store.conn.execute("BEGIN IMMEDIATE")
         try:
+            store._sync()
+            current = store.remote_info()
+            if not same_remote(current) or current["seq"] != info["seq"]:
+                store.conn.execute("COMMIT")
+                return superseded(current)
+            if first_uuid:
+                # Existing permanent IDs from an unrelated local database
+                # could silently target different rows on this server.
+                if first_uuid != store.file_uuid() and any(
+                    store.scalar(f"SELECT 1 FROM {_q(table)} WHERE id > ? LIMIT 1",
+                                 (1 if table in ("type", "planner_profile") else 0,))
+                    for table, keys in _ALL_SYNC_PKS.items() if keys == ("id",)
+                ):
+                    raise SyncServerError("local rows belong to a different database; clone the remote separately")
+                store._meta_set("remote_file_uuid", first_uuid)
+                store._meta_set("remote_need_full_pull", "1")
+                info["file_uuid"] = first_uuid
+                info["need_full_pull"] = True
             store.conn.execute("UPDATE sync_outbox SET attempted = 1 WHERE attempted = 0")
             outbox_rows = store.read(
                 "SELECT op_id, op_type, ts, payload_json FROM sync_outbox ORDER BY seq"
@@ -1434,7 +1524,9 @@ def sync_once(
         except SyncReadOnlyError:
             # The mount can switch to read-only between two sync passes.
             # Do not clear or replay the outbox on a refused write.
-            store._meta_set("remote_readonly", "1")
+            with store._write_transaction():
+                if same_remote(store.remote_info()):
+                    store._meta_set("remote_readonly", "1")
             raise
         if push_resp.get("ok") is not True:
             raise SyncServerError(str(push_resp.get("error") or "sync push failed"))
@@ -1477,10 +1569,18 @@ def sync_once(
             store._sync()
             store.conn.execute("PRAGMA defer_foreign_keys = ON")
             placeholders = ",".join("?" * len(pushed_ids))
-            store.conn.execute(
+            current = store.remote_info()
+            if not same_remote(current):
+                store.conn.execute("COMMIT")
+                return superseded(current)
+            removed = store.conn.execute(
                 f"DELETE FROM sync_outbox WHERE op_id IN ({placeholders})",
                 pushed_ids,
-            )
+            ).rowcount
+            if removed != len(pushed_ids):
+                # A competing sync already committed some or all receipts.
+                store.conn.execute("ROLLBACK")
+                return superseded(current)
             if id_map:
                 if _remap_local_sqlite(store.conn, id_map):
                     need_full_pull = True
@@ -1523,9 +1623,13 @@ def sync_once(
             result.changed = True
 
     # ---- 3. Pull latest server state (full or incremental delta) ------------
-    cur_uuid = store.meta_get("remote_file_uuid") or ""
-    cur_seq = int(store.meta_get("remote_seq", "0") or "0")
-    request_full = need_full_pull or not cur_uuid
+    with store.read_snapshot(sync=True):
+        current = store.remote_info()
+    if not same_remote(current):
+        return superseded(current)
+    cur_uuid = current["file_uuid"]
+    cur_seq = current["seq"]
+    request_full = need_full_pull or current["need_full_pull"] or not cur_uuid
     if request_full:
         pull_url = f"{remote_url}/api/sync/full"
     else:

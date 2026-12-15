@@ -56,7 +56,10 @@ export interface FetchLike {
 }
 
 /** Columns holding entity ids (temp ids are negative until the server maps them). */
-const ID_COLUMNS = ['id', 'node_id', 'field_def_id', 'type_id', 'owner_id', 'parent_id', 'branch_id', 'profile_id'];
+const ID_COLUMNS = [
+  'id', 'node_id', 'field_def_id', 'type_id', 'owner_id', 'parent_id', 'branch_id', 'profile_id',
+  'orig_parent_id', 'child_type_id', 'overrides_def_id', 'stash_node_id', 'base_snapshot_id',
+];
 
 const NEG_PLANNER_STATE_KEY_RE = /^(?:config|session):-\d+$/;
 const NEG_CTX_KEY_RE = /^ctx:-\d+(?:~visit\d+)?$/;
@@ -179,6 +182,8 @@ export class SyncEngine {
   private offlineHandler: (() => void) | null = null;
   private destroyed = false;
   private bootstrapped = false;
+  private initializing: Promise<void> | null = null;
+  private cacheReady = false;
 
   constructor(opts: {
     dbKey: string;
@@ -302,7 +307,23 @@ export class SyncEngine {
     this.status = 'idle';
   }
 
-  async init(): Promise<void> {
+  // A server-rendered page is interactive before init normally runs. Load
+  // the saved queue once before allowing an early edit to replace the cache.
+  get needsCacheInit(): boolean {
+    return this.mode === 'synced' && !this.cacheReady && (this.bootstrapped || !!this.initializing);
+  }
+
+  async prepareCachedEdit(): Promise<void> {
+    const file = this.meta.fileUuid;
+    await this.init();
+    if (file && file !== this.meta.fileUuid) throw new Error('Database changed while loading');
+  }
+
+  init(): Promise<void> {
+    return this.initializing ??= this.initialize();
+  }
+
+  private async initialize(): Promise<void> {
     // Online-only tabs start independent temporary ID sequences at -1.
     // Sharing a server mapping would let one tab redirect another tab's edits.
     await this.ensureClientId();
@@ -352,6 +373,9 @@ export class SyncEngine {
         await this.persist();
       }
     }
+
+    this.cacheReady = true;
+    if (this.destroyed) return;
 
     // Listen for browser online/offline transitions
     if (typeof window !== 'undefined') {
@@ -507,8 +531,8 @@ export class SyncEngine {
     if (this.mode === 'online' || this.cacheCleared) return;
     // Diff against the last save and write only changed rows. The baseline
     // advances before the write is queued, so overlapping saves each write
-    // their own delta (IndexedDB runs them in order); a failed write forgets
-    // the baseline so the next save rewrites everything.
+    // their own delta (IndexedDB runs them in order).
+    const previous = this.saved;
     const { plan, next } = planDbWrite(
       { meta: this.meta, tables: this.tables, outbox: this.outbox, lww: this.lww, idMap: this.idMap },
       this.saved,
@@ -517,7 +541,9 @@ export class SyncEngine {
     try {
       await applyDbWrite(plan);
     } catch (err) {
-      this.saved = null;
+      // An aborted transaction changed nothing. Retry from its original
+      // baseline so other tabs' unobserved edits survive the retry.
+      if (this.saved === next) this.saved = previous;
       throw err;
     }
     if (plan.dataChanged) this.broadcast({ kind: 'idb-updated', dbKey: this.dbKey });
@@ -560,6 +586,7 @@ export class SyncEngine {
   /** Push any queued ops and pull latest server deltas. Coalesces concurrent calls. */
   async syncNow(opts?: { force?: boolean }): Promise<void> {
     if (this.mode === 'local' || this.destroyed) return;
+    if (this.needsCacheInit) await this.init();
     if (this.syncInFlight) {
       if (opts?.force) this.syncPending = true;
       await this.syncInFlight;
@@ -607,6 +634,10 @@ export class SyncEngine {
           forceFullPull = true;
         }
         const clientId = await this.ensureClientId();
+        if (this.externalEpoch !== pushEpoch || this.destroyed) {
+          this.setStatus('idle');
+          return;
+        }
         const pushBody: Record<string, unknown> = {
           client_id: clientId,
           ops: batch,
@@ -865,7 +896,18 @@ export class SyncEngine {
             const fresh = await loadDbBundle(this.dbKey);
             if (!fresh || this.destroyed || this.persistDirty || epoch !== this.externalEpoch) return;
             if (saving !== this.persistChain || baseline !== this.saved) continue;
+            // Resolve selected nodes and the open URL before the view prunes
+            // missing temporary IDs. Only announce newly learned mappings.
+            const remapped: IdMap = {};
+            if (fresh.meta.fileUuid === this.meta.fileUuid) {
+              for (const [kind, entries] of Object.entries(fresh.idMap)) {
+                for (const [temp, id] of Object.entries(entries)) {
+                  if (this.idMap[kind]?.[temp] !== id) (remapped[kind] ??= {})[temp] = id;
+                }
+              }
+            }
             this.applyBundle(fresh);
+            if (Object.keys(remapped).length) this.emit({ type: 'remapped', idMap: remapped });
             this.emit({ type: 'updated' });
             return;
           }

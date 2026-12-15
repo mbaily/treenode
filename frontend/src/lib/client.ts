@@ -210,6 +210,7 @@ export class TreenodeClient {
     localFn: (ctx: ops.OpContext) => LocalOpResult<T>,
     opts: { recordUndo?: boolean; onApplied?: (result: T) => void } = {},
   ): Promise<T> {
+    if (this.engine.needsCacheInit) await this.engine.prepareCachedEdit();
     if (this.engine.meta.readonly) throw new Error('database is read-only');
     const before = JSON.parse(JSON.stringify(this.engine.tables)) as DbTables;
     const epochBefore = this.engine.externalEpoch;
@@ -347,6 +348,7 @@ export class TreenodeClient {
   }
 
   async undo(status = this.engine.status): Promise<HistoryResult> {
+    if (this.engine.needsCacheInit) await this.engine.prepareCachedEdit();
     if (this.engine.meta.readonly) return { ok: false, message: 'database is read-only' };
     if (this.useServerHistory(status)) {
       try {
@@ -433,6 +435,7 @@ export class TreenodeClient {
   }
 
   async redo(status = this.engine.status): Promise<HistoryResult> {
+    if (this.engine.needsCacheInit) await this.engine.prepareCachedEdit();
     if (this.engine.meta.readonly) return { ok: false, message: 'database is read-only' };
     if (this.useServerHistory(status)) {
       try {
@@ -455,6 +458,7 @@ export class TreenodeClient {
   }
 
   async undoTo(groupId: number, status = this.engine.status): Promise<HistoryResult> {
+    if (this.engine.needsCacheInit) await this.engine.prepareCachedEdit();
     if (this.engine.meta.readonly) return { ok: false, message: 'database is read-only' };
     if (this.useServerHistory(status)) {
       try {
@@ -486,6 +490,7 @@ export class TreenodeClient {
   }
 
   async clearUndo(status = this.engine.status): Promise<HistoryResult> {
+    if (this.engine.needsCacheInit) await this.engine.prepareCachedEdit();
     if (this.engine.meta.readonly) return { ok: false, message: 'database is read-only' };
     if (this.useServerHistory(status)) {
       try {
