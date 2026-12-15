@@ -1180,6 +1180,15 @@ def _apply_one(
             i for i in ids
             if store.index.is_live(i) and lww_wins(store, f"node:{i}:deleted_at", ts, writer)
         ]
+        # Trashing takes the whole subtree. Keep a root whose subtree gained a
+        # node (created or moved in) after the trash was made.
+        grown = [
+            i for i in live_win
+            if _lww_newer(store, [f"node:{d}:parent_id" for d in store.index.descendants(i)], ts, writer)
+        ]
+        live_win = [i for i in live_win if i not in grown]
+        if grown:
+            notes_warn.append(f"kept {len(grown)} node(s) that gained children since")
         claim_only = [
             i for i in ids
             if not store.index.is_live(i)
@@ -1519,7 +1528,9 @@ def _apply_one(
                 if (not row or row["owner_kind"] != "node" or row["owner_id"] != nid
                         or row["name"].casefold() != key):
                     continue
-            if did is not None and lww_wins(store, f"fdef:{did}", ts, writer):
+            # The value goes too: keep a field whose value is newer (S28).
+            if (did is not None and lww_wins(store, f"fdef:{did}", ts, writer)
+                    and lww_wins(store, f"fv:{nid}:{did}", ts, writer)):
                 live_ids.append(nid)
         if not live_ids:
             return _res("lww_skipped", reason="fields changed or already absent")
@@ -1720,6 +1731,16 @@ def _apply_one(
             return _res("lww_skipped", reason="already deleted")
         if not all(lww_wins(store, f"type:{tid}:{col}", ts, writer) for col in _TYPE_LWW_COLS):
             return _res("lww_skipped", reason="stale type delete")
+        # Deleting a type also retypes its nodes, drops its fields and default
+        # tags and reparents its subtypes: rows other writers may have given
+        # it after the delete was made.
+        if _lww_newer(store, [
+            *(f"node:{r['id']}:type_id" for r in store.read("SELECT id FROM node WHERE type_id = ?", (tid,))),
+            *(f"fdef:{r['id']}" for r in store.read(
+                "SELECT id FROM field_def WHERE owner_kind = 'type' AND owner_id = ?", (tid,))),
+            *(f"type:{r['id']}:parent_id" for r in store.read("SELECT id FROM type WHERE parent_id = ?", (tid,))),
+        ], ts, writer) or _lww_newer_prefixes(store, [f"ttag:{tid}:"], ts, writer):
+            return _res("lww_skipped", reason="type gained newer members or fields")
         with _action("Delete type"):
             ops.delete_type(store, tid, reassign=bool(p.get("reassign", True)))
         return _res()

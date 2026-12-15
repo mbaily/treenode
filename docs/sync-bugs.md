@@ -7,11 +7,21 @@ Record each reproducible failure with a stable ID, date or release, affected cli
 | Pattern | Examples | Next test to try |
 | --- | --- | --- |
 | Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25, S27, S29 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling", "after its parent", "at index 2") pick their target on the server at replay: add, remove or move a sibling first. Send an anchor (`parent_ids`, `before_id`) and keep the old form as fallback. |
-| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26, S28 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash, snapshot restore, field delete) rather than on named fields: each row they touch needs its own LWW check. Also check tables with no LWW key at all (S26: `node_branch`). |
+| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26, S28, S30 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash, snapshot restore, field delete) rather than on named fields: each row they touch needs its own LWW check. Deletes cascade too: check what hangs off the target (nodes of a type, children of a trashed node, values of a field). Also check tables with no LWW key at all (S26: `node_branch`). |
 | Representation | S07, S11, S12, S20, S21 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. |
 | Poison op | S23 | Send a payload with a missing ID, `null` number or wrong type. One bad op must fail alone; the rest of the batch and later pushes must still apply. |
 
 A client and server can agree on the wrong result. For example, both can finish with a link to the replacement node in S08. Assert what the user selected before disconnecting.
+
+## 2026-12-16 · v0.1.56
+
+### S30 · Ordering · Stale type delete, trash and bulk field delete took rows added after them
+
+These deletes cascade, but they checked LWW only on the row they target. A `type.delete` made offline retyped a node that another writer had given that type afterwards, and dropped a field added to the type afterwards. A `node.trash` of a folder made offline also trashed a note that another writer had created inside it afterwards. `field_def.bulk_delete` checked each field but deleted a value set on it after the delete (the S28 gap in the single delete).
+
+`type.delete` is now skipped if any node of the type has a newer `type_id`, or any type field (`fdef:`), default tag (`ttag:`) or subtype `parent_id` is newer. `node.trash` keeps (with a warning) each root whose subtree has a node with a newer `parent_id`, meaning one created or moved in after the trash. The other roots are still trashed. `field_def.bulk_delete` also checks `fv:{node}:{field}` for each owner.
+
+Regression coverage is `test_stale_type_delete_and_trash_keep_newer_members` in [test_sync.py](../tests/test_sync.py).
 
 ## 2026-12-16 · v0.1.55
 

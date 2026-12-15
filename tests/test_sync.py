@@ -1608,3 +1608,59 @@ def test_clone_and_restore_to_replay_at_the_clients_anchor(store, tmp_path):
     restore = next(pl for t, pl in rows if t == "node.restore_to")
     assert restore["before_id"] == ra
     rep.close()
+
+
+# =============================================================================
+# S30 (v0.1.56)
+# =============================================================================
+
+_S30 = [f"2037-01-01T00:00:0{i}Z" for i in range(8)]
+
+
+def test_stale_type_delete_and_trash_keep_newer_members(store):
+    """S30: type.delete and node.trash also change rows hanging off their
+    target (nodes of the type, its fields; the trashed subtree). A stale
+    offline delete took rows another writer had added after it."""
+    tid = ops.create_type(store, "Task")
+    x = ops.create_node(store, "X")
+    S.apply_sync_ops(store, "c2", [_op("ct", "node.change_type", {"ids": [x], "type_id": tid}, _S30[3])])
+    res = S.apply_sync_ops(store, "c1", [_op("d", "type.delete", {"type_id": tid}, _S30[2])])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert store.get("node", x)["type_id"] == tid
+
+    t2 = ops.create_type(store, "Note")
+    S.apply_sync_ops(store, "c2", [_op("fa", "field_def.add", {
+        "owner_kind": "type", "owner_id": t2, "name": "Due", "kind": "date", "temp_id": -1,
+    }, _S30[3])])
+    res = S.apply_sync_ops(store, "c1", [_op("d2", "type.delete", {"type_id": t2}, _S30[2])])
+    assert res["results"][0]["status"] == "lww_skipped"
+    res = S.apply_sync_ops(store, "c1", [_op("d4", "type.delete", {"type_id": t2}, _S30[4])])
+    assert res["results"][0]["status"] == "applied"
+    assert store.get("type", t2) is None
+
+    # Folder trashed offline at T2; another writer added a note inside at T3.
+    folder = ops.create_node(store, "Folder")
+    other = ops.create_node(store, "Other")
+    res = S.apply_sync_ops(store, "c2", [_op("n", "node.create", {
+        "temp_id": -5, "name": "New note", "parent_id": folder,
+    }, _S30[3])])
+    note = res["id_map"]["node"]["-5"]
+    res = S.apply_sync_ops(store, "c1", [_op("t", "node.trash", {"ids": [folder, other]}, _S30[2])])
+    assert res["results"][0]["status"] == "applied"
+    assert store.index.is_live(folder) and store.index.is_live(note)
+    assert not store.index.is_live(other)
+    res = S.apply_sync_ops(store, "c1", [_op("t4", "node.trash", {"ids": [folder]}, _S30[4])])
+    assert res["results"][0]["status"] == "applied"
+    assert not store.index.is_live(folder)
+
+    # field_def.bulk_delete: the value set after the delete keeps its field.
+    m1 = ops.create_node(store, "M1")
+    m2 = ops.create_node(store, "M2")
+    ops.add_adhoc_field_to_many(store, [m1, m2], "Qty", Kind.INTEGER)
+    d1, d2 = (next(d.id for d in ops.node_fields(store, m) if d.name == "Qty") for m in (m1, m2))
+    S.apply_sync_ops(store, "c2", [_op("q", "field_value.set", {"node_id": m1, "def_id": d1, "value": "7"}, _S30[3])])
+    res = S.apply_sync_ops(store, "c1", [_op("bd", "field_def.bulk_delete", {
+        "ids": [m1, m2], "name": "Qty", "def_ids": [d1, d2],
+    }, _S30[2])])
+    assert res["results"][0]["status"] == "applied"
+    assert store.get("field_def", d1) is not None and store.get("field_def", d2) is None

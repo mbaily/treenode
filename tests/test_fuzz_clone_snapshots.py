@@ -13,7 +13,7 @@ import copy
 import json
 import random
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -1237,7 +1237,8 @@ def test_regression_sync_retry_after_error_op_is_idempotent(store: Store) -> Non
 
 def test_regression_db_snapshot_sync_uses_row_stamp_and_maps_safety_id(store: Store) -> None:
     ops.create_node(store, "Root")
-    now_dt = datetime.now(UTC)
+    # After the local write above: a restore older than any write is skipped (S28).
+    now_dt = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=2)
     ts1 = now_dt.replace(microsecond=123456).isoformat().replace("+00:00", "Z")
     r1 = S.apply_sync_ops(store, "c1", [
         {"op_id": "db-1", "type": "db_snapshot.create", "ts": ts1, "payload": {"label": "s1", "temp_id": -1}},
