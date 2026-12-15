@@ -1345,6 +1345,7 @@ def sync_once(
                 body_obj={
                     "client_id": client_id,
                     "ops": batch,
+                    "file_uuid": info["file_uuid"],
                     "base_seq": info["seq"],
                 },
                 timeout=timeout,

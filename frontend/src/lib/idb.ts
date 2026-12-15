@@ -462,12 +462,20 @@ export async function setPref(key: string, value: unknown): Promise<void> {
 export async function getOrCreateClientId(): Promise<string> {
   const existing = await getPref<string | null>('client_id', null);
   if (existing) return existing;
-  const cid =
-    typeof crypto !== 'undefined' && crypto.randomUUID
-      ? crypto.randomUUID()
-      : `c-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  await setPref('client_id', cid);
-  return cid;
+  // Multiple tabs can start together. Only one may allocate the ID used
+  // for server-side deduplication and resolving queued temporary IDs.
+  return runTx<string>(STORE_PREFS, 'readwrite', (tx, set) => {
+    const prefs = tx.objectStore(STORE_PREFS);
+    const req = prefs.get('client_id');
+    req.onsuccess = () => {
+      if (req.result?.value) return set(req.result.value);
+      const cid = typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `c-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      prefs.put({ key: 'client_id', value: cid });
+      set(cid);
+    };
+  });
 }
 
 export async function getOfflineOptIns(): Promise<Record<string, boolean>> {
@@ -556,17 +564,42 @@ export function setHasOutboxSync(dbKey: string, has: boolean): void {
   }
 }
 
-export async function setOfflineOptIn(dbKey: string, enabled: boolean): Promise<void> {
-  const cur = await getOfflineOptIns();
-  const next = { ...cur };
-  if (enabled) {
-    next[dbKey] = true;
-    await requestPersistentStorage();
-  } else {
-    delete next[dbKey];
+/** Change cache and preference together. Return pending IDs without changing
+ * either if clearing would discard edits the user hasn't confirmed. */
+export async function setMountCache(
+  dbKey: string,
+  snapshot: CachedDbBundle | null,
+  discard: string[] = [],
+): Promise<string[]> {
+  if (snapshot) await requestPersistentStorage();
+  const plan = snapshot ? planDbWrite(snapshot, null).plan : null;
+  const pending = await runTx<string[]>([STORE_META, STORE_ROWS, STORE_PREFS], 'readwrite', (tx, set) => {
+    const prefs = tx.objectStore(STORE_PREFS);
+    const rows = tx.objectStore(STORE_ROWS);
+    const opt = prefs.get('offline_opt_in');
+    const queued = rows.getAll(tableRange(dbKey, OUTBOX_TABLE));
+    queued.onsuccess = () => {
+      const ids = (queued.result as SyncOp[]).map((op) => op.op_id);
+      const approved = new Set(discard);
+      if (ids.some((id) => !approved.has(id))) return set(ids);
+      const next = { ...opt.result?.value };
+      if (plan) {
+        next[dbKey] = true;
+        writePlan(tx, plan);
+      } else {
+        delete next[dbKey];
+        tx.objectStore(STORE_META).delete(dbKey);
+        rows.delete(dbRange(dbKey));
+      }
+      prefs.put({ key: 'offline_opt_in', value: next });
+      set([]);
+    };
+  });
+  if (!pending.length) {
+    setOfflineOptInSync(dbKey, !!snapshot);
+    setHasOutboxSync(dbKey, false);
   }
-  setOfflineOptInSync(dbKey, enabled);
-  await setPref('offline_opt_in', next);
+  return pending;
 }
 
 // ---- Database Bundles -------------------------------------------------------
@@ -636,6 +669,8 @@ export async function loadDbBundle(dbKey: string): Promise<CachedDbBundle | null
     });
     keyed(LWW_TABLE, ([k], v) => { lww[k as string] = v as [string, string]; });
     keyed(IDMAP_TABLE, ([kind, cid], v) => {
+      // Older servers could include permanent IDs in the remapping.
+      if (Number(cid) >= 0) return;
       (idMap[kind as string] ??= {})[cid as string] = v as number;
     });
     keyed(
@@ -810,14 +845,16 @@ export function planIsEmpty(plan: DbWritePlan): boolean {
 /** Apply a write plan atomically in one WebKit-safe transaction. */
 export async function applyDbWrite(plan: DbWritePlan): Promise<void> {
   if (planIsEmpty(plan)) return;
-  await runTx<void>([STORE_META, STORE_ROWS], 'readwrite', (tx) => {
-    const rows = tx.objectStore(STORE_ROWS);
-    if (plan.replace) rows.delete(dbRange(plan.dbKey));
-    for (const k of plan.deletes) rows.delete(k);
-    for (const [k, v] of plan.puts) rows.put(v, k);
-    if (plan.state) rows.put(plan.state, [plan.dbKey, STATE_TABLE]);
-    if (plan.meta) tx.objectStore(STORE_META).put(plan.meta);
-  });
+  await runTx<void>([STORE_META, STORE_ROWS], 'readwrite', (tx) => writePlan(tx, plan));
+}
+
+function writePlan(tx: IDBTransaction, plan: DbWritePlan): void {
+  const rows = tx.objectStore(STORE_ROWS);
+  if (plan.replace) rows.delete(dbRange(plan.dbKey));
+  for (const k of plan.deletes) rows.delete(k);
+  for (const [k, v] of plan.puts) rows.put(v, k);
+  if (plan.state) rows.put(plan.state, [plan.dbKey, STATE_TABLE]);
+  if (plan.meta) tx.objectStore(STORE_META).put(plan.meta);
 }
 
 /** Replace everything stored for a database with this bundle (one transaction). */

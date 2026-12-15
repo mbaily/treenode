@@ -197,6 +197,7 @@ export class SyncEngine {
     this.meta = {
       dbKey: opts.dbKey,
       kind: opts.mode === 'local' ? 'local' : 'synced',
+      mountName: opts.dbKey.startsWith('mount:') ? opts.dbKey.slice(6) : undefined,
       title: opts.title ?? 'treenode',
       fileUuid: '',
       seq: 0,
@@ -280,7 +281,9 @@ export class SyncEngine {
   }
 
   async init(): Promise<void> {
-    this.clientId = await getOrCreateClientId();
+    // Online-only tabs start independent temporary ID sequences at -1.
+    // Sharing a server mapping would let one tab redirect another tab's edits.
+    this.clientId = this.mode === 'online' ? this.newOpId() : await getOrCreateClientId();
     this.setupMultiTab();
 
     if (this.mode === 'local') {
@@ -303,7 +306,8 @@ export class SyncEngine {
       if (cached) {
         hadCached = true;
         hasPendingOutbox = cached.outbox.length > 0;
-        if (!this.bootstrapped || hasPendingOutbox || cached.meta.seq > this.meta.seq) {
+        const sameFile = cached.meta.fileUuid === this.meta.fileUuid;
+        if (!this.bootstrapped || hasPendingOutbox || (sameFile && cached.meta.seq > this.meta.seq)) {
           this.applyBundle(cached);
           this.emit({ type: 'updated' });
         } else {
@@ -311,7 +315,7 @@ export class SyncEngine {
           // Diff against what is cached so opening the app rewrites only rows that
           // changed on the server, not the whole database.
           this.meta.nextTempId = cached.meta.nextTempId;
-          this.idMap = cached.idMap;
+          if (sameFile) this.idMap = cached.idMap;
           this.saved = savedStateOf(cached);
           await this.persist();
         }
@@ -381,6 +385,8 @@ export class SyncEngine {
 
   private applyBundle(bundle: CachedDbBundle): void {
     this.meta = bundle.meta;
+    // Older bootstraps could overwrite the mount name in the cached meta.
+    if (this.dbKey.startsWith('mount:')) this.meta.mountName ??= this.dbKey.slice(6);
     this.tables = { ...emptyTables(), ...bundle.tables };
     this.externalEpoch += 1;
     this.outbox = bundle.outbox;
@@ -576,23 +582,26 @@ export class SyncEngine {
           },
           body: JSON.stringify({
             client_id: this.clientId,
+            file_uuid: this.meta.fileUuid,
             ops: batch,
             base_seq: this.meta.seq, // what these ops were made against
           }),
         });
         if (resp.status === 404 || resp.status === 503) {
-          this.emit({ type: 'unmounted' });
-          this.setStatus('error', 'Database is no longer mounted');
+          // An unmounted event reloads the page, losing online-only edits.
+          this.setStatus('error', 'Database unavailable. Pending changes will retry.');
           return;
         }
         const data = (await resp.json()) as SyncPushResponse;
         if (!resp.ok || !data.ok) {
-          // On 400/403 (e.g. readonly), drop failed batch in online mode or report error
-          this.setStatus('error', data.error || `Sync push failed (${resp.status})`);
-          if (resp.status === 403) {
-            this.outbox = [];
-            if (this.mode === 'synced') await this.persist();
+          // A refused batch has no acknowledgements. Keep its original
+          // operation IDs for retry, including edits made during the request.
+          if (resp.status === 403 && /read-?only/i.test(data.error ?? '') && !this.meta.readonly) {
+            this.meta.readonly = true;
+            this.emit({ type: 'updated' });
+            await this.saveAfterChange();
           }
+          this.setStatus('error', data.error || `Sync push failed (${resp.status})`);
           return;
         }
 
@@ -607,13 +616,23 @@ export class SyncEngine {
         this.outbox = this.outbox.filter((o) => !pushedIds.has(o.op_id));
 
         // Merge & apply ID remapping across tables, remaining outbox, and notify UI (for URL/undo)
+        // Like the desktop replica, never let a legacy server redirect an
+        // existing positive ID to another row on a concurrent named save.
+        for (const mapping of Object.values(data.id_map ?? {})) {
+          for (const [oldId, newId] of Object.entries(mapping)) {
+            if (!(Number(oldId) < 0 && newId > 0)) {
+              delete mapping[oldId];
+              forceFullPull = true;
+            }
+          }
+        }
         if (data.id_map && Object.keys(data.id_map).length > 0) {
           for (const [kind, m] of Object.entries(data.id_map)) {
             this.idMap[kind] = { ...(this.idMap[kind] ?? {}), ...m };
           }
           this.tables = remapTables(this.tables, data.id_map);
           this.externalEpoch += 1;
-          this.outbox = remapOutbox(this.outbox, data.id_map);
+          this.outbox = remapOutbox(this.outbox, data.id_map, this.tables.field_def);
           this.index.rebuild(this.tables.node);
           this.emit({ type: 'remapped', idMap: data.id_map });
         }
@@ -679,8 +698,8 @@ export class SyncEngine {
         headers: { Accept: 'application/json' },
       });
       if (pullResp.status === 404 || pullResp.status === 503) {
-        this.emit({ type: 'unmounted' });
-        this.setStatus('error', 'Database is no longer mounted');
+        if (this.outbox.length === 0) this.emit({ type: 'unmounted' });
+        this.setStatus('error', 'Database unavailable');
         return;
       }
       if (!pullResp.ok) {
@@ -689,19 +708,25 @@ export class SyncEngine {
       }
 
       const pull = (await pullResp.json()) as SyncPullResponse;
-      let changed = false;
-
-      if (pull.title) this.meta.title = pull.title;
+      let changed = this.meta.readonly !== pull.readonly;
       this.meta.readonly = pull.readonly;
-      this.meta.fileUuid = pull.file_uuid;
-      if (pull.generation !== undefined) this.generation = pull.generation;
+      if (this.outbox.length === 0) {
+        if (pull.title && pull.title !== this.meta.title) {
+          this.meta.title = pull.title;
+          changed = true;
+        }
+        if (pull.generation !== undefined) this.generation = pull.generation;
+      }
 
       // Server state is applied only when nothing is queued (queued local ops
       // would be overwritten). Otherwise the sync position must NOT advance,
       // or those server changes would never be fetched again.
       if (pull.full) {
-        this.meta.defaultCurrency = pull.default_currency;
         if (this.outbox.length === 0) {
+          // Identity and cursor must always describe the tables we applied.
+          if (this.meta.fileUuid !== pull.file_uuid) this.idMap = {};
+          this.meta.fileUuid = pull.file_uuid;
+          this.meta.defaultCurrency = pull.default_currency;
           this.tables = pull.tables;
           this.externalEpoch += 1;
           this.lww = pull.lww;
@@ -723,10 +748,10 @@ export class SyncEngine {
         }
       }
 
-      if (pull.undo_history) {
-        this.undoHistory = pull.undo_history;
+      if (this.outbox.length === 0) {
+        if (pull.undo_history) this.undoHistory = pull.undo_history;
+        this.meta.lastSyncedAt = new Date().toISOString();
       }
-      this.meta.lastSyncedAt = new Date().toISOString();
 
       if (this.mode === 'synced') {
         await this.saveAfterChange();

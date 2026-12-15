@@ -1676,3 +1676,28 @@ def test_remote_history_uses_mount_auth_and_page_cursor(store):
     older, more = fetch_remote_events(url, auth=auth, transport=transport, before_id=page[0]["id"],
                                       node_id=nid, source="web", query="Two & three")
     assert not more and [e["label"] for e in older] == ["Rename to 'Two & three'"]
+
+
+def test_replaced_mount_rejects_replica_edits_until_original_returns(tmp_path):
+    original = Store.open(tmp_path / "original.db")
+    replacement = Store.open(tmp_path / "replacement.db")
+    path = tmp_path / "local.db"
+    try:
+        nid = ops.create_node(original, "Original")
+        assert ops.create_node(replacement, "Unrelated") == nid
+        transport = make_web_transport(original)
+        clone_remote("https://example.test", path, transport=transport)
+        replica = Store.open(path)
+        try:
+            ops.rename_node(replica, nid, "Offline edit")
+            with pytest.raises(SyncServerError, match="different database"):
+                sync_once(replica, transport=make_web_transport(replacement))
+            assert replacement.get("node", nid)["name"] == "Unrelated"
+            assert replica.remote_info()["pending"] == 1
+            assert sync_once(replica, transport=transport).pushed == 1
+            assert original.get("node", nid)["name"] == "Offline edit"
+        finally:
+            replica.close()
+    finally:
+        original.close()
+        replacement.close()

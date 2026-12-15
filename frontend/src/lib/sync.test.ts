@@ -19,7 +19,7 @@ import {
   resetIdbConnectionForTests,
   saveDbBundle,
   savedStateOf,
-  setOfflineOptIn,
+  setMountCache,
   storageUsage,
 } from './idb';
 import { NodeIndex } from './index';
@@ -124,6 +124,8 @@ describe('LWW & ID Remapping', () => {
     // Tie break by writer
     expect(lwwWins([jsTs, 'client-a'], jsTs, 'client-b')).toBe(true);
     expect(lwwWins([jsTs, 'client-b'], jsTs, 'client-a')).toBe(false);
+    // Python and SQLite compare Unicode code points, not UTF-16 units.
+    expect(lwwWins([jsTs, '\uE000'], jsTs, '😀')).toBe(true);
     // Same writer same timestamp wins
     expect(lwwWins([jsTs, 'client-a'], jsTs, 'client-a')).toBe(true);
 
@@ -202,7 +204,14 @@ describe('LWW & ID Remapping', () => {
         payload: { node_id: -2, notes: 'Back to [[#-1]]' },
       },
     ];
-    const remappedOps = remapOutbox(ops, idMap);
+    const defs = remapped.field_def;
+    defs.push({ ...defs[0], id: 102, kind: 'string' }, { ...defs[0], id: 103, kind: 'text' });
+    const values = [[102, '[[#-2]]'], [103, '#-2'], [103, '[[#-2]]'], [101, -2], [101, '-2']];
+    for (const [def_id, value] of values) {
+      ops.push({ ...ops[0], payload: { node_id: -1, def_id, value } });
+    }
+    const remappedOps = remapOutbox(ops, idMap, defs);
+    expect(remappedOps.slice(2).map((op) => op.payload.value)).toEqual(['[[#-2]]', '#-2', '[[#42]]', 42, 42]);
     expect(remappedOps[0].payload).toEqual({ node_id: 41, def_id: 101, value: '#42' });
     expect(remappedOps[1].payload).toEqual({ node_id: 42, notes: 'Back to [[#41]]' });
 
@@ -232,14 +241,30 @@ describe('LWW & ID Remapping', () => {
 });
 
 describe('WebKit-safe IndexedDB layer & Local JSON IO', () => {
-  it('persists client ID, offline opt-ins, local DBs, and exports/imports JSON', async () => {
-    const cid1 = await getOrCreateClientId();
-    const cid2 = await getOrCreateClientId();
+  it('checks the live outbox before disabling or replacing a cache, even after confirmation', async () => {
+    const dbKey = 'mount:work';
+    const engine = new SyncEngine({ dbKey, mode: 'synced', apiBase: '/work' });
+    const snapshot = { meta: engine.meta, tables: emptyTables(), lww: {}, idMap: {}, outbox: [] };
+    expect(await setMountCache(dbKey, snapshot)).toEqual([]);
+    const op = { op_id: 'a', type: 'node.rename', ts: 't', payload: {} };
+    await saveDbBundle({ ...snapshot, outbox: [op] });
+    expect(await setMountCache(dbKey, snapshot)).toEqual(['a']);
+    const pending = await setMountCache(dbKey, null);
+    expect(pending).toEqual(['a']);
+    await saveDbBundle({ ...snapshot, outbox: [{ ...op, op_id: 'b' }] });
+    expect(await setMountCache(dbKey, null, pending)).toEqual(['b']);
+    expect((await getOfflineOptIns())[dbKey]).toBe(true);
+    expect(await getOutboxCount(dbKey)).toBe(1);
+    expect(await setMountCache(dbKey, null, ['b'])).toEqual([]);
+    expect((await getOfflineOptIns())[dbKey]).toBeUndefined();
+    expect(await loadDbBundle(dbKey)).toBeNull();
+    engine.destroy();
+  });
+
+  it('persists client ID, local DBs, and exports/imports JSON', async () => {
+    const [cid1, cid2] = await Promise.all([getOrCreateClientId(), getOrCreateClientId()]);
     expect(cid1).toBeTruthy();
     expect(cid2).toBe(cid1);
-
-    await setOfflineOptIn('mount:work', true);
-    expect((await getOfflineOptIns())['mount:work']).toBe(true);
 
     const localMeta = await createLocalDb('Scratchpad');
     expect(localMeta.kind).toBe('local');
@@ -862,6 +887,88 @@ describe('Sync convergence (bugs found by the headless fuzz test)', () => {
   }
   const otherDeviceInsert = (id: number, seq: number) => ({
     seq, table: 'node', op: 'i', pk: { id }, row: makeNode({ id, name: `other ${id}` }), client_id: 'other', ts: '2026-01-01T00:00:00.000000Z',
+  });
+
+  it('keeps an online-only tab open for retry when the mount is unavailable', async () => {
+    const srv = mockServer();
+    const engine = new SyncEngine({ dbKey: 'mount:down', mode: 'online', apiBase: '/down', fetchFn: srv.fetch });
+    await engine.init();
+    const events: string[] = [];
+    engine.subscribe((ev) => events.push(ev.type));
+    srv.fetch.mockResolvedValueOnce(new Response('', { status: 503 }));
+    const op = await engine.enqueueOp('node.rename', { node_id: 1, name: 'New' });
+    expect(events).not.toContain('unmounted');
+    expect(engine.outbox).toEqual([op]);
+    await engine.syncNow();
+    expect(engine.outbox).toEqual([]);
+    engine.destroy();
+  });
+
+  it('isolates online tabs and ignores permanent ID redirects from older servers', async () => {
+    const srv = mockServer();
+    const opts = { dbKey: 'mount:online', mode: 'online' as const, apiBase: '/online', fetchFn: srv.fetch };
+    const first = new SyncEngine(opts);
+    const second = new SyncEngine(opts);
+    await Promise.all([first.init(), second.init()]);
+    expect(first.allocId()).toBe(second.allocId());
+    expect(first.getClientId()).not.toBe(second.getClientId());
+    srv.onPush = (ops) => ({
+      results: ops.map((op) => ({ op_id: op.op_id, status: 'applied' })),
+      stale_base: false,
+      id_map: { saved_search: { '1': 2 } },
+    });
+    await first.enqueueOp('saved_search.save', { temp_id: 1 });
+    expect(first.idMap.saved_search?.['1']).toBeUndefined();
+    expect(srv.urls.at(-1)).toBe('full');
+    first.destroy();
+    second.destroy();
+  });
+
+  it('preserves the original operation across read-only rejection and reload', async () => {
+    const srv = mockServer();
+    const dbKey = 'mount:waiting';
+    let refused = true;
+    const pushes: { file_uuid: string; ops: SyncOp[] }[] = [];
+    const fetchFn = async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        pushes.push(JSON.parse(String(init.body)));
+        if (refused) return new Response(JSON.stringify({ error: 'database is open read-only' }), { status: 403 });
+      }
+      return srv.fetch(input, init);
+    };
+    const opts = { dbKey, mode: 'synced' as const, apiBase: '/waiting', fetchFn };
+    const client = new TreenodeClient(opts);
+    await client.engine.init();
+    await client.renameNode(1, 'Waiting');
+    expect((await loadDbBundle(dbKey))?.outbox).toEqual(pushes[0].ops);
+    expect(client.readonly).toBe(true);
+    expect(pushes[0].file_uuid).toBe('u');
+    client.engine.destroy();
+    refused = false;
+    const reopened = new SyncEngine(opts);
+    await reopened.init();
+    await reopened.whenIdle();
+    expect(pushes[1]).toEqual(pushes[0]);
+    expect(reopened.tables.node[0].name).toBe('Waiting');
+    expect(reopened.meta.readonly).toBe(false);
+    expect(await getOutboxCount(dbKey)).toBe(0);
+    reopened.destroy();
+  });
+
+  it('keeps a pending edit bound to the database visible before a racing pull', async () => {
+    const srv = mockServer();
+    const engine = new SyncEngine({ dbKey: 'mount:race', mode: 'synced', apiBase: '/race', fetchFn: srv.fetch });
+    await engine.init();
+    srv.fetch.mockImplementationOnce(async () => {
+      engine.outbox = [{ op_id: 'edit', type: 'node.rename', ts: 't', payload: {} }];
+      return new Response(JSON.stringify({ full: true, file_uuid: 'replacement', readonly: false,
+        tables: emptyTables(), seq: 1, lww: {}, default_currency: 'USD' }));
+    });
+    await engine.syncNow();
+    expect(engine.meta.fileUuid).toBe('u');
+    expect(engine.meta.defaultCurrency).toBe('AUD');
+    expect(engine.tables.node[0].name).toBe('Root');
+    engine.destroy();
   });
 
   it('server changes pulled while edits are still queued are not lost', async () => {

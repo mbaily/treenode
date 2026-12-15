@@ -142,10 +142,12 @@ def _get_changes_since_in_snapshot(
     min_seq_raw = store.scalar("SELECT value FROM meta WHERE key = 'sync_min_seq'")
     min_seq = int(min_seq_raw) if min_seq_raw is not None else 1
 
-    if since < 0 or (since > 0 and since < min_seq - 1):
+    # A cursor can be ahead after restoring a backup with the same UUID.
+    # Zero is also a real cursor (a replica cloned when the DB was empty).
+    if since < min_seq - 1 or since > seq:
         return get_full_snapshot(store, default_currency=default_currency)
 
-    if since >= seq:
+    if since == seq:
         return {
             "full": False,
             "file_uuid": cur_uuid,

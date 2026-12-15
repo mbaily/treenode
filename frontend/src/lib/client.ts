@@ -191,7 +191,7 @@ export class TreenodeClient {
       ...g,
       before: remapTables(g.before, idMap),
       after: remapTables(g.after, idMap),
-      op: g.op ? remapOutbox([g.op], idMap)[0] : undefined,
+      op: g.op ? remapOutbox([g.op], idMap, this.tables.field_def)[0] : undefined,
     }));
   }
 
@@ -318,6 +318,7 @@ export class TreenodeClient {
       headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Requested-With': 'treenode' },
       body: JSON.stringify({
         client_id: this.engine.getClientId(),
+        file_uuid: this.engine.meta.fileUuid,
         ops: [{ op_id: this.engine.newOpId(), type, ts: monotonicUtcNow(), payload } satisfies SyncOp],
       }),
     });

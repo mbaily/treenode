@@ -1811,3 +1811,56 @@ def test_pwa_sw_does_not_serve_stale_static_asset_for_new_version_query(tmp_path
         srv.should_exit = True
         th.join(timeout=5)
         reg.close_all()
+
+
+def test_readonly_reconnect_and_cancel_cache_removal(tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    db = tmp_path / "work.db"
+    Store.open(db).close()
+    srv, th, reg, port = _start_multi_server({"work": db})
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+            context = browser.new_context()
+            pg = context.new_page()
+            pg.set_default_timeout(10000)
+            pg.goto(base)
+            toggle = pg.get_by_label("Enable offline mode for work")
+            toggle.click()
+            pg.get_by_text("Offline mode enabled for work").wait_for()
+            pg.goto(f"{base}/work/")
+            pg.get_by_label("new top-level node").wait_for()
+            context.set_offline(True)
+            pg.get_by_label("new top-level node").fill("Waiting for access")
+            pg.get_by_label("Add node", exact=True).click()
+            pg.locator("[data-sync-status='offline']", has_text="(1)").wait_for()
+
+            reg.mounts["work"].store.readonly = True
+            context.set_offline(False)
+            pg.locator("[data-sync-status='error']", has_text="1 pending").wait_for()
+            pg.goto(base)
+            pg.get_by_text("1 pending").wait_for()
+            dialogs = []
+
+            def cancel(dialog):
+                dialogs.append(dialog.message)
+                dialog.dismiss()
+
+            pg.on("dialog", cancel)
+            toggle.click()
+            pg.wait_for_function("() => !document.querySelector('input.toggle').disabled")
+            assert dialogs and "1 unsynced" in dialogs[0]
+            assert toggle.is_checked()
+            reg.mounts["work"].store.readonly = False
+            with pg.expect_response("**/api/sync/push") as pushed:
+                pg.goto(f"{base}/work/")
+            assert pushed.value.ok
+            pg.locator("#tree a", has_text="Waiting for access").wait_for()
+            assert reg.mounts["work"].store.scalar("SELECT count(*) FROM node WHERE name = 'Waiting for access'") == 1
+            browser.close()
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        reg.close_all()

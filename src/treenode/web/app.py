@@ -367,6 +367,13 @@ def build_routes(state: WebState) -> list[Route]:
             raise ValidationError("client_id is required")
         if not isinstance(ops_list, list):
             raise ValidationError("ops must be a list")
+        # Check before applying *any* ops, including undo/redo. Older clients
+        # omit file_uuid, so continue to accept those requests.
+        if "file_uuid" in body and body["file_uuid"] != ctx.store.file_uuid():
+            return JSONResponse({
+                "ok": False,
+                "error": "This mount now points to a different database. Reconnect to the original to sync.",
+            }, status_code=409)
         base_seq = body.get("base_seq")
         res = S.apply_sync_ops(
             ctx.store,

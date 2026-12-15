@@ -794,3 +794,16 @@ def test_node_favourite_v14_migration_and_offline_toggle_order(tmp_path):
         assert store.get("node", nid)["favourite"] == 1
     finally:
         store.close()
+
+
+def test_pull_outside_retained_history_requires_full_snapshot(store, monkeypatch):
+    ops.create_node(store, "Before pruning")
+    since = store.sync_seq()
+    ops.create_node(store, "Still in log")
+    # Simulate a client ahead of a restored backup and a client starting at
+    # zero after the first part of the change log has been pruned.
+    assert S.get_changes_since(store, store.sync_seq() + 1)["full"]
+    monkeypatch.setattr("treenode.core.store.MAX_SYNC_LOG", 500 - since)
+    store._maybe_prune_sync(500)
+    assert S.get_changes_since(store, 0)["full"]
+    assert not S.get_changes_since(store, since)["full"]

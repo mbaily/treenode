@@ -979,6 +979,15 @@
     }
   });
 
+  // Without an offline cache the tab holds the only copy until push succeeds.
+  let unsavedOnline = $derived(ctrl?.engine.mode === 'online' && ctrl.pendingCount > 0);
+  $effect(() => {
+    if (!unsavedOnline) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  });
+
   // Redirect cleanly if a mounted DB was removed on the server
   $effect(() => {
     if (ctrl?.unmounted && kind === 'server') {
@@ -997,6 +1006,7 @@
       onclick={(e) => {
         if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
           e.preventDefault();
+          if (unsavedOnline && !confirm('Unsynced edits are only in this tab. Leave and risk losing them?')) return;
           onGoMounts();
         }
       }}
@@ -1039,8 +1049,12 @@
     </div>
 
     {#if ctrl && ctrl.status === 'offline'}
-      <span class="badge badge-warning badge-xs shrink-0" title="Offline — edits queued locally" data-sync-status="offline">
+      <span class="badge badge-warning badge-xs shrink-0" title={ctrl.engine.mode === 'online' ? 'Offline — keep this tab open until edits sync' : 'Offline — edits queued locally'} data-sync-status="offline">
         offline{#if ctrl.pendingCount > 0} ({ctrl.pendingCount}){/if}
+      </span>
+    {:else if ctrl && ctrl.status === 'error'}
+      <span class="badge badge-warning badge-xs shrink-0" title={ctrl.engine.lastError ?? 'Sync failed'} data-sync-status="error">
+        sync failed{#if ctrl.pendingCount > 0} ({ctrl.pendingCount} pending){/if}
       </span>
     {:else if ctrl && showPendingBadge && ctrl.pendingCount > 0}
       <span class="badge badge-info badge-xs shrink-0" title="Syncing {ctrl.pendingCount} pending change(s) to server" data-sync-status="pending">

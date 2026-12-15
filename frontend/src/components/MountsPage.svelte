@@ -11,7 +11,7 @@
     loadDbBundle,
     resetWriteStats,
     saveDbBundle,
-    setOfflineOptIn,
+    setMountCache,
     writeStatsEnabled,
     type WriteStats,
   } from '../lib/idb';
@@ -108,14 +108,15 @@
       // Show opted-in cached mounts when server is unreachable
       const cachedMounts: MountInfo[] = [];
       for (const m of metas) {
-        if (m.kind === 'synced' && m.mountName) {
+        const name = m.mountName ?? (m.dbKey.startsWith('mount:') ? m.dbKey.slice(6) : null);
+        if (m.kind === 'synced' && name) {
           const bundle = await loadDbBundle(m.dbKey);
           const cnt = bundle ? [...new NodeIndex(bundle.tables.node).walk()].length : 0;
           cachedMounts.push({
-            name: m.mountName,
+            name,
             path: '(cached offline)',
             readonly: m.readonly,
-            url: `${cleanPrefix()}/${m.mountName}/`,
+            url: `${cleanPrefix()}/${name}/`,
             nodes: cnt,
             file_uuid: m.fileUuid,
           });
@@ -127,44 +128,41 @@
     }
   }
 
-  async function toggleOffline(m: MountInfo) {
+  async function toggleOffline(m: MountInfo, checkbox: HTMLInputElement) {
     const dbKey = `mount:${m.name}`;
-    const next = !offlineOptIns[dbKey];
+    // The native checkbox toggles before the async operation can fail or be cancelled.
+    checkbox.checked = Boolean(offlineOptIns[dbKey]);
+    if (checkbox.checked) return clearCache(m, true);
     busyKey = dbKey;
     try {
-      await setOfflineOptIn(dbKey, next);
-      if (next) {
-        // Pre-warm cache immediately from /<name>/api/sync/full
-        const resp = await fetch(`${cleanPrefix()}/${m.name}/api/sync/full`, {
-          credentials: 'same-origin',
-          headers: { Accept: 'application/json' },
-        });
-        if (!resp.ok) throw new Error(`Sync failed (${resp.status})`);
-        const snap = await resp.json();
-        await saveDbBundle({
-          meta: {
-            dbKey,
-            kind: 'synced',
-            mountName: m.name,
-            title: snap.title || m.name,
-            fileUuid: snap.file_uuid,
-            seq: snap.seq,
-            readonly: Boolean(snap.readonly),
-            defaultCurrency: snap.default_currency || 'AUD',
-            lastSyncedAt: new Date().toISOString(),
-            createdAt: new Date().toISOString(),
-            nextTempId: -1,
-          },
-          tables: snap.tables,
-          outbox: [],
-          lww: snap.lww || {},
-          idMap: {},
-        });
-        showToast('mounts.offline_enabled', `Offline mode enabled for ${m.name}`);
-      } else {
-        await deleteDbBundle(dbKey);
-        showToast('mounts.offline_disabled', `Offline cache cleared for ${m.name}`);
-      }
+      // Pre-warm cache immediately from /<name>/api/sync/full
+      const resp = await fetch(`${cleanPrefix()}/${m.name}/api/sync/full`, {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      if (!resp.ok) throw new Error(`Sync failed (${resp.status})`);
+      const snap = await resp.json();
+      const pending = await setMountCache(dbKey, {
+        meta: {
+          dbKey,
+          kind: 'synced',
+          mountName: m.name,
+          title: snap.title || m.name,
+          fileUuid: snap.file_uuid,
+          seq: snap.seq,
+          readonly: Boolean(snap.readonly),
+          defaultCurrency: snap.default_currency || 'AUD',
+          lastSyncedAt: new Date().toISOString(),
+          createdAt: new Date().toISOString(),
+          nextTempId: -1,
+        },
+        tables: snap.tables,
+        outbox: [],
+        lww: snap.lww || {},
+        idMap: {},
+      });
+      if (pending.length) throw new Error('Unsynced edits found. Clear the old cache before replacing it.');
+      showToast('mounts.offline_enabled', `Offline mode enabled for ${m.name}`);
       await refreshAll();
     } catch (e) {
       showToast('mounts.offline_failed', (e as Error).message || 'Failed to update offline setting', true);
@@ -173,18 +171,20 @@
     }
   }
 
-  async function clearCache(m: MountInfo) {
+  async function clearCache(m: MountInfo, fromToggle = false) {
     const dbKey = `mount:${m.name}`;
-    const pending = outboxCounts[dbKey] || 0;
-    if (pending > 0 && !confirm(`${pending} unsynced local change(s) will be discarded. Clear cache anyway?`)) {
-      return;
-    }
     busyKey = dbKey;
     try {
-      await setOfflineOptIn(dbKey, false);
-      await deleteDbBundle(dbKey);
-      showToast('mounts.cache_cleared', `Cleared local cache for ${m.name}`);
+      let pending = await setMountCache(dbKey, null);
+      while (pending.length) {
+        if (!confirm(`${pending.length} unsynced local change(s) will be discarded. Clear cache anyway?`)) return;
+        pending = await setMountCache(dbKey, null, pending);
+      }
+      if (fromToggle) showToast('mounts.offline_disabled', `Offline cache cleared for ${m.name}`);
+      else showToast('mounts.cache_cleared', `Cleared local cache for ${m.name}`);
       await refreshAll();
+    } catch (e) {
+      showToast('mounts.offline_failed', (e as Error).message || 'Failed to clear cache', true);
     } finally {
       busyKey = null;
     }
@@ -377,7 +377,7 @@
                         checked={opted}
                         disabled={busyKey === dbKey || serverOffline}
                         aria-label="Enable offline mode for {m.name}"
-                        onchange={() => toggleOffline(m)}
+                        onchange={(e) => toggleOffline(m, e.currentTarget)}
                       />
                       <span class="text-xs">{opted ? 'Cached' : 'Online'}</span>
                     </label>

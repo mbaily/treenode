@@ -4,6 +4,7 @@
  */
 
 import type { DbTables, IdMap, LwwMap, SyncOp, TableName } from './types';
+import { pyCmp, pyStrip } from './domain/pystr';
 import { TABLE_PKS } from './types';
 import { remapPlannerSessionDict, remapPlannerStateKey, stableJsonStringify } from './domain/planner';
 
@@ -72,7 +73,7 @@ export function lwwWins(
   const [curTs, curWriter] = current;
   if (ts !== curTs) return ts > curTs;
   if (writer === curWriter) return true;
-  return writer > curWriter;
+  return pyCmp(writer, curWriter) > 0;
 }
 
 export function mergeLwwMaps(base: LwwMap, incoming: LwwMap): LwwMap {
@@ -251,7 +252,7 @@ export function remapTables(tables: DbTables, idMap: IdMap): DbTables {
 }
 
 /** Remap temporary IDs inside pending outbox ops. */
-export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
+export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_def']): SyncOp[] {
   const nmap = idMap.node;
   const tmap = idMap.type;
   const fmap = idMap.field_def;
@@ -277,6 +278,7 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
   return ops.map((op) => {
     const p = { ...op.payload };
     if ('node_id' in p) p.node_id = mapVal(nmap, p.node_id);
+    if ('carry_from_id' in p) p.carry_from_id = mapVal(nmap, p.carry_from_id);
     if ('target_id' in p) p.target_id = mapVal(nmap, p.target_id);
     if ('src_node_id' in p) p.src_node_id = mapVal(nmap, p.src_node_id);
     if ('dst_node_id' in p) p.dst_node_id = mapVal(nmap, p.dst_node_id);
@@ -324,11 +326,17 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap): SyncOp[] {
     if (typeof p.notes === 'string' && nmap) {
       p.notes = remapWikilinksText(p.notes, nmap);
     }
-    if (typeof p.value === 'string' && nmap) {
-      if (/^#-\d+$/.test(p.value.trim())) {
-        const m = nmap[p.value.trim().slice(1)];
-        if (m !== undefined) p.value = `#${m}`;
-      } else {
+    // Match remote_sync._remap_outbox_payload. A literal '#-2' in a
+    // text field or '[[#-2]]' in a string field must survive unchanged.
+    if (op.type === 'field_value.set' && nmap) {
+      const kind = defs.find((d) => d.id === p.def_id)?.kind;
+      if (kind === 'node_link') {
+        const match = /^(#?)(-\d+)$/.exec(pyStrip(String(p.value)));
+        if (match && nmap[match[2]] !== undefined) {
+          const id = nmap[match[2]];
+          p.value = match[1] ? `#${id}` : id;
+        }
+      } else if (kind === 'text' && typeof p.value === 'string') {
         p.value = remapWikilinksText(p.value, nmap);
       }
     }
