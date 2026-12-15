@@ -8,6 +8,15 @@ DATA_TABLES = ("type", "type_default_tag", "node", "node_tag", "field_def", "fie
                "bookmark", "saved_search")
 
 
+@pytest.fixture(autouse=True)
+def _replay_fixed_future_timestamps(monkeypatch):
+    """Tests order sync ops with fixed timestamps in the 2030s. The server
+    clamps far-future op timestamps to its own clock (S32); allow them here."""
+    from treenode.core import sync
+
+    monkeypatch.setattr(sync, "LWW_CLOCK_AHEAD", None)
+
+
 @pytest.fixture
 def store():
     s = Store.memory()

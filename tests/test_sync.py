@@ -1703,3 +1703,32 @@ def test_stale_profile_and_type_field_delete_keep_newer_dependents(store):
     res = S.apply_sync_ops(store, "c1", [_op("fd", "field_def.delete", {"def_id": did}, _S31[2])])
     assert res["results"][0]["status"] == "lww_skipped"
     assert store.get("field_def", did) is not None
+
+
+# =============================================================================
+# S32 (v0.1.58)
+# =============================================================================
+
+def test_far_future_op_timestamp_cannot_block_later_edits(store, monkeypatch):
+    """S32: a device with its clock set ahead stamped LWW with its own
+    (future) time, so every other writer's edit to those fields was skipped
+    until real time caught up. Rows already fell back to the server clock."""
+    from datetime import UTC, datetime, timedelta
+
+    monkeypatch.setattr(S, "LWW_CLOCK_AHEAD", S.MAX_CLIENT_CLOCK_AHEAD)
+    n = ops.create_node(store, "N")
+    res = S.apply_sync_ops(store, "skewed", [_op("a", "node.rename", {"node_id": n, "name": "Skewed"},
+                                                  "2099-01-01T00:00:00Z")])
+    assert res["results"][0]["status"] == "applied"
+    stamp = store.scalar("SELECT ts FROM sync_lww WHERE entity_key = ?", (f"node:{n}:name",))
+    assert stamp < "2099"
+    assert store.get("node", n)["modified_at"] == stamp
+    now = datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    res = S.apply_sync_ops(store, "honest", [_op("b", "node.rename", {"node_id": n, "name": "Now"}, now)])
+    assert res["results"][0]["status"] == "applied"
+    assert store.get("node", n)["name"] == "Now"
+    # A timestamp within the allowed skew is kept as sent.
+    near = (datetime.now(UTC) + timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    res = S.apply_sync_ops(store, "c3", [_op("c", "node.rename", {"node_id": n, "name": "Near"}, near)])
+    assert res["results"][0]["status"] == "applied"
+    assert store.scalar("SELECT ts FROM sync_lww WHERE entity_key = ?", (f"node:{n}:name",)) == S.normalize_ts(near)

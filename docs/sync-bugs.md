@@ -8,10 +8,20 @@ Record each reproducible failure with a stable ID, date or release, affected cli
 | --- | --- | --- |
 | Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25, S27, S29 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling", "after its parent", "at index 2") pick their target on the server at replay: add, remove or move a sibling first. Send an anchor (`parent_ids`, `before_id`) and keep the old form as fallback. |
 | Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26, S28, S30, S31 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash, snapshot restore, field delete) rather than on named fields: each row they touch needs its own LWW check. Deletes cascade too: check what hangs off the target (nodes of a type, children of a trashed node, values and subtype overrides of a field, contexts and state of a planner profile). Also check tables with no LWW key at all (S26: `node_branch`). |
-| Representation | S07, S11, S12, S20, S21 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. |
+| Representation | S07, S11, S12, S20, S21, S32 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. Include a client whose clock is wrong: every timestamp the server stores (rows and LWW) should use the same bounds. |
 | Poison op | S23 | Send a payload with a missing ID, `null` number or wrong type. One bad op must fail alone; the rest of the batch and later pushes must still apply. |
 
 A client and server can agree on the wrong result. For example, both can finish with a link to the replacement node in S08. Assert what the user selected before disconnecting.
+
+## 2026-12-16 · v0.1.58
+
+### S32 · Representation · A device with its clock set ahead blocked everyone else's edits
+
+The server used an op's own timestamp as its LWW stamp, however far in the future. `row_stamp` already ignored a timestamp more than five minutes ahead of the server clock for the row itself, but `sync_lww` kept it. One edit from a phone with the wrong date (for example a year ahead) therefore won every later edit to that field from every other device, all skipped as stale, until real time caught up. The row and its LWW stamp also disagreed.
+
+`apply_sync_ops` now applies the same bound to the LWW stamp (`LWW_CLOCK_AHEAD`, default `MAX_CLIENT_CLOCK_AHEAD`). An op stamped further ahead counts as made now on the server. Normal skew within five minutes is kept as sent. The test suite orders ops with fixed 2030s timestamps, so `conftest.py` switches the bound off. The regression test switches it back on.
+
+Regression coverage is `test_far_future_op_timestamp_cannot_block_later_edits` in [test_sync.py](../tests/test_sync.py).
 
 ## 2026-12-16 · v0.1.57
 

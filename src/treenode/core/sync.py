@@ -21,9 +21,9 @@ from treenode.core import typesys as T
 from treenode.core import versioning as V
 from treenode.core.fields import Kind
 from treenode.core.query import resolve_node_ref, run_query, strip_query_prefix
-from treenode.core.store import ConflictError, Store, import_inventory
+from treenode.core.store import MAX_CLIENT_CLOCK_AHEAD, ConflictError, Store, import_inventory
 from treenode.core.tags import normalize_tag
-from treenode.db.schema import ROOT_TYPE_ID, SCHEMA_VERSION, utc_now
+from treenode.db.schema import ROOT_TYPE_ID, SCHEMA_VERSION, monotonic_utc_now, utc_now
 from treenode.errors import (
     NameConflictError,
     NotFoundError,
@@ -54,6 +54,11 @@ SYNC_TABLES: tuple[str, ...] = (
 _MALFORMED_OP_ERRORS: tuple[type[Exception], ...] = (
     AssertionError, AttributeError, KeyError, TypeError, ValueError, sqlite3.IntegrityError,
 )
+
+# How far ahead of the server an op's timestamp may be and still be used as
+# its LWW stamp (rows already fall back to the server clock: `row_stamp`).
+# Tests replay fixed future timestamps and switch this off (conftest.py).
+LWW_CLOCK_AHEAD: Any = MAX_CLIENT_CLOCK_AHEAD
 
 _TEMP_WIKILINK_RE = re.compile(r"\[\[([ \t]*)#(-\d+)(?=[ \t]*(?:\\?\||\]|#))")
 
@@ -458,6 +463,10 @@ def apply_sync_ops(
             op_id = str(raw_op.get("op_id") or "")
             op_type = str(raw_op.get("type") or "")
             ts = normalize_ts(raw_op.get("ts"))
+            if LWW_CLOCK_AHEAD is not None:
+                # A device with its clock set ahead would otherwise win every
+                # field it touched until real time caught up with it.
+                ts = _clamp_ts(ts, LWW_CLOCK_AHEAD)
             payload = raw_op.get("payload") if isinstance(raw_op.get("payload"), dict) else {}
 
             if not op_id or not op_type:
@@ -540,6 +549,13 @@ def _lww_newer_prefixes(store: Store, prefixes: list[str], ts: str, writer: str)
         ) is not None:
             return True
     return False
+
+
+def _clamp_ts(ts: str, ahead: Any) -> str:
+    """`ts` (normalized), or the server's clock if `ts` is more than `ahead` in its future."""
+    now = monotonic_utc_now()
+    limit = (datetime.fromisoformat(now[:-1] + "+00:00") + ahead).isoformat(timespec="microseconds")
+    return now if ts > limit.replace("+00:00", "Z") else ts
 
 
 def _is_temp_id(val: Any) -> bool:
