@@ -1664,3 +1664,42 @@ def test_stale_type_delete_and_trash_keep_newer_members(store):
     }, _S30[2])])
     assert res["results"][0]["status"] == "applied"
     assert store.get("field_def", d1) is not None and store.get("field_def", d2) is None
+
+
+# =============================================================================
+# S31 (v0.1.57)
+# =============================================================================
+
+_S31 = [f"2038-01-01T00:00:0{i}Z" for i in range(8)]
+
+
+def test_stale_profile_and_type_field_delete_keep_newer_dependents(store):
+    """S31: planner_profile.delete drops the profile's contexts and planner
+    state, and deleting a type field drops subtypes' overrides of it. A stale
+    offline delete removed ones another writer had added after it."""
+    pid = ops.create_planner_profile(store, "Work")
+    res = S.apply_sync_ops(store, "c2", [_op("c", "planner_context.save", {
+        "profile_id": pid, "name": "Calls", "tags": ["call"], "temp_id": -1,
+    }, _S31[3])])
+    cid = res["id_map"]["planner_context"]["-1"]
+    res = S.apply_sync_ops(store, "c1", [_op("d", "planner_profile.delete", {"profile_id": pid}, _S31[2])])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert store.get("planner_context", cid) is not None
+
+    home = ops.create_planner_profile(store, "Home")
+    S.apply_sync_ops(store, "c2", [_op("cfg", "planner_state.set_config", {"profile_id": home, "config": {"x": 1}}, _S31[3])])
+    res = S.apply_sync_ops(store, "c1", [_op("d2", "planner_profile.delete", {"profile_id": home}, _S31[2])])
+    assert res["results"][0]["status"] == "lww_skipped"
+    res = S.apply_sync_ops(store, "c1", [_op("d4", "planner_profile.delete", {"profile_id": home}, _S31[4])])
+    assert res["results"][0]["status"] == "applied"
+    assert store.get("planner_profile", home) is None
+
+    tid = ops.create_type(store, "Task")
+    sub = ops.create_type(store, "Bug", parent_id=tid)
+    did = ops.add_field_def(store, "type", tid, "Score", Kind.INTEGER)
+    S.apply_sync_ops(store, "c2", [_op("o", "field_def.override", {
+        "type_id": sub, "base_def_id": did, "default_value": "3",
+    }, _S31[3])])
+    res = S.apply_sync_ops(store, "c1", [_op("fd", "field_def.delete", {"def_id": did}, _S31[2])])
+    assert res["results"][0]["status"] == "lww_skipped"
+    assert store.get("field_def", did) is not None

@@ -1398,9 +1398,14 @@ def _apply_one(
             return _res("lww_skipped", reason="stale field_def delete")
         # Deleting a field deletes every value of it, including values
         # another writer set after the delete was made.
-        if _lww_newer(store, [f"fv:{r['node_id']}:{did}" for r in store.read(
-                "SELECT node_id FROM field_value WHERE field_def_id = ?", (did,))], ts, writer):
-            return _res("lww_skipped", reason="field has newer values")
+        if _lww_newer(store, [
+            *(f"fv:{r['node_id']}:{did}" for r in store.read(
+                "SELECT node_id FROM field_value WHERE field_def_id = ?", (did,))),
+            # Subtypes' overrides of a type field are deleted with it.
+            *(f"fdef:{r['id']}" for r in store.read(
+                "SELECT id FROM field_def WHERE overrides_def_id = ?", (did,))),
+        ], ts, writer):
+            return _res("lww_skipped", reason="field has newer values or overrides")
         with _action("Delete field"):
             ops.delete_field_def(store, did)
         return _res()
@@ -2034,6 +2039,17 @@ def _apply_one(
             return _res("lww_skipped", reason="already deleted")
         if not lww_wins(store, f"pp:{pid}", ts, writer):
             return _res("lww_skipped", reason="stale planner profile delete")
+        # The delete also drops the profile's contexts and saved planner state.
+        from treenode.core.planner import planner_state_key
+
+        state_keys = [planner_state_key(k, pid) for k in ("config", "session")]
+        if pid == 1:
+            state_keys += ["config", "session"]
+        if _lww_newer(store, [
+            *(f"pc:{r['id']}" for r in store.read("SELECT id FROM planner_context WHERE profile_id = ?", (pid,))),
+            *(f"ps:{k}" for k in state_keys),
+        ], ts, writer):
+            return _res("lww_skipped", reason="planner profile changed since delete")
         with _action("Delete planner profile"):
             ops.delete_planner_profile(store, pid)
         return _res()
