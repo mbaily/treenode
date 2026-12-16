@@ -107,6 +107,90 @@ Implement the move rules once in Rust, call them from Python on the server and T
 
 The experiment should cover an offline-created sibling, an intervening insertion, a deleted or moved anchor, a lost acknowledgement, undo followed by a restart, and an older cached browser reconnecting. Check the intended destination, the durable queue and the number of times the edit took effect. Use the results to decide whether to expand the shared core.
 
+## How the shared Rust core would use storage
+
+Use **thin storage adapters around a functional core**. Rust decides what an edit means and which records must change. Each adapter reads the required data, commits the changes using its database's transaction mechanism and reports the outcome to the core. This is an application of hexagonal architecture, also known as ports and adapters.
+
+```text
+Python TUI and server                 Svelte browser
+         │                                  │
+    PyO3 / native                      WebAssembly
+         │                                  │
+         └──────── Same Rust source ────────┘
+                 Domain and sync rules
+                  ↑                 ↓
+          State and outcomes    Changesets
+                  │                 │
+         ┌────────┴─────────────────┴───────┐
+    SQLite adapter                  IndexedDB adapter
+    TUI and server              Cached and local browsers
+```
+
+The two builds run independently. An online-only browser can run the same rules against in-memory state and send commands to the server without maintaining an IndexedDB replica.
+
+### Choose the boundary between Rust and the databases
+
+One option is to give Rust a common storage interface with methods such as `get_node`, `get_children`, `get_fields` and `commit`. That lets domain operations request individual records as they run. It also makes those operations responsible for coordinating reads across SQLite's synchronous calls and IndexedDB's asynchronous requests.
+
+For treenode, prefer **pure operations that return changesets**. The host supplies the relevant state, the command and context such as the operation ID and timestamp. The same inputs should produce the same plan in both builds.
+
+```rust
+fn execute(
+    state: &State,
+    command: Command,
+    context: &Context,
+) -> Result<ChangeSet, DomainError>
+```
+
+The sync state machine can call `execute` and request a commit as one of its effects. Keep the command that travels between devices separate from the changeset calculated for a particular database revision. The server evaluates the command against its own current state before committing any writes.
+
+### Example of an atomic move
+
+For the command “move B under A immediately before C”, the core would produce a plan covering four things.
+
+| Part of the changeset | Example |
+| --- | --- |
+| Preconditions | B still has its expected parent, C still belongs to A, and the relevant sibling lists and ancestry have not changed since planning. |
+| Mutations | Change B's parent, adjust affected sibling positions and update the required metadata. |
+| Undo information | Record B's previous parent and position, along with the conditions under which the move can safely be reversed. |
+| Sync information | On a replica, queue the original command with its operation UUID, target UUIDs and observed revision. On the server, record the operation's result for retries. |
+
+**Check the preconditions and write the changes in the same transaction.** Another tab could insert a sibling after Rust computed the positions but before the adapter starts writing. Checking B and C alone would miss that insertion. A first implementation could check a database revision that advances on every relevant write. More selective checks could follow if unrelated edits cause too many retries.
+
+If a check fails, abort the transaction and return fresh state to Rust. The core can then recalculate positions around the original anchor or report a conflict if the destination is no longer valid. Report success only after the transaction commits.
+
+### Responsibilities of each layer
+
+| Layer | Responsibilities |
+| --- | --- |
+| Shared Rust core | Tree and field rules, validation, identity, queries, conversions, imports, exports, conflict policy, undo semantics and changeset planning |
+| SQLite adapter | Read rows, resolve local keys and apply domain changes through `Store.action()` so undo and sync tracking stay atomic. Keep server receipts in the same transaction as the corresponding edits. |
+| IndexedDB adapter | Read and write plain records, check for concurrent tab changes, preserve unrelated queued edits and commit changed rows with their queue updates. |
+| Host and UI | Network transport, authentication, clocks, browser lifecycle, rendering, keyboard and touch interaction |
+
+For IndexedDB, complete any network calls and other asynchronous work outside the write transaction. During the transaction, await only IndexedDB requests. This keeps the transaction short and avoids early commits on WebKit.
+
+### Share the logical model and allow different storage layouts
+
+| Logical data | SQLite | IndexedDB |
+| --- | --- | --- |
+| Nodes and fields | Relational tables with local integer keys | Individual records keyed by database, table and primary key |
+| Notes | Node column | Separate notes records so a small tree edit need not rewrite a large note |
+| Pending replica edits | `sync_outbox` | Ordered outbox records |
+| Sync progress | Database metadata and change tracking | Cached state, cursor and conflict metadata |
+
+Keep physical indexes and migrations specific to each adapter. Preserve incremental browser writes to limit phone storage activity.
+
+Use a hybrid loading strategy. Keep the tree index, identities, names, type definitions and frequently used sync metadata in memory. Load large notes, field values, snapshots and older history as operations need them. If the core needs more records, it can describe the missing data so the host can fetch it and resume planning before opening the write transaction.
+
+### Add a simulated storage adapter
+
+Run the same Rust operations against an in-memory adapter that can inject stale reads, concurrent writes, transaction aborts, storage exhaustion and crashes. Keep committed state separate from pending writes so a simulated restart discards only uncommitted work. Compare each outcome with the independent reference model. Replay representative failures against real SQLite and IndexedDB to check that the adapters honour the same guarantees.
+
+### Consider SQLite in the browser separately
+
+SQLite compiled to WebAssembly with the browser's Origin Private File System (OPFS) could allow more SQL and schema reuse. It would also require migrating existing browser data and testing bundle size, multi-tab coordination, offline recovery and Safari compatibility. Keep IndexedDB for the first experiment so the team can evaluate the shared Rust rules independently of a storage migration.
+
 ## Where CRDTs fit
 
 Conflict-free replicated data types can provide convergence for operations with well-defined merge rules. A tree editor also needs policies for moves that could form cycles, sibling ordering, cascading deletes, unique names, typed fields, snapshots and undo. A convergent result can still violate the user's intent, as S25 illustrates. Evaluate CRDTs for individual features with clear merge semantics before considering a wider redesign.
