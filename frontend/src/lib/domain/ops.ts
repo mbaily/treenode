@@ -1153,6 +1153,8 @@ export function sortChildren(
     let c = 0;
     if (ka.num !== undefined && kb.num !== undefined) {
       c = ka.num < kb.num ? -1 : ka.num > kb.num ? 1 : 0;
+    } else if (ka.num !== undefined || kb.num !== undefined) {
+      c = ka.num !== undefined ? -1 : 1;
     } else {
       c = pyCmp(ka.text, kb.text);
       if (c === 0 && ka.tie !== undefined && kb.tie !== undefined) {
@@ -1484,13 +1486,12 @@ export function moveNodes(
   return roots;
 }
 
-export function shiftNodes(ctx: OpContext, ids: number[], delta: number): boolean {
+export function shiftNodes(ctx: OpContext, ids: number[], delta: number, moved: number[] = []): boolean {
   for (const i of ids) requireLive(ctx.index, i);
   const step = delta < 0 ? -1 : 1;
   const roots = ctx.index.topmost(ids);
   const ordered = step < 0 ? roots : [...roots].reverse();
   const blocked = new Set<number>();
-  let moved = false;
   for (const r of ordered) {
     const row = getNode(ctx.tables, r);
     const sibs = liveSiblings(ctx.tables, row.parent_id).map((s) => s.id);
@@ -1501,13 +1502,15 @@ export function shiftNodes(ctx: OpContext, ids: number[], delta: number): boolea
     }
     detachNode(ctx.tables, r);
     attachNode(ctx.tables, r, row.parent_id, j);
-    moved = true;
+    moved.push(r);
   }
   ctx.index.rebuild(ctx.tables.node);
-  return moved;
+  if (step > 0) moved.reverse();
+  return moved.length > 0;
 }
 
-export function indentNodes(ctx: OpContext, ids: number[]): void {
+export function indentNodes(ctx: OpContext, ids: number[]): number[] {
+  const moved: number[] = [];
   for (const i of ids) requireLive(ctx.index, i);
   for (const r of ctx.index.topmost(ids)) {
     const row = getNode(ctx.tables, r);
@@ -1518,11 +1521,14 @@ export function indentNodes(ctx: OpContext, ids: number[]): void {
     detachNode(ctx.tables, r);
     attachNode(ctx.tables, r, newParent, null);
     getNode(ctx.tables, newParent).expanded = 1;
+    moved.push(r);
   }
   ctx.index.rebuild(ctx.tables.node);
+  return moved;
 }
 
-export function outdentNodes(ctx: OpContext, ids: number[]): void {
+export function outdentNodes(ctx: OpContext, ids: number[]): number[] {
+  const moved: number[] = [];
   for (const i of ids) requireLive(ctx.index, i);
   for (const r of [...ctx.index.topmost(ids)].reverse()) {
     const row = getNode(ctx.tables, r);
@@ -1530,8 +1536,10 @@ export function outdentNodes(ctx: OpContext, ids: number[]): void {
     const parent = getNode(ctx.tables, row.parent_id);
     detachNode(ctx.tables, r);
     attachNode(ctx.tables, r, parent.parent_id, parent.position + 1);
+    moved.push(r);
   }
   ctx.index.rebuild(ctx.tables.node);
+  return moved.reverse();
 }
 
 export function cloneNodes(

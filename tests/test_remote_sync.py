@@ -2533,3 +2533,72 @@ def test_replica_undo_cannot_delete_merged_create(tmp_path, store, when):
         assert canonical_tables(store) == canonical_tables(replica)
     finally:
         replica.close()
+
+
+@pytest.mark.parametrize("with_tail", [False, True])
+def test_replica_outdent_keeps_sibling_order(tmp_path, store, with_tail):
+    p = ops.create_node(store, "Parent")
+    kids = [ops.create_node(store, name, p) for name in "ABC"]
+    tail = [ops.create_node(store, "Tail")] if with_tail else []
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.outdent_nodes(replica, kids[::-1])
+        expected = [p, *kids, *tail]
+        assert replica.index.children(None) == expected
+        assert not sync_once(replica, transport=transport).conflicts
+        assert store.index.children(None) == expected
+        assert replica.index.children(None) == expected
+    finally:
+        replica.close()
+
+
+def test_replica_new_child_keeps_chosen_default_type(tmp_path, store):
+    folder = ops.create_type(store, "Folder")
+    task = ops.create_type(store, "Task")
+    note = ops.create_type(store, "Note")
+    field = ops.add_field_def(store, "type", task, "Done", "checkbox")
+    ops.set_type_child_type(store, folder, task)
+    parent = ops.create_node(store, "Project", type_id=folder)
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        child = ops.create_node(replica, "Draft", parent)
+        ops.set_field_value(replica, child, field, True)
+        ops.set_type_child_type(store, folder, note)
+        result = sync_once(replica, transport=transport)
+        real = result.remapped["node"][str(child)]
+        assert store.get("node", real)["type_id"] == task
+        assert ops.node_values(store, real)[field] is True
+        assert not result.conflicts
+        assert canonical_tables(store) == canonical_tables(replica)
+    finally:
+        replica.close()
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_replica_shift_keeps_sibling_target(tmp_path, store, multiple):
+    a, b, c, d = [ops.create_node(store, name) for name in "ABCD"]
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        if multiple:
+            # Insert after B after cloning but before the newer local edit.
+            # A is blocked, C and D are meant to go before B.
+            x = ops.create_node(store, "X", position=2)
+            assert ops.shift_nodes(replica, [d, a, c], -1)
+            expected = [a, c, d, b, x]
+        else:
+            assert ops.shift_node(replica, a, 2)
+            expected = [b, c, a, d]
+        assert not sync_once(replica, transport=transport).conflicts
+        assert store.index.children(None) == expected
+        assert replica.index.children(None) == expected
+    finally:
+        replica.close()

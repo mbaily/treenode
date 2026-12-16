@@ -1795,3 +1795,36 @@ def test_stale_kind_change_cannot_discard_newer_time(store):
     reply = S.apply_sync_ops(store, "phone", [_op("later", "field_def.update", change, _S22[4])])
     assert reply["results"][0]["status"] == "applied"
     assert store.get("field_def", did)["kind"] == "date"
+
+
+@pytest.mark.parametrize("key", ["Straße", "STRASSE"])
+def test_mixed_field_sort_matches_browser(store, key):
+    p = ops.create_node(store, "Parent")
+    ops.create_node(store, "Missing", p)
+    for name, kind, value in [("Text", "string", "alpha"), ("Ten", "integer", "10"), ("Two", "integer", "2")]:
+        child = ops.create_node(store, name, p)
+        did = ops.add_field_def(store, "node", child, "Straße", kind)
+        ops.set_field_value(store, child, did, value)
+    for descending, expected in [(False, ["Two", "Ten", "Text"]), (True, ["Text", "Ten", "Two"])]:
+        r = S.apply_sync_ops(store, "phone", [_op(str(descending), "node.sort", {
+            "parent_id": p, "key": key, "descending": descending,
+        }, _S22[1])])
+        assert r["results"][0]["status"] == "applied"
+        assert _child_names(store, p) == [*expected, "Missing"]
+
+
+def test_retried_browser_undo_returns_receipt_once(store):
+    with TestClient(create_app(store), headers=API_HDR) as client:
+        def push(*edits):
+            response = client.post("/api/sync/push", json={"client_id": "phone", "ops": edits})
+            assert response.status_code == 200
+            return response.json()["results"]
+
+        push(_op("first", "node.create", {"name": "First", "temp_id": -1}, _S22[1]),
+             _op("second", "node.create", {"name": "Second", "temp_id": -2}, _S22[2]))
+        undo = _op("undo", "undo", {}, _S22[3])
+        receipt, = push(undo)
+        retry, = push(undo)
+        assert receipt["status"] == "applied" and receipt["label"]
+        assert retry == {**receipt, "duplicate": True}
+        assert _child_names(store, None) == ["First"]

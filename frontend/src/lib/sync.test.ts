@@ -2171,3 +2171,138 @@ describe('Pending edits during reconnect', () => {
     expect(offline.meta.defaultCurrency).toBe('EUR');
   });
 });
+
+describe('Offline tree edits and history', () => {
+  const offline = async () => { throw new TypeError('offline'); };
+
+  it('queues the actual child type, including an inherited temporary type', async () => {
+    const client = new TreenodeClient({ dbKey: 'mount:types', mode: 'synced', apiBase: '', fetchFn: offline });
+    const folder = await client.createType('Folder', 1);
+    const task = await client.createType('Task', 1);
+    await client.setTypeChildType(folder, task);
+    const parentId = await client.createNode('Project', { typeId: folder });
+    await client.createNode('Draft', { parentId });
+    const create = client.engine.outbox.at(-1)!;
+    client.engine.destroy();
+    expect(create.payload.type_id).toBe(task);
+    expect(remapOutbox([create], { type: { [task]: 42 } }, [])[0].payload.type_id).toBe(42);
+  });
+
+  it('sorts mixed values with numbers first, missing last and Unicode field lookup', async () => {
+    const client = new TreenodeClient({ dbKey: 'mount:sort', mode: 'synced', apiBase: '', fetchFn: offline });
+    await client.createNode('Missing');
+    for (const [name, kind, value] of [['Straße', 'string', 'alpha'], ['Ten', 'integer', '10'], ['Two', 'integer', '2']] as const) {
+      const node = await client.createNode(name);
+      await client.addFieldDef('node', node, 'Straße', kind, {}, value);
+    }
+    const names = () => client.index.children(null).map((id) => client.index.get(id)!.name);
+    await client.sortChildren(null, 'STRASSE');
+    expect(names()).toEqual(['Two', 'Ten', 'Straße', 'Missing']);
+    await client.sortChildren(null, 'STRASSE', true);
+    expect(names()).toEqual(['Straße', 'Ten', 'Two', 'Missing']);
+    expect(client.index.search('STRASSE')).toHaveLength(1);
+    client.engine.destroy();
+  });
+
+  it('undoTo keeps other-device edits received after the target entry', async () => {
+    const client = new TreenodeClient({ dbKey: 'mount:jump', mode: 'synced', apiBase: '', fetchFn: offline });
+    const e = client.engine;
+    const initial = emptyTables();
+    initial.node.push(makeNode({ id: 1, name: 'Original' }));
+    const snap = { file_uuid: 'u', seq: 1, readonly: false, default_currency: 'AUD', tables: initial, lww: {} };
+    e.applyBootstrap(snap);
+    await e.init();
+    await client.renameNode(1, 'First');
+    const target = client.localUndo[0].id;
+    e.outbox = [];
+    const newer = structuredClone(initial);
+    newer.node.push(makeNode({ id: 2, name: 'Other device', position: 1 }));
+    e.applyBootstrap({ ...snap, seq: 3, tables: newer });
+    await client.renameNode(1, 'Second');
+    await client.setNotes(1, 'Third');
+    expect((await client.undoTo(target)).steps).toBe(2);
+    await e.flush();
+    e.destroy();
+    expect(e.tables.node.map((n) => n.name)).toEqual(['First', 'Other device']);
+    expect((await loadDbBundle(e.dbKey))!.tables.node).toEqual(e.tables.node);
+  });
+
+  it('retries a lost server undo reply with its original operation ID', async () => {
+    const ids: string[] = [];
+    const net = new NetworkSim(async (_url, init) => {
+      if (init?.method === 'POST') {
+        const [op] = JSON.parse(String(init.body)).ops;
+        ids.push(op.op_id);
+        return Response.json({ ok: true, id_map: {}, results: [{ op_id: op.op_id, status: 'applied', label: 'Rename' }] });
+      }
+      return Response.json({ full: false, file_uuid: 'u', readonly: false, seq: 0, changes: [], lww: {} });
+    });
+    const client = new TreenodeClient({ dbKey: 'mount:lost', mode: 'online', apiBase: '', fetchFn: net.fetch });
+    client.engine.meta.fileUuid = 'u';
+    net.pushLostReply = 1;
+    const r = await client.undo();
+    client.engine.destroy();
+    expect(ids).toEqual([ids[0], ids[0]]);
+    expect(r).toMatchObject({ ok: true, message: 'undid: Rename' });
+  });
+
+  it('reports an unconfirmed history operation without clearing local history', async () => {
+    const client = new TreenodeClient({ dbKey: 'mount:unconfirmed', mode: 'online', apiBase: '', fetchFn: offline });
+    await client.createNode('Sent');
+    client.engine.outbox = [];
+    const result = await client.clearUndo('online');
+    client.engine.destroy();
+    expect(result.ok).toBe(false);
+    expect(client.localUndo).toHaveLength(1);
+  });
+
+  it.each(['local', 'synced', 'online'] as const)('protects %s undo while a new edit is being saved', async (mode) => {
+    const client = new TreenodeClient({ dbKey: 'mount:pending-' + mode, mode, apiBase: '', fetchFn: offline });
+    await client.engine.init();
+    const id = await client.createNode('First');
+    const saving = client.renameNode(id, 'Second');
+    const undo = await client.undo('offline');
+    await saving;
+    expect(undo.ok).toBe(false);
+    expect(client.index.get(id)?.name).toBe('Second');
+    expect((await client.undo('offline')).ok).toBe(true);
+    expect(client.index.get(id)?.name).toBe('First');
+    if (mode !== 'local') expect(client.engine.outbox.map((op) => op.type)).toEqual(['node.create']);
+    client.engine.destroy();
+  });
+
+  it('queues only actual shifts with their chosen siblings, skipping blocked edits', async () => {
+    const client = new TreenodeClient({ dbKey: 'mount:shift', mode: 'synced', apiBase: '', fetchFn: offline });
+    const a = await client.createNode('A');
+    const b = await client.createNode('B');
+    const c = await client.createNode('C');
+    const d = await client.createNode('D');
+    expect(await client.shiftNodes([a], -1)).toBe(false);
+    await client.indentNodes([a]);
+    await client.outdentNodes([a]);
+    expect(client.engine.outbox).toHaveLength(4);
+    expect(client.localUndo).toHaveLength(4);
+    expect(await client.shiftNodes([d, a, c], -1)).toBe(true);
+    const op = client.engine.outbox.at(-1)!;
+    client.engine.destroy();
+    expect(op.payload).toEqual({ ids: [c, d], delta: -1, parent_ids: [null, null], before_ids: [d, b] });
+    const [mapped] = remapOutbox([op], { node: { [b]: 22, [d]: 24 } }, []);
+    expect(mapped.payload.before_ids).toEqual([24, 22]);
+  });
+
+  it('durably cancels the last offline edit before a tab can lose its deferred save', async () => {
+    const opts = { dbKey: 'mount:cancel-last', mode: 'synced' as const, apiBase: '', fetchFn: offline, persistDelayMs: 60_000 };
+    const client = new TreenodeClient(opts);
+    await client.engine.init();
+    await client.createNode('Cancelled');
+    expect((await loadDbBundle(opts.dbKey))!.outbox).toHaveLength(1);
+    expect((await client.undo('offline')).ok).toBe(true);
+    client.engine.dropPendingSave();
+    client.engine.destroy();
+    const reopened = new TreenodeClient(opts);
+    await reopened.engine.init();
+    reopened.engine.destroy();
+    expect(reopened.engine.outbox).toEqual([]);
+    expect(reopened.tables.node).toEqual([]);
+  });
+});

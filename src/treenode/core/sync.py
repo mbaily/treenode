@@ -1046,8 +1046,31 @@ def _apply_one(
         ]
         if not live_win:
             return _res("lww_skipped", reason="stale shift")
+        parents, befores = p.get("parent_ids"), p.get("before_ids")
         with _action("Move up" if delta < 0 else "Move down"):
-            ops.shift_nodes(store, live_win, delta)
+            if not (isinstance(parents, list) and isinstance(befores, list)
+                    and len(parents) == len(befores) == len(ids)):
+                ops.shift_nodes(store, live_win, delta)  # older clients
+                return _res()
+            # Replay in reverse destination order so each following sibling
+            # is already in place. A shift must never reparent the node.
+            eligible = set(live_win)
+            applied = False
+            for nid, rp, rb in zip(reversed(ids), reversed(parents), reversed(befores), strict=True):
+                if nid not in eligible:
+                    continue
+                parent = mapper.resolve("node", rp)
+                before = mapper.resolve("node", rb)
+                sibs = store.index.children(parent)
+                if nid not in sibs or before == nid or (before is not None and before not in sibs):
+                    notes_warn.append(f"node {nid}: shift target changed; left in place")
+                    continue
+                pos = sibs.index(before) if before is not None else len(sibs)
+                if sibs.index(nid) + 1 != pos:
+                    ops.move_nodes(store, [nid], parent, pos, touch=False)
+                applied = True
+        if not applied:
+            return _res("lww_skipped", reason="shift target changed")
         return _res()
 
     if op_type == "node.indent":
@@ -1090,7 +1113,7 @@ def _apply_one(
                 if i > 0 and sibs[i - 1] == want:
                     ops.indent_nodes(store, [nid])
                 else:
-                    ops.move_nodes(store, [nid], want, None)
+                    ops.move_nodes(store, [nid], want, None, touch=False)
                     tx.update("node", want, {"expanded": 1})
                 changed = True
         if not changed:
@@ -1120,7 +1143,9 @@ def _apply_one(
             dest[mapper.resolve("node", raw)] = (rp, rb)
         changed = False
         with _action(f"Outdent {len(live_win)} node(s)"):
-            for nid in [i for i in ids if i in live_win and i in store.index.topmost(live_win)]:
+            # A sibling can be anchored to the next sibling in the same move.
+            # Place that sibling first, just as outdent_nodes does locally.
+            for nid in reversed(store.index.topmost(live_win)):
                 rp, rb = dest[nid]
                 try:
                     want = mapper.resolve("node", rp)
@@ -1144,7 +1169,7 @@ def _apply_one(
                     pos = kids.index(cur_parent) + 1
                 else:
                     pos = None
-                ops.move_nodes(store, [nid], want, pos)
+                ops.move_nodes(store, [nid], want, pos, touch=False)
                 changed = True
         if not changed:
             return _res("lww_skipped", reason="outdent target changed")

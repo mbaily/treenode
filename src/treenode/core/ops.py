@@ -131,7 +131,9 @@ def create_node(store: Store, name: str, parent_id: int | None = None,
         nid = _create_node(tx, name, parent_id, position, type_id, notes)
         payload: dict[str, Any] = {
             "name": name, "parent_id": parent_id, "position": position,
-            "type_id": type_id, "notes": notes, "temp_id": nid,
+            # Freeze the chosen child type even if the parent default changes before replay.
+            "type_id": tx.index.get(nid).type_id if parent_id is not None else type_id,
+            "notes": notes, "temp_id": nid,
         }
         if position is not None:
             payload["before_id"] = _next_sibling(tx, nid)
@@ -204,7 +206,7 @@ def set_expanded(store: Store, node_id: int, expanded: bool) -> None:
 
 
 def move_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
-               position: int | None = None) -> list[int]:
+               position: int | None = None, *, touch: bool = True) -> list[int]:
     """Bulk move: topmost of `ids` (in tree order) become consecutive children
     of parent_id starting at `position` (index among parent's current
     children; None = end). Returns the moved ids."""
@@ -231,13 +233,22 @@ def move_nodes(store: Store, ids: Iterable[int], parent_id: int | None,
             at = _attach(tx, "node", r, parent_id, None if index is None else index + k)
             if index is None:
                 index = at - k
-            _touch(tx, r)
+            if touch:
+                _touch(tx, r)
         if roots:
             payload: dict[str, Any] = {"ids": roots, "parent_id": parent_id, "position": position}
             if position is not None:
                 payload["before_id"] = _next_sibling(tx, roots[-1])
             tx.emit_sync("node.move", payload)
         return roots
+
+
+def _emit_shift(tx: Tx, moved: list[int], delta: int) -> None:
+    tx.emit_sync("node.shift", {
+        "ids": moved, "delta": delta,
+        "parent_ids": [_node(tx, r)["parent_id"] for r in moved],
+        "before_ids": [_next_sibling(tx, r) for r in moved],
+    })
 
 
 def shift_node(store: Store, node_id: int, delta: int) -> bool:
@@ -252,7 +263,7 @@ def shift_node(store: Store, node_id: int, delta: int) -> bool:
             return False
         _detach(tx, "node", node_id)
         _attach(tx, "node", node_id, row["parent_id"], j)
-        tx.emit_sync("node.shift", {"ids": [node_id], "delta": delta})
+        _emit_shift(tx, [node_id], delta)
         return True
 
 
@@ -316,6 +327,8 @@ def sort_children(store: Store, parent_id: int | None, key: str = "name",
         kids = _sibling_ids(tx, "node", parent_id)
         rows = {k: _node(tx, k) for k in kids}
 
+        folded = key.casefold()
+
         def sort_key(nid: int) -> tuple:
             r = rows[nid]
             match key:
@@ -327,19 +340,20 @@ def sort_children(store: Store, parent_id: int | None, key: str = "name",
                     return (0, r["created_at"])
                 case "modified":
                     return (0, r["modified_at"])
-            v = tx.read_one(
-                "SELECT fv.value_num, fv.value_text FROM field_value fv "
-                "JOIN field_def fd ON fd.id = fv.field_def_id "
-                "WHERE fv.node_id = ? AND fd.name = ? COLLATE NOCASE", (nid, key))
+            values = tx.read(
+                "SELECT fd.name, fv.value_num, fv.value_text FROM field_value fv "
+                "JOIN field_def fd ON fd.id = fv.field_def_id WHERE fv.node_id = ?", (nid,))
+            v = next((v for v in values if v["name"].casefold() == folded), None)
             if v is None:
-                return (1,)  # missing values last
+                return (1,)  # missing values last in either direction
             if v["value_num"] is not None:
-                return (0, v["value_num"])
-            return (0, v["value_text"].casefold())
+                return (0, 0, v["value_num"])
+            return (0, 1, v["value_text"].casefold())
 
-        present = sorted((k for k in kids if sort_key(k)[0] == 0), key=sort_key,
+        keys = {k: sort_key(k) for k in kids}
+        present = sorted((k for k in kids if keys[k][0] == 0), key=keys.__getitem__,
                          reverse=descending)
-        missing = [k for k in kids if sort_key(k)[0] == 1]
+        missing = [k for k in kids if keys[k][0] == 1]
         for i, k in enumerate(present + missing):
             tx.update("node", k, {"position": i})
         if kids:
@@ -2290,7 +2304,7 @@ def shift_nodes(store: Store, ids: Iterable[int], delta: int) -> bool:
     blocked selected neighbour) stays put. Returns False if nothing moved."""
     ids = list(ids)
     step = -1 if delta < 0 else 1
-    moved = False
+    moved: list[int] = []
     with store.action("Move up" if step < 0 else "Move down") as tx:
         ids = store.resolve_node_ids(ids)
         _require_all_live(tx, ids)
@@ -2305,10 +2319,12 @@ def shift_nodes(store: Store, ids: Iterable[int], delta: int) -> bool:
                 continue
             _detach(tx, "node", r)
             _attach(tx, "node", r, row["parent_id"], j)
-            moved = True
+            moved.append(r)
         if moved:
-            tx.emit_sync("node.shift", {"ids": ids, "delta": step})
-    return moved
+            if step > 0:
+                moved.reverse()
+            _emit_shift(tx, moved, step)
+    return bool(moved)
 
 
 # =============================================================================

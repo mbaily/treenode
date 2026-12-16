@@ -45,7 +45,7 @@ export interface LocalUndoEntry {
 /** What a domain op returns to `mutate`: its result and the sync message to queue. */
 export interface LocalOpResult<T> {
   result: T;
-  syncType: string;
+  syncType: string | null; // null when the command made no change
   payload: Record<string, unknown>;
 }
 
@@ -180,6 +180,7 @@ export class TreenodeClient {
   localEvents: EventLogItem[] = [];
   /** Called after every local change (the UI redraws from it). */
   onLocalChange?: () => void;
+  private pendingEdits = 0;
   private nextUndoId = 1;
   private nextEventId = 1;
 
@@ -261,25 +262,34 @@ export class TreenodeClient {
     };
     const ts = monotonicUtcNow();
     let result: T;
-    let syncType: string;
+    let syncType: string | null;
     let payload: Record<string, unknown>;
     let after: DbTables;
     try {
       // Row stamps = the edit's sync timestamp (the server stamps with it too).
       ({ result, syncType, payload } = withFixedNow(ts, () => localFn(this.makeOpCtx())));
+      if (syncType === null) {
+        opts.onApplied?.(result);
+        return result;
+      }
       after = JSON.parse(JSON.stringify(this.engine.tables)) as DbTables;
     } catch (err) {
       rollback();
       throw err;
     }
-    this.onLocalChange?.();
-    opts.onApplied?.(result);
+    // The tree already includes this edit. History must not restore an older
+    // snapshot until its outbox operation and undo entry agree.
+    this.pendingEdits++;
     let op: SyncOp;
     try {
+      this.onLocalChange?.();
+      opts.onApplied?.(result);
       op = await this.engine.enqueueOp(syncType, payload, ts);
     } catch (err) {
       rollback();
       throw err;
+    } finally {
+      this.pendingEdits--;
     }
     if (opts.recordUndo !== false) {
       // Record in local undo stack (discarding redo branch)
@@ -351,25 +361,38 @@ export class TreenodeClient {
 
   // ---- Undo / redo ----------------------------------------------------------
 
+  private historyUnavailable(): HistoryResult | null {
+    if (this.engine.meta.readonly) return { ok: false, message: 'database is read-only' };
+    if (this.pendingEdits) return { ok: false, message: 'An edit is still saving. Try again in a moment.' };
+    return null;
+  }
+
   /** Send one control op (undo/redo/...) to the server now. */
   private async serverHistoryOp(type: string, payload: Record<string, unknown> = {}) {
     const ops = [{ op_id: this.engine.newOpId(), type, ts: monotonicUtcNow(), payload }];
     const clientId = await this.engine.ensureClientId();
     const body: Record<string, unknown> = { client_id: clientId, ops };
     if (this.engine.meta.fileUuid) body.file_uuid = this.engine.meta.fileUuid;
-    const resp = await this.engine.fetchFn(`${this.engine.apiBase}/api/sync/push`, {
+    const request: RequestInit = {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Requested-With': 'treenode' },
       body: JSON.stringify(body),
-    });
-    try {
-      const [r0] = (await readPush(resp, ops)).results;
-      const error = r0.status === 'applied' ? null : r0.error || r0.reason || 'History operation failed';
-      return { r0, error };
-    } catch (error) {
-      if (error instanceof SyncProtocolError) return { r0: undefined, error: error.message };
-      throw error;
+    };
+    // A lost reply can follow a committed undo. Retry the identical operation
+    // once so the server returns the stored receipt instead of undoing twice.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const resp = await this.engine.fetchFn(`${this.engine.apiBase}/api/sync/push`, request);
+        const [r0] = (await readPush(resp, ops)).results;
+        const error = r0.status === 'applied' ? null : r0.error || r0.reason || 'History operation failed';
+        return { r0, error };
+      } catch (error) {
+        if (error instanceof SyncProtocolError) return { r0: undefined, error: error.message };
+        if (attempt > 0) {
+          return { r0: undefined, error: 'Could not confirm the history change. Reconnect and check history before retrying.' };
+        }
+      }
     }
   }
 
@@ -381,20 +404,24 @@ export class TreenodeClient {
   private async restore(tables: DbTables): Promise<void> {
     this.engine.tables = JSON.parse(JSON.stringify(tables)) as DbTables;
     this.engine.index.rebuild(this.engine.tables.node);
+    // Undoing the final queued edit leaves an empty outbox in memory, but
+    // the old outbox on disk could still replay that edit on the next open.
     await this.engine.saveAfterChange();
+    if (this.engine.hasPendingSave) await this.engine.flush();
   }
 
   async undo(status = this.engine.status): Promise<HistoryResult> {
     if (this.engine.needsCacheInit) await this.engine.prepareCachedEdit();
-    if (this.engine.meta.readonly) return { ok: false, message: 'database is read-only' };
+    const unavailable = this.historyUnavailable();
+    if (unavailable) return unavailable;
     if (this.useServerHistory(status)) {
       try {
         const { r0, error } = await this.serverHistoryOp('undo');
-        if (error) return { ok: false, message: error || 'Undo failed' };
+        if (error) return { ok: false, message: error };
         await this.engine.syncNow({ force: true });
         return { ok: true, message: r0?.label ? `undid: ${r0.label}` : 'nothing to undo' };
-      } catch {
-        // network dropped: fall through to the local stack
+      } catch (error) {
+        return { ok: false, message: String(error) };
       }
     }
     const active = [...this.localUndo].reverse().find((g) => g.undone === 0);
@@ -482,15 +509,16 @@ export class TreenodeClient {
 
   async redo(status = this.engine.status): Promise<HistoryResult> {
     if (this.engine.needsCacheInit) await this.engine.prepareCachedEdit();
-    if (this.engine.meta.readonly) return { ok: false, message: 'database is read-only' };
+    const unavailable = this.historyUnavailable();
+    if (unavailable) return unavailable;
     if (this.useServerHistory(status)) {
       try {
         const { r0, error } = await this.serverHistoryOp('redo');
-        if (error) return { ok: false, message: error || 'Redo failed' };
+        if (error) return { ok: false, message: error };
         await this.engine.syncNow({ force: true });
         return { ok: true, message: r0?.label ? `redid: ${r0.label}` : 'nothing to redo' };
-      } catch {
-        // fall through to local redo
+      } catch (error) {
+        return { ok: false, message: String(error) };
       }
     }
     const undone = this.localUndo.find((g) => g.undone === 1);
@@ -505,16 +533,17 @@ export class TreenodeClient {
 
   async undoTo(groupId: number, status = this.engine.status): Promise<HistoryResult> {
     if (this.engine.needsCacheInit) await this.engine.prepareCachedEdit();
-    if (this.engine.meta.readonly) return { ok: false, message: 'database is read-only' };
+    const unavailable = this.historyUnavailable();
+    if (unavailable) return unavailable;
     if (this.useServerHistory(status)) {
       try {
         const { r0, error } = await this.serverHistoryOp('undo_to', { group_id: groupId });
-        if (error) return { ok: false, message: error || 'Jump failed' };
+        if (error) return { ok: false, message: error };
         await this.engine.syncNow({ force: true });
         const steps = r0?.steps ?? 0;
         return { ok: true, steps, message: steps ? `jumped ${steps} step(s)` : 'already at that point' };
-      } catch {
-        // fall through to local undoTo
+      } catch (error) {
+        return { ok: false, message: String(error) };
       }
     }
     const idx = this.localUndo.findIndex((g) => g.id === groupId);
@@ -529,7 +558,9 @@ export class TreenodeClient {
     const blocked = this.localUndoBlocked(entries, dir);
     if (blocked) return blocked;
     this.applyLocalHistory(entries, dir);
-    await this.restore(target.after);
+    // The target itself can predate a pull. Only the entries being undone
+    // have passed the epoch check, so use the first of their snapshots.
+    await this.restore(dir === 'undo' ? entries[0].before : target.after);
     if (dir === 'redo' && this.engine.mode !== 'local') void this.engine.syncNow();
     const steps = entries.length;
     return { ok: true, steps, message: `jumped ${steps} step(s)` };
@@ -537,16 +568,17 @@ export class TreenodeClient {
 
   async clearUndo(status = this.engine.status): Promise<HistoryResult> {
     if (this.engine.needsCacheInit) await this.engine.prepareCachedEdit();
-    if (this.engine.meta.readonly) return { ok: false, message: 'database is read-only' };
+    const unavailable = this.historyUnavailable();
+    if (unavailable) return unavailable;
     if (this.useServerHistory(status)) {
       try {
         const { error } = await this.serverHistoryOp('undo.clear');
-        if (error) return { ok: false, message: error || 'Clear history failed' };
+        if (error) return { ok: false, message: error };
         this.localUndo = [];
         await this.engine.syncNow({ force: true });
         return { ok: true, message: 'history cleared' };
-      } catch {
-        // fall through to local clear
+      } catch (error) {
+        return { ok: false, message: String(error) };
       }
     }
     this.localUndo = [];
@@ -563,7 +595,7 @@ export class TreenodeClient {
   private cmd<T>(
     label: string,
     opts: CmdOpts<T> | undefined,
-    fn: (ctx: ops.OpContext) => [T, string, Record<string, unknown>],
+    fn: (ctx: ops.OpContext) => [T, string | null, Record<string, unknown>],
     recordUndo = true,
   ): Promise<T> {
     return this.mutate(
@@ -593,7 +625,7 @@ export class TreenodeClient {
         name,
         parent_id: parentId,
         ...(position !== null ? { position, before_id: nextSibling(ctx.tables, id) } : {}),
-        ...(typeId !== null ? { type_id: typeId } : {}),
+        ...(parentId !== null || typeId !== null ? { type_id: ctx.index.get(id)!.type_id } : {}),
       }];
     });
   }
@@ -699,34 +731,39 @@ export class TreenodeClient {
     return this.cmd(`Move ${plural(ids.length, 'node')}`, opts, (ctx) => {
       const res = ops.moveNodes(ctx, ids, parentId, position);
       const anchor = position !== null && res.length > 0 ? { before_id: nextSibling(ctx.tables, res[res.length - 1]) } : {};
-      return [res, 'node.move', { ids, parent_id: parentId, ...(position !== null ? { position } : {}), ...anchor }];
+      return [res, 'node.move', { ids: res, parent_id: parentId, ...(position !== null ? { position } : {}), ...anchor }];
     });
   }
 
   /** Move among siblings; resolves to whether anything moved. */
   shiftNodes(ids: number[], delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
     return this.cmd(delta < 0 ? 'Move up' : 'Move down', opts, (ctx) => {
-      const moved = ops.shiftNodes(ctx, ids, delta);
-      return [moved, 'node.shift', { ids, delta }];
+      const moved: number[] = [];
+      const changed = ops.shiftNodes(ctx, ids, delta, moved);
+      return [changed, changed ? 'node.shift' : null, {
+        ids: moved, delta,
+        parent_ids: moved.map((i) => ctx.index.get(i)!.parent_id),
+        before_ids: moved.map((i) => nextSibling(ctx.tables, i)),
+      }];
     });
   }
 
   indentNodes(ids: number[], opts?: CmdOpts<void>): Promise<void> {
     return this.cmd(`Indent ${plural(ids.length, 'node')}`, opts, (ctx) => {
-      ops.indentNodes(ctx, ids);
+      const moved = ops.indentNodes(ctx, ids);
       // The parents chosen here: the server's previous sibling may differ.
-      const parentIds = ids.map((i) => ctx.tables.node.find((n) => n.id === i)?.parent_id ?? null);
-      return [undefined, 'node.indent', { ids, parent_ids: parentIds }];
+      const parentIds = moved.map((i) => ctx.index.get(i)!.parent_id);
+      return [undefined, moved.length ? 'node.indent' : null, { ids: moved, parent_ids: parentIds }];
     });
   }
 
   outdentNodes(ids: number[], opts?: CmdOpts<void>): Promise<void> {
     return this.cmd(`Outdent ${plural(ids.length, 'node')}`, opts, (ctx) => {
-      ops.outdentNodes(ctx, ids);
+      const moved = ops.outdentNodes(ctx, ids);
       // Where each node went: "after its parent" is re-resolved on the server.
-      const parentIds = ids.map((i) => ctx.tables.node.find((n) => n.id === i)?.parent_id ?? null);
-      const beforeIds = ids.map((i) => nextSibling(ctx.tables, i));
-      return [undefined, 'node.outdent', { ids, parent_ids: parentIds, before_ids: beforeIds }];
+      const parentIds = moved.map((i) => ctx.index.get(i)!.parent_id);
+      const beforeIds = moved.map((i) => nextSibling(ctx.tables, i));
+      return [undefined, moved.length ? 'node.outdent' : null, { ids: moved, parent_ids: parentIds, before_ids: beforeIds }];
     });
   }
 
@@ -1134,7 +1171,7 @@ export class TreenodeClient {
   shiftType(typeId: number, direction: 'up' | 'down', opts?: CmdOpts<boolean>): Promise<boolean> {
     return this.cmd('Move type', opts, (ctx) => {
       const moved = ops.shiftType(ctx, typeId, direction);
-      return [moved, 'type.shift', { type_id: typeId, direction }];
+      return [moved, moved ? 'type.shift' : null, { type_id: typeId, direction }];
     });
   }
 
@@ -1194,7 +1231,7 @@ export class TreenodeClient {
   shiftBookmark(bookmarkId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
     return this.cmd('Reorder bookmark', opts, (ctx) => {
       const moved = ops.shiftBookmark(ctx, bookmarkId, delta);
-      return [moved, 'bookmark.shift', { bookmark_id: bookmarkId, delta }];
+      return [moved, moved ? 'bookmark.shift' : null, { bookmark_id: bookmarkId, delta }];
     });
   }
 
@@ -1237,7 +1274,7 @@ export class TreenodeClient {
   shiftSavedSearch(searchId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
     return this.cmd('Reorder saved search', opts, (ctx) => {
       const moved = ops.shiftSavedSearch(ctx, searchId, delta);
-      return [moved, 'saved_search.shift', { search_id: searchId, delta }];
+      return [moved, moved ? 'saved_search.shift' : null, { search_id: searchId, delta }];
     });
   }
 
@@ -1302,7 +1339,7 @@ export class TreenodeClient {
   shiftVoiceReadout(readoutId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
     return this.cmd('Reorder voice readout', opts, (ctx) => {
       const moved = ops.shiftVoiceReadout(ctx, readoutId, delta);
-      return [moved, 'voice_readout.shift', { readout_id: readoutId, delta }];
+      return [moved, moved ? 'voice_readout.shift' : null, { readout_id: readoutId, delta }];
     });
   }
 
@@ -1383,7 +1420,7 @@ export class TreenodeClient {
   shiftPlannerContext(contextId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
     return this.cmd('Reorder planner context', opts, (ctx) => {
       const moved = ops.shiftPlannerContext(ctx, contextId, delta);
-      return [moved, 'planner_context.shift', { context_id: contextId, delta }];
+      return [moved, moved ? 'planner_context.shift' : null, { context_id: contextId, delta }];
     });
   }
 

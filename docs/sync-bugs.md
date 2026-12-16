@@ -6,14 +6,64 @@ Record each reproducible failure with a stable ID, date or release, affected cli
 
 | Pattern | Examples | Next test to try |
 | --- | --- | --- |
-| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25, S27, S29, S33 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling", "after its parent", "at index 2") pick their target on the server at replay: add, remove or move a sibling first. Send an anchor (`parent_ids`, `before_id`) and keep the old form as fallback. |
-| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26, S28, S30, S31, S35, S38, S39 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash, snapshot restore, field delete) rather than on named fields: each row they touch needs its own LWW check. Deletes cascade too: check what hangs off the target (nodes of a type, children of a trashed node, values and subtype overrides of a field, contexts and state of a planner profile). Also check tables with no LWW key at all (S26: `node_branch`). |
-| Representation | S07, S11, S12, S20, S21, S32, S36, S37 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. Include a client whose clock is wrong: every timestamp the server stores (rows and LWW) should use the same bounds. |
+| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25, S27, S29, S33, S41, S46 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling", "after its parent", "at index 2") pick their target on the server at replay: add, remove or move a sibling first. Send an anchor (`parent_ids`, `before_id`) and keep the old form as fallback. |
+| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26, S28, S30, S31, S35, S38, S39, S40, S43, S44, S45, S47 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash, snapshot restore, field delete) rather than on named fields: each row they touch needs its own LWW check. Deletes cascade too: check what hangs off the target (nodes of a type, children of a trashed node, values and subtype overrides of a field, contexts and state of a planner profile). Also check tables with no LWW key at all (S26: `node_branch`). |
+| Representation | S07, S11, S12, S20, S21, S32, S36, S37, S42 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. Include a client whose clock is wrong: every timestamp the server stores (rows and LWW) should use the same bounds. |
 | Poison op | S23, S34 | Send a payload with a missing ID, `null` number or wrong type. One bad op must fail alone; the rest of the batch and later pushes must still apply. |
 
 A client and server can agree on the wrong result. For example, both can finish with a link to the replacement node in S08. Assert what the user selected before disconnecting.
 
 ## 2026-12-17 · Unreleased
+
+### S40 · Ordering · Outdenting siblings could reverse them on sync
+
+Both the TUI replica and browser put A, B and C after their parent. The server tried to place A before B while B was still a child. It now places the last sibling first, matching the local operation, and preserves modification times when replaying indentation changes. Browsers send only the roots that actually moved.
+
+See `test_replica_outdent_keeps_sibling_order` in [test_remote_sync.py](../tests/test_remote_sync.py), with and without a following sibling.
+
+### S41 · Identity · A new child could change type and lose a field value
+
+A TUI replica or browser created a child using its parent's default and edited a field on that type. If another writer changed the default before the push, the server chose the new type and could skip the field edit. Both clients now send the type chosen at creation, including temporary IDs.
+
+See `test_replica_new_child_keeps_chosen_default_type` in [test_remote_sync.py](../tests/test_remote_sync.py) and “queues the actual child type” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S42 · Representation · Field sorting failed for mixed values and Unicode names
+
+Sorting siblings by a field containing both numbers and text raised a Python comparison error. SQLite also missed field names that matched by Unicode case folding. Both engines now put numbers before text in ascending order, reverse those groups for descending order and leave missing values last. Browser name searches also use Python case folding.
+
+See `test_mixed_field_sort_matches_browser` in [test_sync.py](../tests/test_sync.py) and “sorts mixed values” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S43 · Ordering · Jumping back in history could hide a newer remote edit
+
+After a pull and more offline edits, jumping to the last pre-pull entry restored its old snapshot while retaining the newer sync cursor. Browser undo now restores the snapshot immediately before the first edit being undone, which has passed the same freshness checks as the rest of the undo range.
+
+See “undoTo keeps other-device edits” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S44 · Ordering · A lost history reply could report the wrong outcome
+
+The online and cached browsers fell back to local history after losing a server reply, even if the server had already committed the change. The browser now retries once with the same operation ID. If it still cannot confirm the result, it reports the failure and leaves local history alone.
+
+See “retries a lost server undo reply” and “reports an unconfirmed history operation” in [sync.test.ts](../frontend/src/lib/sync.test.ts), plus `test_retried_browser_undo_returns_receipt_once` in [test_sync.py](../tests/test_sync.py).
+
+### S45 · Ordering · Undo could reverse the previous edit during a save
+
+A browser edit was visible before it entered history. Undo during that interval could restore the wrong snapshot and leave the newer operation queued. All browser modes now guard history changes until pending edits finish.
+
+See “undo while a new edit is being saved” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S46 · Identity · A sibling move could cross the wrong node
+
+A TUI shift of two positions replayed as one. Another writer inserting a sibling could also change which node a shift crossed. TUI replicas and browsers now send the actual moved roots, their parents and the following siblings. The server checks those targets and retains relative replay for older clients. Browsers also skip blocked moves that previously created undo entries and could take effect on reconnect.
+
+See `test_replica_shift_keeps_sibling_target` in [test_remote_sync.py](../tests/test_remote_sync.py) and “queues only actual shifts” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S47 · Ordering · The last cancelled offline edit could return on reload
+
+Undo emptied the cached browser's in-memory queue, so the save was deferred as if everything were on the server. Losing the tab before that save left the cancelled edit in IndexedDB, ready to push. Local history changes now flush the updated queue and tables before returning.
+
+See “durably cancels the last offline edit” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+## 2026-12-17 · v0.1.60
 
 ### S33 · Identity · A split push or TUI undo could change another writer's type or Planner profile
 

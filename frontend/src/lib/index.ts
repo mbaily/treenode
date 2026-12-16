@@ -2,6 +2,7 @@
  * In-memory index of the node tree (exact port of `src/treenode/core/index.py`).
  */
 
+import { pyCasefold } from './domain/pystr';
 import type { NodeRow } from './types';
 
 export interface IndexEntry {
@@ -276,11 +277,11 @@ export class NodeIndex {
   }
 
   search(text: string, root: number | null = null): number[] {
-    const needle = text.toLowerCase();
+    const needle = pyCasefold(text);
     if (!needle) return [];
     const out: number[] = [];
     for (const i of this.walk(root)) {
-      if (this.entries.get(i)!.name.toLowerCase().includes(needle)) {
+      if (pyCasefold(this.entries.get(i)!.name).includes(needle)) {
         out.push(i);
       }
     }
