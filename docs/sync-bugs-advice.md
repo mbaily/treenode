@@ -83,6 +83,30 @@ Keep the entity ID separate from the operation ID used for retries. Define what 
 
 For the current application, assess migration costs before changing identity schemes. Existing databases, queued edits from older clients, exported documents and saved history all need a compatible interpretation.
 
+## Are a shared Rust core and permanent UUIDs enough?
+
+They are a good foundation. A shared Rust core gives the server, TUI and browser one implementation of the rules. Permanent UUIDs let all three refer to the same entity from the moment it is created offline. **The third piece is a versioned sync protocol that specifies what an edit means when the world has changed since the user made it.**
+
+Consider moving B under A, immediately before C. UUIDs identify all three nodes. If another writer moves C out of A before replay, the server still has to decide where B belongs. Every client could execute identical Rust code and silently put B somewhere the user never intended.
+
+### Decisions the protocol needs to make
+
+| Question | Suggested rule for treenode |
+| --- | --- |
+| What did the user choose? | Record the destination parent and following sibling at edit time. Distinguish an explicit move to the end from a missing anchor. Capture resolved defaults such as a new child's type. |
+| What if the underlying data changed? | Specify a conflict policy for each command. For the move above, a conservative policy would report a conflict if C has left A. Check for cycles and concurrent moves of B as well. For deletes, check newly added dependents. |
+| Which edit wins? | Record the database UUID and the revision the client observed. Use the server's change sequence to order committed changes. Define which independent field edits can merge and which changes invalidate an operation. A sequence number alone cannot decide that. |
+| What survives a crash or a lost reply? | Persist the local edit and its queued operation atomically. Commit the server mutation and its receipt together. Retry with the same operation ID. If undo arrives while the outcome is unknown, resolve the original operation before deciding whether a compensating edit is needed. |
+| How do old clients reconnect? | Version queued operations as well as network requests. Preserve the meaning of old payloads during upgrades. If an operation cannot be interpreted safely, retain it for recovery and explain the conflict. |
+
+### A first experiment for the existing application
+
+Try one complete operation, such as a sibling move, on disposable replicas. Give existing test nodes UUIDs once on the server and distribute that mapping to each replica. Let offline clients allocate UUIDs for new nodes. Keep SQLite's local integer keys and the current production protocol during the experiment.
+
+Implement the move rules once in Rust, call them from Python on the server and TUI, and run the same code through WebAssembly in the browser. Leave SQLite transactions, IndexedDB transactions and network requests in their existing adapters. Compare the proposed results with the independent reference model before allowing the new code to write production data.
+
+The experiment should cover an offline-created sibling, an intervening insertion, a deleted or moved anchor, a lost acknowledgement, undo followed by a restart, and an older cached browser reconnecting. Check the intended destination, the durable queue and the number of times the edit took effect. Use the results to decide whether to expand the shared core.
+
 ## Where CRDTs fit
 
 Conflict-free replicated data types can provide convergence for operations with well-defined merge rules. A tree editor also needs policies for moves that could form cycles, sibling ordering, cascading deletes, unique names, typed fields, snapshots and undo. A convergent result can still violate the user's intent, as S25 illustrates. Evaluate CRDTs for individual features with clear merge semantics before considering a wider redesign.
@@ -93,4 +117,4 @@ Conflict-free replicated data types can provide convergence for operations with 
 2. Add an independent reference model to the existing fuzz tests. Begin with indent, move, delete and undo.
 3. Model the queue, receipts and restart behaviour in TLA+. Replay failing schedules in the browser and TUI harnesses.
 4. Centralise operation validation and conflict checks. Require each operation to identify the rows it can change, including dependent rows affected by a cascade.
-5. Use the cross-language parity tests to choose a small shared-core experiment. Measure the reduction in duplicated rules against build, deployment and migration costs before expanding it.
+5. Run the [shared-core experiment](#a-first-experiment-for-the-existing-application). Measure the reduction in duplicated rules against build, deployment and migration costs before expanding it.
