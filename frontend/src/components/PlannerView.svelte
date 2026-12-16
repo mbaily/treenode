@@ -17,6 +17,7 @@
     type PlannerConfig,
     type PlannerContext,
     type PlannerItem,
+    type PlannerDisplayMode,
     type PlannerMatchMode,
     type PlannerSession,
   } from '../lib/domain/planner';
@@ -737,8 +738,8 @@
   function waitingReason(item: PlannerItem): string | null {
     if (!item.leg || item.leg.active) return null;
     const prevKey = `node:${item.leg.source_id}~leg${item.leg.index}`;
-    const prevStop = plan.stops.find((s) => s.items.some((x) => x.item_key === prevKey));
-    if (prevStop) return `after ${prevStop.name}`;
+    const prevStops = plan.stops.filter((s) => s.items.some((x) => x.item_key === prevKey));
+    if (prevStops.length) return `after ${prevStops.map((s) => s.name).join(' or ')}`;
     if (plan.needs_assignment.some((x) => x.item_key === prevKey)) return 'assign previous step';
     return 'blocked';
   }
@@ -1308,6 +1309,30 @@
     </summary>
 
     <div class="mt-3 flex flex-col gap-4">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <label class="font-semibold opacity-80" for="planner-display-mode">Display mode</label>
+        <select
+          class="select select-xs select-bordered bg-black"
+          id="planner-display-mode"
+          aria-describedby="planner-display-help"
+          data-planner-display-mode
+          disabled={ctrl.readonly}
+          value={config.display_mode}
+          onchange={(e) => {
+            const mode = e.currentTarget.value as PlannerDisplayMode;
+            void saveConfig({ display_mode: mode });
+          }}
+        >
+          <option value="all">All matching groups</option>
+          <option value="optimised">Optimised stops</option>
+        </select>
+        <span class="opacity-70" id="planner-display-help">
+          {config.display_mode === 'all'
+            ? 'Each item appears in every matching context. Checking it off once completes it everywhere.'
+            : 'Each item appears at one stop. Other eligible stops appear under Alternatives.'}
+        </span>
+      </div>
+
       <!-- Contexts CRUD -->
       <div class="flex flex-col gap-2">
         <div class="font-semibold opacity-80">Contexts (sets of tags + optional cost/weight)</div>

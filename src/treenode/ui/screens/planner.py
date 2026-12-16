@@ -85,6 +85,7 @@ class PlannerSetupScreen(ListScreen):
     }
     SETTINGS = {
         "scope_query": "Scope query", "tag_prefix": "Tag prefix", "match_mode": "Match tags",
+        "display_mode": "Display mode",
         "inherit_tags": "Inherit parent tags", "group_inherited": "Group inherited items",
         "aliases": "Aliases", "implies": "Parent tags", "flexible_tags": "Flexible tags",
         "muted_tags": "Muted tags",
@@ -109,7 +110,9 @@ class PlannerSetupScreen(ListScreen):
         self.settings = P.config_to_dict(P.load_planner_config(self.store, self.pid))
         for key, label in self.SETTINGS.items():
             value = self.settings[key]
-            if isinstance(value, dict):
+            if key == "display_mode":
+                value = "All matching groups" if value == "all" else "Optimised stops"
+            elif isinstance(value, dict):
                 value = ", ".join(f"{k}={v if isinstance(v, str) else ' '.join(v)}" for k, v in value.items())
             elif isinstance(value, list):
                 value = _tag_text(value)
@@ -165,6 +168,8 @@ class PlannerSetupScreen(ListScreen):
         old = self.settings[key]
         if isinstance(old, bool):
             value = not old
+        elif key == "display_mode":
+            value = "optimised" if old == "all" else "all"
         elif key == "match_mode":
             value = "all" if old == "any" else "any"
         else:

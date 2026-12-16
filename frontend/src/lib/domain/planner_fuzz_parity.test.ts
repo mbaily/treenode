@@ -130,6 +130,7 @@ function genScenario(seed: number): FuzzScenario {
     scope_query,
     tag_prefix: tagPrefix,
     match_mode,
+    display_mode: seed % 2 ? 'all' : 'optimised',
     inherit_tags: rnd() < 0.85,
     group_inherited: rnd() < 0.75,
     aliases,
@@ -332,12 +333,15 @@ function runJsScenario(sc: FuzzScenario) {
   const parentNames = new Map(tables.node.filter((n) => n.deleted_at === null).map((n) => [n.id, n.name]));
 
   // Verify core invariants on JS side too
-  // 1. Disjoint assignment across stops (no item_key appears twice)
+  // 1. Each item appears once per context, or once overall when optimised.
+  const allMatches = sc.config.display_mode === 'all';
+  if (allMatches) expect(finalRes.alternatives).toHaveLength(0);
   const seenKeys = new Set<string>();
   for (const st of finalRes.stops) {
     for (const it of st.items) {
-      expect(seenKeys.has(it.item_key), `seed=${sc.seed}: duplicate ${it.item_key}`).toBe(false);
-      seenKeys.add(it.item_key);
+      const key = allMatches ? `${st.repeat_of ?? st.key}/${it.item_key}` : it.item_key;
+      expect(seenKeys.has(key), `seed=${sc.seed}: duplicate ${key}`).toBe(false);
+      seenKeys.add(key);
     }
   }
   // 2. Ordered step chains respect stop order: idx(leg k-1) <= idx(leg k)

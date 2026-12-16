@@ -30,9 +30,54 @@ def _make_task_type(store: Store) -> int:
     return tid
 
 
+def test_all_matching_groups_share_one_task_across_pins_visits_and_completion(store):
+    a = ops.save_planner_context(store, "A", ["a"], pinned=True)
+    b = ops.save_planner_context(store, "B", ["b"], pinned=True)
+    both = ops.save_planner_context(store, "Both", ["a", "b"], cost=10)
+    nid = ops.create_node(store, "Milk #a #b", type_id=_make_task_type(store))
+
+    def matches():
+        plan = evaluate_planner(store)
+        assert not plan.alternatives
+        assert plan.covered_count == plan.total_active == 1
+        return [st.context_id for st in plan.stops for item in st.items if item.node_id == nid]
+
+    assert load_planner_config(store).display_mode == "all"
+    assert matches() == [a, b, both]
+    visits = {}
+    for ctx, expected in [(a, [b, both]), (b, [both]), (both, [a, b, both])]:
+        visits[f"ctx:{ctx}"] = {"item_ids": [f"node:{nid}"]}
+        ops.set_planner_session(store, {"visits": visits})
+        assert matches() == expected
+    assert all(st.return_visit for st in evaluate_planner(store).stops)
+
+    ops.set_field_value(store, nid, ops.checkbox_states(store, nid)[0][0].id, "true")
+    result = evaluate_planner(store)
+    assert result.total_active == 0
+    assert not result.stops
+    assert [it.node_id for it in result.completed] == [nid]
+
+
+def test_ordered_steps_keep_every_matching_context(store):
+    ops.save_planner_context(store, "A", ["a"])
+    ops.save_planner_context(store, "B", ["b"])
+    ops.save_planner_context(store, "C", ["c"])
+    nid = ops.create_node(store, "Collect #a #b -> deliver #c -> return #a #b")
+    plan = evaluate_planner(store)
+    assert plan.covered_count == plan.total_active == 1
+    assert [(st.name, it.leg.index) for st in plan.stops for it in st.items] == [
+        ("A", 0), ("B", 0), ("C", 1), ("A", 2), ("B", 2),
+    ]
+    ops.set_planner_session(store, {"legs_done": {str(nid): 1}})
+    assert [(st.name, it.leg.active) for st in evaluate_planner(store).stops for it in st.items] == [
+        ("C", True), ("A", False), ("B", False),
+    ]
+
+
 def test_weighted_set_cover_and_reverse_pruning():
     s = Store.memory()
     try:
+        ops.set_planner_config(s, {"display_mode": "optimised"})
         # Context A (cost 1) covers #a, #b; B (cost 1) covers #b, #c; C (cost 5) covers #a, #b, #c
         ops.save_planner_context(s, "Cheap1", ["a", "b"], cost=1.0)
         ops.save_planner_context(s, "Cheap2", ["b", "c"], cost=1.0)
@@ -84,7 +129,10 @@ def test_tree_inheritance_shadowing_and_completed_parent():
         task_tid = _make_task_type(s)
         ops.save_planner_context(s, "Coles", ["coles"])
         ops.save_planner_context(s, "Woolworths", ["woolworths"])
-        ops.set_planner_config(s, {"implies": {"coles": ["supermarket"], "woolworths": ["supermarket"]}})
+        ops.set_planner_config(s, {
+            "display_mode": "optimised",
+            "implies": {"coles": ["supermarket"], "woolworths": ["supermarket"]},
+        })
 
         shopping = ops.create_node(s, "Shopping #supermarket", type_id=task_tid)
         milk = ops.create_node(s, "Milk #urgent", parent_id=shopping, type_id=task_tid)
@@ -112,6 +160,7 @@ def test_tree_inheritance_shadowing_and_completed_parent():
 def test_three_state_visit_revisit_exhausted_lattice():
     s = Store.memory()
     try:
+        ops.set_planner_config(s, {"display_mode": "optimised"})
         c1 = ops.save_planner_context(s, "Shop A", ["supermarket"])
         c2 = ops.save_planner_context(s, "Shop B", ["supermarket"])
         n1 = ops.create_node(s, "Eggs #supermarket")
@@ -362,6 +411,7 @@ def test_match_mode_all_requires_all_tags_and_respects_implies():
     all_planned = sorted(it.display_name for st in res_any.stops for it in st.items)
     assert all_planned == [
         "Greenhouse #sunny #indoor",
+        "Greenhouse #sunny #indoor",
         "Read #rainy #indoor",
         "Swim #sunny #outdoor #daylight #fun",
     ]
@@ -389,7 +439,7 @@ def test_planner_profiles_isolation_crud_and_sync_remap():
     assert c1 != c2
 
     ops.set_planner_config(s, {"match_mode": "any"}, profile_id=1)
-    ops.set_planner_config(s, {"match_mode": "all"}, profile_id=pid2)
+    ops.set_planner_config(s, {"match_mode": "all", "display_mode": "optimised"}, profile_id=pid2)
 
     ops.create_node(s, "Milk #coles")
     ops.create_node(s, "Picnic #sunny #park")
@@ -408,6 +458,8 @@ def test_planner_profiles_isolation_crud_and_sync_remap():
     assert [p.name for p in load_planner_profiles(s_imp)] == ["Default", "Activities"]
     p2_imp = [p.id for p in load_planner_profiles(s_imp) if p.name == "Activities"][0]
     assert load_planner_config(s_imp, profile_id=p2_imp).match_mode == "all"
+    assert load_planner_config(s_imp, profile_id=p2_imp).display_mode == "optimised"
+    assert load_planner_config(s_imp).display_mode == "all"
     assert [c.tags for c in load_planner_contexts(s_imp, profile_id=p2_imp)] == [("sunny", "park"), ("indoor",)]
 
     # DB snapshot restore preserves profiles

@@ -9,7 +9,7 @@ Core mathematical primitives:
 - Lexical scoping / shadowing (tree ancestor tag inheritance unless overridden)
 - Query-scoped eligibility (treenode query chooses the candidate pool)
 - Optional tag namespace prefix (e.g. ``ctx/`` or ``@``)
-- Weighted Greedy Set Cover + reverse redundancy pruning (inclusion-minimal cover)
+- All matching groups by default, or weighted greedy set cover for optimised stops
 - Cover -> disjoint partition (first-fit deduplication)
 - Forced-seed Set Cover (pinned contexts & pinned ad-hoc places)
 - 3-state monotone edge lattice per (item, context): fresh -> ruled-out -> exhausted,
@@ -72,6 +72,7 @@ class PlannerConfig:
     scope_query: str = ""
     tag_prefix: str = ""
     match_mode: str = "any"  # "any" (OR) | "all" (AND)
+    display_mode: str = "all"  # "all" matching groups | "optimised" stops
     inherit_tags: bool = True
     group_inherited: bool = True
     aliases: dict[str, str] = field(default_factory=dict)
@@ -238,6 +239,7 @@ def normalize_config(raw: Any) -> PlannerConfig:
     scope_query = str(raw.get("scope_query") or "").strip()
     tag_prefix = clean_tag_prefix(str(raw.get("tag_prefix") or ""))
     match_mode = "all" if str(raw.get("match_mode") or "").strip().lower() == "all" else "any"
+    display_mode = "optimised" if raw.get("display_mode") == "optimised" else "all"
     inherit_tags = bool(raw.get("inherit_tags", True))
     group_inherited = bool(raw.get("group_inherited", True))
 
@@ -267,6 +269,7 @@ def normalize_config(raw: Any) -> PlannerConfig:
         scope_query=scope_query,
         tag_prefix=tag_prefix,
         match_mode=match_mode,
+        display_mode=display_mode,
         inherit_tags=inherit_tags,
         group_inherited=group_inherited,
         aliases=aliases,
@@ -281,6 +284,7 @@ def config_to_dict(cfg: PlannerConfig) -> dict[str, Any]:
         "scope_query": cfg.scope_query,
         "tag_prefix": cfg.tag_prefix,
         "match_mode": "all" if cfg.match_mode == "all" else "any",
+        "display_mode": "optimised" if cfg.display_mode == "optimised" else "all",
         "inherit_tags": cfg.inherit_tags,
         "group_inherited": cfg.group_inherited,
         "aliases": dict(sorted(cfg.aliases.items())),
@@ -672,7 +676,7 @@ def build_groups(
     return out
 
 
-# ---- Weighted Greedy Set Cover + Reverse Redundancy Pruning ----------------
+# ---- Stop selection --------------------------------------------------------
 
 
 def _stop_sort_key(stop: CandidateStop) -> tuple[float, int, str, int]:
@@ -702,11 +706,17 @@ def _better_greedy(
 def suggest_stops(
     candidates: list[CandidateStop],
     errands: list[PlannerItem],
+    *,
+    all_matches: bool = False,
 ) -> tuple[list[CandidateStop], list[CandidateStop], list[PlannerItem]]:
-    """Weighted Greedy Set Cover + reverse redundancy pruning + disjoint assignment.
+    """Keep all eligible groups or optimise with weighted set cover and disjoint assignment.
 
     Returns ``(suggested, alternatives, uncovered)``.
     """
+    if all_matches:
+        covered = {it.item_key for c in candidates for it in c.items}
+        return candidates, [], [it for it in errands if it.item_key not in covered]
+
     errand_keys = {it.item_key for it in errands}
     ordered = sorted(candidates, key=_stop_sort_key)
     item_sets: dict[str, set[str]] = {
@@ -826,30 +836,25 @@ def _order_move_legs(
             if it.leg is not None:
                 covers.setdefault(it.item_key, set()).add(cand.key)
 
-    legs_by_source: dict[int, list[PlannerItem]] = {}
+    # The same step can appear at several stops. Track each occurrence by its entry.
+    legs_by_source: dict[int, list[tuple[PlannerItem, dict[str, Any]]]] = {}
     for entry in mut:
         for it in entry["items"]:
             if it.leg is not None:
-                legs_by_source.setdefault(it.leg.source_id, []).append(it)
+                legs_by_source.setdefault(it.leg.source_id, []).append((it, entry))
 
     saved_pos = {k: i for i, k in enumerate(saved_order)}
     touched: set[int] = set()  # id(entry)
 
     for source_id in sorted(legs_by_source):
-        legs = sorted(legs_by_source[source_id], key=lambda x: x.leg.index)  # type: ignore[union-attr]
+        legs = sorted(legs_by_source[source_id], key=lambda pair: pair[0].leg.index)  # type: ignore[union-attr]
         previous = -1
-        for leg in legs:
-            at = next(
-                (i for i, e in enumerate(mut) if any(x.item_key == leg.item_key for x in e["items"])),
-                -1,
-            )
-            if at < 0:
-                continue
+        for leg, from_entry in legs:
+            at = next(i for i, e in enumerate(mut) if e is from_entry)
             if at >= previous:
                 previous = at
                 continue
 
-            from_entry = mut[at]
             from_stop: PlannedStop = from_entry["stop"]
             from_base = _base_key(from_stop)
 
@@ -902,11 +907,8 @@ def _order_move_legs(
                 mut.insert(target, {"stop": repeat_stop, "items": []})
 
             # Remove leg from its old entry and append to target
-            src_idx = next(
-                i for i, e in enumerate(mut) if any(x.item_key == leg.item_key for x in e["items"])
-            )
-            mut[src_idx]["items"] = [x for x in mut[src_idx]["items"] if x.item_key != leg.item_key]
-            touched.add(id(mut[src_idx]))
+            from_entry["items"].remove(leg)
+            touched.add(id(from_entry))
             mut[target]["items"].append(leg)
             previous = target
 
@@ -1258,7 +1260,8 @@ def evaluate_planner(store: Store, profile_id: int = 1) -> PlannerResult:
         for c in raw_candidates
     ]
 
-    # 4. Forced-seed pinned contexts take their fresh items first
+    # 4. Pins take priority, but only claim exclusive matches in optimised mode.
+    all_matches = config.display_mode == "all"
     taken: set[str] = set()
     pinned_stops: list[PlannedStop] = []
     pinned_ctx_keys: set[str] = set()
@@ -1269,7 +1272,7 @@ def evaluate_planner(store: Store, profile_id: int = 1) -> PlannerResult:
         own = tuple(
             it for it in c.items
             if not _ruled_out(c.key, it.item_key)
-            and it.item_key not in taken
+            and (all_matches or it.item_key not in taken)
             and it.item_key not in needs_assignment_keys
         )
         # A visited pinned context stays only while it has fresh items
@@ -1289,7 +1292,7 @@ def evaluate_planner(store: Store, profile_id: int = 1) -> PlannerResult:
             )
         )
 
-    # 5. Tier 1: Weighted Greedy Set Cover on fresh edges for remaining items
+    # 5. Tier 1: Fresh matches
     remaining_items = [it for it in context_items if it.item_key not in taken]
     tier1_cands = [
         CandidateStop(
@@ -1301,16 +1304,18 @@ def evaluate_planner(store: Store, profile_id: int = 1) -> PlannerResult:
             pinned=c.pinned,
             items=tuple(
                 it for it in c.items
-                if it.item_key not in taken and not _ruled_out(c.key, it.item_key)
+                if (all_matches or it.item_key not in taken) and not _ruled_out(c.key, it.item_key)
             ),
         )
         for c in usable
         if c.key not in pinned_ctx_keys
     ]
     tier1_cands = [c for c in tier1_cands if c.items]
-    fresh_suggested, alternatives, fresh_uncovered = suggest_stops(tier1_cands, remaining_items)
+    fresh_suggested, alternatives, fresh_uncovered = suggest_stops(
+        tier1_cands, remaining_items, all_matches=all_matches
+    )
 
-    # 6. Tier 2: Fallback Set Cover on ruled-out \ exhausted edges (return visits)
+    # 6. Tier 2: Allow revisits only for items with no fresh match
     fresh_uncovered_keys = {it.item_key for it in fresh_uncovered}
     tier2_cands = [
         CandidateStop(
@@ -1330,7 +1335,7 @@ def evaluate_planner(store: Store, profile_id: int = 1) -> PlannerResult:
         for c in usable
     ]
     tier2_cands = [c for c in tier2_cands if c.items]
-    again_suggested, _, final_uncovered = suggest_stops(tier2_cands, fresh_uncovered)
+    again_suggested, _, final_uncovered = suggest_stops(tier2_cands, fresh_uncovered, all_matches=all_matches)
 
     planned: list[PlannedStop] = list(pinned_stops) + [
         PlannedStop(
@@ -1489,7 +1494,8 @@ def evaluate_planner(store: Store, profile_id: int = 1) -> PlannerResult:
     ordered_stops = [st for _, st in indexed]
 
     # 9. Enforce `->` ordered step chain constraints (with cycle unrolling into repeat visits)
-    final_stops = _order_move_legs(ordered_stops, usable, session.order)
+    # Only optimised stops may transfer a step to a different matching context.
+    final_stops = _order_move_legs(ordered_stops, [] if all_matches else usable, session.order)
 
     # Compute distinct source node coverage (a `->` node counts as covered iff ALL remaining legs are planned)
     planned_item_keys: set[str] = set()

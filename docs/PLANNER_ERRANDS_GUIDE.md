@@ -1,6 +1,6 @@
 # Using the Batch / Context Planner for Nearby Errands
 
-The **Batch Planner** (the stacked-layers icon in the top bar, or `/planner`) turns ordinary `#hashtags` in your tree into a live, minimum-stop errand planner — without needing GPS, maps, or lat/long coordinates.
+The **Batch Planner** (the stacked-layers icon in the top bar, or `/planner`) turns ordinary `#hashtags` in your tree into a live errand planner — without needing GPS, maps, or lat/long coordinates.
 
 This guide walks from the **simplest 2-minute setup** to the **most advanced multi-stop workflows**. You can stop at whichever level fits your needs and ignore the rest.
 
@@ -21,6 +21,15 @@ This guide walks from the **simplest 2-minute setup** to the **most advanced mul
    - Name: `Officeworks` · Tags: `#officeworks` · Cost: `1` → **Add context**
 
 You immediately get one card per shop with checkboxes linked directly to your tree nodes. Clicking any task name opens that node; ticking its checkbox updates the real node in the tree and removes it from the active plan.
+
+### Choosing how to show overlapping tasks
+
+Open **Contexts & Tag Rules → Display mode**. Each Planner profile remembers its own choice.
+
+- **All matching groups** is the default. With **Any tag (OR)** selected, `Buy batteries #kmart #coles` appears under both Kmart and Coles. Checking it off in either group completes it everywhere. The summary counts it once.
+- **Optimised stops** assigns each task to one stop and lists unused matching stops under **Alternatives**. Choose this mode for the cost and route examples below.
+
+**Tag matching** controls which contexts qualify in either mode. With **All tags (AND)**, a context must cover every recognised tag on the item.
 
 > **Note:** Ordinary hashtags that aren't registered on any context (like `#urgent` or `#ideas`) are ignored by the planner, so your existing tags won't clutter it.
 
@@ -74,13 +83,13 @@ Under **Tag aliases**, map nicknames or common typos to their canonical tag:
 - `#woolies` = `#woolworths`
 - `#woolworth` = `#woolworths`
 
-### How minimum-stop selection works
+### How the planner chooses optimised stops
 Suppose your open tasks are:
 - `Milk #supermarket`
 - `Batteries #kmart`
 - `Paper #officeworks`
 
-The planner runs **Greedy Set Cover** with redundancy pruning: instead of sending you to three separate shops, it suggests **1 stop (`Northland`)** covering all three items, and moves `Local Woolworths` into the collapsed **Alternatives** section. Every task is assigned to **one** stop card only, never duplicated.
+In **All matching groups**, milk appears under both `Northland` and `Local Woolworths`. In **Optimised stops**, the planner picks `Northland` because it covers all three items and lists `Local Woolworths` under **Alternatives**.
 
 ---
 
@@ -88,7 +97,7 @@ The planner runs **Greedy Set Cover** with redundancy pruning: instead of sendin
 
 **Goal:** Prefer nearby or quick stops over far-away shopping centres unless the far trip covers enough errands to be worth it.
 
-Every context has a numeric **Cost** (default `1`). The planner maximises **items covered ÷ cost**:
+Every context has a numeric **Cost** (default `1`). In **Optimised stops**, the planner maximises **items covered ÷ cost**:
 
 | Context | Tags | Cost | Meaning |
 |---|---|---:|---|
@@ -124,7 +133,7 @@ You can use cost to model **driving time**, **distance**, **parking hassle**, or
 
 ### Ordering & pinning stops
 - Click **Reorder** at the top of the planner to show `↑` / `↓` arrows on every stop card and arrange your own route order (saved across reloads and synced across devices).
-- While in **Reorder** mode, use **Pin context or ad-hoc bucket** (or click **Pin** on any context in **Alternatives** or **Contexts & Tag Rules**) to force a stop you're already going to into the plan. A pinned stop grabs all matching errands first.
+- While in **Reorder** mode, use **Pin context or ad-hoc bucket** (or click **Pin** on any context in **Alternatives** or **Contexts & Tag Rules**) to force a stop you're already going to into the plan. In **Optimised stops**, pinned stops take matching errands first. In **All matching groups**, the other matching stops keep those errands too.
 
 ### Leaving a stop with unfinished items (`Done here ✓` → `Revisit`)
 1. Tick off everything you bought at `Corner Woolworths`.
@@ -220,7 +229,7 @@ Deliver spare charger #home -> #mumshouse
 Return library book #home -> #northland -> #home
 ```
 
-**What the planner builds automatically:**
+**What the planner builds in Optimised stops mode**
 1. **Needs assignment:** `Withdraw cash #bank` → you type `Northland` → merges into the `Northland` stop.
 2. **Suggested plan:**
    - **Home** *(Pinned)*: `(1/2) Deliver spare charger`, `(1/3) Return library book`

@@ -59,6 +59,12 @@ def test_planner_profile_setup_groups_and_session(store):
         assert planner.load_planner_contexts(store, pid)[0].pinned
         await ui.press("j", "j", "j", "j", "enter")
         assert planner.load_planner_config(store, pid).match_mode == "all"
+        await ui.press("j")
+        assert ui.screen.current == ("display_mode", "All matching groups")
+        await ui.press("enter")
+        assert ui.screen.current == ("display_mode", "Optimised stops")
+        assert planner.load_planner_config(store, pid).display_mode == "optimised"
+        assert planner.load_planner_config(store, 1).display_mode == "all"
         await ui.press("q", "j", "j")
         assert ui.screen.current.group.parent_id == root
         await ui.press("enter")

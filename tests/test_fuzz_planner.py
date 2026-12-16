@@ -71,15 +71,20 @@ def _assert_profile_invariants(store: Store, profile_id: int, seed: int, step: i
     res = evaluate_planner(store, profile_id=profile_id)
     cfg = load_planner_config(store, profile_id=profile_id)
 
-    # 1. Strict disjointness: no item_key appears more than once across stops, needs_assignment, unmatched
+    # 1. Each item appears once per context, or once overall when optimised.
+    if cfg.display_mode == "all":
+        assert not res.alternatives
+    occurrences: set[tuple[str, str]] = set()
     seen_stop_keys: set[str] = set()
     for st in res.stops:
         assert st.cost > 0, f"seed={seed} step={step}: non-positive cost"
         for it in st.items:
             assert not it.done, f"seed={seed} step={step}: completed item in planned stop"
-            assert it.item_key not in seen_stop_keys, (
+            context = (st.repeat_of or st.key) if cfg.display_mode == "all" else ""
+            assert (context, it.item_key) not in occurrences, (
                 f"seed={seed} step={step}: duplicate item {it.item_key} in stops"
             )
+            occurrences.add((context, it.item_key))
             seen_stop_keys.add(it.item_key)
 
     needs_keys = {it.item_key for it in res.needs_assignment}
@@ -118,10 +123,10 @@ def _assert_profile_invariants(store: Store, profile_id: int, seed: int, step: i
                 f"seed={seed} step={step}: out-of-order legs for node {nid}: {pairs}"
             )
         # Exactly one active leg per chain if the minimal remaining leg is planned
-        active_legs = [
-            it for st in res.stops for it in st.items
+        active_legs = {
+            it.item_key for st in res.stops for it in st.items
             if it.leg is not None and it.leg.source_id == nid and it.leg.active
-        ]
+        }
         assert len(active_legs) <= 1, f"seed={seed} step={step}: multiple active legs for {nid}"
 
     # 4. Coverage bounds
@@ -169,6 +174,7 @@ def test_fuzz_planner_state_machine(seed: int) -> None:
             "scope_query": rnd.choice(["", "", "completed=false", "has:tags"]),
             "tag_prefix": "ctx/" if use_prefix else "",
             "match_mode": rnd.choice(["any", "any", "all"]),
+            "display_mode": "all" if seed % 2 else "optimised",
             "inherit_tags": rnd.random() < 0.85,
             "group_inherited": rnd.random() < 0.8,
             "aliases": {"woolies": "woolworths"} if (not use_prefix and rnd.random() < 0.6) else {},
@@ -318,6 +324,7 @@ def test_fuzz_planner_state_machine(seed: int) -> None:
                     }, profile_id=active_pid)
                 elif action == "edit_config":
                     cfg["match_mode"] = rnd.choice(["any", "all"])
+                    cfg["display_mode"] = rnd.choice(["all", "optimised"])
                     cfg["inherit_tags"] = rnd.random() < 0.8
                     cfg["group_inherited"] = rnd.random() < 0.8
                     cfg["scope_query"] = rnd.choice(["", "completed=false", "has:tags", "is:root"])

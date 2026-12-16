@@ -1080,6 +1080,13 @@ the web app. Press `P` to choose a profile. In the profile list, use `a` to
 add, `r` to rename and `d d` to delete. Each profile has its own session.
 The TUI remembers your choice while it is running.
 
+In setup (`c`), select **Display mode** and press Enter to switch modes for
+the current profile. **All matching groups** is the default. A task appears
+in every eligible context and checking it off once completes it everywhere.
+**Optimised stops** assigns each task to one stop and lists unused matches
+under **Alternatives**. **Match tags** controls which contexts qualify in
+either mode.
+
 | Key in the plan | Action |
 |---|---|
 | `Enter` | Jump to a task in the tree or fold and unfold a group. |

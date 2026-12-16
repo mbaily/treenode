@@ -101,11 +101,13 @@ export interface PlannerContext {
 }
 
 export type PlannerMatchMode = 'any' | 'all';
+export type PlannerDisplayMode = 'all' | 'optimised';
 
 export interface PlannerConfig {
   scope_query: string;
   tag_prefix: string;
   match_mode: PlannerMatchMode;
+  display_mode: PlannerDisplayMode;
   inherit_tags: boolean;
   group_inherited: boolean;
   aliases: Record<string, string>;
@@ -202,6 +204,7 @@ export function defaultPlannerConfig(): PlannerConfig {
     scope_query: '',
     tag_prefix: '',
     match_mode: 'any',
+    display_mode: 'all',
     inherit_tags: true,
     group_inherited: true,
     aliases: {},
@@ -305,6 +308,7 @@ export function normalizeConfig(raw: unknown): PlannerConfig {
   const obj = raw as Record<string, unknown>;
   const scope_query = pyStrip(String(obj.scope_query ?? ''));
   const tag_prefix = cleanTagPrefix(String(obj.tag_prefix ?? ''));
+  const display_mode = obj.display_mode === 'optimised' ? 'optimised' : 'all';
   const match_mode: PlannerMatchMode = pyStrip(String(obj.match_mode ?? '')).toLowerCase() === 'all' ? 'all' : 'any';
   const inherit_tags = obj.inherit_tags === undefined ? true : Boolean(obj.inherit_tags);
   const group_inherited = obj.group_inherited === undefined ? true : Boolean(obj.group_inherited);
@@ -330,7 +334,7 @@ export function normalizeConfig(raw: unknown): PlannerConfig {
 
   const flexible_tags = normalizeContextTags(obj.flexible_tags ?? []);
   const muted_tags = normalizeContextTags(obj.muted_tags ?? []);
-  return { scope_query, tag_prefix, match_mode, inherit_tags, group_inherited, aliases, implies, flexible_tags, muted_tags };
+  return { scope_query, tag_prefix, match_mode, display_mode, inherit_tags, group_inherited, aliases, implies, flexible_tags, muted_tags };
 }
 
 export function configToDict(cfg: PlannerConfig): PlannerConfig {
@@ -342,6 +346,7 @@ export function configToDict(cfg: PlannerConfig): PlannerConfig {
     scope_query: cfg.scope_query,
     tag_prefix: cfg.tag_prefix,
     match_mode: cfg.match_mode === 'all' ? 'all' : 'any',
+    display_mode: cfg.display_mode === 'optimised' ? 'optimised' : 'all',
     inherit_tags: cfg.inherit_tags,
     group_inherited: cfg.group_inherited,
     aliases,
@@ -754,7 +759,14 @@ function betterGreedy(
 export function suggestStops(
   candidates: readonly CandidateStop[],
   errands: readonly PlannerItem[],
+  allMatches = false,
 ): { suggested: CandidateStop[]; alternatives: CandidateStop[]; uncovered: PlannerItem[] } {
+  if (allMatches) {
+    const covered = new Set<string>();
+    for (const c of candidates) for (const it of c.items) covered.add(it.item_key);
+    return { suggested: [...candidates], alternatives: [], uncovered: errands.filter((it) => !covered.has(it.item_key)) };
+  }
+
   const errandKeys = new Set(errands.map((it) => it.item_key));
   const ordered = [...candidates].sort(cmpStop);
   const itemSets = new Map<string, Set<string>>();
@@ -885,7 +897,8 @@ function orderMoveLegs(
     }
   }
 
-  const legsBySource = new Map<number, PlannerItem[]>();
+  // The same step can appear at several stops. Track each occurrence by its entry.
+  const legsBySource = new Map<number, { item: PlannerItem; fromEntry: MutEntry }[]>();
   for (const entry of mut) {
     for (const it of entry.items) {
       if (it.leg !== null) {
@@ -894,7 +907,7 @@ function orderMoveLegs(
           arr = [];
           legsBySource.set(it.leg.source_id, arr);
         }
-        arr.push(it);
+        arr.push({ item: it, fromEntry: entry });
       }
     }
   }
@@ -904,17 +917,15 @@ function orderMoveLegs(
 
   const sourceIds = [...legsBySource.keys()].sort((a, b) => a - b);
   for (const sid of sourceIds) {
-    const legs = legsBySource.get(sid)!.sort((a, b) => a.leg!.index - b.leg!.index);
+    const legs = legsBySource.get(sid)!.sort((a, b) => a.item.leg!.index - b.item.leg!.index);
     let previous = -1;
-    for (const leg of legs) {
-      const at = mut.findIndex((e) => e.items.some((x) => x.item_key === leg.item_key));
-      if (at < 0) continue;
+    for (const { item: leg, fromEntry } of legs) {
+      const at = mut.indexOf(fromEntry);
       if (at >= previous) {
         previous = at;
         continue;
       }
 
-      const fromEntry = mut[at];
       const fromStop = fromEntry.stop;
       const fromBase = baseKey(fromStop);
 
@@ -969,9 +980,8 @@ function orderMoveLegs(
         mut.splice(target, 0, { stop: repeatStop, items: [] });
       }
 
-      const srcIdx = mut.findIndex((e) => e.items.some((x) => x.item_key === leg.item_key));
-      mut[srcIdx].items = mut[srcIdx].items.filter((x) => x.item_key !== leg.item_key);
-      touched.add(mut[srcIdx]);
+      fromEntry.items = fromEntry.items.filter((x) => x.item_key !== leg.item_key);
+      touched.add(fromEntry);
       mut[target].items.push(leg);
       previous = target;
     }
@@ -1318,7 +1328,8 @@ export function evaluatePlanner(tables: DbTables, index?: NodeIndex, profileId =
     items: c.items.filter((it) => !assignedFlexKeys.has(it.item_key)),
   }));
 
-  // 4. Forced-seed pinned contexts
+  // 4. Pins take priority, but only claim exclusive matches in optimised mode.
+  const allMatches = config.display_mode === 'all';
   const taken = new Set<string>();
   const pinnedStops: PlannedStop[] = [];
   const pinnedCtxKeys = new Set<string>();
@@ -1328,7 +1339,7 @@ export function evaluatePlanner(tables: DbTables, index?: NodeIndex, profileId =
     const own = c.items.filter(
       (it) =>
         !ruledOut(c.key, it.item_key) &&
-        !taken.has(it.item_key) &&
+        (allMatches || !taken.has(it.item_key)) &&
         !needsAssignmentKeys.has(it.item_key),
     );
     if (c.key in session.visits && own.length === 0) continue;
@@ -1346,18 +1357,18 @@ export function evaluatePlanner(tables: DbTables, index?: NodeIndex, profileId =
     });
   }
 
-  // 5. Tier 1: Weighted Greedy Set Cover on fresh edges
+  // 5. Tier 1: Fresh matches
   const remainingItems = contextItems.filter((it) => !taken.has(it.item_key));
   const tier1Cands = usable
     .filter((c) => !pinnedCtxKeys.has(c.key))
     .map((c) => ({
       ...c,
-      items: c.items.filter((it) => !taken.has(it.item_key) && !ruledOut(c.key, it.item_key)),
+      items: c.items.filter((it) => (allMatches || !taken.has(it.item_key)) && !ruledOut(c.key, it.item_key)),
     }))
     .filter((c) => c.items.length > 0);
-  const fresh = suggestStops(tier1Cands, remainingItems);
+  const fresh = suggestStops(tier1Cands, remainingItems, allMatches);
 
-  // 6. Tier 2: Fallback Set Cover on ruled-out \ exhausted edges
+  // 6. Tier 2: Allow revisits only for items with no fresh match
   const freshUncoveredKeys = new Set(fresh.uncovered.map((it) => it.item_key));
   const tier2Cands = usable
     .map((c) => ({
@@ -1370,7 +1381,7 @@ export function evaluatePlanner(tables: DbTables, index?: NodeIndex, profileId =
       ),
     }))
     .filter((c) => c.items.length > 0);
-  const again = suggestStops(tier2Cands, fresh.uncovered);
+  const again = suggestStops(tier2Cands, fresh.uncovered, allMatches);
 
   const planned: PlannedStop[] = [
     ...pinnedStops,
@@ -1523,7 +1534,8 @@ export function evaluatePlanner(tables: DbTables, index?: NodeIndex, profileId =
     .map((x) => x.st);
 
   // 9. Enforce `->` ordered step chains
-  const finalStops = orderMoveLegs(orderedStops, usable, session.order);
+  // Only optimised stops may transfer a step to a different matching context.
+  const finalStops = orderMoveLegs(orderedStops, allMatches ? [] : usable, session.order);
 
   const plannedKeys = new Set<string>();
   for (const st of finalStops) {

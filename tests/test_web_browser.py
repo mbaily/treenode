@@ -1834,6 +1834,35 @@ def test_markdown_aware_textarea_dokuwiki_editing(page):
     wait_until(lambda: _notes(store, "MdList") == "1. first\n  1. nested")
 
 
+def test_planner_display_mode_and_shared_checkbox(page):
+    pg, _, tui, _ = page
+    nid = ops.create_node(tui, "Milk #shop #market")
+    ops.add_field_def(tui, "node", nid, "done", "checkbox")
+    ops.save_planner_context(tui, "Shop", ["shop"])
+    ops.save_planner_context(tui, "Market", ["market"])
+    pg.reload()
+    pg.click("button[aria-label='Planner']")
+    rows = pg.locator("[data-planner-stop] [data-planner-item]")
+    mode = pg.get_by_label("Display mode", exact=True)
+    playwright.expect(mode).to_have_value("all")
+    playwright.expect(rows).to_have_count(2)
+    playwright.expect(pg.locator("[data-planner-summary]")).to_contain_text("1/1 covered")
+    playwright.expect(pg.locator("[data-planner-alternatives]")).to_have_count(0)
+
+    pg.click("[data-planner-setup] summary")
+    mode.select_option("optimised")
+    playwright.expect(rows).to_have_count(1)
+    playwright.expect(pg.locator("[data-planner-alternatives]")).to_contain_text("Market")
+    pg.reload()
+    playwright.expect(mode).to_have_value("optimised")
+    pg.click("[data-planner-setup] summary")
+    mode.select_option("all")
+    playwright.expect(rows).to_have_count(2)
+    rows.last.get_by_role("checkbox").click()
+    playwright.expect(rows).to_have_count(0)
+    wait_until(lambda: (tui.sync(), ops.checkbox_states(tui, nid)[0][1])[1] is True)
+
+
 def test_planner_view_weighted_set_cover_chains_and_session(page):
     """End-to-end browser check of the hashtag-based Batch / Context Planner."""
     pg, store, tui, base = page
@@ -1864,6 +1893,7 @@ def test_planner_view_weighted_set_cover_chains_and_session(page):
     pg.fill("input[aria-label='Add flexible tag']", "#errand")
     pg.click("button:has-text('Add flexible tag')")
 
+    pg.select_option("[data-planner-display-mode]", "optimised")
     # Weighted Set Cover picks ColesLocal (cost 1), Garage (cost 1), Study (cost 1), plus Pass 2 of Garage!
     pg.wait_for_selector("[data-planner-stop]:has-text('ColesLocal')")
     pg.wait_for_selector("[data-planner-stop]:has-text('Pass 2')")
