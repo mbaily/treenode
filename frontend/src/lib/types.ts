@@ -286,6 +286,7 @@ export interface SyncFullResponse {
 export interface SyncPullDeltaResponse {
   full: false;
   title?: string;
+  default_currency?: string;
   file_uuid: string;
   readonly: boolean;
   seq: number;
@@ -310,6 +311,7 @@ export interface SyncPushResultItem {
   op_id: string | null;
   status: 'applied' | 'lww_skipped' | 'error';
   duplicate?: boolean;
+  merged?: boolean;
   steps?: number;
   error?: string;
   reason?: string;

@@ -31,6 +31,7 @@ from treenode.core.sync import (
     remap_field_default,
     remap_snapshot_payload,
     remap_wikilinks_text,
+    replay_target,
 )
 from treenode.db.schema import SCHEMA_VERSION, TABLE_KEYS, monotonic_utc_now
 from treenode.errors import TreenodeError, ValidationError
@@ -463,7 +464,10 @@ def _remap_outbox_payload(
         p["before_ids"] = mlist(nmap, p["before_ids"])
     if "before_id" in p:
         p["before_id"] = _map_id(nmap, p["before_id"])
-    if "type_id" in p:
+    # Keep the original target of a queued edit. Only its temporary ID
+    # tells the server whether this create merged into another writer's row.
+    # References (a node's type, a context's profile, etc.) still remap.
+    if "type_id" in p and not op_type.startswith("type."):
         p["type_id"] = _map_id(tmap, p["type_id"])
     if "child_type_id" in p:
         p["child_type_id"] = _map_id(tmap, p["child_type_id"])
@@ -483,7 +487,7 @@ def _remap_outbox_payload(
         p["search_id"] = _map_id(smap, p["search_id"])
     if "readout_id" in p:
         p["readout_id"] = _map_id(vmap, p["readout_id"])
-    if "profile_id" in p:
+    if "profile_id" in p and not op_type.startswith("planner_profile."):
         p["profile_id"] = _map_id(ppmap, p["profile_id"])
     if "context_id" in p:
         p["context_id"] = _map_id(pcmap, p["context_id"])
@@ -539,7 +543,9 @@ def _remap_outbox_payload(
         p["default_value"] = remap_field_default(kind, p["default_value"], nmap)
 
     if op_type in ("field_value.set", "field_def.add", "field_def.bulk_add") and nmap:
-        kind = def_kinds.get(p.get("def_id")) if op_type == "field_value.set" else p.get("kind")
+        kind = p.get("kind")
+        if op_type == "field_value.set":
+            kind = p.get("value_kind") or def_kinds.get(p.get("def_id"))
         value = p.get("value")
         if value is not None:
             if kind == "node_link":
@@ -746,7 +752,9 @@ def _remap_lww_key(key: str, id_map: dict[str, dict[str, int]]) -> str:
     return key
 
 
-def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, int]]) -> bool:
+def _remap_local_sqlite(
+    conn: sqlite3.Connection, id_map: dict[str, dict[str, int]], merged: set[tuple[str, str]],
+) -> bool:
     """Apply `id_map` across all local SQLite tables, outbox, undo log, and LWW keys.
     Must be called inside an active transaction with `PRAGMA defer_foreign_keys = ON`.
     Returns True if any dedup collision occurred (caller should follow with a full pull)."""
@@ -1015,14 +1023,26 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
     # 6. Remaining sync_outbox ops
     for r in conn.execute("SELECT seq, op_type, payload_json FROM sync_outbox"):
         payload = json.loads(r["payload_json"])
+        if merged and r["op_type"] == "tx.replay" and any(
+            replay_target(op) in merged for op in payload["ops"]
+        ):
+            # Keep the original IDs so the server rejects this replay as
+            # it would have done in the same batch as the merged create.
+            continue
         remapped = _remap_outbox_payload(r["op_type"], payload, id_map, def_kinds)
         new_json = json.dumps(remapped, ensure_ascii=False, separators=(",", ":"))
         if new_json != r["payload_json"]:
             conn.execute("UPDATE sync_outbox SET payload_json = ? WHERE seq = ?", (new_json, r["seq"]))
 
     # 7. Local undo_op and stashed undo_group.sync_ops_json (so undo/redo after sync works!)
+    unsafe_groups = set()
     for r in conn.execute("SELECT group_id, seq, op FROM undo_op"):
         op = json.loads(r["op"])
+        if merged and replay_target(op) in merged:
+            # The server never made this edit. Reversing it would change
+            # the other writer's row. Undo groups must remain atomic.
+            unsafe_groups.add(r["group_id"])
+            continue
         remapped = _remap_undo_op_dict(op, id_map, def_kinds)
         new_json = json.dumps(remapped, ensure_ascii=False, separators=(",", ":"))
         if new_json != r["op"]:
@@ -1030,6 +1050,7 @@ def _remap_local_sqlite(conn: sqlite3.Connection, id_map: dict[str, dict[str, in
                 "UPDATE undo_op SET op = ? WHERE group_id = ? AND seq = ?",
                 (new_json, r["group_id"], r["seq"]),
             )
+    conn.executemany("DELETE FROM undo_group WHERE id = ?", [(gid,) for gid in unsafe_groups])
     for r in conn.execute("SELECT id, sync_ops_json FROM undo_group WHERE sync_ops_json IS NOT NULL"):
         items = json.loads(r["sync_ops_json"])
         new_items = [
@@ -1606,6 +1627,11 @@ def sync_once(
                     id_map.setdefault(kind, {})[old] = new
         op_results: list[dict[str, Any]] = push_resp.get("results") or []
         by_id = {o["op_id"]: o for o in batch}
+        merged = {
+            (kind, uid) for r in op_results if r.get("merged") is True
+            for kind, entries in r.get("created", {}).items() if kind in ("type", "planner_profile")
+            for uid in entries if uid.startswith("-")
+        }
 
         new_conflicts: list[dict[str, Any]] = []
         now = monotonic_utc_now()
@@ -1643,7 +1669,7 @@ def sync_once(
                 store.conn.execute("ROLLBACK")
                 return superseded(current)
             if id_map:
-                if _remap_local_sqlite(store.conn, id_map):
+                if _remap_local_sqlite(store.conn, id_map, merged) or merged:
                     need_full_pull = True
                 # The UI or another process can see the remap before the pull finishes.
                 store.conn.executemany(

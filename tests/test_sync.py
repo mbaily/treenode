@@ -1732,3 +1732,66 @@ def test_far_future_op_timestamp_cannot_block_later_edits(store, monkeypatch):
     res = S.apply_sync_ops(store, "c3", [_op("c", "node.rename", {"node_id": n, "name": "Near"}, near)])
     assert res["results"][0]["status"] == "applied"
     assert store.scalar("SELECT ts FROM sync_lww WHERE entity_key = ?", (f"node:{n}:name",)) == S.normalize_ts(near)
+
+
+def test_merged_type_keeps_style_order_and_child_type(store):
+    tid = ops.create_type(store, "Task", color="red")
+    other = ops.create_type(store, "Note")
+    response = S.apply_sync_ops(store, "browser", [
+        _op("new", "type.create", {"temp_id": -1, "name": "Task"}, _S22[1]),
+        _op("style", "type.style", {"type_id": -1, "color": "blue", "add_tags": ["mine"]}, _S22[2]),
+        _op("child", "type.child_type", {"type_id": -1, "child_type_id": other}, _S22[3]),
+        _op("shift", "type.shift", {"type_id": -1, "direction": "down"}, _S22[4]),
+    ])
+    assert [r["status"] for r in response["results"]] == ["applied"] + ["lww_skipped"] * 3
+    row = store.get("type", tid)
+    assert row["color"] == "red" and row["position"] == 0 and row["child_type_id"] is None
+    assert not T.own_default_tags(store, tid)
+
+
+@pytest.mark.parametrize("bad", [
+    {"ts": 123},
+    {"ts": "0001-01-01T00:00:00+01:00"},
+    {"type": "type.rename", "payload": {"type_id": 2**70, "name": "bad"}},
+    {"type": "node.create", "payload": {"name": "Bad mapping", "temp_id": -1.5}},
+])
+def test_malformed_timestamp_or_id_does_not_block_batch(store, bad):
+    n = ops.create_node(store, "Before")
+    batch = [
+        _op("bad", "node.rename", {"node_id": n, "name": "bad"}, _S22[1]) | bad,
+        _op("ok", "node.rename", {"node_id": n, "name": "After"}, _S22[2]),
+    ]
+    client = TestClient(create_app(store))
+    for retry in (False, True):
+        reply = client.post("/api/sync/push", headers=API_HDR, json={"client_id": "phone", "ops": batch})
+        assert reply.status_code == 200
+        results = reply.json()["results"]
+        assert [r["status"] for r in results] == ["error", "applied"]
+        assert not reply.json()["id_map"]
+        assert all(r.get("duplicate", False) == retry for r in results)
+    assert store.get("node", n)["name"] == "After"
+    assert not store.scalar("SELECT id FROM node WHERE name = 'Bad mapping'")
+
+
+def test_delta_includes_mount_currency(store):
+    seq = store.sync_seq()
+    assert S.get_changes_since(store, seq, default_currency="EUR")["default_currency"] == "EUR"
+    ops.create_node(store, "Change")
+    assert S.get_changes_since(store, seq, default_currency="USD")["default_currency"] == "USD"
+
+
+def test_stale_kind_change_cannot_discard_newer_time(store):
+    n = ops.create_node(store, "Appointment")
+    did = ops.add_field_def(store, "node", n, "When", "datetime")
+    newer = "2026-03-07T15:30:00Z"
+    S.apply_sync_ops(store, "other", [
+        _op("edit", "field_value.set", {"node_id": n, "def_id": did, "value": newer}, _S22[3]),
+    ])
+    change = {"def_id": did, "kind": "date"}
+    reply = S.apply_sync_ops(store, "phone", [_op("convert", "field_def.update", change, _S22[2])])
+    assert reply["results"][0]["status"] == "lww_skipped"
+    assert store.get("field_def", did)["kind"] == "datetime"
+    assert store.scalar("SELECT value_text FROM field_value WHERE field_def_id = ?", (did,)) == newer
+    reply = S.apply_sync_ops(store, "phone", [_op("later", "field_def.update", change, _S22[4])])
+    assert reply["results"][0]["status"] == "applied"
+    assert store.get("field_def", did)["kind"] == "date"

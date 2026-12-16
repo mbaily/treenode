@@ -414,7 +414,9 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
     if ('parent_ids' in p) p.parent_ids = mapList(nmap, p.parent_ids);
     if ('before_ids' in p) p.before_ids = mapList(nmap, p.before_ids);
     if ('before_id' in p) p.before_id = mapVal(nmap, p.before_id);
-    if ('type_id' in p) p.type_id = mapVal(tmap, p.type_id);
+    // Preserve edit targets across split pushes so the server can detect
+    // creates merged by name. References still remap (see remote_sync.py).
+    if ('type_id' in p && !op.type.startsWith('type.')) p.type_id = mapVal(tmap, p.type_id);
     if ('child_type_id' in p) p.child_type_id = mapVal(tmap, p.child_type_id);
     if ('def_id' in p) p.def_id = mapVal(fmap, p.def_id);
     if ('def_ids' in p) p.def_ids = mapList(fmap, p.def_ids);
@@ -426,7 +428,7 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
     if ('bookmark_id' in p) p.bookmark_id = mapVal(bmap, p.bookmark_id);
     if ('search_id' in p) p.search_id = mapVal(smap, p.search_id);
     if ('readout_id' in p) p.readout_id = mapVal(vmap, p.readout_id);
-    if ('profile_id' in p) p.profile_id = mapVal(ppmap, p.profile_id);
+    if ('profile_id' in p && !op.type.startsWith('planner_profile.')) p.profile_id = mapVal(ppmap, p.profile_id);
     if ('context_id' in p) p.context_id = mapVal(pcmap, p.context_id);
     if (op.type === 'planner_state.set_session' && p.session && typeof p.session === 'object' && (nmap || pcmap)) {
       p.session = remapPlannerSessionDict(p.session, nmap, pcmap);
@@ -464,7 +466,7 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
     // text field or '[[#-2]]' in a string field must survive unchanged.
     if ((op.type === 'field_value.set' || op.type === 'field_def.add' || op.type === 'field_def.bulk_add') && nmap) {
       const kind = op.type === 'field_value.set'
-        ? defs.find((d) => d.id === p.def_id)?.kind
+        ? p.value_kind ?? defs.find((d) => d.id === p.def_id)?.kind
         : (p.kind as string | undefined);
       if (p.value !== undefined && p.value !== null) {
         if (kind === 'node_link') {

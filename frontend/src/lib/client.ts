@@ -947,6 +947,7 @@ export class TreenodeClient {
       return [undefined, 'field_value.set', {
         node_id: nodeId,
         def_id: defId,
+        value_kind: ctx.tables.field_def.find((d) => d.id === defId)?.kind,
         value: fieldInput(ctx, nodeId, defId, raw),
         default_currency: ctx.defaultCurrency,
       }];
@@ -957,7 +958,10 @@ export class TreenodeClient {
   toggleFieldValue(nodeId: number, defId: number, opts?: CmdOpts<unknown>): Promise<unknown> {
     return this.cmd('Set field', opts, (ctx) => {
       const next = ops.toggleFieldValue(ctx, nodeId, defId);
-      return [next, 'field_value.set', { node_id: nodeId, def_id: defId, value: checkboxRaw(next) }];
+      return [next, 'field_value.set', {
+        node_id: nodeId, def_id: defId, value: checkboxRaw(next),
+        value_kind: ctx.tables.field_def.find((d) => d.id === defId)?.kind,
+      }];
     });
   }
 
@@ -1008,13 +1012,15 @@ export class TreenodeClient {
   updateFieldDef(defId: number, name: string, kind: FieldKind, fieldOpts: Record<string, unknown>, opts?: CmdOpts<void>): Promise<void> {
     return this.cmd('Edit field', opts, (ctx) => {
       const prevKind = ctx.tables.field_def.find((d) => d.id === defId)?.kind;
-      ops.updateFieldDef(ctx, defId, { name, kind, opts: fieldOpts });
+      const conversions = new Map<string, string>();
+      ops.updateFieldDef(ctx, defId, { name, kind, opts: fieldOpts }, conversions);
       return [undefined, 'field_def.update', {
         def_id: defId,
         name,
         kind,
         default_currency: ctx.defaultCurrency,
         ...fieldOptions(ctx, defId, fieldOpts, prevKind !== kind),
+        ...(conversions.size ? { date_conversions: Object.fromEntries(conversions) } : {}),
       }];
     });
   }

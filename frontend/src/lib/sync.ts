@@ -477,7 +477,9 @@ export class SyncEngine {
    */
   saveAfterChange(): Promise<void> {
     if (this.mode === 'online' || this.cacheCleared) return Promise.resolve();
-    if (this.mode === 'local' || this.outbox.length > 0) {
+    // Establish the first cache baseline before init returns. Otherwise two
+    // newly opened tabs can both replace the whole DB on their first edit.
+    if (this.mode === 'local' || this.outbox.length > 0 || !this.saved) {
       this.persistDirty = true;
       return this.flush();
     }
@@ -555,9 +557,13 @@ export class SyncEngine {
       throw err;
     }
     if (!applied) {
-      if (this.saved === next) this.saved = previous;
+      if (this.saved !== next) return;
+      this.saved = previous;
       const fresh = await loadDbBundle(this.dbKey);
-      if (fresh) {
+      // This empty-queue save was refused because another tab queued an
+      // edit. Our own next edit can arrive during either IDB transaction.
+      // Leave it in memory for the queued flush to append to that tab's ops.
+      if (fresh && this.saved === previous && !this.outbox.length && !this.persistDirty) {
         this.applyBundle(fresh);
         this.emit({ type: 'updated' });
       }
@@ -635,6 +641,9 @@ export class SyncEngine {
       if (this.outbox.length > 0) {
         const pushEpoch = this.externalEpoch;
         const batch = this.outbox.slice();
+        // Undo must not remove a captured op during client ID lookup or
+        // while reading the response body (fetch resolves at the headers).
+        for (const op of batch) this.inFlightPushIds.add(op.op_id);
         const structuralPrefixes = [
           'branch.',
           'node_snapshot.',
@@ -665,22 +674,16 @@ export class SyncEngine {
         } else {
           forceFullPull = true;
         }
-        let resp: Response;
-        for (const op of batch) this.inFlightPushIds.add(op.op_id);
-        try {
-          resp = await this.fetchFn(`${this.apiBase}/api/sync/push`, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-              'X-Requested-With': 'treenode',
-            },
-            body: JSON.stringify(pushBody),
-          });
-        } finally {
-          for (const op of batch) this.inFlightPushIds.delete(op.op_id);
-        }
+        const resp = await this.fetchFn(`${this.apiBase}/api/sync/push`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-Requested-With': 'treenode',
+          },
+          body: JSON.stringify(pushBody),
+        });
         if (resp.status === 404 || resp.status === 503) {
           // An unmounted event reloads the page, losing online-only edits.
           this.setStatus('error', 'Database unavailable. Pending changes will retry.');
@@ -711,11 +714,12 @@ export class SyncEngine {
         // already moved past (another device / the TUI changed it since our
         // last pull): the server's results may differ, and a delta pull cannot
         // undo optimistic changes to rows the server did not touch. Pull full.
-        if (data.stale_base) forceFullPull = true;
+        if (data.stale_base || data.results.some((r) => r.merged)) forceFullPull = true;
 
         // Remove pushed ops (keep any ops appended while push was in flight!)
         const pushedIds = new Set(batch.map((o) => o.op_id));
         this.outbox = this.outbox.filter((o) => !pushedIds.has(o.op_id));
+        this.inFlightPushIds.clear();
 
         // Merge & apply ID remapping across tables, remaining outbox, and notify UI (for URL/undo)
         // Like the desktop replica, never let a legacy server redirect an
@@ -824,6 +828,10 @@ export class SyncEngine {
           this.meta.title = pull.title;
           changed = true;
         }
+        if (pull.default_currency && pull.default_currency !== this.meta.defaultCurrency) {
+          this.meta.defaultCurrency = pull.default_currency;
+          changed = true;
+        }
         if (pull.generation !== undefined) this.generation = pull.generation;
       }
 
@@ -835,7 +843,6 @@ export class SyncEngine {
           // Identity and cursor must always describe the tables we applied.
           if (this.meta.fileUuid !== pull.file_uuid) this.idMap = {};
           this.meta.fileUuid = pull.file_uuid;
-          this.meta.defaultCurrency = pull.default_currency;
           this.tables = pull.tables;
           this.externalEpoch += 1;
           this.lww = pull.lww;
@@ -876,6 +883,8 @@ export class SyncEngine {
       }
       // Network failure -> transition smoothly to offline mode
       this.setStatus('offline');
+    } finally {
+      this.inFlightPushIds.clear();
     }
   }
 

@@ -797,6 +797,62 @@ describe('Storage writes (phone flash wear)', () => {
     }
   });
 
+  it('keeps a new offline edit during the reload after another tab blocked an empty-queue save', async () => {
+    const { snap } = serverWith([]);
+    const opts = { dbKey: 'mount:guard', mode: 'synced' as const, apiBase: '/guard',
+      fetchFn: async () => { throw new TypeError('offline'); } };
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const first = new TreenodeClient(opts);
+    const second = new TreenodeClient(opts);
+    try {
+      first.engine.applyBootstrap(snap);
+      await first.engine.init();
+      await second.engine.init();
+      await first.createNode('First tab');
+
+      let edit!: Promise<number>;
+      const load = idb.loadDbBundle;
+      vi.spyOn(idb, 'loadDbBundle').mockImplementationOnce(async (key) => {
+        const snapshot = await load(key);
+        edit = second.createNode('Second tab');
+        return snapshot;
+      });
+      second.engine.meta.title = 'Updated title';
+      await second.engine.schedulePersist();
+      await edit;
+      const cached = (await load(opts.dbKey))!;
+      expect(cached.outbox.map((op) => op.payload.name)).toEqual(['First tab', 'Second tab']);
+      expect(cached.tables.node.map((n) => n.name).sort()).toEqual(['First tab', 'Second tab']);
+      expect(second.tables.node.some((n) => n.name === 'Second tab')).toBe(true);
+    } finally {
+      first.engine.destroy();
+      second.engine.destroy();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps both first offline edits when two tabs open an uncached database with write-behind enabled', async () => {
+    const { fetchFn } = serverWith([]);
+    const opts = { dbKey: 'mount:first', mode: 'synced' as const, apiBase: '/first', fetchFn, persistDelayMs: 60000 };
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const a = new TreenodeClient(opts);
+    const b = new TreenodeClient(opts);
+    try {
+      await Promise.all([a.engine.init(), b.engine.init()]);
+      fetchFn.mockRejectedValue(new TypeError('offline'));
+      await a.createNode('A');
+      await b.createNode('B');
+      const cached = (await loadDbBundle(opts.dbKey))!;
+      expect(cached.outbox.map((op) => op.payload.name)).toEqual(['A', 'B']);
+      expect(cached.tables.node.map((n) => n.name).sort()).toEqual(['A', 'B']);
+    } finally {
+      a.engine.destroy();
+      b.engine.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('loads unpushed edits before accepting an edit on the server-rendered first frame', async () => {
     const { snap } = serverWith([]);
     const opts = { dbKey: 'mount:startup', mode: 'synced' as const, apiBase: '/startup',
@@ -2041,5 +2097,77 @@ describe('SyncEngine', () => {
     expect(snap.adhoc_defs[0].options.default_value).toBe('42');
     expect(snap.values[0].value_text).toBe('42');
     expect(snap.values[0].value_num).toBe(42);
+  });
+});
+
+describe('Pending edits during reconnect', () => {
+  it('keeps the original target of a type or profile edit across a split push', () => {
+    const edits = [
+      { type: 'type.move', payload: { type_id: -1, parent_id: -2 } },
+      { type: 'type.delete', payload: { type_id: -1 } },
+      { type: 'planner_profile.rename', payload: { profile_id: -3, name: 'Mine' } },
+      { type: 'node.create', payload: { type_id: -1 } },
+      { type: 'planner_context.save', payload: { profile_id: -3 } },
+    ].map((op, i) => ({ ...op, op_id: String(i), ts: 't' }));
+    const mapped = remapOutbox(edits, { type: { '-1': 5, '-2': 6 }, planner_profile: { '-3': 7 } }, []);
+    expect(mapped.map((o) => o.payload)).toEqual([
+      { type_id: -1, parent_id: 6 }, { type_id: -1 }, { profile_id: -3, name: 'Mine' },
+      { type_id: 5 }, { profile_id: 7 },
+    ]);
+  });
+
+  it.each(['online', 'synced'] as const)('protects %s undo through receipt decoding', async (mode) => {
+    let online = false;
+    const decoding = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const client = new TreenodeClient({
+      dbKey: 'mount:body', mode, apiBase: '/body',
+      fetchFn: async (url, init) => {
+        if (!online) throw new TypeError('offline');
+        if (String(url).includes('/pull')) {
+          return Response.json({ full: false, file_uuid: 'u', readonly: false, seq: 0, changes: [], lww: {} });
+        }
+        const [op] = JSON.parse(String(init?.body)).ops;
+        const response = Response.json({ ok: true, id_map: {}, results: [{ op_id: op.op_id, status: 'applied' }] });
+        const body = response.arrayBuffer.bind(response);
+        response.arrayBuffer = async () => {
+          decoding.resolve();
+          await resume.promise;
+          return body();
+        };
+        return response;
+      },
+    });
+    const e = client.engine;
+    e.meta.fileUuid = 'u';
+    e.tables.node.push(makeNode({ id: 1, name: 'Before' }));
+    e.index.rebuild(e.tables.node);
+    await client.renameNode(1, 'After');
+    online = true;
+    const pushing = e.syncNow();
+    const protectedAtCapture = e.inFlightPushIds.has(e.outbox[0].op_id);
+    await decoding.promise;
+    const undo = await client.undo();
+    resume.resolve();
+    await pushing;
+    e.destroy();
+    expect(protectedAtCapture).toBe(true);
+    expect(undo.ok).toBe(false);
+    expect(e.tables.node[0].name).toBe('After');
+    expect(e.inFlightPushIds.size).toBe(0);
+  });
+
+  it('refreshes cached currency on an empty delta and retains it offline', async () => {
+    const opts = { dbKey: 'mount:money', mode: 'synced' as const, apiBase: '/money' };
+    const engine = new SyncEngine({ ...opts, fetchFn: async () => Response.json({
+      full: false, file_uuid: 'u', readonly: false, seq: 0, changes: [], lww: {}, default_currency: 'EUR',
+    }) });
+    engine.meta.fileUuid = 'u';
+    await engine.syncNow();
+    engine.destroy();
+    const offline = new SyncEngine({ ...opts, fetchFn: async () => { throw new TypeError('offline'); } });
+    await offline.init();
+    offline.destroy();
+    expect(offline.meta.defaultCurrency).toBe('EUR');
   });
 });

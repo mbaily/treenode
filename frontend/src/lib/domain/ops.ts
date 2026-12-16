@@ -1864,6 +1864,7 @@ export function updateFieldDef(
   ctx: OpContext,
   defId: number,
   changes: { name?: string; kind?: FieldKind; opts?: Record<string, unknown> },
+  dateConversions?: Map<string, string>,
 ): void {
   const row = ctx.tables.field_def.find((d) => d.id === defId);
   if (!row) throw new Error(`field ${defId} not found`);
@@ -1893,6 +1894,10 @@ export function updateFieldDef(
       const oldVal = fromStorage(d.kind, fv.value_text, fv.currency_code);
       const newVal = convertFieldValue(oldVal, d.kind, newKind, ctx.defaultCurrency);
       const [vt, vn, cc] = toStorage(newKind, newVal);
+      // Match core/ops.py. Replay must use the editor's local time zone.
+      if (newKind === 'datetime' || (d.kind === 'datetime' && newKind === 'date')) {
+        dateConversions?.set(fv.value_text, vt);
+      }
       fv.value_text = vt;
       fv.value_num = vn;
       fv.currency_code = cc;

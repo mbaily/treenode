@@ -2414,3 +2414,122 @@ def test_replica_promote_field_keeps_original_type_and_datetime_kind_change_send
         assert not any(d.name == "Tagline" for d in ops.T.own_field_defs(store, "type", t_other))
     finally:
         replica.close()
+
+
+def test_replica_edits_during_merged_create_push(tmp_path, store):
+    """The create receipt must not turn a pending delete into a permanent-ID delete."""
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        tid = ops.create_type(replica, "Task")
+        pid = ops.create_planner_profile(replica, "Work")
+        fresh = ops.create_type(replica, "Fresh")
+        other_type = ops.create_type(store, "Task")
+        other_profile = ops.create_planner_profile(store, "Work")
+
+        def during_push(method, *args):
+            response = transport(method, *args)
+            if method == "POST":
+                ops.delete_type(replica, tid)
+                ops.delete_planner_profile(replica, pid)
+                ops.rename_type(replica, fresh, "Mine")
+            return response
+
+        assert sync_once(replica, transport=during_push).pending == 3
+        result = sync_once(replica, transport=transport)
+        assert store.get("type", other_type) is not None
+        assert store.get("planner_profile", other_profile) is not None
+        assert store.scalar("SELECT id FROM type WHERE name = 'Mine'")
+        assert {c["op_type"] for c in result.conflicts} == {"type.delete", "planner_profile.delete"}
+        assert canonical_tables(store) == canonical_tables(replica)
+    finally:
+        replica.close()
+
+
+def test_replica_datetime_conversion_across_zones(tmp_path, store, monkeypatch):
+    import time
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("requires tzset")
+    n = ops.create_node(store, "Meeting")
+    day = ops.add_field_def(store, "node", n, "Day", "date")
+    instant = ops.add_field_def(store, "node", n, "Instant", "datetime")
+    ops.set_field_value(store, n, day, "2026-03-07")
+    ops.set_field_value(store, n, instant, "2026-03-06T20:00:00Z")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        with monkeypatch.context() as env:
+            env.setenv("TZ", "Asia/Kathmandu")
+            time.tzset()
+            ops.update_field_def(replica, day, kind="datetime")
+            ops.update_field_def(replica, instant, kind="date")
+            local = ops.node_values(replica, n)
+            env.setenv("TZ", "UTC")
+            time.tzset()
+            assert not sync_once(replica, transport=transport).conflicts
+            assert ops.node_values(store, n) == local
+            assert canonical_tables(store) == canonical_tables(replica)
+    finally:
+        time.tzset()
+        replica.close()
+
+
+def test_replica_field_text_cannot_become_a_link_on_replay(tmp_path, store):
+    n = ops.create_node(store, "Owner")
+    target = ops.create_node(store, "Existing")
+    did = ops.add_field_def(store, "node", n, "Code", "string")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.update_field_def(store, did, kind="node_link")
+        ops.set_field_value(replica, n, did, str(target))
+        result = sync_once(replica, transport=transport)
+        assert did not in ops.node_values(store, n)
+        assert [c["op_type"] for c in result.conflicts] == ["field_value.set"]
+        assert canonical_tables(store) == canonical_tables(replica)
+    finally:
+        replica.close()
+
+
+@pytest.mark.parametrize("when", ["after", "during", "lost"])
+def test_replica_undo_cannot_delete_merged_create(tmp_path, store, when):
+    drop = [False]
+    transport = make_web_transport(store, drop_after_post=drop)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        ops.create_type(replica, "Task")
+        ops.create_planner_profile(replica, "Work")
+        tid = ops.create_type(store, "Task")
+        pid = ops.create_planner_profile(store, "Work")
+
+        def during_push(method, *args):
+            reply = transport(method, *args)
+            if method == "POST":
+                assert replica.undo() and replica.undo()
+            return reply
+
+        if when == "lost":
+            drop[0] = True
+            with pytest.raises(SyncOfflineError):
+                sync_once(replica, transport=transport)
+            assert replica.undo() and replica.undo()
+        elif when == "during":
+            assert sync_once(replica, transport=during_push).pending == 2
+        else:
+            sync_once(replica, transport=transport)
+            # Neither create inserted a row, so neither should be undoable.
+            assert replica.undo() is None
+        sync_once(replica, transport=transport)
+        assert store.get("type", tid) and store.get("planner_profile", pid)
+        assert canonical_tables(store) == canonical_tables(replica)
+    finally:
+        replica.close()

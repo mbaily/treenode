@@ -6,12 +6,64 @@ Record each reproducible failure with a stable ID, date or release, affected cli
 
 | Pattern | Examples | Next test to try |
 | --- | --- | --- |
-| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25, S27, S29 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling", "after its parent", "at index 2") pick their target on the server at replay: add, remove or move a sibling first. Send an anchor (`parent_ids`, `before_id`) and keep the old form as fallback. |
-| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26, S28, S30, S31 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash, snapshot restore, field delete) rather than on named fields: each row they touch needs its own LWW check. Deletes cascade too: check what hangs off the target (nodes of a type, children of a trashed node, values and subtype overrides of a field, contexts and state of a planner profile). Also check tables with no LWW key at all (S26: `node_branch`). |
-| Representation | S07, S11, S12, S20, S21, S32 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. Include a client whose clock is wrong: every timestamp the server stores (rows and LWW) should use the same bounds. |
-| Poison op | S23 | Send a payload with a missing ID, `null` number or wrong type. One bad op must fail alone; the rest of the batch and later pushes must still apply. |
+| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25, S27, S29, S33 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling", "after its parent", "at index 2") pick their target on the server at replay: add, remove or move a sibling first. Send an anchor (`parent_ids`, `before_id`) and keep the old form as fallback. |
+| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26, S28, S30, S31, S35, S38, S39 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash, snapshot restore, field delete) rather than on named fields: each row they touch needs its own LWW check. Deletes cascade too: check what hangs off the target (nodes of a type, children of a trashed node, values and subtype overrides of a field, contexts and state of a planner profile). Also check tables with no LWW key at all (S26: `node_branch`). |
+| Representation | S07, S11, S12, S20, S21, S32, S36, S37 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. Include a client whose clock is wrong: every timestamp the server stores (rows and LWW) should use the same bounds. |
+| Poison op | S23, S34 | Send a payload with a missing ID, `null` number or wrong type. One bad op must fail alone; the rest of the batch and later pushes must still apply. |
 
 A client and server can agree on the wrong result. For example, both can finish with a link to the replacement node in S08. Assert what the user selected before disconnecting.
+
+## 2026-12-17 · Unreleased
+
+### S33 · Identity · A split push or TUI undo could change another writer's type or Planner profile
+
+Two devices created the same name. S24 protected edits addressed to the temporary ID, but both clients rewrote that ID in edits queued during the first push. A later delete then targeted the other writer's permanent row. Style, default child type and ordering edits also bypassed S24. On a TUI replica, undo could delete the row even after a full pull if its contents matched the local creation.
+
+Both clients now keep the temporary target on queued type and profile edits. References such as a node's type still remap. The server guards all direct type edits, reports merged creates in the receipt and rejects undo patches targeting the merged row. The replica retires unsafe undo groups when it commits that receipt.
+
+Tests include `test_replica_edits_during_merged_create_push` and `test_replica_undo_cannot_delete_merged_create` in [test_remote_sync.py](../tests/test_remote_sync.py), `test_merged_type_keeps_style_order_and_child_type` in [test_sync.py](../tests/test_sync.py) and “keeps the original target” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S34 · Poison op · A malformed timestamp or ID could block the queue
+
+Timestamp conversion ran outside per-op error handling. An invalid JSON type or an offset crossing year 1 could abort the request. An oversized integer could also overflow SQLite, and a fractional temporary ID produced an ID map both clients rejected. The server now handles conversion and overflow per operation and validates temporary mapping keys before committing. Valid edits still apply and retries return the saved receipts.
+
+See `test_malformed_timestamp_or_id_does_not_block_batch` in [test_sync.py](../tests/test_sync.py).
+
+### S35 · Ordering · Browser undo could remove a push before its receipt arrived
+
+Both browser modes allowed local undo after capturing a batch but before obtaining the client ID, and again after receiving the HTTP headers while the response body was still loading. The server could commit an edit that appeared undone. The browser now protects the operation IDs from batch capture through receipt validation and releases them on every exit.
+
+See “undo through receipt decoding” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S36 · Representation · A browser kept the previous server currency
+
+Changing the mount's default currency left online and cached browsers using the old setting until a full pull. The server now includes the default on every delta, including empty polls. The browser updates its saved setting when the queue is empty. Edits already queued retain their original currency.
+
+See `test_delta_includes_mount_currency` in [test_sync.py](../tests/test_sync.py) and “refreshes cached currency” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S37 · Representation · Changing field kind shifted existing times or calendar dates
+
+S21 covered defaults and bounds. The server still converted existing values in its own time zone. Converting a Kathmandu date to midnight on a UTC server shifted the instant by 5 hours 45 minutes. Converting an instant to a date could lose a day.
+
+Both clients send the resolved UTC instant or local date for each distinct source value. The server uses that result only for matching source text. Older payloads keep the previous conversion path.
+
+See `test_browser_datetime_conversion_across_zones` in [test_headless_probe.py](../tests/test_headless_probe.py) and `test_replica_datetime_conversion_across_zones` in [test_remote_sync.py](../tests/test_remote_sync.py).
+
+### S38 · Ordering · Concurrent field changes could discard a time or turn text into a link
+
+An offline kind change checked only the field definition's timestamp and could truncate a newer datetime to a date. In the opposite order, a literal name or number entered in a string field could become a link if another device changed the field kind before replay.
+
+The server now checks timestamps on the values before converting a field. Browser and TUI value edits carry their original kind through ID remapping. The server reports a conflict if the kind has changed.
+
+See `test_stale_kind_change_cannot_discard_newer_time` in [test_sync.py](../tests/test_sync.py), `test_cached_literal_cannot_turn_into_a_link` in [test_headless_probe.py](../tests/test_headless_probe.py) and `test_replica_field_text_cannot_become_a_link_on_replay` in [test_remote_sync.py](../tests/test_remote_sync.py).
+
+### S39 · Ordering · Two cached tabs could lose a first edit or an edit made during reload
+
+Two tabs opened a mount before either had saved its initial snapshot. Each tab's first offline edit could replace the entire cache, including the other tab's queue. A second race occurred when S18 blocked an empty-queue save. Reloading IndexedDB could replace an edit made while the read was in progress.
+
+The browser now saves the initial snapshot before initialization returns. After a blocked save it checks for pending edits and a newer save before adopting the loaded bundle. The normal incremental save appends the new operations.
+
+See “keeps both first offline edits” and “keeps a new offline edit during the reload” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
 
 ## 2026-12-16 · v0.1.58
 

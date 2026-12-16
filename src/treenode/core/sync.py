@@ -52,7 +52,7 @@ SYNC_TABLES: tuple[str, ...] = (
 
 # Raised by a malformed payload (missing ID, wrong type, bad number).
 _MALFORMED_OP_ERRORS: tuple[type[Exception], ...] = (
-    AssertionError, AttributeError, KeyError, TypeError, ValueError, sqlite3.IntegrityError,
+    AssertionError, AttributeError, KeyError, TypeError, ValueError, OverflowError, sqlite3.IntegrityError,
 )
 
 # How far ahead of the server an op's timestamp may be and still be used as
@@ -163,6 +163,7 @@ def _get_changes_since_in_snapshot(
             "full": False,
             "file_uuid": cur_uuid,
             "readonly": store.readonly,
+            "default_currency": default_currency,
             "seq": seq,
             "changes": [],
             "lww": {},
@@ -243,6 +244,7 @@ def _get_changes_since_in_snapshot(
         "full": False,
         "file_uuid": cur_uuid,
         "readonly": store.readonly,
+        "default_currency": default_currency,
         "seq": seq,
         "changes": changes,
         "lww": lww,
@@ -372,6 +374,10 @@ class _IdMapper:
         if temp_id is None:
             return
         uid = str(temp_id)
+        # int(-1.5) is negative, but both clients reject the entire push
+        # receipt if an ID map contains a non-integer key such as "-1.5".
+        if not re.fullmatch(r"-[0-9]+", uid):
+            raise ValidationError(f"invalid temporary {kind} id")
         self.maps.setdefault(kind, {})[uid] = server_id
         self.store.conn.execute(
             "INSERT INTO sync_id_map(client_id, entity_kind, client_uid, server_id) "
@@ -462,11 +468,6 @@ def apply_sync_ops(
                 continue
             op_id = str(raw_op.get("op_id") or "")
             op_type = str(raw_op.get("type") or "")
-            ts = normalize_ts(raw_op.get("ts"))
-            if LWW_CLOCK_AHEAD is not None:
-                # A device with its clock set ahead would otherwise win every
-                # field it touched until real time caught up with it.
-                ts = _clamp_ts(ts, LWW_CLOCK_AHEAD)
             payload = raw_op.get("payload") if isinstance(raw_op.get("payload"), dict) else {}
 
             if not op_id or not op_type:
@@ -489,6 +490,11 @@ def apply_sync_ops(
                     continue
 
                 try:
+                    # Even timestamp conversion can fail (wrong JSON type or
+                    # UTC offset outside the datetime range). Cache its receipt too.
+                    ts = normalize_ts(raw_op.get("ts"))
+                    if LWW_CLOCK_AHEAD is not None:
+                        ts = _clamp_ts(ts, LWW_CLOCK_AHEAD)
                     # Some operations (undo_to, snapshot restore) span several
                     # actions. Roll all of them back before recording an error.
                     with store._write_transaction():
@@ -539,6 +545,16 @@ def _lww_newer(store: Store, keys: list[str], ts: str, writer: str) -> bool:
     return any(not lww_wins(store, k, ts, writer) for k in keys)
 
 
+def _field_has_newer_values(store: Store, did: int, ts: str, writer: str) -> bool:
+    """Check a whole type field without fetching every value into Python."""
+    return store.scalar(
+        "SELECT 1 FROM field_value v JOIN sync_lww l "
+        "ON l.entity_key = 'fv:' || v.node_id || ':' || v.field_def_id "
+        "WHERE v.field_def_id = ? AND (l.ts > ? OR (l.ts = ? AND l.writer > ?)) LIMIT 1",
+        (did, ts, ts, writer),
+    ) is not None
+
+
 def _lww_newer_prefixes(store: Store, prefixes: list[str], ts: str, writer: str) -> bool:
     """Like `_lww_newer` for every key under each prefix (ending in ':')."""
     for pfx in prefixes:
@@ -565,6 +581,14 @@ def _is_temp_id(val: Any) -> bool:
         return int(val) < 0
     except (TypeError, ValueError):
         return False
+
+
+def replay_target(op: dict[str, Any]) -> tuple[str, str]:
+    """Direct target of an undo patch, distinct from references to it."""
+    row = op["pk"] if op["op"] == "u" else op["row"]
+    if op["t"] == "type_default_tag":
+        return "type", str(row["type_id"])
+    return op["t"], str(row.get("id"))
 
 
 def _apply_one(
@@ -1362,6 +1386,10 @@ def _apply_one(
         if not lww_wins(store, f"fdef:{did}", ts, writer):
             return _res("lww_skipped", reason="stale field_def update")
         kind = p.get("kind") or current["kind"]
+        # Kind changes convert every existing value, sometimes irreversibly
+        # (e.g. datetime to date). The definition's stamp alone isn't enough.
+        if kind != current["kind"] and _field_has_newer_values(store, did, ts, writer):
+            return _res("lww_skipped", reason="field has newer values")
         opts = _extract_field_opts(p, mapper, kind)
         # Changing a literal into a link gives the same default text a new
         # meaning, even if the client sent only the kind change.
@@ -1377,6 +1405,7 @@ def _apply_one(
                 did,
                 name=p.get("name"),
                 kind=p.get("kind"),
+                date_conversions=p.get("date_conversions"),
                 default_currency=cur,
                 **opts,
             )
@@ -1414,12 +1443,10 @@ def _apply_one(
             return _res("lww_skipped", reason="stale field_def delete")
         # Deleting a field deletes every value of it, including values
         # another writer set after the delete was made.
-        if _lww_newer(store, [
-            *(f"fv:{r['node_id']}:{did}" for r in store.read(
-                "SELECT node_id FROM field_value WHERE field_def_id = ?", (did,))),
+        if _field_has_newer_values(store, did, ts, writer) or _lww_newer(store, [
             # Subtypes' overrides of a type field are deleted with it.
-            *(f"fdef:{r['id']}" for r in store.read(
-                "SELECT id FROM field_def WHERE overrides_def_id = ?", (did,))),
+            f"fdef:{r['id']}" for r in store.read(
+                "SELECT id FROM field_def WHERE overrides_def_id = ?", (did,))
         ], ts, writer):
             return _res("lww_skipped", reason="field has newer values or overrides")
         with _action("Delete field"):
@@ -1571,6 +1598,10 @@ def _apply_one(
         d = next((x for x in ops.node_fields(store, nid) if x.id == did), None)
         if d is None:
             return _res("lww_skipped", reason="field not on node")
+        # A literal name or number can become a link when parsed against a
+        # different definition. Older clients omit the original kind.
+        if p.get("value_kind", d.kind.value) != d.kind.value:
+            return _res("lww_skipped", reason="field kind changed")
         if not lww_wins(store, f"fv:{nid}:{did}", ts, writer):
             return _res("lww_skipped", reason="stale field value")
         raw_val = p.get("value")
@@ -1628,7 +1659,7 @@ def _apply_one(
             # type, but it belongs to another writer: see _adopted().
             _rec("type", p.get("temp_id"), existing["id"])
             _adopt("type", p.get("temp_id"), existing["id"])
-            return _res(id=existing["id"])
+            return _res(id=existing["id"], merged=True)
         with _action(f"Create type {name!r}"):
             tid = ops.create_type(
                 store,
@@ -1641,9 +1672,10 @@ def _apply_one(
             _rec("type", p.get("temp_id"), tid)
         return _res(id=tid)
 
+    if op_type.startswith("type.") and _adopted("type", "type_id"):
+        return _res("lww_skipped", reason="merged into an existing type")
+
     if op_type == "type.rename":
-        if _adopted("type", "type_id"):
-            return _res("lww_skipped", reason="merged into an existing type")
         tid = mapper.resolve("type", p.get("type_id"))
         assert tid is not None
         if store.get("type", tid) is None:
@@ -1704,8 +1736,6 @@ def _apply_one(
         return _res()
 
     if op_type == "type.move":
-        if _adopted("type", "type_id"):
-            return _res("lww_skipped", reason="merged into an existing type")
         tid = mapper.resolve("type", p.get("type_id"))
         parent_id = mapper.resolve("type", p.get("parent_id"))
         assert tid is not None and parent_id is not None
@@ -1742,8 +1772,6 @@ def _apply_one(
         return _res()
 
     if op_type == "type.delete":
-        if _adopted("type", "type_id"):
-            return _res("lww_skipped", reason="merged into an existing type")
         from treenode.core.store import _TYPE_LWW_COLS
 
         tid = mapper.resolve("type", p.get("type_id"))
@@ -2029,7 +2057,7 @@ def _apply_one(
                 pid = ops.create_planner_profile(store, name)
             if _is_temp_id(temp_id):
                 _rec("planner_profile", temp_id, pid)
-        return _res(id=pid)
+        return _res(id=pid, merged=existing is not None)
 
     if op_type == "planner_profile.rename":
         if _adopted("planner_profile", "profile_id"):
@@ -2429,6 +2457,12 @@ def _apply_one(
         raw_ops = p.get("ops")
         if not isinstance(raw_ops, list):
             raise ValidationError("tx.replay requires ops list")
+        # Undo may have been queued while the create receipt was in flight
+        # or lost. Identical row contents do not prove we created that row.
+        for op in raw_ops:
+            table, uid = replay_target(op)
+            if uid in mapper.maps.get(f"{table}:adopted", {}):
+                return _res("lww_skipped", reason="cannot replay edits on a merged row")
         reverse = bool(p.get("reverse", False))
         label = str(p.get("label") or ("Undo" if reverse else "Redo"))
         remapped = _remap_replay_ops(store, mapper, raw_ops)

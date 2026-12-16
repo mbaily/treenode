@@ -1097,7 +1097,7 @@ def set_field_value(store: Store, node_id: int, def_id: int, value: Any,
                 _recompute_parsed_tags(tx, node_id)
             raw_val = value if d.kind is Kind.NODE_LINK else F.canonical_text(d.kind, value)
             tx.emit_sync("field_value.set", {
-                "node_id": node_id, "def_id": def_id, "value": raw_val,
+                "node_id": node_id, "def_id": def_id, "value": raw_val, "value_kind": d.kind.value,
                 "default_currency": default_currency,
             })
 
@@ -1244,7 +1244,8 @@ def _add_field_def(tx: Tx, owner_kind: str, owner_id: int, name: str, kind: Kind
 
 def update_field_def(store: Store, def_id: int, *, name: str | None = None,
                      kind: Kind | str | None = None,
-                     default_currency: str = DEFAULT_CURRENCY, **opts: Any) -> None:
+                     default_currency: str = DEFAULT_CURRENCY,
+                     date_conversions: dict[str, str] | None = None, **opts: Any) -> None:
     """Rename, change kind (all values converted or the whole edit fails), or
     change options of a base def."""
     with store.action("Edit field") as tx:
@@ -1267,11 +1268,22 @@ def update_field_def(store: Store, def_id: int, *, name: str | None = None,
                 raise NameConflictError(f"a field named {name!r} already exists here")
         if name is not None:
             changes["name"] = name.strip()
+        converted: dict[str, str] = {}
         if new_kind is not d.kind:
+            # Local midnight and the calendar day of an instant depend on
+            # the editing device's time zone. Key by the original text so
+            # another writer's changed value cannot receive an old result.
+            local_time = new_kind is Kind.DATETIME or (d.kind is Kind.DATETIME and new_kind is Kind.DATE)
             for v in tx.read("SELECT * FROM field_value WHERE field_def_id = ?", (def_id,)):
-                old = F.from_storage(d.kind, v["value_text"], v["currency_code"])
-                new = F.convert(old, d.kind, new_kind, default_currency=default_currency)
+                source = v["value_text"]
+                if local_time and date_conversions and source in date_conversions:
+                    new = F.parse(new_kind, date_conversions[source])
+                else:
+                    old = F.from_storage(d.kind, source, v["currency_code"])
+                    new = F.convert(old, d.kind, new_kind, default_currency=default_currency)
                 text, num, code = F.to_storage(new_kind, new)
+                if local_time and store.is_replica:
+                    converted[source] = text
                 tx.update("field_value", v, {"value_text": text, "value_num": num,
                                              "currency_code": code})
         # The same text can be a literal before a kind change and an ID
@@ -1289,6 +1301,8 @@ def update_field_def(store: Store, def_id: int, *, name: str | None = None,
             "default_currency": default_currency,
             **_sync_field_opts(tx, def_id, opts, kind_changed=new_kind is not d.kind),
         }
+        if converted:
+            payload["date_conversions"] = converted
         if name is not None:
             payload["name"] = name
         if kind is not None:
@@ -2368,7 +2382,7 @@ def toggle_checkbox(store: Store, ids: Iterable[int], name: str, *, def_id: int 
                 _touch(tx, nid)
                 tx.emit_sync("field_value.set", {
                     "node_id": nid, "def_id": d.id,
-                    "value": F.canonical_text(d.kind, new),
+                    "value": F.canonical_text(d.kind, new), "value_kind": d.kind.value,
                 })
         return new
 

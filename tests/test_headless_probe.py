@@ -201,3 +201,68 @@ def test_every_command_round_trips_to_the_server(server):
             "Other renamed"} <= names
     for t in COMPARED:
         assert _rows(client_tables[t]) == _rows(server_tables[t]), t
+
+
+@pytest.mark.parametrize("mode", ["online", "synced"])
+def test_browser_datetime_conversion_across_zones(server, mode):
+    """Changing the kind of populated fields must preserve local midnight and the local date."""
+    url, db = server
+    code = """
+        const n = find('Task 0');
+        if (arg('mode') === 'synced') h.net.offline = true;
+        const raw = await client.addFieldDef('node', n, 'Raw', 'string', {}, '2026-03-07T00:00:00.123456');
+        const when = await client.addFieldDef('node', n, 'Instant', 'datetime', {}, '2026-03-06T20:00:00Z');
+        await client.updateFieldDef(client.resolveId('field_def', raw), 'Raw', 'datetime', {});
+        await client.updateFieldDef(client.resolveId('field_def', when), 'Instant', 'date', {});
+        if (h.net.offline) await h.reopen();
+        h.net.offline = false;
+        await settle();
+        return n;
+    """
+    out = subprocess.run(
+        [NPX, "vite-node", "scripts/headless.ts", "--", "--url", url, "--mount", "w",
+         "--mode", mode, "--json", "--eval", code],
+        cwd=FRONTEND, capture_output=True, text=True, timeout=90, env={**os.environ, "TZ": "Asia/Kathmandu"},
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    n = json.loads(out.stdout.strip().splitlines()[-1])["result"]
+    st = Store.open(db)
+    try:
+        values = ops.node_values(st, n)
+        fields = {d.name: values[d.id] for d in ops.node_fields(st, n)}
+        assert fields["Raw"].isoformat() == "2026-03-06T18:15:00.123456+00:00"
+        assert fields["Instant"].isoformat() == "2026-03-07"
+    finally:
+        st.close()
+
+
+def test_cached_literal_cannot_turn_into_a_link(server):
+    url, _ = server
+    code = """
+        const n = find('Task 0');
+        const raw = await client.addFieldDef('node', n, 'Code', 'string');
+        const did = client.resolveId('field_def', raw);
+        h.net.offline = true;
+        const response = await fetch(arg('url') + '/w/api/sync/push', {
+            method: 'POST', headers: {'Content-Type': 'application/json', 'X-Requested-With': 'treenode'},
+            body: JSON.stringify({client_id:'other', ops:[{op_id:'kind', type:'field_def.update',
+                payload:{def_id:did, kind:'node_link'}}]})
+        });
+        if ((await response.json()).results[0].status !== 'applied') throw Error('kind change failed');
+        await client.setFieldValue(n, did, 'Task 1');
+        const cached = await h.reopen();
+        h.net.offline = false;
+        await settle();
+        return {
+            values: cached.tables.field_value.filter(v => v.field_def_id === did),
+            conflicts: cached.engine.conflicts.map(c => c.opType)
+        };
+    """
+    out = subprocess.run(
+        [NPX, "vite-node", "scripts/headless.ts", "--", "--url", url, "--mount", "w", "--json", "--eval", code],
+        cwd=FRONTEND, capture_output=True, text=True, timeout=90,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert json.loads(out.stdout.strip().splitlines()[-1])["result"] == {
+        "values": [], "conflicts": ["field_value.set"],
+    }
