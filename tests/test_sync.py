@@ -861,7 +861,7 @@ def test_failed_subtree_cannot_redirect_later_edits_in_same_batch(store):
 @pytest.mark.parametrize("kind", ["node.create", "undo", "db_snapshot.create"])
 def test_sync_receipt_and_edit_commit_together(store, monkeypatch, kind):
     ops.create_node(store, "Starting node")
-    before = S.get_full_snapshot(store)
+    before = S.get_full_snapshot(store) | {"now": None}
     batch = [_op("one", kind, {"name": "Only once", "temp_id": -1}, "2030-01-01T00:00:00Z")]
 
     def fail_receipt(*args):
@@ -872,7 +872,7 @@ def test_sync_receipt_and_edit_commit_together(store, monkeypatch, kind):
         with pytest.raises(OSError):
             S.apply_sync_ops(store, "desktop", batch)
     assert not store.conn.in_transaction
-    assert S.get_full_snapshot(store) == before
+    assert S.get_full_snapshot(store) | {"now": None} == before
     assert store.scalar("SELECT count(*) FROM sync_id_map") == 0
     assert C.check(store) == []
 
@@ -1828,3 +1828,198 @@ def test_retried_browser_undo_returns_receipt_once(store):
         assert receipt["status"] == "applied" and receipt["label"]
         assert retry == {**receipt, "duplicate": True}
         assert _child_names(store, None) == ["First"]
+
+
+def _statuses(reply):
+    return [r["status"] for r in reply["results"]]
+
+
+def test_later_queued_edit_wins_after_clock_was_set_back(store):
+    n = ops.create_node(store, "Before")
+    reply = S.apply_sync_ops(store, "phone", [
+        _op("fast", "node.rename", {"node_id": n, "name": "First"}, _S22[3]),
+        _op("fixed", "node.rename", {"node_id": n, "name": "Second"}, _S22[1]),
+    ])
+    assert _statuses(reply) == ["applied", "applied"]
+    assert store.get("node", n)["name"] == "Second"
+
+
+def test_making_room_for_a_sibling_does_not_block_older_moves(store):
+    folder = ops.create_node(store, "Folder")
+    inside = ops.create_node(store, "Inside", folder)
+    a, b, c = [ops.create_node(store, name) for name in "ABC"]
+    S.apply_sync_ops(store, "other", [
+        _op("new", "node.create", {"name": "New", "position": 0, "before_id": folder}, _S22[3]),
+    ])
+    reply = S.apply_sync_ops(store, "phone", [
+        _op("move", "node.move", {"ids": [a], "parent_id": folder, "position": 0, "before_id": inside}, _S22[1]),
+        _op("shift", "node.shift", {"ids": [c], "delta": -1, "parent_ids": [None], "before_ids": [b]}, _S22[2]),
+    ])
+    assert _statuses(reply) == ["applied", "applied"]
+    assert store.index.children(folder) == [a, inside]
+    assert _child_names(store, None) == ["New", "Folder", "C", "B"]
+    # Nodes somebody did place later keep that place, also after a sort.
+    S.apply_sync_ops(store, "other", [_op("sort", "node.sort", {"parent_id": None, "key": "name"}, _S22[4])])
+    reply = S.apply_sync_ops(store, "phone", [
+        _op("late", "node.shift", {"ids": [c], "delta": 1, "parent_ids": [None], "before_ids": [None]}, _S22[3]),
+    ])
+    assert _statuses(reply) == ["lww_skipped"]
+    assert _child_names(store, None) == ["B", "C", "Folder", "New"]
+
+
+_NAMED = [
+    ("saved_search", "search_id", {"query": "tea"}),
+    ("voice_readout", "readout_id", {"query": "tea"}),
+    ("planner_context", "context_id", {"profile_id": 1, "tags": ["shop"]}),
+]
+
+
+@pytest.mark.parametrize("kind,key,extra", _NAMED)
+def test_merged_named_save_cannot_rename_or_delete_other_writers_row(store, kind, key, extra):
+    reply = S.apply_sync_ops(store, "other", [_op("o", f"{kind}.save", {"name": "Mine", "temp_id": -1, **extra}, _S22[0])])
+    row = reply["results"][0]["id"]
+    reply = S.apply_sync_ops(store, "phone", [
+        _op("save", f"{kind}.save", {"name": "Mine", "temp_id": -9, **extra}, _S22[1]),
+        _op("rename", f"{kind}.update", {key: -9, "name": "Renamed", **extra}, _S22[2]),
+        _op("delete", f"{kind}.delete", {key: -9}, _S22[3]),
+        _op("undo", "tx.replay", {"reverse": True, "ops": [
+            {"t": kind, "op": "i", "row": {**store.get(kind, row), "id": -9}}]}, _S22[4]),
+    ])
+    assert reply["results"][0]["merged"] is True
+    assert _statuses(reply) == ["applied", "lww_skipped", "lww_skipped", "lww_skipped"]
+    assert store.get(kind, row)["name"] == "Mine"
+    # The creator, and anyone who has seen the real row, can still delete it.
+    reply = S.apply_sync_ops(store, "other", [_op("o2", f"{kind}.delete", {key: -1}, _S22[4])])
+    assert _statuses(reply) == ["applied"]
+
+
+@pytest.mark.parametrize("kind,key,extra", _NAMED)
+def test_list_reorder_keeps_its_neighbour_and_does_not_block_edits(store, kind, key, extra):
+    def save(name):
+        return S.apply_sync_ops(store, "setup", [
+            _op(f"save-{name}", f"{kind}.save", {"name": name, **extra}, "2032-01-01T00:00:00Z")])["results"][0]["id"]
+
+    _, b, c, x = [save(name) for name in "ABCX"]
+    # Another device moves X to between B and C, after the phone's edits.
+    S.apply_sync_ops(store, "other", [_op("x", f"{kind}.shift", {key: x, "delta": -1, "next_id": c}, _S22[1])])
+    reply = S.apply_sync_ops(store, "phone", [
+        _op("rename", f"{kind}.update", {key: c, "name": "C2", "rename_only": True, **extra}, _S22[0]),
+        _op("shift", f"{kind}.shift", {key: c, "delta": -1, "next_id": b}, _S22[2]),
+    ])
+    assert _statuses(reply) == ["applied", "applied"]
+    names = [r["name"] for r in store.read(f"SELECT name FROM {kind} ORDER BY position")]
+    assert names == ["A", "C2", "B", "X"]
+    keys = S.get_changes_since(store, 0)["lww"]
+    assert any(k.endswith(f":{c}:position") for k in keys)
+
+
+def test_type_reorder_keeps_its_neighbour(store):
+    a, b = [ops.create_type(store, name) for name in "AB"]
+    x = ops.create_type(store, "X", position=1)
+    root = store.get("type", a)["parent_id"]
+    reply = S.apply_sync_ops(store, "phone", [
+        _op("shift", "type.shift", {"type_id": b, "direction": "up", "parent_id": root, "next_id": a}, "2035-01-01T00:00:00Z"),
+        _op("create", "type.create", {"name": "Y", "parent_id": root, "position": 1, "next_id": x}, "2035-01-01T00:00:01Z"),
+        _op("move", "type.move", {"type_id": a, "parent_id": root, "position": 0, "next_id": None}, "2035-01-01T00:00:02Z"),
+    ])
+    assert _statuses(reply) == ["applied"] * 3
+    assert [t.name for t in T.child_types(store, root)] == ["B", "Y", "X", "A"]
+
+
+def test_paste_below_a_vanished_sibling_stays_under_its_parent(store):
+    p = ops.create_node(store, "P")
+    b = ops.create_node(store, "B", p)
+    ops.create_node(store, "C", p)
+    ops.trash_nodes(store, [b])
+    reply = S.apply_sync_ops(store, "phone", [
+        _op("paste", "node.paste_outline",
+            {"parent_id": p, "where": "below", "target_id": b, "text": "Pasted"}, _S22[1]),
+    ])
+    assert _statuses(reply) == ["applied"]
+    assert _child_names(store, p) == ["C", "Pasted"]
+    assert _child_names(store, None) == ["P"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_replayed_trash_keeps_nodes_added_since(store, reverse):
+    folder = ops.create_node(store, "Folder")
+    row = store.get("node", folder)
+    trashed = {"deleted_at": _S22[1], "deleted_batch": 1, "orig_position": 0, "position": -1}
+    live = {k: row[k] for k in trashed}
+    old, new = (trashed, live) if reverse else (live, trashed)
+    S.apply_sync_ops(store, "other", [
+        _op("child", "node.create", {"name": "New", "parent_id": folder}, _S22[3])])
+    replay = {"reverse": reverse, "ops": [{"t": "node", "op": "u", "pk": {"id": folder}, "old": old, "new": new}]}
+    assert _statuses(S.apply_sync_ops(store, "tui", [_op("stale", "tx.replay", replay, _S22[2])])) == ["lww_skipped"]
+    assert store.index.is_live(folder)
+    assert _statuses(S.apply_sync_ops(store, "tui", [_op("newer", "tx.replay", replay, _S22[4])])) == ["applied"]
+    assert not store.index.is_live(folder)
+
+
+def test_stale_type_delete_keeps_newer_child_type_choice(store):
+    t, x = ops.create_type(store, "T"), ops.create_type(store, "X")
+    S.apply_sync_ops(store, "other", [_op("use", "type.child_type", {"type_id": x, "child_type_id": t}, _S22[3])])
+    assert _statuses(S.apply_sync_ops(store, "phone", [_op("d", "type.delete", {"type_id": t}, _S22[2])])) == ["lww_skipped"]
+    assert store.get("type", x)["child_type_id"] == t
+    assert _statuses(S.apply_sync_ops(store, "phone", [_op("d2", "type.delete", {"type_id": t}, _S22[4])])) == ["applied"]
+
+
+def test_stale_replay_keeps_newer_branch_edit(store):
+    n = ops.create_node(store, "N")
+    bid = V.create_branch(store, n, "draft", switch=False)
+    S.apply_sync_ops(store, "other", [_op("same", "branch.rename", {"branch_id": bid, "name": "draft"}, _S22[3])])
+    replay = {"ops": [{"t": "node_branch", "op": "u", "pk": {"id": bid}, "old": {"name": "draft"}, "new": {"name": "old"}}]}
+    assert _statuses(S.apply_sync_ops(store, "tui", [_op("r", "tx.replay", replay, _S22[2])])) == ["lww_skipped"]
+    assert store.get("node_branch", bid)["name"] == "draft"
+
+
+def test_unstorable_value_or_deep_query_fails_only_its_op(store):
+    n = ops.create_node(store, "N")
+    row = {k: v for k, v in store.get("node", n).items()} | {"id": 999, "from_a_newer_schema": 1}
+    bad = [
+        ("type.create", {"name": "T", "icon": {"a": 1}}),
+        ("bookmark.add", {"node_id": n, "name": ["a"]}),
+        ("saved_search.save", {"name": "deep", "query": "(" * 3000 + "x" + ")" * 3000}),
+        ("tx.replay", {"ops": [{"t": "node", "op": "i", "row": row}]}),
+    ]
+    edits = [_op(str(i), t, p, _S22[1]) for i, (t, p) in enumerate(bad)]
+    edits.append(_op("good", "node.rename", {"node_id": n, "name": "Renamed"}, _S22[1]))
+    with TestClient(create_app(store), headers=API_HDR) as client:
+        reply = client.post("/api/sync/push", json={"client_id": "phone", "ops": edits})
+    assert reply.status_code == 200
+    assert _statuses(reply.json()) == ["error"] * len(bad) + ["applied"]
+
+
+def test_busy_database_is_not_recorded_as_an_op_error(store, monkeypatch):
+    n = ops.create_node(store, "N")
+    edit = _op("retry", "node.rename", {"node_id": n, "name": "Renamed"}, _S22[1])
+
+    def full(*args, **kwargs):
+        error = sqlite3.OperationalError("database or disk is full")
+        error.sqlite_errorcode = sqlite3.SQLITE_FULL
+        raise error
+
+    with monkeypatch.context() as m:
+        m.setattr(ops, "rename_node", full)
+        with pytest.raises(sqlite3.OperationalError):
+            S.apply_sync_ops(store, "phone", [edit])
+    assert _statuses(S.apply_sync_ops(store, "phone", [edit])) == ["applied"]
+    assert store.get("node", n)["name"] == "Renamed"
+
+
+def test_move_places_every_selected_node_even_one_already_there(store):
+    folder = ops.create_node(store, "Folder")
+    a, b, c = [ops.create_node(store, name, folder) for name in "ABC"]
+    x = ops.create_node(store, "X")
+    reply = S.apply_sync_ops(store, "other", [
+        _op("move", "node.move", {"ids": [c, x], "parent_id": folder, "position": 0, "before_id": a}, _S22[3]),
+    ])
+    assert _statuses(reply) == ["applied"]
+    order = store.index.children(folder)
+    assert sorted(order[:2]) == sorted([c, x]) and order[2:] == [a, b]
+    reply = S.apply_sync_ops(store, "phone", [
+        _op("old", "node.shift", {"ids": [c], "delta": 3, "parent_ids": [folder], "before_ids": [None]}, _S22[2]),
+        _op("room", "node.shift", {"ids": [a], "delta": 1, "parent_ids": [folder], "before_ids": [None]}, _S22[2]),
+    ])
+    assert _statuses(reply) == ["lww_skipped", "applied"]
+    assert store.index.children(folder) == [*order[:2], b, a]

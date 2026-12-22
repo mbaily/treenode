@@ -36,13 +36,18 @@ def _sibling_ids(tx: Tx, table: str, parent_id: int | None) -> list[int]:
         (parent_id,))]
 
 
-def _next_sibling(tx: Tx, node_id: int) -> int | None:
-    """The live sibling after node_id: a sync anchor for where a node was put.
+def _next_sibling(tx: Tx, row_id: int, table: str = "node") -> int | None:
+    """The live sibling after row_id: a sync anchor for where a node was put.
     A plain index would land elsewhere once another writer adds or removes a
     sibling before the op reaches the server."""
-    sibs = _sibling_ids(tx, "node", _node(tx, node_id)["parent_id"])
-    i = sibs.index(node_id)
-    return sibs[i + 1] if i + 1 < len(sibs) else None
+    row = tx.get(table, row_id)
+    assert row is not None
+    return _next_in(_sibling_ids(tx, table, row["parent_id"]), row_id)
+
+
+def _next_in(order: list[int], row_id: int) -> int | None:
+    i = order.index(row_id)
+    return order[i + 1] if i + 1 < len(order) else None
 
 
 def _detach(tx: Tx, table: str, row_id: int) -> tuple[int | None, int]:
@@ -1605,6 +1610,7 @@ def create_type(store: Store, name: str, parent_id: int = ROOT_TYPE_ID,
         _attach(tx, "type", tid, parent_id, position)
         tx.emit_sync("type.create", {
             "name": name, "parent_id": parent_id, "position": position,
+            **({"next_id": _next_sibling(tx, tid, "type")} if position is not None else {}),
             "icon": icon, "color": color, "temp_id": tid,
         })
         return tid
@@ -1688,6 +1694,7 @@ def move_type(store: Store, type_id: int, parent_id: int, position: int | None =
             _reconcile_type_subtree(tx, type_id, default_currency, defaults_for=None)
         tx.emit_sync("type.move", {
             "type_id": type_id, "parent_id": parent_id, "position": position,
+            **({"next_id": _next_sibling(tx, type_id, "type")} if position is not None else {}),
             "default_currency": default_currency,
         })
 
@@ -1863,7 +1870,9 @@ def shift_bookmark(store: Store, bookmark_id: int, delta: int) -> bool:
         ids.insert(j, ids.pop(i))
         for pos, b in enumerate(ids):
             tx.update("bookmark", b, {"position": pos})
-        tx.emit_sync("bookmark.shift", {"bookmark_id": bookmark_id, "delta": delta})
+        tx.emit_sync("bookmark.shift", {
+            "bookmark_id": bookmark_id, "delta": delta, "next_id": _next_in(ids, bookmark_id),
+        })
         return True
 
 
@@ -1915,7 +1924,9 @@ def shift_search(store: Store, search_id: int, delta: int) -> bool:
         ids.insert(j, ids.pop(i))
         for pos, s in enumerate(ids):
             tx.update("saved_search", s, {"position": pos})
-        tx.emit_sync("saved_search.shift", {"search_id": search_id, "delta": delta})
+        tx.emit_sync("saved_search.shift", {
+            "search_id": search_id, "delta": delta, "next_id": _next_in(ids, search_id),
+        })
         return True
 
 
@@ -2020,7 +2031,9 @@ def shift_voice_readout(store: Store, readout_id: int, delta: int) -> bool:
         ids.insert(j, ids.pop(i))
         for pos, v in enumerate(ids):
             tx.update("voice_readout", v, {"position": pos})
-        tx.emit_sync("voice_readout.shift", {"readout_id": readout_id, "delta": delta})
+        tx.emit_sync("voice_readout.shift", {
+            "readout_id": readout_id, "delta": delta, "next_id": _next_in(ids, readout_id),
+        })
         return True
 
 
@@ -2238,7 +2251,9 @@ def shift_planner_context(store: Store, context_id: int, delta: int) -> bool:
         ids.insert(j, ids.pop(i))
         for pos, cid in enumerate(ids):
             tx.update("planner_context", cid, {"position": pos})
-        tx.emit_sync("planner_context.shift", {"context_id": context_id, "delta": delta})
+        tx.emit_sync("planner_context.shift", {
+            "context_id": context_id, "delta": delta, "next_id": _next_in(ids, context_id),
+        })
         return True
 
 

@@ -40,6 +40,7 @@ from treenode.core.store import ConflictError, Store
 from treenode.core.sync import SYNC_TABLES
 from treenode.db.schema import ROOT_TYPE_ID, SCHEMA_VERSION
 from treenode.errors import SchemaError, TreenodeError, ValidationError
+from treenode.io import import_text
 from treenode.web.app import create_app
 
 from conftest import fuzz_seeds
@@ -2600,5 +2601,103 @@ def test_replica_shift_keeps_sibling_target(tmp_path, store, multiple):
         assert not sync_once(replica, transport=transport).conflicts
         assert store.index.children(None) == expected
         assert replica.index.children(None) == expected
+    finally:
+        replica.close()
+
+
+def test_replica_edit_wins_over_the_edit_it_replaced(tmp_path, store, monkeypatch):
+    """The previous editor's clock may run ahead, or this one's may be slow."""
+    from datetime import UTC, datetime, timedelta
+
+    from treenode.core import sync
+    from treenode.core.store import MAX_CLIENT_CLOCK_AHEAD
+    from treenode.db import schema
+
+    monkeypatch.setattr(sync, "LWW_CLOCK_AHEAD", MAX_CLIENT_CLOCK_AHEAD)
+    n = ops.create_node(store, "Before")
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    ahead = (datetime.now(UTC) + timedelta(minutes=3)).isoformat()
+    sync.apply_sync_ops(store, "fast phone", [
+        {"op_id": "1", "type": "node.rename", "ts": ahead, "payload": {"node_id": n, "name": "Phone"}}])
+    # Left by a device with a wrong date, before the server bounded them.
+    store.conn.execute("INSERT INTO sync_lww VALUES ('node:99:name', '2099-01-01T00:00:00.000000Z', 'x')")
+    replica = Store.open(path)
+    try:
+        assert sync_once(replica, force_full=True, transport=transport).changed
+        assert replica.get("node", n)["name"] == "Phone"
+        replica.close()
+        monkeypatch.setattr(schema, "_LAST_TS", None)  # restart
+        replica = Store.open(path)
+        ops.rename_node(replica, n, "Later")
+        assert ahead[:19] <= replica.scalar("SELECT ts FROM sync_outbox") < "2099"
+        assert not sync_once(replica, transport=transport).conflicts
+        assert store.get("node", n)["name"] == "Later"
+        assert canonical_tables(store) == canonical_tables(replica)
+    finally:
+        replica.close()
+
+
+@pytest.mark.parametrize("when", ["during", "after"])
+def test_replica_delete_or_undo_cannot_remove_merged_search(tmp_path, store, when):
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        sid = ops.save_search(replica, "Mine", "tea")
+        vid = ops.save_voice_readout(replica, "Mine", "tea")
+        cid = ops.save_planner_context(replica, "Mine", ["tea"])
+        real = [ops.save_search(store, "Mine", "tea"), ops.save_voice_readout(store, "Mine", "tea"),
+                ops.save_planner_context(store, "Mine", ["tea"])]
+
+        def during_push(method, *args):
+            reply = transport(method, *args)
+            if method == "POST":
+                ops.delete_search(replica, sid)
+                ops.delete_voice_readout(replica, vid)
+                ops.delete_planner_context(replica, cid)
+            return reply
+
+        if when == "during":
+            assert sync_once(replica, transport=during_push).pending == 3
+            assert len(sync_once(replica, transport=transport).conflicts) == 3
+        else:
+            sync_once(replica, transport=transport)
+            assert replica.undo() is None
+        tables = ("saved_search", "voice_readout", "planner_context")
+        assert all(store.get(table, i) for table, i in zip(tables, real, strict=True))
+        assert canonical_tables(store) == canonical_tables(replica)
+    finally:
+        replica.close()
+
+
+def test_replica_reorder_and_paste_keep_their_neighbours(tmp_path, store):
+    searches = [ops.save_search(store, name, "tea") for name in "ABC"]
+    types = [ops.create_type(store, name) for name in "ABC"]
+    p = ops.create_node(store, "P")
+    b = ops.create_node(store, "B", p)
+    transport = make_web_transport(store)
+    path = tmp_path / "replica.db"
+    clone_remote("https://example.test", path, transport=transport)
+    replica = Store.open(path)
+    try:
+        # Another writer first puts an entry in between and removes B.
+        x = ops.save_search(store, "X", "tea")
+        ops.shift_search(store, x, -1)
+        ops.create_type(store, "X", position=2)
+        ops.trash_nodes(store, [b])
+        mine = ops.save_search(replica, "Mine", "tea")
+        ops.shift_search(replica, mine, -1)
+        ops.shift_search(replica, searches[2], -2)
+        ops.move_type(replica, types[2], ROOT_TYPE_ID, 1)
+        import_text(replica, "txt", "Pasted", where="below", target_id=b)
+        assert not sync_once(replica, transport=transport).conflicts
+        names = [r["name"] for r in store.read("SELECT name FROM saved_search ORDER BY position")]
+        assert names.index("C") + 1 == names.index("B")
+        assert [t.name for t in T.child_types(store, ROOT_TYPE_ID)] == ["A", "C", "B", "X"]
+        assert [store.index.get(i).name for i in store.index.children(p)] == ["Pasted"]
+        assert canonical_tables(store) == canonical_tables(replica)
     finally:
         replica.close()

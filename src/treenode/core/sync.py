@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from treenode.core import fields as F
@@ -21,7 +21,14 @@ from treenode.core import typesys as T
 from treenode.core import versioning as V
 from treenode.core.fields import Kind
 from treenode.core.query import resolve_node_ref, run_query, strip_query_prefix
-from treenode.core.store import MAX_CLIENT_CLOCK_AHEAD, ConflictError, Store, import_inventory
+from treenode.core.store import (
+    LIST_LWW_PREFIXES,
+    MAX_CLIENT_CLOCK_AHEAD,
+    ConflictError,
+    Store,
+    import_inventory,
+    position_only,
+)
 from treenode.core.tags import normalize_tag
 from treenode.db.schema import ROOT_TYPE_ID, SCHEMA_VERSION, monotonic_utc_now, utc_now
 from treenode.errors import (
@@ -53,7 +60,19 @@ SYNC_TABLES: tuple[str, ...] = (
 # Raised by a malformed payload (missing ID, wrong type, bad number).
 _MALFORMED_OP_ERRORS: tuple[type[Exception], ...] = (
     AssertionError, AttributeError, KeyError, TypeError, ValueError, OverflowError, sqlite3.IntegrityError,
+    # A value SQLite cannot store (list, object), or a query or regex nested too deeply.
+    sqlite3.ProgrammingError, sqlite3.InterfaceError, sqlite3.DataError, RecursionError,
 )
+
+
+def _is_op_error(e: Exception) -> bool:
+    """Is this the op's own fault? A full disk or a locked database is not:
+    a retry can succeed, so those must fail the request and keep the queue."""
+    if isinstance(e, sqlite3.OperationalError):
+        # e.g. an unknown column in a tx.replay row from a newer client
+        return getattr(e, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
+    return isinstance(e, (TreenodeError, *_MALFORMED_OP_ERRORS))
+
 
 # How far ahead of the server an op's timestamp may be and still be used as
 # its LWW stamp (rows already fall back to the server clock: `row_stamp`).
@@ -116,6 +135,7 @@ def get_full_snapshot(store: Store, *, default_currency: str = ops.DEFAULT_CURRE
             "schema_version": SCHEMA_VERSION,
             "readonly": store.readonly,
             "default_currency": default_currency,
+            "now": utc_now(),
             "seq": seq,
             "min_seq": min_seq,
             "tables": tables,
@@ -164,6 +184,7 @@ def _get_changes_since_in_snapshot(
             "file_uuid": cur_uuid,
             "readonly": store.readonly,
             "default_currency": default_currency,
+            "now": utc_now(),
             "seq": seq,
             "changes": [],
             "lww": {},
@@ -207,15 +228,15 @@ def _get_changes_since_in_snapshot(
         elif t == "field_def" and "id" in pk:
             lww_prefixes.add(f"fdef:{pk['id']}")
         elif t == "bookmark" and "id" in pk:
-            lww_prefixes.add(f"bm:{pk['id']}")
+            lww_prefixes.update((f"bm:{pk['id']}", f"bm:{pk['id']}:position"))
         elif t == "saved_search" and "id" in pk:
-            lww_prefixes.add(f"ss:{pk['id']}")
+            lww_prefixes.update((f"ss:{pk['id']}", f"ss:{pk['id']}:position"))
         elif t == "voice_readout" and "id" in pk:
-            lww_prefixes.add(f"vr:{pk['id']}")
+            lww_prefixes.update((f"vr:{pk['id']}", f"vr:{pk['id']}:position"))
         elif t == "planner_profile" and "id" in pk:
             lww_prefixes.add(f"pp:{pk['id']}")
         elif t == "planner_context" and "id" in pk:
-            lww_prefixes.add(f"pc:{pk['id']}")
+            lww_prefixes.update((f"pc:{pk['id']}", f"pc:{pk['id']}:position"))
         elif t == "node_branch" and "id" in pk:
             lww_prefixes.add(f"br:{pk['id']}")
         elif t == "planner_state" and "key" in pk:
@@ -245,6 +266,7 @@ def _get_changes_since_in_snapshot(
         "file_uuid": cur_uuid,
         "readonly": store.readonly,
         "default_currency": default_currency,
+        "now": utc_now(),
         "seq": seq,
         "changes": changes,
         "lww": lww,
@@ -459,6 +481,7 @@ def apply_sync_ops(
     rewound = base_seq is not None and base_seq > pre_seq
     mapper: _IdMapper | None = None
     results: list[dict[str, Any]] = []
+    prev_ts: str | None = None
     prev_suppress = store._suppress_outbox
     store._suppress_outbox = True
     try:
@@ -495,11 +518,19 @@ def apply_sync_ops(
                     ts = normalize_ts(raw_op.get("ts"))
                     if LWW_CLOCK_AHEAD is not None:
                         ts = _clamp_ts(ts, LWW_CLOCK_AHEAD)
+                    # A queue is in the order the user worked. If the device's
+                    # clock was set back meanwhile, a later edit must still
+                    # replace this client's own earlier one.
+                    if prev_ts is not None and ts < prev_ts:
+                        ts = _just_after(prev_ts)
+                    prev_ts = ts
                     # Some operations (undo_to, snapshot restore) span several
                     # actions. Roll all of them back before recording an error.
                     with store._write_transaction():
                         res = _apply_one(store, mapper, client_id, op_id, op_type, ts, payload, default_currency)
-                except (TreenodeError, *_MALFORMED_OP_ERRORS) as e:
+                except (TreenodeError, sqlite3.OperationalError, *_MALFORMED_OP_ERRORS) as e:
+                    if not _is_op_error(e):
+                        raise
                     # SQLite can immediately reuse rolled-back rowids. Discard
                     # any in-memory temporary mappings from this failed op.
                     # A malformed payload is that op's error, never a failed
@@ -572,6 +603,11 @@ def _clamp_ts(ts: str, ahead: Any) -> str:
     now = monotonic_utc_now()
     limit = (datetime.fromisoformat(now[:-1] + "+00:00") + ahead).isoformat(timespec="microseconds")
     return now if ts > limit.replace("+00:00", "Z") else ts
+
+
+def _just_after(ts: str) -> str:
+    dt = datetime.fromisoformat(ts) + timedelta(microseconds=1)
+    return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _is_temp_id(val: Any) -> bool:
@@ -660,6 +696,36 @@ def _apply_one(
         raw = p.get(key)
         return _is_temp_id(raw) and str(raw) in mapper.maps.get(f"{kind}:adopted", {})
 
+    def _merged_save(kind: str, server_id: int, existed: bool) -> dict[str, Any]:
+        """Result of a save by name. If it updated a row that was already
+        there, a later rename or delete of the temp ID must not touch it."""
+        temp = p.get("temp_id")
+        _rec(kind, temp, server_id)
+        if existed and _is_temp_id(temp):
+            _adopt(kind, temp, server_id)
+            return _res(id=server_id, merged=True)
+        return _res(id=server_id)
+
+    def _adopted_rename(kind: str, key: str, row: dict[str, Any]) -> bool:
+        name = p.get("name")
+        return (_adopted(kind, key) and name is not None
+                and str(name).strip() not in ("", row["name"]))
+
+    def _shift_delta(kind: str, order: list[int], item: int, delta: int) -> int:
+        """Steps that put item before the client's `next_id` (None: last).
+        Another writer may have changed which rows "one step" crosses. Fall
+        back to the plain step if that row is gone, or for older clients."""
+        if "next_id" not in p or item not in order:
+            return delta
+        rest = [i for i in order if i != item]
+        try:
+            before = mapper.resolve(kind, p["next_id"])
+        except NotFoundError:
+            return delta
+        if before is None:
+            return len(rest) - order.index(item)
+        return rest.index(before) - order.index(item) if before in rest else delta
+
     def _check_named_save(table: str, prefix: str, name: str, profile_id: int | None = None) -> dict[str, Any] | None:
         # Called under the write lock, using the same name comparison as the op.
         if profile_id is not None:
@@ -676,8 +742,21 @@ def _apply_one(
                 return _res("lww_skipped", reason=f"{table} renamed or deleted")
         if row and not lww_wins(store, f"{prefix}:{row['id']}", ts, writer):
             _rec(table, temp, row["id"])
-            return _res("lww_skipped", reason=f"stale {table} save", id=row["id"])
+            _adopt(table, temp, row["id"])
+            return _res("lww_skipped", reason=f"stale {table} save", id=row["id"],
+                        **({"merged": True} if _is_temp_id(temp) else {}))
         return None
+
+    def _type_position(parent: int, fallback: int, moving: int | None = None) -> int | None:
+        """Index among parent's subtypes before the client's `next_id` (None: last)."""
+        sibs = [t.id for t in T.child_types(store, parent) if t.id != moving]
+        try:
+            before = mapper.resolve("type", p["next_id"])
+        except NotFoundError:
+            return fallback
+        if before is None:
+            return None
+        return sibs.index(before) if before in sibs else fallback
 
     # ---- Nodes --------------------------------------------------------------
     if op_type == "node.create":
@@ -910,7 +989,10 @@ def _apply_one(
         if target_id is not None and not store.index.is_live(target_id):
             target_id = None
         where = p.get("where")
-        if where in ("below", "above", "child") and target_id is None and parent_id is None:
+        if where in ("below", "above") and target_id is None and p.get("target_id") is not None:
+            # The sibling it was put next to is gone: stay under the same parent.
+            where = None
+        elif where in ("below", "above", "child") and target_id is None and parent_id is None:
             where = "top"
         pos = int(p["position"]) if not outline and p.get("position") is not None else None
         merge = not outline and bool(p.get("merge", False))
@@ -1677,6 +1759,8 @@ def _apply_one(
         if parent_id is None or store.get("type", parent_id) is None:
             parent_id = ROOT_TYPE_ID
         pos = int(p["position"]) if p.get("position") is not None else None
+        if pos is not None and "next_id" in p:
+            pos = _type_position(parent_id, pos)
         # Deduplicate concurrent creation of same type name
         existing = store.read_one("SELECT id FROM type WHERE name = ? COLLATE NOCASE", (name,))
         if existing is not None:
@@ -1772,6 +1856,8 @@ def _apply_one(
         pos = int(p["position"]) if p.get("position") is not None else None
         if (pos is not None or trow["parent_id"] == parent_id) and not lww_wins(store, f"type:{tid}:position", ts, writer):
             return _res("lww_skipped", reason="stale type move")
+        if pos is not None and "next_id" in p:
+            pos = _type_position(parent_id, pos, tid)
         cur = str(p.get("default_currency") or default_currency)
         with _action("Move type"):
             ops.move_type(store, tid, parent_id, pos, default_currency=cur)
@@ -1790,7 +1876,9 @@ def _apply_one(
         sibs = [s.id for s in T.child_types(store, t.parent_id)]
         pos = sibs.index(tid)
         delta = -1 if p.get("direction") == "up" or int(p.get("delta", 0)) < 0 else 1
-        new_pos = max(0, min(len(sibs) - 1, pos + delta))
+        if p.get("parent_id") is not None and mapper.resolve("type", p["parent_id"]) != t.parent_id:
+            return _res("lww_skipped", reason="type moved since shift")
+        new_pos = max(0, min(len(sibs) - 1, pos + _shift_delta("type", sibs, tid, delta)))
         if new_pos != pos:
             with _action("Move type"):
                 ops.move_type(store, tid, t.parent_id, new_pos)
@@ -1813,6 +1901,8 @@ def _apply_one(
             *(f"fdef:{r['id']}" for r in store.read(
                 "SELECT id FROM field_def WHERE owner_kind = 'type' AND owner_id = ?", (tid,))),
             *(f"type:{r['id']}:parent_id" for r in store.read("SELECT id FROM type WHERE parent_id = ?", (tid,))),
+            *(f"type:{r['id']}:child_type_id" for r in store.read(
+                "SELECT id FROM type WHERE child_type_id = ? AND id != ?", (tid, tid))),
         ], ts, writer) or _lww_newer_prefixes(store, [f"ttag:{tid}:"], ts, writer):
             return _res("lww_skipped", reason="type gained newer members or fields")
         with _action("Delete type"):
@@ -1872,9 +1962,10 @@ def _apply_one(
         assert bid is not None
         if store.get("bookmark", bid) is None:
             return _res("lww_skipped", reason="bookmark deleted")
-        if not lww_wins(store, f"bm:{bid}", ts, writer):
+        if not lww_wins(store, f"bm:{bid}:position", ts, writer):
             return _res("lww_skipped", reason="stale bookmark shift")
-        delta = int(p.get("delta", 0))
+        order = [r["id"] for r in store.read("SELECT id FROM bookmark ORDER BY position, id")]
+        delta = _shift_delta("bookmark", order, bid, int(p.get("delta", 0)))
         with _action("Reorder bookmark"):
             ops.shift_bookmark(store, bid, delta)
         return _res()
@@ -1902,10 +1993,10 @@ def _apply_one(
         with _action(f"Save search {name!r}") as tx:
             if skipped := _check_named_save("saved_search", "ss", name):
                 return skipped
+            existed = tx.scalar("SELECT 1 FROM saved_search WHERE name = ?", (name,)) is not None
             sid = ops.save_search(store, name, raw_query, view_mode=vm)
             tx.claim_lww(f"ss:{sid}", "saved_search", sid)
-            _rec("saved_search", p.get("temp_id"), sid)
-        return _res(id=sid)
+            return _merged_save("saved_search", sid, existed)
 
     if op_type == "saved_search.update":
         sid = mapper.resolve("saved_search", p.get("search_id"))
@@ -1919,6 +2010,8 @@ def _apply_one(
                 return _res("lww_skipped", reason="saved search deleted")
             if not lww_wins(store, f"ss:{sid}", ts, writer):
                 return _res("lww_skipped", reason="stale saved search update")
+            if _adopted_rename("saved_search", "search_id", row):
+                return _res("lww_skipped", reason="merged into an existing saved search")
             if not rename_only:
                 query = strip_query_prefix(raw_query)
                 if not query:
@@ -1938,9 +2031,10 @@ def _apply_one(
         assert sid is not None
         if store.get("saved_search", sid) is None:
             return _res("lww_skipped", reason="saved search deleted")
-        if not lww_wins(store, f"ss:{sid}", ts, writer):
+        if not lww_wins(store, f"ss:{sid}:position", ts, writer):
             return _res("lww_skipped", reason="stale saved search shift")
-        delta = int(p.get("delta", 0))
+        order = [r["id"] for r in store.read("SELECT id FROM saved_search ORDER BY position, id")]
+        delta = _shift_delta("saved_search", order, sid, int(p.get("delta", 0)))
         with _action("Reorder saved search"):
             ops.shift_search(store, sid, delta)
         return _res()
@@ -1974,6 +2068,8 @@ def _apply_one(
         return _res()
 
     if op_type == "saved_search.delete":
+        if _adopted("saved_search", "search_id"):
+            return _res("lww_skipped", reason="merged into an existing saved search")
         sid = mapper.resolve("saved_search", p.get("search_id"))
         assert sid is not None
         if store.get("saved_search", sid) is None:
@@ -2000,10 +2096,11 @@ def _apply_one(
         with _action(f"Save voice readout {name!r}") as tx:
             if skipped := _check_named_save("voice_readout", "vr", name):
                 return skipped
+            existed = tx.scalar(
+                "SELECT 1 FROM voice_readout WHERE name = ? COLLATE NOCASE", (name,)) is not None
             vid = ops.save_voice_readout(store, name, query, mw, skip_tags=skip_tags)
             tx.claim_lww(f"vr:{vid}", "voice_readout", vid)
-            _rec("voice_readout", p.get("temp_id"), vid)
-        return _res(id=vid)
+            return _merged_save("voice_readout", vid, existed)
 
     if op_type == "voice_readout.update":
         vid = mapper.resolve("voice_readout", p.get("readout_id"))
@@ -2021,10 +2118,13 @@ def _apply_one(
                 raise ValidationError("max_words must be a non-negative integer") from None
         skip_tags = bool(p["skip_tags"]) if p.get("skip_tags") is not None else None
         with _action("Edit voice readout") as tx:
-            if store.get("voice_readout", vid) is None:
+            row = store.get("voice_readout", vid)
+            if row is None:
                 return _res("lww_skipped", reason="voice readout deleted")
             if not lww_wins(store, f"vr:{vid}", ts, writer):
                 return _res("lww_skipped", reason="stale voice readout update")
+            if _adopted_rename("voice_readout", "readout_id", row):
+                return _res("lww_skipped", reason="merged into an existing voice readout")
             ops.update_voice_readout(store, vid, name=name, query=query, max_words=mw, skip_tags=skip_tags)
             tx.claim_lww(f"vr:{vid}", "voice_readout", vid)
         return _res()
@@ -2034,9 +2134,10 @@ def _apply_one(
         assert vid is not None
         if store.get("voice_readout", vid) is None:
             return _res("lww_skipped", reason="voice readout deleted")
-        if not lww_wins(store, f"vr:{vid}", ts, writer):
+        if not lww_wins(store, f"vr:{vid}:position", ts, writer):
             return _res("lww_skipped", reason="stale voice readout shift")
-        delta = int(p.get("delta", 0))
+        order = [r["id"] for r in store.read("SELECT id FROM voice_readout ORDER BY position, id")]
+        delta = _shift_delta("voice_readout", order, vid, int(p.get("delta", 0)))
         with _action("Reorder voice readout"):
             ops.shift_voice_readout(store, vid, delta)
         return _res()
@@ -2055,6 +2156,8 @@ def _apply_one(
         return _res()
 
     if op_type == "voice_readout.delete":
+        if _adopted("voice_readout", "readout_id"):
+            return _res("lww_skipped", reason="merged into an existing voice readout")
         vid = mapper.resolve("voice_readout", p.get("readout_id"))
         assert vid is not None
         if store.get("voice_readout", vid) is None:
@@ -2137,10 +2240,12 @@ def _apply_one(
         with _action(f"Save planner context {name!r}") as tx:
             if skipped := _check_named_save("planner_context", "pc", name, pid):
                 return skipped
+            existed = tx.scalar(
+                "SELECT 1 FROM planner_context WHERE profile_id = ? AND name = ? COLLATE NOCASE",
+                (pid, name)) is not None
             cid = ops.save_planner_context(store, name, tags, cost, pinned=pinned, profile_id=pid)
             tx.claim_lww(f"pc:{cid}", "planner_context", cid)
-            _rec("planner_context", p.get("temp_id"), cid)
-        return _res(id=cid)
+            return _merged_save("planner_context", cid, existed)
 
     if op_type == "planner_context.update":
         cid = mapper.resolve("planner_context", p.get("context_id"))
@@ -2150,10 +2255,13 @@ def _apply_one(
         cost = p["cost"] if "cost" in p and p["cost"] is not None else None
         pinned = bool(p["pinned"]) if "pinned" in p and p["pinned"] is not None else None
         with _action("Edit planner context") as tx:
-            if store.get("planner_context", cid) is None:
+            row = store.get("planner_context", cid)
+            if row is None:
                 return _res("lww_skipped", reason="planner context deleted")
             if not lww_wins(store, f"pc:{cid}", ts, writer):
                 return _res("lww_skipped", reason="stale planner context update")
+            if _adopted_rename("planner_context", "context_id", row):
+                return _res("lww_skipped", reason="merged into an existing planner context")
             ops.update_planner_context(store, cid, name=name, tags=tags, cost=cost, pinned=pinned)
             tx.claim_lww(f"pc:{cid}", "planner_context", cid)
         return _res()
@@ -2163,9 +2271,12 @@ def _apply_one(
         assert cid is not None
         if store.get("planner_context", cid) is None:
             return _res("lww_skipped", reason="planner context deleted")
-        if not lww_wins(store, f"pc:{cid}", ts, writer):
+        if not lww_wins(store, f"pc:{cid}:position", ts, writer):
             return _res("lww_skipped", reason="stale planner context shift")
-        delta = int(p.get("delta", 0))
+        order = [r["id"] for r in store.read(
+            "SELECT id FROM planner_context WHERE profile_id = ? ORDER BY position, id",
+            (store.get("planner_context", cid)["profile_id"],))]
+        delta = _shift_delta("planner_context", order, cid, int(p.get("delta", 0)))
         with _action("Reorder planner context"):
             ops.shift_planner_context(store, cid, delta)
         return _res()
@@ -2184,6 +2295,8 @@ def _apply_one(
         return _res()
 
     if op_type == "planner_context.delete":
+        if _adopted("planner_context", "context_id"):
+            return _res("lww_skipped", reason="merged into an existing planner context")
         cid = mapper.resolve("planner_context", p.get("context_id"))
         assert cid is not None
         if store.get("planner_context", cid) is None:
@@ -2658,10 +2771,16 @@ def _replay_lww_ok(
     pos_keys: set[str] = set()
     for op in ops_list:
         t, kind = op["t"], op["op"]
-        if t == "node":
+        if t in LIST_LWW_PREFIXES and position_only(op):
+            keys.add(f"{LIST_LWW_PREFIXES[t]}:{op['pk']['id']}:position")
+        elif t == "node":
             if kind == "u":
                 nid = op["pk"]["id"]
                 cols = op["old"] if reverse else op["new"]
+                if cols.get("deleted_at") is not None and nid in store.index:
+                    # Trashes the whole subtree again, like node.trash: not
+                    # with nodes another writer put there since.
+                    keys.update(f"node:{d}:parent_id" for d in store.index.descendants(nid))
                 for col in _NODE_LWW_COLS:
                     if col in cols:
                         if col == "position":
@@ -2716,6 +2835,8 @@ def _replay_lww_ok(
             d = op["pk"] if kind == "u" else op["row"]
             prefix = {"planner_profile": "pp", "planner_context": "pc", "planner_state": "ps"}[t]
             keys.add(f"{prefix}:{d['key'] if t == 'planner_state' else d['id']}")
+        elif t == "node_branch":
+            keys.add(f"br:{op['pk']['id'] if kind == 'u' else op['row']['id']}")
     check = keys if keys else pos_keys
     return all(lww_wins(store, k, ts, writer) for k in check)
 

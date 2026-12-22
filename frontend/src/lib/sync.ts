@@ -24,6 +24,8 @@ import {
   applyServerChanges,
   mergeLwwMaps,
   monotonicUtcNow,
+  newestSeen,
+  observeUtc,
   remapOutbox,
   remapTables,
 } from './lww';
@@ -286,6 +288,7 @@ export class SyncEngine {
     seq: number;
     readonly: boolean;
     default_currency: string;
+    now?: string;
     title?: string;
     generation?: number;
     tables: DbTables;
@@ -302,11 +305,18 @@ export class SyncEngine {
     this.tables = { ...emptyTables(), ...snap.tables };
     this.externalEpoch += 1;
     this.lww = snap.lww || {};
+    this.observeClock(this.lww, snap.now);
     if (snap.undo_history) this.undoHistory = snap.undo_history;
     this.index.rebuild(this.tables.node);
     this.ensureCachedIdCounter();
     this.bootstrapped = true;
     this.status = 'idle';
+  }
+
+  private observeClock(lww: LwwMap, serverNow?: string): void {
+    const seen = newestSeen(lww, serverNow);
+    if (seen > (this.meta.clock ?? '')) this.meta.clock = seen;
+    if (this.meta.clock) observeUtc(this.meta.clock);
   }
 
   // A server-rendered page is interactive before init normally runs. Load
@@ -446,6 +456,7 @@ export class SyncEngine {
     this.externalEpoch += 1;
     this.outbox = bundle.outbox;
     this.lww = bundle.lww;
+    if (this.meta.clock) observeUtc(this.meta.clock);
     this.idMap = bundle.idMap;
     this.index.rebuild(this.tables.node);
     this.saved = savedStateOf(bundle);
@@ -846,6 +857,7 @@ export class SyncEngine {
           this.tables = pull.tables;
           this.externalEpoch += 1;
           this.lww = pull.lww;
+          this.observeClock(pull.lww, pull.now);
           this.index.rebuild(this.tables.node);
           this.meta.seq = pull.seq;
           delete this.meta.needFullPull;
@@ -856,6 +868,7 @@ export class SyncEngine {
           this.tables = applyServerChanges(this.tables, pull.changes);
           this.externalEpoch += 1;
           this.lww = mergeLwwMaps(this.lww, pull.lww);
+          this.observeClock(pull.lww, pull.now);
           this.index.rebuild(this.tables.node);
           changed = true;
         }

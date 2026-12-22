@@ -95,6 +95,12 @@ function nextSibling(tables: DbTables, id: number): number | null {
   return i >= 0 && i + 1 < sibs.length ? sibs[i + 1].id : null;
 }
 
+/** Same for the flat lists (bookmarks, searches, ...) and for sibling types. */
+function nextInList(rows: { id: number; position: number }[] | undefined, id: number): number | null {
+  const order = [...(rows ?? [])].sort((a, b) => a.position - b.position || a.id - b.id);
+  return order[order.findIndex((r) => r.id === id) + 1]?.id ?? null;
+}
+
 function checkboxRaw(v: unknown): string {
   return v === CANCELLED ? CANCELLED : v ? 'true' : 'false';
 }
@@ -840,7 +846,11 @@ export class TreenodeClient {
       );
       const payload: Record<string, unknown> = { parent_id: parentId, text };
       if (where) payload.where = where;
-      if (targetId !== null) payload.target_id = targetId;
+      if (targetId !== null) {
+        payload.target_id = targetId;
+        // Where to put it if the target is gone when the server replays this.
+        if (where === 'below' || where === 'above') payload.parent_id = ctx.index.get(targetId)!.parent_id;
+      }
       if (this.engine.mode !== 'local') {
         Object.assign(payload, buildImportInventory(ctx.tables, beforeInv, allocOrder));
       }
@@ -1171,7 +1181,11 @@ export class TreenodeClient {
   shiftType(typeId: number, direction: 'up' | 'down', opts?: CmdOpts<boolean>): Promise<boolean> {
     return this.cmd('Move type', opts, (ctx) => {
       const moved = ops.shiftType(ctx, typeId, direction);
-      return [moved, moved ? 'type.shift' : null, { type_id: typeId, direction }];
+      const parentId = ctx.tables.type.find((t) => t.id === typeId)!.parent_id;
+      return [moved, moved ? 'type.shift' : null, {
+        type_id: typeId, direction, parent_id: parentId,
+        next_id: nextInList(ctx.tables.type.filter((t) => t.parent_id === parentId), typeId),
+      }];
     });
   }
 
@@ -1231,7 +1245,9 @@ export class TreenodeClient {
   shiftBookmark(bookmarkId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
     return this.cmd('Reorder bookmark', opts, (ctx) => {
       const moved = ops.shiftBookmark(ctx, bookmarkId, delta);
-      return [moved, moved ? 'bookmark.shift' : null, { bookmark_id: bookmarkId, delta }];
+      return [moved, moved ? 'bookmark.shift' : null, {
+        bookmark_id: bookmarkId, delta, next_id: nextInList(ctx.tables.bookmark, bookmarkId),
+      }];
     });
   }
 
@@ -1274,7 +1290,9 @@ export class TreenodeClient {
   shiftSavedSearch(searchId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
     return this.cmd('Reorder saved search', opts, (ctx) => {
       const moved = ops.shiftSavedSearch(ctx, searchId, delta);
-      return [moved, moved ? 'saved_search.shift' : null, { search_id: searchId, delta }];
+      return [moved, moved ? 'saved_search.shift' : null, {
+        search_id: searchId, delta, next_id: nextInList(ctx.tables.saved_search, searchId),
+      }];
     });
   }
 
@@ -1339,7 +1357,9 @@ export class TreenodeClient {
   shiftVoiceReadout(readoutId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
     return this.cmd('Reorder voice readout', opts, (ctx) => {
       const moved = ops.shiftVoiceReadout(ctx, readoutId, delta);
-      return [moved, moved ? 'voice_readout.shift' : null, { readout_id: readoutId, delta }];
+      return [moved, moved ? 'voice_readout.shift' : null, {
+        readout_id: readoutId, delta, next_id: nextInList(ctx.tables.voice_readout, readoutId),
+      }];
     });
   }
 
@@ -1420,7 +1440,12 @@ export class TreenodeClient {
   shiftPlannerContext(contextId: number, delta: number, opts?: CmdOpts<boolean>): Promise<boolean> {
     return this.cmd('Reorder planner context', opts, (ctx) => {
       const moved = ops.shiftPlannerContext(ctx, contextId, delta);
-      return [moved, moved ? 'planner_context.shift' : null, { context_id: contextId, delta }];
+      const contexts = ctx.tables.planner_context ?? [];
+      const profile = contexts.find((c) => c.id === contextId)?.profile_id ?? 1;
+      return [moved, moved ? 'planner_context.shift' : null, {
+        context_id: contextId, delta,
+        next_id: nextInList(contexts.filter((c) => (c.profile_id ?? 1) === profile), contextId),
+      }];
     });
   }
 

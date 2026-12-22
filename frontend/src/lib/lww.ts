@@ -48,6 +48,39 @@ export function monotonicUtcNow(): string {
   return iso.slice(0, -1) + us + 'Z';
 }
 
+/** Same bound as Python `store.MAX_CLIENT_CLOCK_AHEAD`. */
+const MAX_CLOCK_AHEAD_MS = 5 * 60 * 1000;
+
+/**
+ * Never stamp a later edit at or before `ts`, an edit already seen here.
+ * Clocks differ between devices. Without this, renaming a node just pulled
+ * from a device whose clock runs ahead loses to the name being replaced.
+ */
+export function observeUtc(ts: string): void {
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3})(\d{3})Z$/.exec(ts);
+  const ms = m ? Date.parse(`${m[1]}Z`) : NaN;
+  if (!m || Number.isNaN(ms)) return;
+  const us = Number(m[2]);
+  if (ms > _lastEpochMs || (ms === _lastEpochMs && us > _subMsCounter)) {
+    _lastEpochMs = ms;
+    _subMsCounter = us;
+  }
+}
+
+/**
+ * The newest edit in a pull ('' if none). A stamp far ahead of the server's
+ * clock was left by a device with a wrong date before the server bounded them
+ * (S32): never follow that one. Older servers do not send their clock.
+ */
+export function newestSeen(lww: LwwMap, serverNow: string | undefined): string {
+  const now = Date.parse(serverNow ?? '');
+  if (Number.isNaN(now)) return '';
+  const limit = new Date(now + MAX_CLOCK_AHEAD_MS).toISOString();
+  let seen = '';
+  for (const [ts] of Object.values(lww)) if (ts > seen && ts <= limit) seen = ts;
+  return seen;
+}
+
 /** Normalize any ISO-8601 UTC timestamp to fixed 27-char microsecond UTC form. */
 export function normalizeTs(ts: string): string {
   const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z$/.exec(ts.trim());
@@ -381,8 +414,6 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
   const tmap = idMap.type;
   const fmap = idMap.field_def;
   const bmap = idMap.bookmark;
-  const smap = idMap.saved_search;
-  const vmap = idMap.voice_readout;
   const ppmap = idMap.planner_profile;
   const pcmap = idMap.planner_context;
   const brmap = idMap.node_branch;
@@ -414,8 +445,11 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
     if ('parent_ids' in p) p.parent_ids = mapList(nmap, p.parent_ids);
     if ('before_ids' in p) p.before_ids = mapList(nmap, p.before_ids);
     if ('before_id' in p) p.before_id = mapVal(nmap, p.before_id);
+    // The entry this one was placed before, in a list of the same kind.
+    if ('next_id' in p) p.next_id = mapVal(idMap[op.type.split('.')[0]], p.next_id);
     // Preserve edit targets across split pushes so the server can detect
-    // creates merged by name. References still remap (see remote_sync.py).
+    // creates merged by name (types, planner profiles and contexts, saved
+    // searches, readouts). References still remap (see remote_sync.py).
     if ('type_id' in p && !op.type.startsWith('type.')) p.type_id = mapVal(tmap, p.type_id);
     if ('child_type_id' in p) p.child_type_id = mapVal(tmap, p.child_type_id);
     if ('def_id' in p) p.def_id = mapVal(fmap, p.def_id);
@@ -426,10 +460,7 @@ export function remapOutbox(ops: SyncOp[], idMap: IdMap, defs: DbTables['field_d
       p.owner_id = mapVal(p.owner_kind === 'type' ? tmap : nmap, p.owner_id);
     }
     if ('bookmark_id' in p) p.bookmark_id = mapVal(bmap, p.bookmark_id);
-    if ('search_id' in p) p.search_id = mapVal(smap, p.search_id);
-    if ('readout_id' in p) p.readout_id = mapVal(vmap, p.readout_id);
     if ('profile_id' in p && !op.type.startsWith('planner_profile.')) p.profile_id = mapVal(ppmap, p.profile_id);
-    if ('context_id' in p) p.context_id = mapVal(pcmap, p.context_id);
     if (op.type === 'planner_state.set_session' && p.session && typeof p.session === 'object' && (nmap || pcmap)) {
       p.session = remapPlannerSessionDict(p.session, nmap, pcmap);
     }

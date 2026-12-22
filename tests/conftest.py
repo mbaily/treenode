@@ -13,8 +13,11 @@ def _replay_fixed_future_timestamps(monkeypatch):
     """Tests order sync ops with fixed timestamps in the 2030s. The server
     clamps far-future op timestamps to its own clock (S32); allow them here."""
     from treenode.core import sync
+    from treenode.db import schema
 
     monkeypatch.setattr(sync, "LWW_CLOCK_AHEAD", None)
+    # A replica that pulls such a stamp moves this process's clock (S48).
+    monkeypatch.setattr(schema, "_LAST_TS", None)
 
 
 @pytest.fixture

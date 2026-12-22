@@ -21,11 +21,12 @@ import urllib.request
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from treenode import __version__
-from treenode.core.store import Store, _q
+from treenode.core.store import LIST_LWW_PREFIXES, MAX_CLIENT_CLOCK_AHEAD, Store, _q
 from treenode.core.sync import (
     SYNC_TABLES,
     remap_field_default,
@@ -33,7 +34,7 @@ from treenode.core.sync import (
     remap_wikilinks_text,
     replay_target,
 )
-from treenode.db.schema import SCHEMA_VERSION, TABLE_KEYS, monotonic_utc_now
+from treenode.db.schema import SCHEMA_VERSION, TABLE_KEYS, monotonic_utc_now, observe_utc
 from treenode.errors import TreenodeError, ValidationError
 
 DEFAULT_TIMEOUT = 15.0
@@ -430,8 +431,6 @@ def _remap_outbox_payload(
     tmap = id_map.get("type")
     fmap = id_map.get("field_def")
     bmap = id_map.get("bookmark")
-    smap = id_map.get("saved_search")
-    vmap = id_map.get("voice_readout")
     ppmap = id_map.get("planner_profile")
     pcmap = id_map.get("planner_context")
     brmap = id_map.get("node_branch")
@@ -464,9 +463,13 @@ def _remap_outbox_payload(
         p["before_ids"] = mlist(nmap, p["before_ids"])
     if "before_id" in p:
         p["before_id"] = _map_id(nmap, p["before_id"])
+    if "next_id" in p:
+        # The entry this one was placed before, in a list of the same kind.
+        p["next_id"] = _map_id(id_map.get(op_type.split(".")[0]), p["next_id"])
     # Keep the original target of a queued edit. Only its temporary ID
     # tells the server whether this create merged into another writer's row.
     # References (a node's type, a context's profile, etc.) still remap.
+    # That goes for saved searches, readouts and planner contexts too.
     if "type_id" in p and not op_type.startswith("type."):
         p["type_id"] = _map_id(tmap, p["type_id"])
     if "child_type_id" in p:
@@ -483,14 +486,8 @@ def _remap_outbox_payload(
         p["owner_id"] = _map_id(tmap if p.get("owner_kind") == "type" else nmap, p["owner_id"])
     if "bookmark_id" in p:
         p["bookmark_id"] = _map_id(bmap, p["bookmark_id"])
-    if "search_id" in p:
-        p["search_id"] = _map_id(smap, p["search_id"])
-    if "readout_id" in p:
-        p["readout_id"] = _map_id(vmap, p["readout_id"])
     if "profile_id" in p and not op_type.startswith("planner_profile."):
         p["profile_id"] = _map_id(ppmap, p["profile_id"])
-    if "context_id" in p:
-        p["context_id"] = _map_id(pcmap, p["context_id"])
     if op_type == "planner_state.set_session" and isinstance(p.get("session"), dict) and (nmap or pcmap):
         from treenode.core.planner import remap_planner_session_dict
 
@@ -702,6 +699,9 @@ def _remap_undo_op_dict(
     return {"t": t, "op": kind, "row": _remap_row_dict(t, op["row"], id_map, dk)}
 
 
+_LIST_KEY_KINDS = {prefix: kind for kind, prefix in LIST_LWW_PREFIXES.items()}
+
+
 def _remap_lww_key(key: str, id_map: dict[str, dict[str, int]]) -> str:
     parts = key.split(":")
     if not parts:
@@ -726,24 +726,15 @@ def _remap_lww_key(key: str, id_map: dict[str, dict[str, int]]) -> str:
     if pfx == "fdef" and len(parts) == 2:
         m = _map_id(id_map.get("field_def"), parts[1])
         return f"fdef:{m}"
-    if pfx == "bm" and len(parts) == 2:
-        m = _map_id(id_map.get("bookmark"), parts[1])
-        return f"bm:{m}"
-    if pfx == "ss" and len(parts) == 2:
-        m = _map_id(id_map.get("saved_search"), parts[1])
-        return f"ss:{m}"
-    if pfx == "vr" and len(parts) == 2:
-        m = _map_id(id_map.get("voice_readout"), parts[1])
-        return f"vr:{m}"
+    if (kind := _LIST_KEY_KINDS.get(pfx)) and len(parts) >= 2:
+        m = _map_id(id_map.get(kind), parts[1])
+        return ":".join([pfx, str(m), *parts[2:]])
     if pfx == "pp" and len(parts) == 2:
         m = _map_id(id_map.get("planner_profile"), parts[1])
         return f"pp:{m}"
     if pfx == "br" and len(parts) == 2:
         m = _map_id(id_map.get("node_branch"), parts[1])
         return f"br:{m}"
-    if pfx == "pc" and len(parts) == 2:
-        m = _map_id(id_map.get("planner_context"), parts[1])
-        return f"pc:{m}"
     if pfx == "ps" and len(parts) >= 2 and id_map.get("planner_profile"):
         from treenode.core.planner import remap_planner_state_key
 
@@ -1224,6 +1215,25 @@ def _delete_row(conn: sqlite3.Connection, table: str, pk: dict[str, Any]) -> Non
     conn.execute(f"DELETE FROM {_q(table)} WHERE {where}", [pk[k] for k in keys])
 
 
+def _observe_server_clock(store: Store, pull: dict[str, Any]) -> None:
+    """Remember the newest edit pulled, so edits made here from now on are
+    stamped after it whatever either device's clock says (inside active tx).
+
+    A stamp far ahead of the server's clock was left by a device with a wrong
+    date before the server bounded them (S32). Never follow that one."""
+    now = pull.get("now")
+    if not isinstance(now, str):
+        return  # older server
+    try:
+        limit = (datetime.fromisoformat(now) + MAX_CLIENT_CLOCK_AHEAD).isoformat(timespec="microseconds")
+        seen = max((ts for ts, _ in (pull.get("lww") or {}).values() if ts <= limit), default="")
+        if seen > (store.meta_get("remote_clock") or ""):
+            observe_utc(seen)
+            store._meta_set("remote_clock", seen)
+    except (TypeError, ValueError):
+        return
+
+
 def _apply_full_snapshot_tx(
     store: Store,
     snap: dict[str, Any],
@@ -1281,6 +1291,7 @@ def _apply_full_snapshot_tx(
     store._meta_set("remote_last_synced_at", monotonic_utc_now())
     store._meta_set("remote_readonly", "1" if snap.get("readonly") else "0")
     store._meta_del("remote_need_full_pull")
+    _observe_server_clock(store, snap)
 
 
 def _apply_changes_tx(
@@ -1338,6 +1349,7 @@ def _apply_changes_tx(
     store._meta_set("remote_file_uuid", str(pull.get("file_uuid") or ""))
     store._meta_set("remote_last_synced_at", monotonic_utc_now())
     store._meta_set("remote_readonly", "1" if pull.get("readonly") else "0")
+    _observe_server_clock(store, pull)
     return len(changes)
 
 
@@ -1629,7 +1641,8 @@ def sync_once(
         by_id = {o["op_id"]: o for o in batch}
         merged = {
             (kind, uid) for r in op_results if r.get("merged") is True
-            for kind, entries in r.get("created", {}).items() if kind in ("type", "planner_profile")
+            for kind, entries in r.get("created", {}).items()
+            if kind in ("type", "planner_profile", "saved_search", "voice_readout", "planner_context")
             for uid in entries if uid.startswith("-")
         }
 

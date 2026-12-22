@@ -275,6 +275,8 @@ export interface SyncFullResponse {
   schema_version: number;
   readonly: boolean;
   default_currency: string;
+  /** The server's clock (absent from older servers). */
+  now?: string;
   seq: number;
   min_seq: number;
   generation?: number;
@@ -287,6 +289,7 @@ export interface SyncPullDeltaResponse {
   full: false;
   title?: string;
   default_currency?: string;
+  now?: string;
   file_uuid: string;
   readonly: boolean;
   seq: number;
@@ -371,6 +374,8 @@ export interface DbMetaRecord {
    * Kept (and saved) until one is applied. Absent in older records = false.
    */
   needFullPull?: boolean;
+  /** Newest edit pulled from the server: later edits here are stamped after it (lww.ts observeUtc). */
+  clock?: string;
 }
 
 export function emptyTables(): DbTables {

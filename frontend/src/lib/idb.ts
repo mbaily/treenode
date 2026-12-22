@@ -53,11 +53,14 @@ function splitNotes(row: Record<string, unknown>): [Record<string, unknown>, str
   const notes = typeof row.notes === 'string' ? row.notes : '';
   return [notes ? { ...row, notes: '' } : row, notes];
 }
-type DbState = Pick<DbMetaRecord, 'seq' | 'nextTempId' | 'lastSyncedAt' | 'needFullPull'>;
+type DbState = Pick<DbMetaRecord, 'seq' | 'nextTempId' | 'lastSyncedAt' | 'needFullPull' | 'clock'>;
 
 function stateOf(meta: DbMetaRecord): DbState {
   // needFullPull always present, so it overrides a stale value in the meta record
-  return { seq: meta.seq, nextTempId: meta.nextTempId, lastSyncedAt: meta.lastSyncedAt, needFullPull: !!meta.needFullPull };
+  return {
+    seq: meta.seq, nextTempId: meta.nextTempId, lastSyncedAt: meta.lastSyncedAt, needFullPull: !!meta.needFullPull,
+    ...(meta.clock ? { clock: meta.clock } : {}),
+  };
 }
 
 function withState(meta: DbMetaRecord, state: DbState | undefined): DbMetaRecord {
@@ -722,11 +725,11 @@ export interface SavedState {
 export const META_STAMP_INTERVAL_MS = 5 * 60 * 1000;
 
 function metaFingerprint(meta: DbMetaRecord): string {
-  return JSON.stringify({ ...meta, seq: null, nextTempId: null, lastSyncedAt: null, needFullPull: null });
+  return JSON.stringify({ ...meta, seq: null, nextTempId: null, lastSyncedAt: null, needFullPull: null, clock: null });
 }
 
 function stateFingerprint(meta: DbMetaRecord): string {
-  return JSON.stringify([meta.seq, meta.nextTempId, !!meta.needFullPull]);
+  return JSON.stringify([meta.seq, meta.nextTempId, !!meta.needFullPull, meta.clock ?? '']);
 }
 
 export interface DbWritePlan {

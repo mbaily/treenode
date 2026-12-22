@@ -168,6 +168,7 @@ export class DbController {
     seq: number;
     readonly: boolean;
     default_currency: string;
+    now?: string;
     title?: string;
     generation?: number;
     tables: DbTables;

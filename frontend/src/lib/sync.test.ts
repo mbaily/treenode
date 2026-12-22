@@ -31,6 +31,7 @@ import {
   lwwWins,
   mergeLwwMaps,
   monotonicUtcNow,
+  newestSeen,
   normalizeTs,
   remapOutbox,
   remapTables,
@@ -2304,5 +2305,77 @@ describe('Offline tree edits and history', () => {
     reopened.engine.destroy();
     expect(reopened.engine.outbox).toEqual([]);
     expect(reopened.tables.node).toEqual([]);
+  });
+
+  it('stamps an edit after the one it replaces, also after a restart, whatever the clocks say', async () => {
+    const now = new Date().toISOString();
+    const iso = (ms: number) => new Date(Date.now() + ms).toISOString().slice(0, -1) + '500Z';
+    const [ahead, wrongDate] = [iso(3 * 60_000), iso(365 * 86_400_000)];
+    const lww: Record<string, [string, string]> = { 'node:1:name': [ahead, 'phone'], 'node:9:name': [wrongDate, 'x'] };
+    expect(newestSeen(lww, now)).toBe(ahead);
+    expect(newestSeen(lww, undefined)).toBe('');
+    const tables = { ...emptyTables(), node: [makeNode({ id: 1, name: 'Phone' })] };
+    let online = true;
+    const opts = {
+      dbKey: 'mount:clock', mode: 'synced' as const, apiBase: '',
+      fetchFn: async () => {
+        if (!online) throw new TypeError('offline');
+        return Response.json({
+          full: true, file_uuid: 'u', schema_version: 17, readonly: false, default_currency: 'AUD', now,
+          seq: 1, min_seq: 1, tables, lww, undo_history: [],
+        });
+      },
+    };
+    const first = new TreenodeClient(opts);
+    await first.engine.init();
+    first.engine.destroy();
+    online = false;
+    expect((await loadDbBundle(opts.dbKey))!.meta.clock).toBe(ahead);
+    const client = new TreenodeClient(opts);
+    await client.engine.init();
+    await client.renameNode(1, 'Later');
+    client.engine.destroy();
+    expect(client.engine.outbox[0].ts > ahead).toBe(true);
+    expect(client.engine.outbox[0].ts < wrongDate).toBe(true);
+    expect(client.tables.node[0].modified_at).toBe(client.engine.outbox[0].ts);
+  });
+
+  it('queues the neighbour of a reordered type, bookmark, search, readout and context', async () => {
+    const client = new TreenodeClient({ dbKey: 'mount:neighbour', mode: 'synced', apiBase: '', fetchFn: offline });
+    const node = await client.createNode('N');
+    const [t1, t2] = [await client.createType('A', 1), await client.createType('B', 1)];
+    const [b1, b2] = [await client.setBookmark(node), await client.setBookmark(node)];
+    const s = [await client.saveSearch('A', 'x'), await client.saveSearch('B', 'x')].map((r) => r.id);
+    const v = [await client.saveVoiceReadout('A', 'x'), await client.saveVoiceReadout('B', 'x')].map((r) => r.id);
+    const c = [await client.savePlannerContext('A', ['x']), await client.savePlannerContext('B', ['x'])].map((r) => r.id);
+    await client.shiftType(t2, 'up');
+    await client.shiftBookmark(b2, -1);
+    await client.shiftSavedSearch(s[1], -1);
+    await client.shiftVoiceReadout(v[1], -1);
+    await client.shiftPlannerContext(c[0], 1);
+    const shifts = client.engine.outbox.slice(-5);
+    client.engine.destroy();
+    expect(shifts.map((o) => o.payload.next_id)).toEqual([t1, b1, s[0], v[0], null]);
+    expect(shifts[0].payload.parent_id).toBe(1);
+    const mapped = remapOutbox(shifts, {
+      type: { [t1]: 11, [t2]: 12 }, bookmark: { [b1]: 21, [b2]: 22 }, saved_search: { [s[0]]: 31, [s[1]]: 32 },
+      voice_readout: { [v[0]]: 41, [v[1]]: 42 }, planner_context: { [c[0]]: 51 }, node: { [t1]: 99, [s[0]]: 98 },
+    }, []);
+    expect(mapped.map((o) => o.payload.next_id)).toEqual([11, 21, 31, 41, null]);
+    // Rows a save can merge into keep their temporary target (S24, S33, S50).
+    expect(mapped[2].payload.search_id).toBe(s[1]);
+    expect(mapped[3].payload.readout_id).toBe(v[1]);
+    expect(mapped[4].payload.context_id).toBe(c[0]);
+    expect(mapped[1].payload.bookmark_id).toBe(22);
+  });
+
+  it('queues the parent of a paste next to a node, in case that node goes away', async () => {
+    const client = new TreenodeClient({ dbKey: 'mount:paste', mode: 'synced', apiBase: '', fetchFn: offline });
+    const p = await client.createNode('P');
+    const b = await client.createNode('B', { parentId: p });
+    await client.pasteOutline('Pasted', null, { where: 'below', targetId: b });
+    const { payload } = client.engine.outbox.at(-1)!;
+    client.engine.destroy();
+    expect(payload).toMatchObject({ parent_id: p, target_id: b, where: 'below' });
   });
 });

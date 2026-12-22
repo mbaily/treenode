@@ -491,7 +491,11 @@ def test_browser_spreadsheet_full_workflow_and_tui_sync(tmp_path):
             pg.wait_for_selector(f"#field-move-hits-{did} button:has-text('ArchiveDest')")
             pg.click(f"#field-move-hits-{did} button:has-text('ArchiveDest')")
             pg.wait_for_selector(".tn-sheet-preview", state="detached")
-            tui_store.sync()
+            # The page updates before the server has the edit.
+            deadline = time.monotonic() + 6
+            while ops.spreadsheet_fields(tui_store, nid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+                tui_store.sync()
             assert ops.spreadsheet_fields(tui_store, nid) == []
             moved_fields = ops.spreadsheet_fields(tui_store, dst_id)
             assert len(moved_fields) == 1

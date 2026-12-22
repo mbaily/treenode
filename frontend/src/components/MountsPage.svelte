@@ -17,6 +17,7 @@
   } from '../lib/idb';
   import { exportTablesToJson, importJsonToTables } from '../lib/json_io';
   import { readPull } from '../lib/sync_protocol';
+  import { newestSeen } from '../lib/lww';
   import { NodeIndex } from '../lib/index';
   import type { DbMetaRecord, MountInfo } from '../lib/types';
 
@@ -157,6 +158,7 @@
           lastSyncedAt: new Date().toISOString(),
           createdAt: new Date().toISOString(),
           nextTempId: -1,
+          clock: newestSeen(snap.lww || {}, snap.now),
         },
         tables: snap.tables,
         outbox: [],

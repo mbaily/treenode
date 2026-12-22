@@ -6,12 +6,66 @@ Record each reproducible failure with a stable ID, date or release, affected cli
 
 | Pattern | Examples | Next test to try |
 | --- | --- | --- |
-| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25, S27, S29, S33, S41, S46 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling", "after its parent", "at index 2") pick their target on the server at replay: add, remove or move a sibling first. Send an anchor (`parent_ids`, `before_id`) and keep the old form as fallback. |
-| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26, S28, S30, S31, S35, S38, S39, S40, S43, S44, S45, S47 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash, snapshot restore, field delete) rather than on named fields: each row they touch needs its own LWW check. Deletes cascade too: check what hangs off the target (nodes of a type, children of a trashed node, values and subtype overrides of a field, contexts and state of a planner profile). Also check tables with no LWW key at all (S26: `node_branch`). |
+| Identity | S01, S05, S07, S08, S09, S10, S13, S14, S15, S24, S25, S27, S29, S33, S41, S46, S50, S51, S52 | Rename, delete and recreate the target while a client is offline. Check the final target ID as well as agreement between replicas. When the server merges a create into an existing row, queue a rename or delete of the new row. Relative ops ("under the previous sibling", "after its parent", "at index 2") pick their target on the server at replay: add, remove or move a sibling first. Send an anchor (`parent_ids`, `before_id`, `next_id`) and keep the old form as fallback. |
+| Ordering | S02, S03, S04, S06, S16, S17, S18, S19, S22, S26, S28, S30, S31, S35, S38, S39, S40, S43, S44, S45, S47, S48, S49, S53, S54 | Pause at a read, write or response. Let a second writer finish, then resume the first. Look for handlers that act on every matching row (tag rename, sort, empty trash, snapshot restore, field delete) rather than on named fields: each row they touch needs its own LWW check. Deletes cascade too: check what hangs off the target (nodes of a type, children of a trashed node, values and subtype overrides of a field, contexts and state of a planner profile). Only stamp what somebody chose: rows renumbered to make room are not edits. Run the devices with clocks minutes apart, and set one back while its queue is full. Also check tables with no LWW key at all (S26: `node_branch`). |
 | Representation | S07, S11, S12, S20, S21, S32, S36, S37, S42 | Compare the local row, queued payload and server row using different time zones, Unicode and nested references. Include a client whose clock is wrong: every timestamp the server stores (rows and LWW) should use the same bounds. |
-| Poison op | S23, S34 | Send a payload with a missing ID, `null` number or wrong type. One bad op must fail alone; the rest of the batch and later pushes must still apply. |
+| Poison op | S23, S34, S55 | Send a payload with a missing ID, `null` number or wrong type. Include values SQLite cannot store, columns from a newer schema and very deep nesting. One bad op must fail alone; the rest of the batch and later pushes must still apply. |
 
 A client and server can agree on the wrong result. For example, both can finish with a link to the replacement node in S08. Assert what the user selected before disconnecting.
+
+## 2026-12-22 · Unreleased
+
+### S48 · Ordering · An edit could lose to the older edit it replaced
+
+Device clocks differ. A phone running three minutes fast renamed a node. A TUI replica or cached browser pulled that name and renamed the node again, but stamped the edit with its own slower clock, so the server rejected it as stale. The same happened within one queue when a device's clock was set back between two offline edits.
+
+Clients now stamp edits after the newest edit they have pulled. The value survives a restart (`remote_clock` in the replica's `meta`, `clock` in the browser's `_state` record). Pulls carry the server's clock as `now`, so clients can ignore stamps more than five minutes ahead of it, such as those left by S32. The server also keeps the operations in each push in order, whatever their timestamps say.
+
+See `test_replica_edit_wins_over_the_edit_it_replaced` in [test_remote_sync.py](../tests/test_remote_sync.py), `test_later_queued_edit_wins_after_clock_was_set_back` in [test_sync.py](../tests/test_sync.py) and “stamps an edit after the one it replaces” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S49 · Ordering · Adding or moving one entry blocked edits to its siblings
+
+Inserting, moving or trashing a node renumbers its siblings, and each renumbered row received a new position timestamp. An older offline move of any of those siblings was then skipped, even into another folder. Bookmarks, saved searches, readouts and Planner contexts have one timestamp per row, so reordering one entry also blocked an offline rename of the entries it crossed.
+
+Rows that only make room no longer receive a timestamp. Sorting still stamps every row it places. Reordering a flat list stamps `<key>:position`, separate from the row's other edits.
+
+See `test_making_room_for_a_sibling_does_not_block_older_moves`, `test_move_places_every_selected_node_even_one_already_there` and `test_list_reorder_keeps_its_neighbour_and_does_not_block_edits` in [test_sync.py](../tests/test_sync.py).
+
+### S50 · Identity · Deleting a merged search, readout or Planner context removed another writer's row
+
+S24 and S33 covered types and Planner profiles. Saved searches, voice readouts and Planner contexts also merge by name, but a queued rename or delete, or a TUI undo, still changed the other writer's row. They now follow the same rules: the receipt reports the merge, queued edits keep their temporary target and the replica retires the unsafe undo group.
+
+See `test_merged_named_save_cannot_rename_or_delete_other_writers_row` in [test_sync.py](../tests/test_sync.py) and `test_replica_delete_or_undo_cannot_remove_merged_search` in [test_remote_sync.py](../tests/test_remote_sync.py).
+
+### S51 · Identity · Reordering types and lists could cross the wrong entry
+
+S46 fixed this for nodes. Types, bookmarks, saved searches, readouts and Planner contexts still sent only a direction or an index, so an entry inserted by another writer changed where the moved one landed. Clients now send the entry that should follow it (`next_id`, or `null` for last). The server uses the old form if that entry is gone or the client is older.
+
+See `test_type_reorder_keeps_its_neighbour` in [test_sync.py](../tests/test_sync.py), `test_replica_reorder_and_paste_keep_their_neighbours` in [test_remote_sync.py](../tests/test_remote_sync.py) and “queues the neighbour” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S52 · Identity · A paste beside a removed node left its folder
+
+Pasting or importing above or below a node that another writer had trashed put the text beside the parent folder, or at the top level from a browser. Clients now send the destination parent and the server appends there.
+
+See `test_paste_below_a_vanished_sibling_stays_under_its_parent` in [test_sync.py](../tests/test_sync.py) and “queues the parent of a paste” in [sync.test.ts](../frontend/src/lib/sync.test.ts).
+
+### S53 · Ordering · Redoing a trash took newer children with it
+
+S30 made `node.trash` keep a folder that had gained newer children. Undo and redo on a TUI replica replay row changes instead and skipped that check. Replays now make it too. They also check the timestamp of a renamed branch, which was never compared.
+
+See `test_replayed_trash_keeps_nodes_added_since` and `test_stale_replay_keeps_newer_branch_edit` in [test_sync.py](../tests/test_sync.py).
+
+### S54 · Ordering · A stale type delete cleared a newer default child type
+
+Deleting a type also clears it from every type that uses it as the default child type. An older offline delete undid a newer choice. The delete is now skipped, as for newer nodes, fields and subtypes.
+
+See `test_stale_type_delete_keeps_newer_child_type_choice` in [test_sync.py](../tests/test_sync.py).
+
+### S55 · Poison op · Unstorable values and deep queries failed the whole push
+
+A list or object where SQLite expects text, a column from a newer schema in a replay, or a query or regular expression nested too deeply raised an error the server did not treat as the operation's own. The request failed and the queue could never drain. These now fail only their operation. A locked database or full disk still fails the request, so the queue is kept for a retry.
+
+See `test_unstorable_value_or_deep_query_fails_only_its_op` and `test_busy_database_is_not_recorded_as_an_op_error` in [test_sync.py](../tests/test_sync.py).
 
 ## 2026-12-17 · v0.1.61
 

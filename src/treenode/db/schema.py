@@ -307,6 +307,19 @@ def monotonic_utc_now() -> str:
         return now.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def observe_utc(ts: str) -> None:
+    """Never stamp a later local edit at or before `ts`, an edit already seen here.
+
+    Clocks differ between devices. Without this, renaming a node just pulled
+    from a device whose clock runs ahead loses to the name being replaced.
+    """
+    global _LAST_TS
+    seen = datetime.fromisoformat(ts)
+    with _TS_LOCK:
+        if _LAST_TS is None or seen > _LAST_TS:
+            _LAST_TS = seen
+
+
 def get_version(conn: sqlite3.Connection) -> int | None:
     row = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='meta'"

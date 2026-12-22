@@ -19,7 +19,7 @@ from typing import Any
 
 from treenode.core.index import NodeIndex
 from treenode.db.connection import connect
-from treenode.db.schema import TABLE_KEYS, ensure_schema, monotonic_utc_now, utc_now
+from treenode.db.schema import TABLE_KEYS, ensure_schema, monotonic_utc_now, observe_utc, utc_now
 from treenode.errors import NotFoundError, ReadOnlyError, TreenodeError
 
 DEFAULT_UNDO_DEPTH = 1000
@@ -27,10 +27,25 @@ MAX_SYNC_LOG = 50_000
 MAX_EVENT_NODES = 20
 _NODE_LWW_COLS = ("favourite", "name", "notes", "type_id", "parent_id", "position", "deleted_at")
 _TYPE_LWW_COLS = ("name", "icon", "color", "child_type_id", "parent_id", "position")
+# Lists with one LWW key per row, plus `{prefix}:{id}:position` for reordering:
+# moving one entry renumbers the others, which is not an edit of them.
+LIST_LWW_PREFIXES = {"bookmark": "bm", "saved_search": "ss", "voice_readout": "vr", "planner_context": "pc"}
 
 
 def _q(name: str) -> str:
     return f'"{name}"'
+
+
+def position_only(op: dict) -> bool:
+    """Does this row op only change where the row is among its siblings?"""
+    return op["op"] == "u" and (op["old"].keys() | op["new"].keys()) == {"position"}
+
+
+def renumbered_tables(ops: list[dict]) -> set[str]:
+    """Tree tables whose position-only ops merely make room for a row that was
+    placed by another op. Alone, such ops are the edit itself (a sort).
+    `ops._attach` always records parent_id for the row it places."""
+    return {op["t"] for op in ops if op["t"] in ("node", "type") and not position_only(op)}
 
 
 class _Reader:
@@ -239,6 +254,7 @@ class Store(_Reader):
             with self.read_snapshot():
                 self._data_version = self._dv()
                 self._is_replica = self._load_is_replica()
+                self._observe_remote_clock()
                 self.index = NodeIndex(conn)
         except BaseException:
             conn.close()
@@ -285,6 +301,7 @@ class Store(_Reader):
             return False
         self._data_version = dv
         self._is_replica = self._load_is_replica()
+        self._observe_remote_clock()
         self.index.rebuild()
         self.version += 1
         return True
@@ -320,6 +337,11 @@ class Store(_Reader):
     def _load_is_replica(self) -> bool:
         val = self.scalar("SELECT value FROM meta WHERE key = 'remote_url'")
         return bool(val and str(val).strip())
+
+    def _observe_remote_clock(self) -> None:
+        """Stamp edits here after everything pulled, by any process, before a restart too."""
+        if self._is_replica and (seen := self.meta_get("remote_clock")):
+            observe_utc(seen)
 
     @property
     def is_replica(self) -> bool:
@@ -427,7 +449,7 @@ class Store(_Reader):
             for k in (
                 "remote_url", "remote_file_uuid", "remote_seq", "remote_client_id",
                 "remote_next_temp_id", "remote_last_synced_at", "remote_need_full_pull",
-                "remote_readonly",
+                "remote_readonly", "remote_clock",
             ):
                 self._meta_del(k)
             self.conn.execute("DELETE FROM sync_outbox")
@@ -591,7 +613,9 @@ class Store(_Reader):
         with self._write_transaction():
             self._tx = tx
             try:
-                self._sync()  # we hold the write lock: now see everyone's commits
+                # we hold the write lock: now see everyone's commits
+                if self._sync() and lww_ts is None:
+                    tx.now = monotonic_utc_now()  # after any edit just seen
                 self._check_remote_writable()
                 yield tx
                 if tx.ops:
@@ -642,9 +666,12 @@ class Store(_Reader):
 
     def _record_sync(self, ops: list[dict], *, ts: str, writer: str,
                      client_id: str | None = None, full_sync_marker: bool = False,
-                     replaying: bool = False, reverse: bool = False,
+                     replaying: bool = False, reverse: bool = False, renumbered: bool = False,
                      claims: dict[str, tuple[str, dict]] | None = None) -> None:
-        """Record coalesced row deltas in `sync_change` and field-level timestamps in `sync_lww`."""
+        """Record coalesced row deltas in `sync_change` and field-level timestamps in `sync_lww`.
+
+        renumbered: these ops only close gaps between siblings. Clients need
+        the rows, but nobody chose the positions, so they get no timestamp."""
         c = self.conn
         if full_sync_marker:
             # Whole-DB replace: clear stale LWW entries so restored state takes `ts`,
@@ -701,10 +728,15 @@ class Store(_Reader):
 
         # Update field-level LWW timestamps
         lww_keys: set[str] = set(claims or ())
-        for op in ops:
+        making_room = renumbered_tables(ops)
+        for op in () if renumbered else ops:
             table = op["t"]
             kind = op["op"]
-            if table == "node":
+            if position_only(op) and table in making_room:
+                continue
+            if position_only(op) and table in LIST_LWW_PREFIXES:
+                lww_keys.add(f"{LIST_LWW_PREFIXES[table]}:{op['pk']['id']}:position")
+            elif table == "node":
                 if kind == "u":
                     nid = op["pk"]["id"]
                     cols = op["old"] if (replaying and reverse) else op["new"]
@@ -944,7 +976,7 @@ class Store(_Reader):
                     )
                     if renumbered:
                         self._record_sync(
-                            renumbered, ts=now, writer=self.session, client_id=None,
+                            renumbered, ts=now, writer=self.session, client_id=None, renumbered=True,
                         )
                     self._record_event(
                         ("Undo: " if reverse else "Redo: ") + label,
@@ -1039,7 +1071,7 @@ class Store(_Reader):
                     )
                     if renumbered:
                         self._record_sync(
-                            renumbered, ts=ts, writer=writer, client_id=client_id,
+                            renumbered, ts=ts, writer=writer, client_id=client_id, renumbered=True,
                         )
                     self._record_event(label, ops, ts=ts)
             if ops:

@@ -177,6 +177,9 @@ def import_text(
                     stats["created"] = stats.get("created", 0) + len(new_ids)
                     stats.setdefault("updated", 0)
         payload: dict[str, object] = {"fmt": fmt, "text": data, "parent_id": parent_id}
+        if target_id is not None and where in ("below", "above"):
+            # Where to put it if the target is gone when the server replays this.
+            payload["parent_id"] = dst_parent
         if position is not None:
             payload["position"] = position
         if where is not None:
