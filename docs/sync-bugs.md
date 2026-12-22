@@ -13,7 +13,7 @@ Record each reproducible failure with a stable ID, date or release, affected cli
 
 A client and server can agree on the wrong result. For example, both can finish with a link to the replacement node in S08. Assert what the user selected before disconnecting.
 
-## 2026-12-22 · Unreleased
+## 2026-12-22 · v0.1.62
 
 ### S48 · Ordering · An edit could lose to the older edit it replaced
 
